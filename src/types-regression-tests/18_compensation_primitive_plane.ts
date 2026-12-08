@@ -16,7 +16,6 @@ import type {
   StreamReaderAccessorExternal,
 } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
-import { session } from "./test-session";
 import { explicitKeyIdentity } from "./test-identity";
 
 const undoProgress = z.object({ percent: z.number(), phase: z.string() });
@@ -109,14 +108,16 @@ void compHandle.channels.typo;
 void compHandle.streams.typo;
 
 async function externalCompPlaneReads(): Promise<void> {
-  const handle = await client.workflows.compPlaneWorkflow.start(session, {
-    metadata: undefined,
-    identity: { key: "comp-plane-1" },
-    args: undefined,
-  });
+  const { handle } = await client.workflows.compPlaneWorkflow.start(
+    undefined,
+    {
+      metadata: undefined,
+      identity: { key: "comp-plane-1" },
+    },
+  );
 
   const compNs = handle.compensations.steps.compPlaneStep;
-  const [compHandleFromFind] = await compNs.find(session, { limit: 1 });
+  const [compHandleFromFind] = await compNs.find({ limit: 1 });
   if (!compHandleFromFind) return;
 
   type _HandleMatchesFixture = Assert<
@@ -135,7 +136,7 @@ async function externalCompPlaneReads(): Promise<void> {
   >;
 
   const _current =
-    await compHandleFromFind.attributes.undoProgress.getNowait(session);
+    await compHandleFromFind.attributes.undoProgress.getNowait();
   type _AttributeNowait = Assert<
     IsEqual<
       typeof _current,
@@ -143,13 +144,13 @@ async function externalCompPlaneReads(): Promise<void> {
     >
   >;
 
-  const _settled = await compHandleFromFind.events.undoSettled.isSet(session);
+  const _settled = await compHandleFromFind.events.undoSettled.isSet();
   type _EventCheck = Assert<IsEqual<typeof _settled, EventCheckResult>>;
 
-  await compHandleFromFind.channels.undoNotification.send(session, {
+  await compHandleFromFind.channels.undoNotification.send({
     note: "hello",
   });
-  await compHandleFromFind.streams.undoAudit.readNowait(session, 0);
+  await compHandleFromFind.streams.undoAudit.readNowait(0);
 }
 
 void externalCompPlaneReads();

@@ -124,6 +124,12 @@ export const scopesAcceptanceWorkflow = defineWorkflow({
         const _observedChild = await scopeCtx.join(handles.followUp, {
           timeout: 5,
         });
+        const _observedChildByDate = await scopeCtx.join(handles.followUp, {
+          timeout: new Date("2027-01-01T00:00:00.000Z"),
+        });
+        void _observedChildByDate;
+        // @ts-expect-error join timeout takes TimeBoundary, not StepBoundary maxAttempts
+        await scopeCtx.join(handles.followUp, { timeout: { maxAttempts: 2 } });
         type _ObservedChildHasJoinTimeout = Assert<
           Extract<typeof _observedChild, { status: "join_timeout" }> extends never
             ? false
@@ -185,7 +191,7 @@ export const scopesAcceptanceWorkflow = defineWorkflow({
 
         // ctx.match yields events keyed by top-level property; tuple
         // properties add `index`.
-        for await (const _event of scopeCtx.match(handles)) {
+        for await (const _event of scopeCtx.select(handles)) {
           type _TupleMatchEvent = Assert<
             (typeof _event)["key"] extends "quotes" ? true : false
           >;
@@ -218,7 +224,7 @@ export const scopesAcceptanceWorkflow = defineWorkflow({
           type _MapJoin = Assert<IsEqual<typeof _eastResult, { normalized: string }>>;
         }
 
-        for await (const _event of scopeCtx.match(handles)) {
+        for await (const _event of scopeCtx.select(handles)) {
           type _MapMatchEvent = Assert<
             (typeof _event)["key"] extends "regions" ? true : false
           >;
@@ -242,7 +248,11 @@ export const scopesAcceptanceWorkflow = defineWorkflow({
         approval: ctx.requests.approval({ orderId: ctx.args.orderId }),
       },
       async (scopeCtx, handles) => {
-        for await (const event of scopeCtx.match(handles)) {
+        const selector = scopeCtx.select(handles);
+        type _RemainingSet = Assert<
+          IsEqual<typeof selector.remaining, ReadonlySet<"normalize" | "approval">>
+        >;
+        for await (const event of selector) {
           type _MatchEventShape = Assert<
             typeof event extends MatchEvent<infer _K, infer _R> ? true : false
           >;
@@ -259,9 +269,13 @@ export const scopesAcceptanceWorkflow = defineWorkflow({
           }
         }
 
-        // Handler-form `match` is removed (Part 7).
-        // @ts-expect-error scope match no longer accepts handler maps
-        void scopeCtx.match(handles, { normalize: () => 1 });
+        // Old `match` and `listen` are replaced by unified `select`.
+        // @ts-expect-error match was replaced by select
+        void scopeCtx.match;
+        // @ts-expect-error listen was replaced by select
+        void scopeCtx.listen;
+        // @ts-expect-error select does not accept handler maps
+        void scopeCtx.select(handles, { normalize: () => 1 });
 
         return undefined;
       },

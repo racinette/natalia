@@ -1,6 +1,5 @@
 import type { StandardSchemaV1 } from "../standard-schema";
 import type { JsonInput } from "../json-input";
-import type { AtomicResult } from "../context/deterministic-handles";
 
 // =============================================================================
 // SCHEMA DEFINITIONS
@@ -27,8 +26,7 @@ export type StreamDefinitions = Record<
 /**
  * Attribute definitions map - keys are attribute names, values are standard
  * schemas. Attributes model an observable single current value on a workflow
- * instance — externally readable, workflow-writable. The full accessor surface
- * lands in step 16.
+ * instance — externally readable, workflow-writable.
  */
 export type AttributeDefinitions = Record<
   string,
@@ -42,29 +40,29 @@ export type AttributeDefinitions = Record<
 export type EventDefinitions = Record<string, true>;
 
 /**
- * Patch definitions — keys are patch names, values indicate active status.
+ * Patch definitions — keys are patch names, values control unrecorded checks.
  *
- * - `true`: The patch is active — new workflows will execute the patched code path.
- * - `false`: The patch is deprecated — new workflows will NOT execute the patched code path,
- *   but old (replaying) workflows that already entered it will still run it.
- *
- * Patches enable safe, incremental evolution of workflow code without breaking
- * in-flight workflows.
+ * - `true`: Unrecorded checks take the new code path.
+ * - `false`: Rollback / kill-switch — unrecorded checks take the legacy code path,
+ *   while replaying workflows with a recorded marker continue reading their recorded value.
  */
 export type PatchDefinitions = Record<string, boolean>;
 
 /**
- * Accessor for a single patch on ctx.patches.
+ * Synchronous boolean getter on `ctx.patches.<name>`.
  *
- * Directly await to get a `boolean` — `true` when the patch is active,
- * `false` when deprecated (but the replaying workflow already entered it).
+ * Buffered operation (first-read-wins per patch name per instance; non-enumerable
+ * getters):
+ * - Replay with recorded marker → returns recorded boolean.
+ * - Replay without recorded marker → returns `false` (legacy path).
+ * - Live first read → returns current definition boolean and buffers marker write.
  *
  * ```typescript
- * if (await ctx.patches.antifraud) {
- *   const result = await ctx.join(ctx.steps.fraudCheck(flightId));
+ * if (ctx.patches.antifraud) {
+ *   const result = await ctx.steps.fraudCheck(flightId);
  * } else {
  *   // legacy path
  * }
  * ```
  */
-export type PatchAccessor = AtomicResult<boolean>;
+export type PatchAccessor = boolean;

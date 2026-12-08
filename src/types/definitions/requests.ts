@@ -1,7 +1,7 @@
 import type { JsonSchemaConstraint } from "../json-input";
 import type { StandardSchemaV1 } from "../standard-schema";
 import type { ErrorDefinitions } from "./errors";
-import type { NoDefinitionExtension } from "./type-augmentation";
+import type { RetentionValue } from "./policies";
 
 /**
  * Compensation payload schema and optional handler error codes for a
@@ -27,6 +27,8 @@ export type RequestCompensationDefinition<
  * Workflow code supplies the payload and per-call options (priority,
  * observation timeout) at the accessor.
  */
+type IsAny<T> = 0 extends 1 & T ? true : false;
+
 export type RequestDefinition<
   TName extends string = string,
   TPayloadSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
@@ -41,11 +43,19 @@ export type RequestDefinition<
   readonly response: TResponseSchema;
   /** Optional declared forward-handler error codes (`true` or schema per code). */
   readonly errors?: TErrors;
-} & ([TCompensation] extends [undefined]
-  ? NoDefinitionExtension
-  : {
-      readonly compensation: TCompensation;
-    });
+  /** Archive retention in seconds for terminal (`resolved` / `cancelled`) invocations, or `null` to keep forever. */
+  readonly retention?: RetentionValue;
+} & (IsAny<TCompensation> extends true
+  ? {
+      readonly compensation?: RequestCompensationConfig<any, any> | undefined;
+    }
+  : [TCompensation] extends [undefined]
+    ? { readonly compensation?: undefined }
+    : undefined extends TCompensation
+      ? { readonly compensation?: TCompensation }
+      : {
+          readonly compensation: TCompensation;
+        });
 
 export type NonCompensableRequestDefinition = RequestDefinition<
   string,
@@ -53,27 +63,27 @@ export type NonCompensableRequestDefinition = RequestDefinition<
   any,
   Record<string, never>,
   undefined
-> & {
-  readonly compensation?: never;
-};
+>;
+
+export type RequestDefinitions = Record<
+  string,
+  RequestDefinition<
+    string,
+    JsonSchemaConstraint,
+    JsonSchemaConstraint,
+    ErrorDefinitions,
+    RequestCompensationConfig<any, any> | undefined
+  >
+>;
 
 export type NonCompensableRequestDefinitions = Record<
   string,
   NonCompensableRequestDefinition
 >;
 
-/**
- * Map of request definitions.
- */
-export type RequestDefinitions = Record<
-  string,
-  RequestDefinition<string, any, any, any, any>
->;
-
-export type InferRequestCompensationResultInput<
-  TCompensation extends RequestCompensationConfig<any, any>,
-> = TCompensation extends RequestCompensationConfig<infer TResultSchema, any>
-  ? TResultSchema extends StandardSchemaV1<unknown, unknown>
-    ? StandardSchemaV1.InferInput<TResultSchema>
-    : never
-  : never;
+export type InferRequestCompensationResult<TComp> =
+  TComp extends RequestCompensationConfig<infer TResultSchema, any>
+    ? TResultSchema extends StandardSchemaV1<unknown, unknown>
+      ? StandardSchemaV1.InferOutput<TResultSchema>
+      : never
+    : never;

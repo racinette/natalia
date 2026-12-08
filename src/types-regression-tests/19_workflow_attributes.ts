@@ -10,7 +10,6 @@ import type {
   AttributeReaderAccessorExternal,
 } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
-import { session } from "./test-session";
 import { explicitKeyIdentity } from "./test-identity";
 
 const ProgressAttribute = z.object({
@@ -44,11 +43,11 @@ const client = createTestWorkflowClient({
 });
 
 async function externalAttributeReads(): Promise<void> {
-  const handle = await client.workflows.workflowAttributesRegression.start(session, {
-    metadata: undefined,
-    identity: { key: "workflow-attr-1" },
-    args: undefined,
-  });
+  const { handle } =
+    await client.workflows.workflowAttributesRegression.start(undefined, {
+      metadata: undefined,
+      identity: { key: "workflow-attr-1" },
+    });
 
   type _ProgressReader = Assert<
     IsEqual<
@@ -72,7 +71,7 @@ async function externalAttributeReads(): Promise<void> {
     >
   >;
 
-  const _current = await handle.attributes.progress.getNowait(session);
+  const _current = await handle.attributes.progress.getNowait();
   type _AttributeNowait = Assert<
     IsEqual<
       typeof _current,

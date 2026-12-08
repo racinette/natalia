@@ -8,28 +8,24 @@ import type {
   SigkillOutcome,
   SigtermOutcome,
   SkipOutcome,
-  SkipStrategy,
+  StepCompensationTerminalStatus,
   WorkflowHaltStatus,
   WorkflowOperatorActions,
+  WorkflowTerminalStatus,
 } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
-import { session } from "./test-session";
 import { idArgIdentity } from "./test-identity";
 
 // =============================================================================
-// HALT STATUS UNIONS
+// HALT STATUS UNIONS (#10)
 //
-// Two public type aliases reflect the operator-action discrimination:
-//   - workflow halts are not skippable;
-//   - compensation block halts are skippable per instance.
-//
-// At the storage layer there is one unified `halt` table (REFACTOR.MD Part 3
-// + Part 8); the two aliases let operator handles type their action surface
-// per workflow kind.
+// - Workflow halts: `"pending" | "resolved" | "abandoned"` (`abandoned` when
+//   terminated via `sigterm` / `sigkill` while halted; workflows are not skippable).
+// - Compensation block halts: `"pending" | "resolved" | "skipped"`.
 // =============================================================================
 
 type _WorkflowHaltStatus = Assert<
-  IsEqual<WorkflowHaltStatus, "pending" | "resolved">
+  IsEqual<WorkflowHaltStatus, "pending" | "resolved" | "abandoned">
 >;
 type _CompensationBlockHaltStatus = Assert<
   IsEqual<CompensationBlockHaltStatus, "pending" | "resolved" | "skipped">
@@ -41,9 +37,7 @@ type _CompensationBlockHaltStatus = Assert<
 
 declare const _haltRecord: HaltRecord;
 
-type _HaltRecordHasIds = Assert<
-  IsEqual<typeof _haltRecord.id, number>
->;
+type _HaltRecordHasIds = Assert<IsEqual<typeof _haltRecord.id, number>>;
 type _HaltRecordWorkflowId = Assert<
   IsEqual<typeof _haltRecord.workflowId, string>
 >;
@@ -62,12 +56,6 @@ type _HaltRecordTimestamps = Assert<
 
 // =============================================================================
 // PER-CONTEXT THROW RULES
-//
-// - Workflow body: `ctx.errors` exposes the workflow's declared errors;
-//   throwing a recognised explicit error fails the workflow with a typed
-//   `ErrorValue`. Anything else halts the workflow (execution halt).
-// - Compensation `undo`: there is no `ctx.errors`. Outcomes are reported
-//   through the optional `result` schema. Anything thrown halts the block.
 // =============================================================================
 
 const auditStep = defineStep({
@@ -85,9 +73,6 @@ const compensableStep = defineStep({
     result: z.void(),
     steps: { auditStep },
     async undo(ctx) {
-      // Compensation undo has no `errors` field on the context — throws halt
-      // the compensation block instance instead of failing it with a typed
-      // business error.
       type _NoErrorsOnCompensationContext = Assert<
         "errors" extends keyof typeof ctx ? false : true
       >;
@@ -133,86 +118,83 @@ export const haltModelAcceptanceWorkflow = defineWorkflow({
 void compensableStep;
 
 // =============================================================================
-// OPERATOR-ACTION VERB SIGNATURES — type-level shape contract
+// OPERATOR-ACTION VERB SIGNATURES (#3, #10, #17b, #22a)
 //
-// Step 09 owns the *signature shapes* of `sigkill()`, `sigterm()`, and
-// `skip(result, opts?)`. Step 12 plugs them onto concrete handles
-// (`WorkflowHandleExternal`, `CompensationBlockUniqueHandle`).
+// Workflows expose `sigkill()` and `sigterm()` only (no `skip`).
+// Compensation blocks expose `skip(result)` (no `sigkill` / `sigterm`).
 // =============================================================================
 
-declare const workflowActions: WorkflowOperatorActions<{ orderId: string }>;
-declare const voidWorkflowActions: WorkflowOperatorActions<void>;
+declare const workflowActions: WorkflowOperatorActions;
 declare const compBlockActions: CompensationBlockOperatorActions<{
   kind: "refunded" | "manual";
 }>;
 declare const voidCompBlockActions: CompensationBlockOperatorActions<void>;
 
-// `sigkill()` returns a SigkillOutcome; takes optional opts.
-async function _exerciseSigkill(): Promise<void> {
-  const _k1 = await workflowActions.sigkill(session);
+type _SigkillShape = Assert<
+  IsEqual<
+    SigkillOutcome,
+    | { readonly status: "terminated" }
+    | { readonly status: "already_terminal"; readonly current: WorkflowTerminalStatus }
+    | { readonly status: "not_found" }
+  >
+>;
+
+type _SigtermShape = Assert<
+  IsEqual<
+    SigtermOutcome,
+    | { readonly status: "terminated" }
+    | { readonly status: "already_terminal"; readonly current: WorkflowTerminalStatus }
+    | { readonly status: "not_found" }
+  >
+>;
+
+type _SkipShape = Assert<
+  IsEqual<
+    SkipOutcome<StepCompensationTerminalStatus>,
+    | { readonly status: "skipped" }
+    | {
+        readonly status: "already_terminal";
+        readonly current: StepCompensationTerminalStatus;
+      }
+    | { readonly status: "not_found" }
+  >
+>;
+
+async function _exerciseWorkflowSignals(): Promise<void> {
+  const _k1 = await workflowActions.sigkill();
   type _K1 = Assert<IsEqual<typeof _k1, SigkillOutcome>>;
-  await workflowActions.sigkill(session);
-}
 
-// `sigterm()` returns a SigtermOutcome union (`completed` | `failed`).
-async function _exerciseSigterm(): Promise<void> {
-  const _t1 = await workflowActions.sigterm(session);
+  const _t1 = await workflowActions.sigterm();
   type _T1 = Assert<IsEqual<typeof _t1, SigtermOutcome>>;
+
+  // @ts-expect-error workflows are stateful and do not support skip
+  void workflowActions.skip;
 }
 
-// `skip(result, opts?)` for non-void result requires the result argument.
-async function _exerciseSkipWithResult(): Promise<void> {
-  const _s1 = await workflowActions.skip(session, { orderId: "x" });
-  type _S1 = Assert<IsEqual<typeof _s1, SkipOutcome>>;
-
-  await workflowActions.skip(
-    session,
-    { orderId: "x" },
-    { strategy: "sigterm" satisfies SkipStrategy },
-  );
-
-  await workflowActions.skip(
-    session,
-    { orderId: "x" },
-    { strategy: "sigkill" satisfies SkipStrategy },
-  );
-
-  // @ts-expect-error result is required when the workflow's result schema is non-void
-  await workflowActions.skip(session);
-
-  // @ts-expect-error result must conform to the workflow's result schema
-  await workflowActions.skip(session, { wrongShape: 1 });
-}
-
-// `skip(opts?)` for void result skips the result argument.
-async function _exerciseSkipVoid(): Promise<void> {
-  const _s1 = await voidWorkflowActions.skip(session);
-  type _S1 = Assert<IsEqual<typeof _s1, SkipOutcome>>;
-
-  await voidWorkflowActions.skip(session, { strategy: "sigkill" });
-}
-
-// Compensation block actions: `skip(result)` only; no strategy choice,
-// no sigkill / sigterm.
 async function _exerciseCompensationSkip(): Promise<void> {
-  const _s1 = await compBlockActions.skip(session, { kind: "refunded" });
-  type _S1 = Assert<IsEqual<typeof _s1, SkipOutcome>>;
+  const _s1 = await compBlockActions.skip({ kind: "refunded" });
+  type _S1 = Assert<
+    IsEqual<typeof _s1, SkipOutcome<StepCompensationTerminalStatus>>
+  >;
 
-  await compBlockActions.skip(session, { kind: "manual" });
+  await compBlockActions.skip({ kind: "manual" });
+
+  // @ts-expect-error result is required when compensation result schema is non-void
+  await compBlockActions.skip();
+
+  // @ts-expect-error result must conform to the compensation result schema
+  await compBlockActions.skip({ wrongShape: 1 });
 
   // Void compensation result accepts skip() with no args.
-  await voidCompBlockActions.skip(session);
+  await voidCompBlockActions.skip();
 
   // @ts-expect-error compensation blocks cannot be sigkill-ed
   void compBlockActions.sigkill;
   // @ts-expect-error compensation blocks cannot be sigterm-ed
   void compBlockActions.sigterm;
   // @ts-expect-error compensation skip has no strategy option
-  await compBlockActions.skip(session, { kind: "refunded" }, { strategy: "sigkill" });
+  await compBlockActions.skip({ kind: "refunded" }, { strategy: "sigkill" });
 }
 
-void _exerciseSigkill;
-void _exerciseSigterm;
-void _exerciseSkipWithResult;
-void _exerciseSkipVoid;
+void _exerciseWorkflowSignals;
 void _exerciseCompensationSkip;

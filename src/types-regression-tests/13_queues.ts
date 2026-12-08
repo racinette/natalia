@@ -10,10 +10,11 @@ import type {
   BaseError,
   DeadLetterHandleExternal,
   DeadLetterNamespaceExternal,
+  DeadLetterPurgeOutcome,
+  DeadLetterRetryOutcome,
   DeclaredQueueHandlerAttempt,
   FindResult,
   HandleWithRow,
-  HandlerAttemptsReadNamespace,
   QueueEnqueueOptions,
   AttemptHandle,
   QueueHandlerAttempt,
@@ -22,9 +23,8 @@ import type {
   QueueHandlerRegistrationOptions,
   QueueHandlerRetryPolicy,
   QueueNamespaceExternal,
-  QueueRetentionContext,
-  QueueRetentionPolicy,
   QueueTerminalStatus,
+  RetentionValue,
   UnhandledQueueHandlerAttempt,
   Unsubscribe,
 } from "../types";
@@ -54,6 +54,8 @@ const emailQueue = defineQueue({
   },
   defaultTtl: 86400,
   defaultDelay: 0,
+  retention: 86400 * 7,
+  deadLetterRetention: null,
 });
 
 type _QueueNameLiteral = Assert<IsEqual<typeof emailQueue.name, "emailQueue">>;
@@ -422,95 +424,30 @@ noErrorsClient.queues.noErrorsQueue.registerHandler(
 );
 
 // =============================================================================
-// `retentionPolicy` — ROW RETENTION AT FINALIZE
+// DECLARATIVE DEFINITION-LEVEL RETENTION (#24)
 // =============================================================================
 
-type _DecodedEmailMessage = {
-  userId: string;
-  template: "welcome" | "receipt";
-  metadata: { tenantId: string };
-};
-
-type _RetentionContext = Assert<
-  IsEqual<
-    QueueRetentionContext<_EmailQueueErrors, _DecodedEmailMessage>,
-    {
-      readonly status: QueueTerminalStatus;
-      readonly reason: DeadLetterReason | null;
-      readonly message: _DecodedEmailMessage;
-      readonly attempts: HandlerAttemptsReadNamespace<
-        QueueHandlerAttempt<_EmailQueueErrors>
-      >;
-    }
-  >
+type _QueueTerminalStatuses = Assert<
+  IsEqual<QueueTerminalStatus, "processed" | "dead_lettered">
 >;
 
-const retentionPolicy: QueueRetentionPolicy<
-  _EmailQueueErrors,
-  _DecodedEmailMessage
-> = async (ctx) => {
-  type _Ctx = Assert<
-    IsEqual<typeof ctx, QueueRetentionContext<_EmailQueueErrors, _DecodedEmailMessage>>
-  >;
-
-  if (ctx.status === "processed") {
-    return 86400;
-  }
-  if (ctx.reason === "invalid_payload") {
-    return 3600;
-  }
-  const count = await ctx.attempts.count();
-  if (count > 5) {
-    return 86400 * 90;
-  }
-  const latest = await ctx.attempts.find({
-    sort: [{ path: "attemptNumber", direction: "desc" }],
-    limit: 1,
-  });
-  const last = latest[0];
-  if (last?.code === "ProviderRejected") {
-    return 86400 * 30;
-  }
-  return null;
-};
-
-type _RetentionPolicyReturn = Assert<
-  Awaited<ReturnType<typeof retentionPolicy>> extends number | null ? true : false
+type _QueueRetentionField = Assert<
+  IsEqual<typeof emailQueue.retention, RetentionValue | undefined>
+>;
+type _QueueDeadLetterRetentionField = Assert<
+  IsEqual<typeof emailQueue.deadLetterRetention, RetentionValue | undefined>
 >;
 
-const _registrationWithRetention: QueueHandlerRegistrationOptions<
-  _EmailQueueErrors,
-  _DecodedEmailMessage
-> = {
+const _registrationShape: QueueHandlerRegistrationOptions = {
   retryPolicy: { maxAttempts: 1 },
-  retentionPolicy,
+  maxConcurrent: 4,
 };
-void _registrationWithRetention;
+void _registrationShape;
 
 client.queues.emailQueue.registerHandler(async (_ctx) => undefined, {
   retryPolicy: { maxAttempts: 1 },
-  retentionPolicy: async (ctx) => {
-    type _CtxShape = Assert<
-      typeof ctx extends QueueRetentionContext<_EmailQueueErrors, _DecodedEmailMessage>
-        ? true
-        : false
-    >;
-    type _AttemptsNamespace = Assert<
-      typeof ctx.attempts extends HandlerAttemptsReadNamespace<
-        QueueHandlerAttempt<_EmailQueueErrors>
-      >
-        ? true
-        : false
-    >;
-    await ctx.attempts.find();
-    return 3600;
-  },
-});
-
-client.queues.emailQueue.registerHandler(async (_ctx) => undefined, {
-  retryPolicy: { maxAttempts: 1 },
-  // @ts-expect-error retentionPolicy must return number | null
-  retentionPolicy: async () => "forever",
+  // @ts-expect-error retentionPolicy callbacks were replaced by declarative retention on defineQueue
+  retentionPolicy: async () => 3600,
 });
 
 type _QueueHandlerDeclaredError = Assert<
@@ -563,7 +500,6 @@ type _QueueHandlerAttemptUnion = Assert<
 
 async function inspectDeadLetters(): Promise<void> {
   const deadLetterMany = client.queues.emailQueue.deadLetters.find(
-    session,
     ({ reason }) => eq(reason, "handler_reject"),
     {
       fields: { id: true, payload: true },
@@ -607,7 +543,7 @@ async function inspectDeadLetters(): Promise<void> {
     return;
   }
 
-  const attemptRows = await deadLetter.attempts.find(session, {
+  const attemptRows = await deadLetter.attempts.find({
     sort: [{ path: "attemptNumber", direction: "desc" }],
     limit: 1,
     fields: { code: true, message: true, details: true },
@@ -638,10 +574,14 @@ async function inspectDeadLetters(): Promise<void> {
     void _nullableMessage;
   }
 
-  await deadLetter.retry(session);
-  await deadLetter.purge(session);
+  const _retryOut = await deadLetter.retry();
+  type _RetryOut = Assert<IsEqual<typeof _retryOut, DeadLetterRetryOutcome>>;
+  await deadLetter.retry({ ttl: 7200 });
+  await deadLetter.retry({ ttl: new Date("2027-01-01T00:00:00.000Z") });
+  await deadLetter.retry({ ttl: null });
+  const _purgeOut = await deadLetter.purge();
+  type _PurgeOut = Assert<IsEqual<typeof _purgeOut, DeadLetterPurgeOutcome>>;
 
-   
   const deadLetterId = "dead-letter-id" as DeadLetterId<"emailQueue">;
   const deadLetterHandle = client.queues.emailQueue.deadLetters.get(deadLetterId);
   type _DeadLetterHandle = Assert<
@@ -659,7 +599,7 @@ async function inspectDeadLetters(): Promise<void> {
     >
   >;
 
-  const fetched = await deadLetterHandle.fetchRow(session, {
+  const fetched = await deadLetterHandle.fetchRow({
     fields: { payload: true, reason: true },
   });
   type _Fetched = Assert<
@@ -682,14 +622,12 @@ async function inspectDeadLetters(): Promise<void> {
   void fetched;
 
   const count = await client.queues.emailQueue.deadLetters.count(
-    session,
     ({ reason }) => eq(reason, "max_attempts"),
   );
   type _Count = Assert<IsEqual<typeof count, number>>;
   void count;
 
   const found = await client.queues.emailQueue.deadLetters.find(
-    session,
     ({ payload }) => eq(payload.userId, "u-1"),
   );
   type _Found = Assert<
@@ -710,10 +648,9 @@ async function inspectDeadLetters(): Promise<void> {
 
   // @ts-expect-error dead-letter ids are branded by queue definition name
   client.queues.emailQueue.deadLetters.get("plain-id");
-  // @ts-expect-error get is synchronous and does not accept session
+  // @ts-expect-error get is synchronous and accepts only the branded id
   client.queues.emailQueue.deadLetters.get(deadLetterId, { session });
   client.queues.emailQueue.deadLetters.find(
-    session,
     // @ts-expect-error predicates are typed to the dead-letter payload shape
     ({ payload }) => eq(payload.unknownField, "x"),
   );

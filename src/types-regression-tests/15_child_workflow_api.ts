@@ -11,7 +11,6 @@
 //   - Section 5: scope semantics — a timed-out child counts as a keyed failure.
 
 import type { Assert, IsEqual } from "./type-assertions";
-import { session } from "./test-session";
 import { orderIdIdentity, orderIdKeyPrefix } from "./test-identity";
 import { defineWorkflow, defineWorkflowHeader } from "../workflow";
 import type { HasDeriveIdentity } from "../types/helpers";
@@ -125,16 +124,16 @@ async function unifiedAccessorAssertions() {
   // childWorkflows are attached-only — no `.start()` (detached starts live on
   // externalWorkflows; see Section 4).
   // @ts-expect-error childWorkflows accessor entry has no `.start`
-  void childAcc({ orderId: "o" }).start;
+  void childAcc({ orderId: "o" }, { metadata: undefined }).start;
 
   // execution deadline => adds the timeout variant to the awaited union
-  const rt = await childAcc({ orderId: "o" }, { metadata: undefined, deadlineSeconds: 30 });
+  const rt = await childAcc({ orderId: "o" }, { metadata: undefined, deadline: 30 });
   if (!rt.ok && rt.status === "timeout") {
     void rt;
   }
 
   // @ts-expect-error `retry` is no longer a child-call option
-  childAcc({ orderId: "o" }, { retry: { intervalSeconds: 1 } });
+  childAcc({ orderId: "o" }, { metadata: undefined, retry: { intervalSeconds: 1 } });
 }
 void unifiedAccessorAssertions;
 
@@ -158,23 +157,28 @@ declare const clientExplicit: WorkflowClientAccessor<typeof _wfExplicit>;
 declare const clientDerived: WorkflowClientAccessor<typeof _wfDerived>;
 
 async function clientIdentityAssertions() {
-  // no deriveIdentity => identity is REQUIRED on start
-  await clientExplicit.start(session, {
-    metadata: undefined,
-    identity: { orderId: "o" },
-    args: { orderId: "o" },
-  });
+  // no deriveIdentity => identity is REQUIRED on start; positional (args, opts) -> { handle, created }
+  const _startedExplicitRes = await clientExplicit.start(
+    { orderId: "o" },
+    {
+      metadata: undefined,
+      identity: { orderId: "o" },
+    },
+  );
+  type _CreatedFlag = Assert<IsEqual<typeof _startedExplicitRes.created, boolean>>;
   // @ts-expect-error no deriveIdentity => identity is required
-  await clientExplicit.start(session, { metadata: undefined, args: { orderId: "o" } });
+  await clientExplicit.start({ orderId: "o" }, { metadata: undefined });
 
   // deriveIdentity => args + metadata only; idempotencyKey forbidden
-  await clientDerived.start(session, { metadata: undefined, args: { orderId: "o" } });
-  await clientDerived.start(session, {
-    metadata: undefined,
-    args: { orderId: "o" },
-    // @ts-expect-error idempotencyKey is not a start option
-    idempotencyKey: "override-key",
-  });
+  await clientDerived.start({ orderId: "o" }, { metadata: undefined });
+  await clientDerived.start(
+    { orderId: "o" },
+    {
+      metadata: undefined,
+      // @ts-expect-error idempotencyKey is not a start option
+      idempotencyKey: "override-key",
+    },
+  );
 
   // get: always by identity schema output
   clientExplicit.get({ orderId: "o" });
@@ -245,7 +249,7 @@ extRealDerived.start(
 // combinators bucket every `{ ok: false }` member as a failure.
 // ===========================================================================
 declare const childAccForTimeout: ChildWorkflowUnifiedAccessor<typeof _childWf>;
-const _timedEntry = childAccForTimeout({ orderId: "o" }, { metadata: undefined, deadlineSeconds: 30 });
+const _timedEntry = childAccForTimeout({ orderId: "o" }, { metadata: undefined, deadline: 30 });
 void _timedEntry;
 type TimedEntry = typeof _timedEntry;
 

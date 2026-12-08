@@ -24,7 +24,10 @@ import type {
   StreamDefinitions,
   TopicDefinitions,
 } from "../types";
-import type { WorkflowDefinitions } from "../types/definitions/workflow-headers";
+import type {
+  TopLevelWorkflowDefinitions,
+  WorkflowDefinitions,
+} from "../types/definitions/workflow-headers";
 import type { Assert, IsEqual } from "./type-assertions";
 import { explicitKeyIdentity } from "./test-identity";
 
@@ -130,31 +133,32 @@ const chargeStep = defineStep({
         return { status: "refunded" as const, refundId: refund.refundId };
       }
 
-      if (ctx.info.status === "timed_out") {
+      if (ctx.info.status === "cancelled") {
         type _Reason = Assert<
           IsEqual<
             typeof ctx.info.reason,
-            "attempts_exhausted" | "deadline"
+            "timeout" | "attempts_exhausted" | "scope_exit" | "workflow_ended"
           >
         >;
-        // Timed-out forward outcomes do not expose a `result`.
-        // @ts-expect-error timed-out forward outcomes do not expose a result
+        // Cancelled forward outcomes do not expose a `result`.
+        // @ts-expect-error cancelled forward outcomes do not expose a result
         void ctx.info.result;
 
-        // `attempts` is still available — Part 2 says compensation must
-        // inspect attempts when the engine never observed completion.
+        // `attempts` is available so compensation can reconcile external state.
         await ctx.info.attempts.count();
-      }
-
-      if (ctx.info.status === "terminated") {
-        // @ts-expect-error terminated forward outcomes do not expose a result
-        void ctx.info.result;
         const _latest = await ctx.info.attempts.find({
           sort: [{ path: "attemptNumber", direction: "desc" }],
           limit: 1,
         });
         void _latest[0]?.type;
       }
+
+      // Unified ChildWorkflowUnifiedAccessor works inside compensation undo (#16).
+      const _undoChildRes = await ctx.childWorkflows.undoChild(
+        { chargeId: "c-1" },
+        { metadata: undefined, deadline: 30 },
+      );
+      void _undoChildRes;
 
       // ---------------------------------------------------------------------
       // Compensation context only sees its declared dependencies.
@@ -204,7 +208,7 @@ type _UndoCtx = Assert<
       QueueDefinitions,
       TopicDefinitions,
       WorkflowDefinitions,
-      WorkflowDefinitions,
+      TopLevelWorkflowDefinitions,
       PatchDefinitions,
       RngDefinitions,
       typeof chargeStepArgs,
@@ -346,14 +350,14 @@ const unregisterManualReviewCompensation =
             return;
           }
 
-          if (ctx.forward.status === "timed_out") {
+          if (ctx.forward.status === "cancelled") {
             type _Reason = Assert<
               IsEqual<
                 typeof ctx.forward.reason,
-                "attempts_exhausted" | "deadline"
+                "timeout" | "scope_exit" | "workflow_ended"
               >
             >;
-            // @ts-expect-error timed-out request outcomes do not expose a response
+            // @ts-expect-error cancelled request outcomes do not expose a response
             void ctx.forward.response;
           }
 
@@ -469,6 +473,17 @@ const childWorkflow = defineWorkflow({
   },
 });
 
+// @ts-expect-error workflow-level compensation hooks are removed
+defineWorkflow({
+  name: "compensationModelRemovedBeforeHook",
+  args: z.undefined(),
+  metadata: z.undefined(),
+  identity: explicitKeyIdentity,
+  result: z.void(),
+  async beforeCompensate() {},
+  async execute() {},
+});
+
 export const compensationModelAcceptanceWorkflow = defineWorkflow({
   name: "compensationModelAcceptance",
   args: z.undefined(),
@@ -478,8 +493,6 @@ export const compensationModelAcceptanceWorkflow = defineWorkflow({
   requests: { approvalRequest },
   childWorkflows: { childWorkflow },
   result: z.object({ ok: z.boolean() }),
-  // @ts-expect-error workflow-level compensation hooks are removed
-  async beforeCompensate() {},
   async execute(ctx) {
     const charge = await ctx.steps.chargeStep({
       customerId: "cust-1",

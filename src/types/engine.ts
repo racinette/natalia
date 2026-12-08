@@ -3,12 +3,22 @@ import type { ErrorDefinitions } from "./definitions/errors";
 import type { JsonSchemaConstraint } from "./json-input";
 import type { StandardSchemaV1 } from "./standard-schema";
 import type {
-  DeadlineOptions,
-  RetentionSetter,
-  WorkflowInvocationBaseOptions,
+  TimeBoundary,
+  WorkflowInvocationOptions,
 } from "./definitions/policies";
-import type { AnyWorkflowHeader } from "./definitions/workflow-headers";
-import type { AnyWorkflowDefinition } from "./definitions/workflow-definition";
+import type {
+  AnyWorkflowHeader,
+  TopLevelWorkflowHeader,
+} from "./definitions/workflow-headers";
+import type {
+  AnyWorkflowDefinition,
+  TopLevelWorkflowDefinition,
+} from "./definitions/workflow-definition";
+import type {
+  AnyScheduleDefinition,
+  ScheduleDefinition,
+  ScheduleDefinitions,
+} from "./definitions/schedules";
 import type {
   AttachedChildWorkflowId,
   CompensationBlockRow,
@@ -18,16 +28,21 @@ import type {
   DeadLetterWhereTemplate,
   RequestId,
   RequestRow,
-  RequestStatus,
-  RequestCompensationStatus,
   RequestWhereTemplate,
+  RequestCompensationInstanceId,
   RequestCompensationRow,
   RequestCompensationWhereTemplate,
+  ScheduleId,
+  ScheduleRow,
+  ScheduleWhereTemplate,
+  TopicConsumerRow,
+  TopicConsumerWhereTemplate,
   WorkflowWhereTemplate,
   WorkflowRow,
   WorkflowId,
 } from "./schema";
 import type {
+  Attempt,
   ChannelSendResult,
   CompensationBlockOperatorActions,
   CompensationId,
@@ -35,34 +50,43 @@ import type {
   AttributeGetNowaitResult,
   AttributeGetResult,
   EventCheckResult,
-  EventWaitResultNoTimeout,
+  EventWaitResult,
   ExternalWaitOptions,
   HaltRecord,
+  HaltWhereTemplate,
+  RequestCompensationTerminalStatus,
   StreamReadNowaitResult,
   StreamReadResult,
   WorkflowOperatorActions,
   WorkflowResult,
+  WorkflowWaitResult,
   QueueHandlerAttempt,
   RequestHandlerAttempt,
   SkipOutcome,
   RequestManualEscalationInput,
 } from "./results";
-import type { HaltWhereTemplate } from "./results";
 import type {
   InferSessionRaw,
   OperatorSession,
+  SessionOrigin,
   StorageDriver,
 } from "./session";
-import type { RequestCompensationInstanceId } from "./schema";
 import type {
   QueueDefinition,
   QueueDefinitions,
   QueueHandlerRegistrationOptions,
+  TopicDefinition,
+  TopicDefinitions,
 } from "./definitions/messaging";
 import type {
   QueueHandlerContext,
   RequestHandlerContext,
   RequestHandlerRegistrationOptions,
+  RequestTerminalStatus,
+  TopicBatchConsumerContext,
+  TopicBatchConsumerRegistrationOptions,
+  TopicConsumerContext,
+  TopicConsumerRegistrationOptions,
   Unsubscribe,
 } from "./definitions/handlers";
 import type {
@@ -73,14 +97,33 @@ import type {
 } from "./introspection";
 import type {
   HasDeriveIdentity,
+  HasStepCompensationAttributes,
+  HasStepCompensationChannels,
+  HasStepCompensationChildren,
+  HasStepCompensationEvents,
+  HasStepCompensationStreams,
+  HasWorkflowAttributes,
+  InferQueueErrors,
+  InferRequestCompensationDef,
+  InferRequestCompensationErrors,
+  InferRequestErrors,
+  InferScheduleIdentityOutput,
+  InferScheduleMetadata,
+  InferScheduleParams,
+  InferScheduleParamsSchema,
+  InferStepCompensationAttributes,
+  InferStepCompensationChannels,
+  InferStepCompensationChildren,
+  InferStepCompensationEvents,
+  InferStepCompensationStreams,
   InferWorkflowArgs,
-  InferWorkflowArgsInput,
+  InferWorkflowArgsSchema,
   InferWorkflowAttributes,
-  InferWorkflowChildren,
   InferWorkflowChannels,
+  InferWorkflowChildren,
   InferWorkflowErrors,
-  InferWorkflowExternal,
   InferWorkflowEvents,
+  InferWorkflowExternal,
   InferWorkflowIdentityInput,
   InferWorkflowIdentityOutput,
   InferWorkflowMetadata,
@@ -88,103 +131,105 @@ import type {
   InferWorkflowQueues,
   InferWorkflowRequests,
   InferWorkflowResult,
-  InferQueueErrors,
-  InferRequestCompensationDef,
-  InferRequestCompensationErrors,
-  InferRequestErrors,
+  InferWorkflowSchedules,
   InferWorkflowSteps,
   InferWorkflowStreams,
-  HasWorkflowAttributes,
-  InferStepCompensationAttributes,
-  InferStepCompensationChannels,
-  InferStepCompensationEvents,
-  InferStepCompensationStreams,
-  HasStepCompensationAttributes,
-  HasStepCompensationChannels,
-  HasStepCompensationEvents,
-  HasStepCompensationStreams,
+  InferWorkflowTopics,
 } from "./helpers";
-import type { StepCompensationDefinition, StepDefinition } from "./definitions/steps";
+import type { StepDefinition } from "./definitions/steps";
 import type {
   RequestCompensationConfig,
   RequestDefinition,
   RequestDefinitions,
 } from "./definitions/requests";
 import type { IsHeaderAuthoringKind } from "./definitions/authoring-kind";
+import type { SchemaInvocationInput } from "./context/entries";
+import type { ScheduleCreateOptions } from "./context/call-builders";
 
 // =============================================================================
-// PRIMITIVE PLANE — channel/stream/event/attribute accessors at engine level.
+// CLIENT MODE — unbound (`client.*`) vs session-bound (`s.*`)
 //
-// Step 12 keeps the existing primitive-plane shapes intact. Step 16
-// (attributes + streams) refines them and introduces `attributes.X.get` /
-// `getNowait` / `set` accessors. Channel send and stream read remain unchanged.
+// Long-poll watch methods (`execute`, `wait`, `streams.X.read`,
+// `events.X.wait`, `attributes.X.get`) and worker registrations
+// (`registerHandler`, `registerConsumer`, `registerBatchConsumer`) exist only
+// in `"unbound"` mode and are statically omitted on session-bound `s.*` handles.
+// =============================================================================
+
+export type ClientMode = "unbound" | "session";
+
+// =============================================================================
+// PRIMITIVE PLANE — channel/stream/event/attribute accessors at client level.
 // =============================================================================
 
 /**
- * Channel accessor at engine level.
- * T is z.input<Schema> for sending (encoded).
+ * Channel accessor at client / session level.
+ * `T` is `StandardSchemaV1.InferInput<Schema>` (wire input).
  */
 export interface ChannelAccessorExternal<T> {
-  send<TRaw>(
-    session: OperatorSession<TRaw>,
-    data: T,
-  ): Promise<ChannelSendResult>;
+  send(data: T): Promise<ChannelSendResult>;
 }
 
 /**
- * Event accessor at engine level (with "never" support).
+ * Event accessor at client / session level.
  */
-export interface EventAccessorExternal {
-  wait(options?: ExternalWaitOptions): Promise<EventWaitResultNoTimeout>;
-  isSet<TRaw>(session: OperatorSession<TRaw>): Promise<EventCheckResult>;
-}
+export type EventAccessorExternal<TMode extends ClientMode = "unbound"> = {
+  isSet(): Promise<EventCheckResult>;
+} & (TMode extends "unbound"
+  ? {
+      wait(options?: ExternalWaitOptions): Promise<EventWaitResult>;
+    }
+  : NoDefinitionExtension);
 
 /**
  * External stream reader on a workflow or compensation block handle.
- *
- * Sequential consumption is caller-owned: loop over offsets with
- * {@link StreamReaderAccessorExternal.read} (watch) or
- * {@link StreamReaderAccessorExternal.readNowait} (snapshot).
  */
-export interface StreamReaderAccessorExternal<T> {
+export type StreamReaderAccessorExternal<
+  T,
+  TMode extends ClientMode = "unbound",
+> = {
   /**
-   * Read the record at `offset`, waiting until it is committed.
-   * Resolves `{ status: "never" }` when the instance is terminal and the
-   * offset will not appear. Signal abort rejects with `AbortError`.
-   *
-   * Watch IO — no session (does not hold a transactional scope while waiting).
+   * Non-blocking snapshot read at `offset`.
+   * Resolves `"not_set"` when the instance is active and `offset` has not been
+   * written yet, `"never"` when terminal past `offset`, or `"not_found"` when
+   * no instance row exists.
    */
-  read(
-    offset: number,
-    options?: ExternalWaitOptions,
-  ): Promise<StreamReadResult<T>>;
+  readNowait(offset: number): Promise<StreamReadNowaitResult<T>>;
+} & (TMode extends "unbound"
+  ? {
+      /**
+       * Long-poll watch read at `offset` until committed or terminal (`"never"`).
+       * Omitted on session-bound handles.
+       */
+      read(
+        offset: number,
+        options?: ExternalWaitOptions,
+      ): Promise<StreamReadResult<T>>;
+    }
+  : NoDefinitionExtension);
 
-  /**
-   * Non-blocking read at `offset`. When `defaultValue` is supplied, that
-   * value is returned instead of `{ status: "not_found" }`.
-   */
-  readNowait<TRaw>(
-    session: OperatorSession<TRaw>,
-    offset: number,
-  ): Promise<StreamReadNowaitResult<T>>;
-  readNowait<TRaw, D>(
-    session: OperatorSession<TRaw>,
-    offset: number,
-    defaultValue: D,
-  ): Promise<
-    | { ok: true; status: "read"; data: T; offset: number }
-    | { ok: false; status: "never" }
-    | D
-  >;
-}
+/**
+ * External attribute reader on a workflow or compensation block handle.
+ */
+export type AttributeReaderAccessorExternal<
+  T,
+  TMode extends ClientMode = "unbound",
+> = {
+  /** Non-blocking snapshot read of the current value. */
+  getNowait(): Promise<AttributeGetNowaitResult<T>>;
+} & (TMode extends "unbound"
+  ? {
+      /**
+       * Long-poll for a value newer than `afterVersion`, or the current value
+       * when omitted. Omitted on session-bound handles.
+       */
+      get(
+        options?: ExternalWaitOptions & { afterVersion?: number },
+      ): Promise<AttributeGetResult<T>>;
+    }
+  : NoDefinitionExtension);
 
 // =============================================================================
-// HALTS NAMESPACE — read-only halt observation on a workflow handle.
-//
-// Per `REFACTOR.MD` Part 3, execution-workflow halts are not skippable
-// directly — resolution is patch + replay (automatic on worker restart) or
-// `skip(...)` on the workflow handle (which transitions the workflow to
-// `'skipped'` and its pending halts to `'skipped'` along with it).
+// HALTS NAMESPACE — read-only halt observation on workflow & compensation handles.
 // =============================================================================
 
 export type HaltsNamespaceExternal = QueryableNamespace<
@@ -199,43 +244,26 @@ export type HaltsNamespaceExternal = QueryableNamespace<
 // =============================================================================
 
 /**
- * External attribute reader on a workflow or compensation block handle.
- *
- * Watch IO for `get` (long-poll) — no session. Snapshot `getNowait` takes
- * `session` first (Part 19).
- */
-export interface AttributeReaderAccessorExternal<T> {
-  /**
-   * Long-poll for a value newer than `afterVersion`, or the current value when
-   * omitted. Resolves `{ status: "never" }` when the instance is terminal.
-   */
-  get(
-    options?: ExternalWaitOptions & { afterVersion?: number },
-  ): Promise<AttributeGetResult<T>>;
-
-  /** Non-blocking read of the current value. */
-  getNowait<TRaw>(
-    session: OperatorSession<TRaw>,
-  ): Promise<AttributeGetNowaitResult<T>>;
-}
-
-/**
  * Per-instance primitive plane on a compensation block handle — keyed by the
  * compensable step's `compensation` declaration.
  */
-export type CompensationBlockPrimitivePlane<TStep> = {
+export type CompensationBlockPrimitivePlane<
+  TStep,
+  TMode extends ClientMode = "unbound",
+> = {
   readonly attributes: HasStepCompensationAttributes<TStep> extends true
     ? {
         [K in keyof InferStepCompensationAttributes<TStep>]: AttributeReaderAccessorExternal<
           StandardSchemaV1.InferOutput<
             InferStepCompensationAttributes<TStep>[K]
-          >
+          >,
+          TMode
         >;
       }
     : Record<never, never>;
   readonly events: HasStepCompensationEvents<TStep> extends true
     ? {
-        [K in keyof InferStepCompensationEvents<TStep>]: EventAccessorExternal;
+        [K in keyof InferStepCompensationEvents<TStep>]: EventAccessorExternal<TMode>;
       }
     : Record<never, never>;
   readonly channels: HasStepCompensationChannels<TStep> extends true
@@ -252,35 +280,53 @@ export type CompensationBlockPrimitivePlane<TStep> = {
         [K in keyof InferStepCompensationStreams<TStep>]: StreamReaderAccessorExternal<
           StandardSchemaV1.InferOutput<
             InferStepCompensationStreams<TStep>[K]
-          >
+          >,
+          TMode
         >;
       }
     : Record<never, never>;
 };
 
+export type CompensationHandleChildWorkflows<
+  TStep,
+  TMode extends ClientMode = "unbound",
+> = HasStepCompensationChildren<TStep> extends true
+  ? {
+      [K in keyof InferStepCompensationChildren<TStep> & string]: AttachedChildWorkflowNamespaceExternal<
+        InferStepCompensationChildren<TStep>[K] extends AnyWorkflowHeader
+          ? InferStepCompensationChildren<TStep>[K]
+          : AnyWorkflowHeader,
+        TMode
+      >;
+    }
+  : Record<never, never>;
+
 /**
- * Operator-facing handle for a compensation block instance row.
+ * Operator-facing handle for a step compensation block instance row.
  */
 export interface CompensationBlockUniqueHandleExternal<
   TStep,
   TArgs = unknown,
   TResult = unknown,
+  TMode extends ClientMode = "unbound",
 > extends FetchableHandle<CompensationBlockRow<TStep, TArgs, TResult>>,
     CompensationBlockOperatorActions<TResult>,
-    CompensationBlockPrimitivePlane<TStep> {
+    CompensationBlockPrimitivePlane<TStep, TMode> {
   readonly id: CompensationId<TStep>;
+  readonly halts: HaltsNamespaceExternal;
+  readonly childWorkflows: CompensationHandleChildWorkflows<TStep, TMode>;
 }
 
 /**
- * Per-parent compensation block instance namespace, keyed by step name on
- * `workflowInstance.compensations.steps.<step>`.
+ * Per-parent or global compensation block instance namespace.
  */
 export type CompensationBlockNamespaceExternal<
   TStep,
   TArgs = unknown,
   TResult = unknown,
+  TMode extends ClientMode = "unbound",
 > = QueryableNamespace<
-  CompensationBlockUniqueHandleExternal<TStep, TArgs, TResult>,
+  CompensationBlockUniqueHandleExternal<TStep, TArgs, TResult, TMode>,
   CompensationBlockWhereTemplate<TStep, TArgs, TResult>,
   CompensationBlockRow<TStep, TArgs, TResult>,
   CompensationId<TStep>
@@ -290,21 +336,13 @@ export type CompensationBlockNamespaceExternal<
 // REQUEST COMPENSATION INSTANCE HANDLE
 // =============================================================================
 
-/**
- * Operator-facing handle for a request compensation invocation.
- *
- * Request compensations are lightweight — no per-instance primitives, no
- * halt records (`REFACTOR.MD` Part 11). The handle exposes:
- *   - `fetchRow` (the row scalar columns + JSONB-as-opaque `payload` /
- *     `result` columns);
- *   - `attempts` — parent-scoped query namespace over compensation-handler
- *     attempt rows;
- *   - `skip(result, opts?)` — operator completion with compensation metadata;
- *   - `escalateToManual(escalation, opts?)` — park for external resolution.
- */
 export type RequestCompensationEscalateToManualOutcome =
   | { readonly status: "manual" }
-  | { readonly status: "already_terminal"; readonly current: RequestCompensationStatus };
+  | {
+      readonly status: "already_terminal";
+      readonly current: RequestCompensationTerminalStatus;
+    }
+  | { readonly status: "not_found" };
 
 export interface RequestCompensationUniqueHandleExternal<
   TPayload = unknown,
@@ -317,23 +355,15 @@ export interface RequestCompensationUniqueHandleExternal<
     RequestHandlerAttempt<TCompensationErrors>
   >;
 
-  skip<TRaw>(
-    session: OperatorSession<TRaw>,
-    ...args: [TCompResult] extends [void]
-      ? []
-      : [result: TCompResult]
-  ): Promise<SkipOutcome>;
+  skip(
+    ...args: [TCompResult] extends [void] ? [] : [result: TCompResult]
+  ): Promise<SkipOutcome<RequestCompensationTerminalStatus>>;
 
-  escalateToManual<TRaw>(
-    session: OperatorSession<TRaw>,
+  escalateToManual(
     escalation: RequestManualEscalationInput<TCompensationErrors>,
   ): Promise<RequestCompensationEscalateToManualOutcome>;
 }
 
-/**
- * Per-parent request compensation namespace, keyed by request name on
- * `workflowInstance.compensations.requests.<request>`.
- */
 export type RequestCompensationNamespaceExternal<
   TPayload = unknown,
   TCompResult = unknown,
@@ -376,13 +406,15 @@ type WithRequestCompensationHandle<
       >;
     };
 
-export interface RequestResolveOutcome {
-  readonly status: "resolved";
-}
+export type RequestResolveOutcome =
+  | { readonly status: "resolved" }
+  | { readonly status: "already_terminal"; readonly current: RequestTerminalStatus }
+  | { readonly status: "not_found" };
 
 export type RequestEscalateToManualOutcome =
   | { readonly status: "manual" }
-  | { readonly status: "already_terminal"; readonly current: RequestStatus };
+  | { readonly status: "already_terminal"; readonly current: RequestTerminalStatus }
+  | { readonly status: "not_found" };
 
 interface RequestHandleExternalBase<
   TRequestName extends string = string,
@@ -397,31 +429,13 @@ interface RequestHandleExternalBase<
     RequestHandlerAttempt<TErrors>
   >;
 
-  resolve<TRaw>(
-    session: OperatorSession<TRaw>,
-    response: TResponseInput,
-  ): Promise<RequestResolveOutcome>;
+  resolve(response: TResponseInput): Promise<RequestResolveOutcome>;
 
-  escalateToManual<TRaw>(
-    session: OperatorSession<TRaw>,
+  escalateToManual(
     escalation: RequestManualEscalationInput<TErrors>,
   ): Promise<RequestEscalateToManualOutcome>;
 }
 
-/**
- * Operator-facing handle for a forward request invocation.
- *
- * Request namespaces are queryable through the same `get` / `find` / `count`
- * surface as workflows and compensation instances.
- * Individual request actions live on the handle.
- *
- * Compensable definitions expose a synchronous `.compensation` handle ref;
- * row existence is surfaced lazily via `compensation.fetchRow(...)`.
- *
- * `resolve` and `escalateToManual` both abort an in-flight handler attempt via
- * `AbortSignal`. Only `resolve` records a typed response and unblocks the
- * workflow.
- */
 export type RequestHandleExternal<
   TRequestName extends string = string,
   TPayload = unknown,
@@ -453,6 +467,7 @@ export type RequestNamespaceExternal<
   TErrors extends ErrorDefinitions = Record<string, never>,
   TCompensation extends RequestCompensationConfig<any, any> | undefined = undefined,
   TCompensationErrors extends ErrorDefinitions = Record<string, never>,
+  TMode extends ClientMode = "unbound",
 > = QueryableNamespace<
   RequestHandleExternal<
     TRequestName,
@@ -467,32 +482,39 @@ export type RequestNamespaceExternal<
   RequestWhereTemplate<TRequestName, TPayload, TResponse>,
   RequestRow<TRequestName, TPayload, TResponse>,
   RequestId<TRequestName>
-> & {
-  registerHandler(
-    handler: (
-      ctx: RequestHandlerContext<TErrors, TPayload>,
-    ) => Promise<TResponseInput>,
-    options?: RequestHandlerRegistrationOptions<
-      TErrors,
-      TPayload,
-      TResponseInput,
-      TCompensation,
-      TCompensationErrors
-    >,
-  ): Unsubscribe;
-};
+> &
+  (TMode extends "unbound"
+    ? {
+        registerHandler(
+          handler: (
+            ctx: RequestHandlerContext<TErrors, TPayload>,
+          ) => Promise<TResponseInput>,
+          options?: RequestHandlerRegistrationOptions<
+            TErrors,
+            TPayload,
+            TResponseInput,
+            TCompensation,
+            TCompensationErrors
+          >,
+        ): Unsubscribe;
+      }
+    : NoDefinitionExtension);
 
 // =============================================================================
 // QUEUE DEAD-LETTER HANDLE
 // =============================================================================
 
-export interface DeadLetterRetryOutcome {
-  readonly status: "retried";
+export interface DeadLetterRetryOptions {
+  readonly ttl?: TimeBoundary | null;
 }
 
-export interface DeadLetterPurgeOutcome {
-  readonly status: "purged";
-}
+export type DeadLetterRetryOutcome =
+  | { readonly status: "retried" }
+  | { readonly status: "not_found" };
+
+export type DeadLetterPurgeOutcome =
+  | { readonly status: "purged" }
+  | { readonly status: "not_found" };
 
 /**
  * Operator-facing handle for a dead-lettered queue message.
@@ -504,18 +526,13 @@ export interface DeadLetterHandleExternal<
 > extends FetchableHandle<DeadLetterRow<TQueueName, TMessage>> {
   readonly id: DeadLetterId<TQueueName>;
 
-  /**
-   * Parent-scoped query namespace over handler attempt records for this
-   * message (failed tries only). Declared errors carry `code`, `message`, and
-   * optional schema-backed `details`.
-   */
   readonly attempts: OperatorAttemptsNamespaceExternal<
     QueueHandlerAttempt<TErrors>
   >;
 
-  retry<TRaw>(session: OperatorSession<TRaw>): Promise<DeadLetterRetryOutcome>;
+  retry(opts?: DeadLetterRetryOptions): Promise<DeadLetterRetryOutcome>;
 
-  purge<TRaw>(session: OperatorSession<TRaw>): Promise<DeadLetterPurgeOutcome>;
+  purge(): Promise<DeadLetterPurgeOutcome>;
 }
 
 export type DeadLetterNamespaceExternal<
@@ -530,44 +547,153 @@ export type DeadLetterNamespaceExternal<
 >;
 
 /**
- * Client/engine namespace for a globally registered queue definition.
+ * Client/session namespace for a globally registered queue definition.
  */
-export interface QueueNamespaceExternal<
+export type QueueNamespaceExternal<
   TQueueName extends string = string,
   TMessage = unknown,
   TErrors extends ErrorDefinitions = Record<string, never>,
-> {
-  registerHandler(
-    handler: (
-      ctx: QueueHandlerContext<TErrors, TMessage>,
-    ) => Promise<void>,
-    options: QueueHandlerRegistrationOptions<TErrors, TMessage>,
-  ): Unsubscribe;
+  TMode extends ClientMode = "unbound",
+> = {
+  readonly deadLetters: DeadLetterNamespaceExternal<
+    TQueueName,
+    TMessage,
+    TErrors
+  >;
+} & (TMode extends "unbound"
+  ? {
+      registerHandler(
+        handler: (
+          ctx: QueueHandlerContext<TErrors, TMessage>,
+        ) => Promise<void>,
+        options: QueueHandlerRegistrationOptions,
+      ): Unsubscribe;
+    }
+  : NoDefinitionExtension);
 
-  readonly deadLetters: DeadLetterNamespaceExternal<TQueueName, TMessage, TErrors>;
+// =============================================================================
+// TOPIC CONSUMER HANDLE & TOPIC NAMESPACE
+// =============================================================================
+
+export type TopicConsumerSkipOutcome =
+  | { readonly status: "skipped" }
+  | { readonly status: "not_found" };
+
+export type TopicConsumerDeleteOutcome =
+  | { readonly status: "deleted" }
+  | { readonly status: "not_found" };
+
+export interface TopicConsumerHandleExternal<TTopicName extends string = string>
+  extends FetchableHandle<TopicConsumerRow<TTopicName>> {
+  readonly name: string;
+  readonly attempts: OperatorAttemptsNamespaceExternal<Attempt>;
+  skip(): Promise<TopicConsumerSkipOutcome>;
+  delete(): Promise<TopicConsumerDeleteOutcome>;
+}
+
+export type TopicConsumersNamespaceExternal<TTopicName extends string = string> =
+  QueryableNamespace<
+    TopicConsumerHandleExternal<TTopicName>,
+    TopicConsumerWhereTemplate<TTopicName>,
+    TopicConsumerRow<TTopicName>,
+    string
+  >;
+
+export type TopicNamespaceExternal<
+  TTopicName extends string = string,
+  TRecord = unknown,
+  TMetadata = undefined,
+  TMode extends ClientMode = "unbound",
+> = {
+  readonly consumers: TopicConsumersNamespaceExternal<TTopicName>;
+} & (TMode extends "unbound"
+  ? {
+      registerConsumer<TErrors extends ErrorDefinitions = Record<string, never>>(
+        name: string,
+        handler: (
+          ctx: TopicConsumerContext<NoInfer<TErrors>, TRecord, TMetadata>,
+        ) => Promise<void>,
+        options: TopicConsumerRegistrationOptions<TRecord, TMetadata, TErrors>,
+      ): Unsubscribe;
+
+      registerBatchConsumer<
+        TErrors extends ErrorDefinitions = Record<string, never>,
+      >(
+        name: string,
+        handler: (
+          ctx: TopicBatchConsumerContext<NoInfer<TErrors>, TRecord, TMetadata>,
+        ) => Promise<void>,
+        options: TopicBatchConsumerRegistrationOptions<
+          TRecord,
+          TMetadata,
+          TErrors
+        >,
+      ): Unsubscribe;
+    }
+  : NoDefinitionExtension);
+
+// =============================================================================
+// SCHEDULE HANDLE & SCHEDULE NAMESPACE
+// =============================================================================
+
+export type SchedulePauseOutcome =
+  | { readonly status: "paused" }
+  | { readonly status: "already_terminal"; readonly current: "deleted" }
+  | { readonly status: "not_found" };
+
+export type ScheduleResumeOutcome =
+  | { readonly status: "active" }
+  | { readonly status: "already_terminal"; readonly current: "deleted" }
+  | { readonly status: "not_found" };
+
+export type ScheduleDeleteOutcome =
+  | { readonly status: "deleted" }
+  | { readonly status: "already_terminal"; readonly current: "deleted" }
+  | { readonly status: "not_found" };
+
+export interface ScheduleHandleExternal<
+  S extends AnyScheduleDefinition = AnyScheduleDefinition,
+> extends FetchableHandle<
+    ScheduleRow<S["name"], InferScheduleParams<S>, InferScheduleMetadata<S>>
+  > {
+  readonly id: ScheduleId<S["name"]>;
+  readonly idempotencyKey: string;
+  pause(): Promise<SchedulePauseOutcome>;
+  resume(): Promise<ScheduleResumeOutcome>;
+  delete(): Promise<ScheduleDeleteOutcome>;
+}
+
+export interface ScheduleCreateResult<S extends AnyScheduleDefinition> {
+  readonly handle: ScheduleHandleExternal<S>;
+  readonly created: boolean;
+}
+
+export interface ScheduleClientAccessor<
+  S extends AnyScheduleDefinition = AnyScheduleDefinition,
+> extends QueryableNamespace<
+    ScheduleHandleExternal<S>,
+    ScheduleWhereTemplate<
+      S["name"],
+      InferScheduleParams<S>,
+      InferScheduleMetadata<S>
+    >,
+    ScheduleRow<S["name"], InferScheduleParams<S>, InferScheduleMetadata<S>>,
+    InferScheduleIdentityOutput<S>
+  > {
+  create(
+    params: SchemaInvocationInput<InferScheduleParamsSchema<S>>,
+    options: ScheduleCreateOptions<S>,
+  ): Promise<ScheduleCreateResult<S>>;
 }
 
 // =============================================================================
 // CHILD WORKFLOW OPERATOR NAMESPACE
-//
-// Per-parent introspection of owned child workflows. Child workflows are
-// parent-scoped, non-lifecycle handles: no `sigkill` / `sigterm` / `skip`, no
-// `idempotencyKey`. Independent roots started or referenced by this instance
-// appear under `externalWorkflows` instead.
 // =============================================================================
 
-/**
- * Operator handle for a child workflow row (**non-lifecycle**).
- *
- * Child workflows are subordinate to the parent's lifecycle — operators do
- * not drive terminal actions on them. There is no `idempotencyKey` (not
- * globally addressable). Introspection and messaging surfaces (`channels`,
- * streams, events, `fetchRow`) follow the declared child workflow where the
- * type exposes them — this is not a blanket "read-only" surface; it excludes
- * lifecycle verbs, not channel send when present on the type.
- */
-interface AttachedChildWorkflowExternalHandleBase<W extends AnyWorkflowHeader>
-  extends FetchableHandle<
+interface AttachedChildWorkflowExternalHandleBase<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> extends FetchableHandle<
     WorkflowRow<
       InferWorkflowArgs<W>,
       InferWorkflowResult<W>,
@@ -579,17 +705,19 @@ interface AttachedChildWorkflowExternalHandleBase<W extends AnyWorkflowHeader>
   readonly attributes: HasWorkflowAttributes<W> extends true
     ? {
         [K in keyof InferWorkflowAttributes<W>]: AttributeReaderAccessorExternal<
-          StandardSchemaV1.InferOutput<InferWorkflowAttributes<W>[K]>
+          StandardSchemaV1.InferOutput<InferWorkflowAttributes<W>[K]>,
+          TMode
         >;
       }
     : Record<never, never>;
   readonly streams: {
     [K in keyof InferWorkflowStreams<W>]: StreamReaderAccessorExternal<
-      StandardSchemaV1.InferOutput<InferWorkflowStreams<W>[K]>
+      StandardSchemaV1.InferOutput<InferWorkflowStreams<W>[K]>,
+      TMode
     >;
   };
   readonly events: {
-    [K in keyof InferWorkflowEvents<W>]: EventAccessorExternal;
+    [K in keyof InferWorkflowEvents<W>]: EventAccessorExternal<TMode>;
   };
   readonly channels: {
     [K in keyof InferWorkflowChannels<W>]: ChannelAccessorExternal<
@@ -598,32 +726,28 @@ interface AttachedChildWorkflowExternalHandleBase<W extends AnyWorkflowHeader>
   };
 }
 
-type HeaderOnlyExtendForAttachedChildHandle<W extends AnyWorkflowHeader> =
-  IsHeaderAuthoringKind<W> extends true
-    ? {
-        /**
-         * Widen static knowledge when the child handle type parameter is a graph-minimal
-         * `WorkflowHeader` from `defineWorkflowHeader`.
-         *
-         * Same compatibility rules as {@link WorkflowHandleExternalBase.extend}.
-         */
-        extend<const TW extends AnyWorkflowHeader>(
-          contract: TW & ExtendPublicContract<W, TW>,
-        ): AttachedChildWorkflowExternalHandleBase<TW> & HeaderOnlyExtendForAttachedChildHandle<TW>;
-      }
-    : { extend?: never };
+type HeaderOnlyExtendForAttachedChildHandle<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> = IsHeaderAuthoringKind<W> extends true
+  ? {
+      extend<const TW extends AnyWorkflowHeader>(
+        contract: TW & ExtendPublicContract<W, TW>,
+      ): AttachedChildWorkflowExternalHandle<TW, TMode>;
+    }
+  : NoDefinitionExtension;
 
-export type AttachedChildWorkflowExternalHandle<W extends AnyWorkflowHeader> =
-  AttachedChildWorkflowExternalHandleBase<W> & HeaderOnlyExtendForAttachedChildHandle<W>;
+export type AttachedChildWorkflowExternalHandle<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> = AttachedChildWorkflowExternalHandleBase<W, TMode> &
+  HeaderOnlyExtendForAttachedChildHandle<W, TMode>;
 
-/**
- * Per-parent child workflow namespace, keyed by child workflow name on
- * `workflowInstance.childWorkflows.<name>`.
- */
 export type AttachedChildWorkflowNamespaceExternal<
   W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
 > = QueryableNamespace<
-  AttachedChildWorkflowExternalHandle<W>,
+  AttachedChildWorkflowExternalHandle<W, TMode>,
   WorkflowWhereTemplate<
     InferWorkflowArgs<W>,
     InferWorkflowResult<W>,
@@ -637,13 +761,90 @@ export type AttachedChildWorkflowNamespaceExternal<
   AttachedChildWorkflowId<W>
 >;
 
+// =============================================================================
+// CLIENT NAMESPACE EXTRACTION HELPERS
+// =============================================================================
+
 type IsAny<T> = 0 extends (1 & T) ? true : false;
 
-type WorkflowClientLooseRequests = Record<string, RequestNamespaceExternal>;
+type WorkflowClientLooseRequests<TMode extends ClientMode> = Record<
+  string,
+  RequestNamespaceExternal<
+    string,
+    unknown,
+    unknown,
+    unknown,
+    Record<string, never>,
+    undefined,
+    Record<string, never>,
+    TMode
+  >
+>;
 
-type WorkflowClientLooseQueues = Record<string, QueueNamespaceExternal>;
+type WorkflowClientLooseQueues<TMode extends ClientMode> = Record<
+  string,
+  QueueNamespaceExternal<string, unknown, Record<string, never>, TMode>
+>;
 
- 
+type WorkflowClientLooseTopics<TMode extends ClientMode> = Record<
+  string,
+  TopicNamespaceExternal<string, unknown, unknown, TMode>
+>;
+
+type WorkflowClientLooseSchedules = Record<
+  string,
+  ScheduleClientAccessor<AnyScheduleDefinition>
+>;
+
+type StepDefinitionUnionFromWorkflow<W> =
+  InferWorkflowSteps<W> extends infer TSteps
+    ? [TSteps] extends [never]
+      ? never
+      : IsAny<TSteps> extends true
+        ? StepDefinition<string, any, any, any>
+        : TSteps extends Record<string, unknown>
+          ? TSteps[keyof TSteps & string]
+          : never
+    : never;
+
+type StepDefinitionUnionFromWorkflows<
+  TWfs extends Record<string, AnyWorkflowHeader>,
+> = {
+  [K in keyof TWfs & string]: StepDefinitionUnionFromWorkflow<TWfs[K]>;
+}[keyof TWfs & string];
+
+type StepCompensationRequestsFromStep<TStep> = TStep extends {
+  readonly compensation?: { readonly requests?: infer R };
+}
+  ? R extends RequestDefinitions
+    ? R[keyof R & string]
+    : never
+  : never;
+
+type StepCompensationQueuesFromStep<TStep> = TStep extends {
+  readonly compensation?: { readonly queues?: infer Q };
+}
+  ? Q extends QueueDefinitions
+    ? Q[keyof Q & string]
+    : never
+  : never;
+
+type StepCompensationTopicsFromStep<TStep> = TStep extends {
+  readonly compensation?: { readonly topics?: infer T };
+}
+  ? T extends TopicDefinitions
+    ? T[keyof T & string]
+    : never
+  : never;
+
+type StepCompensationSchedulesFromStep<TStep> = TStep extends {
+  readonly compensation?: { readonly schedules?: infer S };
+}
+  ? S extends ScheduleDefinitions
+    ? S[keyof S & string]
+    : never
+  : never;
+
 type RequestPayloadForNamespace<TRequest> =
   TRequest extends RequestDefinition<string, infer TPayloadSchema, any, any, any>
     ? StandardSchemaV1.InferOutput<TPayloadSchema>
@@ -668,15 +869,16 @@ type RequestCompensationErrorsForNamespace<TRequest> =
   InferRequestCompensationErrors<TRequest>;
 
 type RequestDefinitionUnionFromWorkflow<W> =
-  InferWorkflowRequests<W> extends infer TRequests
-    ? [TRequests] extends [never]
-      ? never
-      : IsAny<TRequests> extends true
-        ? RequestDefinition<string, any, any, any, any>
-        : TRequests extends RequestDefinitions
-          ? TRequests[keyof TRequests & string]
-          : never
-    : never;
+  | (InferWorkflowRequests<W> extends infer TRequests
+      ? [TRequests] extends [never]
+        ? never
+        : IsAny<TRequests> extends true
+          ? RequestDefinition<string, any, any, any, any>
+          : TRequests extends RequestDefinitions
+            ? TRequests[keyof TRequests & string]
+            : never
+      : never)
+  | StepCompensationRequestsFromStep<StepDefinitionUnionFromWorkflow<W>>;
 
 type RequestDefinitionUnionFromWorkflows<
   TWfs extends Record<string, AnyWorkflowHeader>,
@@ -684,7 +886,10 @@ type RequestDefinitionUnionFromWorkflows<
   [K in keyof TWfs & string]: RequestDefinitionUnionFromWorkflow<TWfs[K]>;
 }[keyof TWfs & string];
 
-type WorkflowClientRequestNamespacesFromUnion<TRequestUnion> = {
+type WorkflowClientRequestNamespacesFromUnion<
+  TRequestUnion,
+  TMode extends ClientMode,
+> = {
   [TRequest in TRequestUnion as TRequest extends RequestDefinition<
     infer TName,
     any,
@@ -701,22 +906,22 @@ type WorkflowClientRequestNamespacesFromUnion<TRequestUnion> = {
         RequestResponseInputForNamespace<TRequest>,
         RequestErrorsForNamespace<TRequest>,
         RequestCompensationDefForNamespace<TRequest>,
-        RequestCompensationErrorsForNamespace<TRequest>
+        RequestCompensationErrorsForNamespace<TRequest>,
+        TMode
       >
     : never;
 };
- 
 
 type WorkflowClientRequestNamespaces<
   TWfs extends Record<string, AnyWorkflowHeader>,
-> =
-  IsAny<TWfs> extends true
-    ? WorkflowClientLooseRequests
-    : RequestDefinitionUnionFromWorkflows<TWfs> extends infer TRequestUnion
-      ? [TRequestUnion] extends [never]
-        ? Record<string, never>
-        : WorkflowClientRequestNamespacesFromUnion<TRequestUnion>
-      : Record<string, never>;
+  TMode extends ClientMode = "unbound",
+> = IsAny<TWfs> extends true
+  ? WorkflowClientLooseRequests<TMode>
+  : RequestDefinitionUnionFromWorkflows<TWfs> extends infer TRequestUnion
+    ? [TRequestUnion] extends [never]
+      ? Record<string, never>
+      : WorkflowClientRequestNamespacesFromUnion<TRequestUnion, TMode>
+    : Record<string, never>;
 
 type QueueMessageForNamespace<TQueue> =
   TQueue extends QueueDefinition<string, infer TMessageSchema, any, any>
@@ -726,15 +931,21 @@ type QueueMessageForNamespace<TQueue> =
 type QueueErrorsForNamespace<TQueue> = InferQueueErrors<TQueue>;
 
 type QueueDefinitionUnionFromWorkflow<W> =
-  InferWorkflowQueues<W> extends infer TQueues
-    ? [TQueues] extends [never]
-      ? never
-      : IsAny<TQueues> extends true
-        ? QueueDefinition<string, JsonSchemaConstraint, ErrorDefinitions, undefined>
-        : TQueues extends QueueDefinitions
-          ? TQueues[keyof TQueues & string]
-          : never
-    : never;
+  | (InferWorkflowQueues<W> extends infer TQueues
+      ? [TQueues] extends [never]
+        ? never
+        : IsAny<TQueues> extends true
+          ? QueueDefinition<
+              string,
+              JsonSchemaConstraint,
+              ErrorDefinitions,
+              undefined
+            >
+          : TQueues extends QueueDefinitions
+            ? TQueues[keyof TQueues & string]
+            : never
+      : never)
+  | StepCompensationQueuesFromStep<StepDefinitionUnionFromWorkflow<W>>;
 
 type QueueDefinitionUnionFromWorkflows<
   TWfs extends Record<string, AnyWorkflowHeader>,
@@ -742,7 +953,10 @@ type QueueDefinitionUnionFromWorkflows<
   [K in keyof TWfs & string]: QueueDefinitionUnionFromWorkflow<TWfs[K]>;
 }[keyof TWfs & string];
 
-type WorkflowClientQueueNamespacesFromUnion<TQueueUnion> = {
+type WorkflowClientQueueNamespacesFromUnion<
+  TQueueUnion,
+  TMode extends ClientMode,
+> = {
   [TQueue in TQueueUnion as TQueue extends QueueDefinition<
     infer TName,
     any,
@@ -754,25 +968,149 @@ type WorkflowClientQueueNamespacesFromUnion<TQueueUnion> = {
     ? QueueNamespaceExternal<
         TName,
         QueueMessageForNamespace<TQueue>,
-        QueueErrorsForNamespace<TQueue>
+        QueueErrorsForNamespace<TQueue>,
+        TMode
       >
     : never;
 };
 
 type WorkflowClientQueueNamespaces<
   TWfs extends Record<string, AnyWorkflowHeader>,
-> =
-  IsAny<TWfs> extends true
-    ? WorkflowClientLooseQueues
-    : QueueDefinitionUnionFromWorkflows<TWfs> extends infer TQueueUnion
-      ? [TQueueUnion] extends [never]
-        ? Record<string, never>
-        : WorkflowClientQueueNamespacesFromUnion<TQueueUnion>
-      : Record<string, never>;
+  TMode extends ClientMode = "unbound",
+> = IsAny<TWfs> extends true
+  ? WorkflowClientLooseQueues<TMode>
+  : QueueDefinitionUnionFromWorkflows<TWfs> extends infer TQueueUnion
+    ? [TQueueUnion] extends [never]
+      ? Record<string, never>
+      : WorkflowClientQueueNamespacesFromUnion<TQueueUnion, TMode>
+    : Record<string, never>;
 
-type WorkflowClientLooseCompensationSteps = Record<
+type TopicRecordForNamespace<TTopic> =
+  TTopic extends TopicDefinition<string, infer TRecordSchema, any>
+    ? StandardSchemaV1.InferOutput<TRecordSchema>
+    : unknown;
+
+type TopicMetadataForNamespace<TTopic> =
+  TTopic extends TopicDefinition<string, any, infer TMetaSchema>
+    ? [TMetaSchema] extends [undefined]
+      ? undefined
+      : TMetaSchema extends StandardSchemaV1<unknown, unknown>
+        ? StandardSchemaV1.InferOutput<TMetaSchema>
+        : undefined
+    : undefined;
+
+type TopicDefinitionUnionFromWorkflow<W> =
+  | (InferWorkflowTopics<W> extends infer TTopics
+      ? [TTopics] extends [never]
+        ? never
+        : IsAny<TTopics> extends true
+          ? TopicDefinition<string, JsonSchemaConstraint, undefined>
+          : TTopics extends TopicDefinitions
+            ? TTopics[keyof TTopics & string]
+            : never
+      : never)
+  | StepCompensationTopicsFromStep<StepDefinitionUnionFromWorkflow<W>>;
+
+type TopicDefinitionUnionFromExtra<TTopics extends TopicDefinitions> =
+  [keyof TTopics & string] extends [never]
+    ? never
+    : TTopics[keyof TTopics & string];
+
+type TopicDefinitionUnionFromClient<
+  TWfs extends Record<string, AnyWorkflowHeader>,
+  TTopics extends TopicDefinitions,
+> =
+  | {
+      [K in keyof TWfs & string]: TopicDefinitionUnionFromWorkflow<TWfs[K]>;
+    }[keyof TWfs & string]
+  | TopicDefinitionUnionFromExtra<TTopics>;
+
+type WorkflowClientTopicNamespacesFromUnion<
+  TTopicUnion,
+  TMode extends ClientMode,
+> = {
+  [TTopic in TTopicUnion as TTopic extends TopicDefinition<
+    infer TName,
+    any,
+    any
+  >
+    ? TName
+    : never]: TTopic extends TopicDefinition<infer TName, any, any>
+    ? TopicNamespaceExternal<
+        TName,
+        TopicRecordForNamespace<TTopic>,
+        TopicMetadataForNamespace<TTopic>,
+        TMode
+      >
+    : never;
+};
+
+type WorkflowClientTopicNamespaces<
+  TWfs extends Record<string, AnyWorkflowHeader>,
+  TTopics extends TopicDefinitions = Record<string, never>,
+  TMode extends ClientMode = "unbound",
+> = IsAny<TWfs> extends true
+  ? WorkflowClientLooseTopics<TMode>
+  : TopicDefinitionUnionFromClient<TWfs, TTopics> extends infer TTopicUnion
+    ? [TTopicUnion] extends [never]
+      ? Record<string, never>
+      : WorkflowClientTopicNamespacesFromUnion<TTopicUnion, TMode>
+    : Record<string, never>;
+
+type ScheduleDefinitionUnionFromWorkflow<W> =
+  | (InferWorkflowSchedules<W> extends infer TSchedules
+      ? [TSchedules] extends [never]
+        ? never
+        : IsAny<TSchedules> extends true
+          ? AnyScheduleDefinition
+          : TSchedules extends ScheduleDefinitions
+            ? TSchedules[keyof TSchedules & string]
+            : never
+      : never)
+  | StepCompensationSchedulesFromStep<StepDefinitionUnionFromWorkflow<W>>;
+
+type ScheduleDefinitionUnionFromExtra<TSchedules extends ScheduleDefinitions> =
+  [keyof TSchedules & string] extends [never]
+    ? never
+    : TSchedules[keyof TSchedules & string];
+
+type ScheduleDefinitionUnionFromClient<
+  TWfs extends Record<string, AnyWorkflowHeader>,
+  TSchedules extends ScheduleDefinitions,
+> =
+  | {
+      [K in keyof TWfs & string]: ScheduleDefinitionUnionFromWorkflow<TWfs[K]>;
+    }[keyof TWfs & string]
+  | ScheduleDefinitionUnionFromExtra<TSchedules>;
+
+type WorkflowClientScheduleNamespacesFromUnion<TScheduleUnion> = {
+  [TSched in TScheduleUnion as TSched extends ScheduleDefinition<
+    infer TName,
+    any,
+    any,
+    any,
+    any
+  >
+    ? TName
+    : never]: TSched extends AnyScheduleDefinition
+    ? ScheduleClientAccessor<TSched>
+    : never;
+};
+
+type WorkflowClientScheduleNamespaces<
+  TWfs extends Record<string, AnyWorkflowHeader>,
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
+> = IsAny<TWfs> extends true
+  ? WorkflowClientLooseSchedules
+  : ScheduleDefinitionUnionFromClient<TWfs, TSchedules> extends infer TScheduleUnion
+    ? [TScheduleUnion] extends [never]
+      ? Record<string, never>
+      : WorkflowClientScheduleNamespacesFromUnion<TScheduleUnion>
+    : Record<string, never>;
+
+type WorkflowClientLooseCompensationSteps<TMode extends ClientMode> = Record<
   string,
-  CompensationBlockNamespaceExternal<unknown>
+  CompensationBlockNamespaceExternal<unknown, unknown, unknown, TMode>
 >;
 
 type WorkflowClientLooseCompensationRequests = Record<
@@ -780,25 +1118,10 @@ type WorkflowClientLooseCompensationRequests = Record<
   RequestCompensationNamespaceExternal
 >;
 
- 
-type StepDefinitionUnionFromWorkflow<W> =
-  InferWorkflowSteps<W> extends infer TSteps
-    ? [TSteps] extends [never]
-      ? never
-      : IsAny<TSteps> extends true
-        ? StepDefinition<string, any, any, any>
-        : TSteps extends Record<string, unknown>
-          ? TSteps[keyof TSteps & string]
-          : never
-    : never;
-
-type StepDefinitionUnionFromWorkflows<
-  TWfs extends Record<string, AnyWorkflowHeader>,
+type WorkflowClientCompensationStepNamespacesFromUnion<
+  TStepUnion,
+  TMode extends ClientMode,
 > = {
-  [K in keyof TWfs & string]: StepDefinitionUnionFromWorkflow<TWfs[K]>;
-}[keyof TWfs & string];
-
-type WorkflowClientCompensationStepNamespacesFromUnion<TStepUnion> = {
   [TStep in TStepUnion as TStep extends StepDefinition<
     infer TName,
     any,
@@ -812,7 +1135,8 @@ type WorkflowClientCompensationStepNamespacesFromUnion<TStepUnion> = {
     ? CompensationBlockNamespaceExternal<
         TStep,
         StepArgsForCompensationNamespace<TStep>,
-        StepCompensationResultForNamespace<TStep>
+        StepCompensationResultForNamespace<TStep>,
+        TMode
       >
     : never;
 };
@@ -836,53 +1160,48 @@ type WorkflowClientCompensationRequestNamespacesFromUnion<TRequestUnion> = {
       >
     : never;
 };
- 
 
 type WorkflowClientCompensationStepNamespaces<
   TWfs extends Record<string, AnyWorkflowHeader>,
-> =
-  IsAny<TWfs> extends true
-    ? WorkflowClientLooseCompensationSteps
-    : StepDefinitionUnionFromWorkflows<TWfs> extends infer TStepUnion
-      ? [TStepUnion] extends [never]
-        ? Record<string, never>
-        : WorkflowClientCompensationStepNamespacesFromUnion<TStepUnion>
-      : Record<string, never>;
+  TMode extends ClientMode = "unbound",
+> = IsAny<TWfs> extends true
+  ? WorkflowClientLooseCompensationSteps<TMode>
+  : StepDefinitionUnionFromWorkflows<TWfs> extends infer TStepUnion
+    ? [TStepUnion] extends [never]
+      ? Record<string, never>
+      : WorkflowClientCompensationStepNamespacesFromUnion<TStepUnion, TMode>
+    : Record<string, never>;
 
 type WorkflowClientCompensationRequestNamespaces<
   TWfs extends Record<string, AnyWorkflowHeader>,
-> =
-  IsAny<TWfs> extends true
-    ? WorkflowClientLooseCompensationRequests
-    : RequestDefinitionUnionFromWorkflows<TWfs> extends infer TRequestUnion
-      ? [TRequestUnion] extends [never]
-        ? Record<string, never>
-        : WorkflowClientCompensationRequestNamespacesFromUnion<TRequestUnion>
-      : Record<string, never>;
+> = IsAny<TWfs> extends true
+  ? WorkflowClientLooseCompensationRequests
+  : RequestDefinitionUnionFromWorkflows<TWfs> extends infer TRequestUnion
+    ? [TRequestUnion] extends [never]
+      ? Record<string, never>
+      : WorkflowClientCompensationRequestNamespacesFromUnion<TRequestUnion>
+    : Record<string, never>;
 
-/**
- * Client-level global compensation search namespaces.
- *
- * Keyed by definition `name` (`defineRequest.name` / `defineStep.name`),
- * aggregated across all workflows registered on the client. Workflow-scoped
- * bulk search remains on `workflowHandle.compensations.{requests,steps}` keyed
- * by workflow slot.
- */
 export type WorkflowClientCompensationsTree<
   TWfs extends Record<string, AnyWorkflowHeader>,
+  TMode extends ClientMode = "unbound",
 > = {
   readonly requests: WorkflowClientCompensationRequestNamespaces<TWfs>;
-  readonly steps: WorkflowClientCompensationStepNamespaces<TWfs>;
+  readonly steps: WorkflowClientCompensationStepNamespaces<TWfs, TMode>;
 };
 
-type WorkflowHandleLooseChildWorkflows = Record<
+// =============================================================================
+// PER-WORKFLOW INTROSPECTION NAMESPACES
+// =============================================================================
+
+type WorkflowHandleLooseChildWorkflows<TMode extends ClientMode> = Record<
   string,
-  AttachedChildWorkflowNamespaceExternal<AnyWorkflowHeader>
+  AttachedChildWorkflowNamespaceExternal<AnyWorkflowHeader, TMode>
 >;
 
-type WorkflowHandleLooseCompensations = Record<
+type WorkflowHandleLooseCompensations<TMode extends ClientMode> = Record<
   string,
-  CompensationBlockNamespaceExternal<unknown>
+  CompensationBlockNamespaceExternal<unknown, unknown, unknown, TMode>
 >;
 
 type WorkflowHandleLooseRequestCompensations = Record<
@@ -891,43 +1210,33 @@ type WorkflowHandleLooseRequestCompensations = Record<
 >;
 
 type CompensableStepKeys<TSteps extends Record<string, unknown>> = {
-  [K in keyof TSteps & string]: TSteps[K] extends { compensation: unknown } ? K : never;
+  [K in keyof TSteps & string]: TSteps[K] extends { compensation: unknown }
+    ? K
+    : never;
 }[keyof TSteps & string];
 
- 
 type StepArgsForCompensationNamespace<TStep> =
   TStep extends StepDefinition<string, infer TArgsSchema, any, any>
     ? StandardSchemaV1.InferOutput<TArgsSchema>
     : unknown;
 
-type StepCompensationResultForNamespace<TStep> =
-  TStep extends StepDefinition<string, any, any, infer TCompensation>
-    ? TCompensation extends StepCompensationDefinition<
-        any,
-        any,
-        any,
-        any,
-        any,
-        any,
-        any,
-        any,
-        any,
-        any,
-        any,
-        any,
-        infer TResultSchema
-      >
-      ? TResultSchema extends StandardSchemaV1<unknown, unknown>
-        ? StandardSchemaV1.InferOutput<TResultSchema>
-        : void
-      : never
-    : unknown;
+type StepCompensationResultForNamespace<TStep> = TStep extends {
+  readonly compensation: { readonly result: infer TResultSchema };
+}
+  ? TResultSchema extends StandardSchemaV1<unknown, unknown>
+    ? StandardSchemaV1.InferOutput<TResultSchema>
+    : void
+  : unknown;
 
-type WorkflowHandleCompensationNamespaces<TSteps extends Record<string, unknown>> = {
+type WorkflowHandleCompensationNamespaces<
+  TSteps extends Record<string, unknown>,
+  TMode extends ClientMode,
+> = {
   [K in CompensableStepKeys<TSteps>]: CompensationBlockNamespaceExternal<
     TSteps[K],
     StepArgsForCompensationNamespace<TSteps[K]>,
-    StepCompensationResultForNamespace<TSteps[K]>
+    StepCompensationResultForNamespace<TSteps[K]>,
+    TMode
   >;
 };
 
@@ -944,15 +1253,13 @@ type RequestPayloadForCompensationNamespace<TRequest> =
     ? StandardSchemaV1.InferOutput<TPayloadSchema>
     : unknown;
 
-type RequestCompensationResultForNamespace<TRequest> =
-  TRequest extends RequestDefinition<string, any, any, any, infer TCompensation>
-    ? TCompensation extends RequestCompensationConfig<infer TResultSchema>
-      ? TResultSchema extends StandardSchemaV1<unknown, unknown>
-        ? StandardSchemaV1.InferOutput<TResultSchema>
-        : void
-      : never
-    : unknown;
- 
+type RequestCompensationResultForNamespace<TRequest> = TRequest extends {
+  readonly compensation: { readonly result: infer TResultSchema };
+}
+  ? TResultSchema extends StandardSchemaV1<unknown, unknown>
+    ? StandardSchemaV1.InferOutput<TResultSchema>
+    : void
+  : unknown;
 
 type WorkflowHandleRequestCompensationNamespaces<
   TRequests extends Record<string, unknown>,
@@ -966,25 +1273,26 @@ type WorkflowHandleRequestCompensationNamespaces<
 
 type WorkflowHandleChildWorkflowNamespaces<
   TChildren extends Record<string, unknown>,
+  TMode extends ClientMode,
 > = {
   [K in keyof TChildren & string]: AttachedChildWorkflowNamespaceExternal<
-    TChildren[K] extends AnyWorkflowHeader
-      ? TChildren[K]
-      : AnyWorkflowHeader
+    TChildren[K] extends AnyWorkflowHeader ? TChildren[K] : AnyWorkflowHeader,
+    TMode
   >;
 };
 
-
-type WorkflowHandleCompensations<W extends AnyWorkflowHeader> =
-  InferWorkflowSteps<W> extends infer TSteps
-    ? [TSteps] extends [never]
-      ? WorkflowHandleLooseCompensations
-      : IsAny<TSteps> extends true
-        ? WorkflowHandleLooseCompensations
-        : TSteps extends Record<string, unknown>
-          ? WorkflowHandleCompensationNamespaces<TSteps>
-          : WorkflowHandleLooseCompensations
-    : WorkflowHandleLooseCompensations;
+type WorkflowHandleCompensations<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode,
+> = InferWorkflowSteps<W> extends infer TSteps
+  ? [TSteps] extends [never]
+    ? WorkflowHandleLooseCompensations<TMode>
+    : IsAny<TSteps> extends true
+      ? WorkflowHandleLooseCompensations<TMode>
+      : TSteps extends Record<string, unknown>
+        ? WorkflowHandleCompensationNamespaces<TSteps, TMode>
+        : WorkflowHandleLooseCompensations<TMode>
+  : WorkflowHandleLooseCompensations<TMode>;
 
 type WorkflowHandleRequestCompensations<W extends AnyWorkflowHeader> =
   InferWorkflowRequests<W> extends infer TRequests
@@ -997,60 +1305,96 @@ type WorkflowHandleRequestCompensations<W extends AnyWorkflowHeader> =
           : WorkflowHandleLooseRequestCompensations
     : WorkflowHandleLooseRequestCompensations;
 
-type WorkflowHandleCompensationsTree<W extends AnyWorkflowHeader> = {
-  readonly steps: WorkflowHandleCompensations<W>;
+type WorkflowHandleCompensationsTree<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode,
+> = {
+  readonly steps: WorkflowHandleCompensations<W, TMode>;
   readonly requests: WorkflowHandleRequestCompensations<W>;
 };
 
-type WorkflowHandleCompensationsRoot<W extends AnyWorkflowHeader> =
-  WorkflowHandleCompensationsTree<W>;
+type WorkflowHandleChildWorkflows<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode,
+> = InferWorkflowChildren<W> extends infer TChildren
+  ? [TChildren] extends [never]
+    ? WorkflowHandleLooseChildWorkflows<TMode>
+    : IsAny<TChildren> extends true
+      ? WorkflowHandleLooseChildWorkflows<TMode>
+      : TChildren extends Record<string, unknown>
+        ? WorkflowHandleChildWorkflowNamespaces<TChildren, TMode>
+        : WorkflowHandleLooseChildWorkflows<TMode>
+  : WorkflowHandleLooseChildWorkflows<TMode>;
 
-type WorkflowHandleChildWorkflows<W extends AnyWorkflowHeader> =
-  InferWorkflowChildren<W> extends infer TChildren
-    ? [TChildren] extends [never]
-      ? WorkflowHandleLooseChildWorkflows
-      : IsAny<TChildren> extends true
-        ? WorkflowHandleLooseChildWorkflows
-        : TChildren extends Record<string, unknown>
-          ? WorkflowHandleChildWorkflowNamespaces<TChildren>
-          : WorkflowHandleLooseChildWorkflows
-    : WorkflowHandleLooseChildWorkflows;
+/**
+ * Per-caller lineage query namespace for independent external workflows started
+ * via `ctx.externalWorkflows.<slot>.start(...)`.
+ */
+export type ExternalWorkflowLineageNamespaceExternal<
+  W extends TopLevelWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> = QueryableNamespace<
+  WorkflowHandleExternal<W, TMode>,
+  WorkflowWhereTemplate<
+    InferWorkflowArgs<W>,
+    InferWorkflowResult<W>,
+    InferWorkflowMetadata<W>
+  >,
+  WorkflowRow<
+    InferWorkflowArgs<W>,
+    InferWorkflowResult<W>,
+    InferWorkflowMetadata<W>
+  >,
+  InferWorkflowIdentityOutput<W>
+>;
 
-
-type WorkflowHandleExternalNamespaces<W extends AnyWorkflowHeader> =
-  InferWorkflowExternal<W> extends infer TExternalWorkflows
-    ? [TExternalWorkflows] extends [never]
-      ? Record<string, WorkflowHandleExternal<AnyWorkflowHeader>>
-      : IsAny<TExternalWorkflows> extends true
-        ? Record<string, WorkflowHandleExternal<AnyWorkflowHeader>>
-        : TExternalWorkflows extends Record<string, unknown>
-          ? {
-              [K in keyof TExternalWorkflows & string]: WorkflowHandleExternal<
-                TExternalWorkflows[K] extends AnyWorkflowHeader
-                  ? TExternalWorkflows[K]
-                  : AnyWorkflowHeader
-              >;
-            }
-          : Record<string, WorkflowHandleExternal<AnyWorkflowHeader>>
-    : Record<string, WorkflowHandleExternal<AnyWorkflowHeader>>;
+type WorkflowHandleExternalNamespaces<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode,
+> = InferWorkflowExternal<W> extends infer TExternalWorkflows
+  ? [TExternalWorkflows] extends [never]
+    ? Record<
+        string,
+        ExternalWorkflowLineageNamespaceExternal<TopLevelWorkflowHeader, TMode>
+      >
+    : IsAny<TExternalWorkflows> extends true
+      ? Record<
+          string,
+          ExternalWorkflowLineageNamespaceExternal<TopLevelWorkflowHeader, TMode>
+        >
+      : TExternalWorkflows extends Record<string, unknown>
+        ? {
+            [K in keyof TExternalWorkflows & string]: ExternalWorkflowLineageNamespaceExternal<
+              TExternalWorkflows[K] extends TopLevelWorkflowHeader
+                ? TExternalWorkflows[K]
+                : TopLevelWorkflowHeader,
+              TMode
+            >;
+          }
+        : Record<
+            string,
+            ExternalWorkflowLineageNamespaceExternal<TopLevelWorkflowHeader, TMode>
+          >
+  : Record<
+      string,
+      ExternalWorkflowLineageNamespaceExternal<TopLevelWorkflowHeader, TMode>
+    >;
 
 // =============================================================================
 // WORKFLOW HANDLE — globally addressable workflows.
-//
-// `WorkflowHandleExternal<W>` is parameterised over a workflow header so all
-// the per-workflow types (channels, streams, events, args, result, metadata,
-// errors) flow from one source. Replaces the earlier 5-generic shape.
 // =============================================================================
 
-interface WorkflowHandleExternalBase<W extends AnyWorkflowHeader>
-  extends FetchableHandle<
+interface WorkflowHandleExternalCore<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> extends FetchableHandle<
       WorkflowRow<
         InferWorkflowArgs<W>,
         InferWorkflowResult<W>,
         InferWorkflowMetadata<W>
       >
     >,
-    WorkflowOperatorActions<InferWorkflowResult<W>> {
+    WorkflowOperatorActions {
   readonly id: WorkflowId;
 
   readonly idempotencyKey: string;
@@ -1059,17 +1403,19 @@ interface WorkflowHandleExternalBase<W extends AnyWorkflowHeader>
   readonly attributes: HasWorkflowAttributes<W> extends true
     ? {
         [K in keyof InferWorkflowAttributes<W>]: AttributeReaderAccessorExternal<
-          StandardSchemaV1.InferOutput<InferWorkflowAttributes<W>[K]>
+          StandardSchemaV1.InferOutput<InferWorkflowAttributes<W>[K]>,
+          TMode
         >;
       }
     : Record<never, never>;
   readonly streams: {
     [K in keyof InferWorkflowStreams<W>]: StreamReaderAccessorExternal<
-      StandardSchemaV1.InferOutput<InferWorkflowStreams<W>[K]>
+      StandardSchemaV1.InferOutput<InferWorkflowStreams<W>[K]>,
+      TMode
     >;
   };
   readonly events: {
-    [K in keyof InferWorkflowEvents<W>]: EventAccessorExternal;
+    [K in keyof InferWorkflowEvents<W>]: EventAccessorExternal<TMode>;
   };
   readonly channels: {
     [K in keyof InferWorkflowChannels<W>]: ChannelAccessorExternal<
@@ -1080,37 +1426,45 @@ interface WorkflowHandleExternalBase<W extends AnyWorkflowHeader>
   // Halts.
   readonly halts: HaltsNamespaceExternal;
 
-  // Per-parent introspection namespaces. One shape each: childWorkflows are
-  // the attached (owned) children; externalWorkflows are the independent roots
-  // this instance started or references.
-  readonly childWorkflows: WorkflowHandleChildWorkflows<W>;
-  readonly externalWorkflows: WorkflowHandleExternalNamespaces<W>;
-  readonly compensations: WorkflowHandleCompensationsRoot<W>;
-
-  /**
-   * Wait for the workflow to reach a terminal state. Resolves to a typed
-   * `WorkflowResult` carrying the success / failure / terminated outcome.
-   *
-   * Useful for already-started workflows. `client.workflows.<def>.execute(opts)`
-   * is the equivalent start+wait one-shot.
-   */
-  wait(
-    options?: ExternalWaitOptions,
-  ): Promise<WorkflowResult<InferWorkflowResult<W>, ErrorValue<InferWorkflowErrors<W>>>>;
-
-  /**
-   * Update the retention policy for this workflow instance.
-   */
-  setRetention<TRaw>(
-    session: OperatorSession<TRaw>,
-    retention: number | RetentionSetter<"complete" | "failed" | "terminated">,
-  ): Promise<void>;
+  // Per-parent introspection namespaces.
+  readonly childWorkflows: WorkflowHandleChildWorkflows<W, TMode>;
+  readonly externalWorkflows: WorkflowHandleExternalNamespaces<W, TMode>;
+  readonly compensations: WorkflowHandleCompensationsTree<W, TMode>;
 }
 
-/** JSON-ish maps keyed by string (channels, streams, …). */
+type WorkflowHandleExternalWait<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode,
+> = TMode extends "unbound"
+  ? {
+      /**
+       * Wait for the workflow to reach a terminal state. Resolves to
+       * `WorkflowWaitResult` (including `{ ok: false, status: "not_found" }`
+       * when no row exists for a grounded handle). Omitted on session-bound handles.
+       */
+      wait(
+        options?: ExternalWaitOptions,
+      ): Promise<
+        WorkflowWaitResult<
+          InferWorkflowResult<W>,
+          ErrorValue<InferWorkflowErrors<W>>
+        >
+      >;
+    }
+  : NoDefinitionExtension;
+
+type WorkflowHandleExternalBase<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> = WorkflowHandleExternalCore<W, TMode> & WorkflowHandleExternalWait<W, TMode>;
+
 type WorkflowPrimitiveSchemaMap = Record<string, unknown>;
 
-type MutuallyAssignable<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type MutuallyAssignable<A, B> = [A] extends [B]
+  ? [B] extends [A]
+    ? true
+    : false
+  : false;
 
 type SameWorkflowIdentityName<
   W extends AnyWorkflowHeader,
@@ -1125,14 +1479,9 @@ type SameWorkflowIdentityName<
     : false
   : false;
 
-/** True when the map carries at least one concrete string key (not `Record<string, never>`). */
-type HasConcreteStringKeys<M extends WorkflowPrimitiveSchemaMap> = string extends keyof M
-  ? false
-  : [keyof M] extends [never]
-    ? false
-    : true;
+type HasConcreteStringKeys<M extends WorkflowPrimitiveSchemaMap> =
+  string extends keyof M ? false : [keyof M] extends [never] ? false : true;
 
-/** Every **concrete** key on `narrower` exists on `wider`. */
 type KeysAreSubsetOf<
   Narrower extends WorkflowPrimitiveSchemaMap,
   Wider extends WorkflowPrimitiveSchemaMap,
@@ -1142,7 +1491,6 @@ type KeysAreSubsetOf<
     ? true
     : false;
 
-/** For each **concrete** key in `narrower`, schema slots must be mutually assignable. */
 type SchemaSlotsMutuallyCompatible<
   Narrower extends WorkflowPrimitiveSchemaMap,
   Wider extends WorkflowPrimitiveSchemaMap,
@@ -1161,38 +1509,47 @@ type SchemaSlotsMutuallyCompatible<
 type ChannelsCompatibleForExtend<
   W extends AnyWorkflowHeader,
   TW extends AnyWorkflowHeader,
-> =
-  KeysAreSubsetOf<InferWorkflowChannels<W>, InferWorkflowChannels<TW>> extends true
-    ? SchemaSlotsMutuallyCompatible<
-        InferWorkflowChannels<W>,
-        InferWorkflowChannels<TW>
-      > extends true
-      ? true
-      : false
-    : false;
+> = KeysAreSubsetOf<
+  InferWorkflowChannels<W>,
+  InferWorkflowChannels<TW>
+> extends true
+  ? SchemaSlotsMutuallyCompatible<
+      InferWorkflowChannels<W>,
+      InferWorkflowChannels<TW>
+    > extends true
+    ? true
+    : false
+  : false;
 
 type StreamsCompatibleForExtend<
   W extends AnyWorkflowHeader,
   TW extends AnyWorkflowHeader,
-> =
-  KeysAreSubsetOf<InferWorkflowStreams<W>, InferWorkflowStreams<TW>> extends true
-    ? SchemaSlotsMutuallyCompatible<InferWorkflowStreams<W>, InferWorkflowStreams<TW>> extends true
-      ? true
-      : false
-    : false;
+> = KeysAreSubsetOf<
+  InferWorkflowStreams<W>,
+  InferWorkflowStreams<TW>
+> extends true
+  ? SchemaSlotsMutuallyCompatible<
+      InferWorkflowStreams<W>,
+      InferWorkflowStreams<TW>
+    > extends true
+    ? true
+    : false
+  : false;
 
 type AttributesCompatibleForExtend<
   W extends AnyWorkflowHeader,
   TW extends AnyWorkflowHeader,
-> =
-  KeysAreSubsetOf<InferWorkflowAttributes<W>, InferWorkflowAttributes<TW>> extends true
-    ? SchemaSlotsMutuallyCompatible<
-        InferWorkflowAttributes<W>,
-        InferWorkflowAttributes<TW>
-      > extends true
-      ? true
-      : false
-    : false;
+> = KeysAreSubsetOf<
+  InferWorkflowAttributes<W>,
+  InferWorkflowAttributes<TW>
+> extends true
+  ? SchemaSlotsMutuallyCompatible<
+      InferWorkflowAttributes<W>,
+      InferWorkflowAttributes<TW>
+    > extends true
+    ? true
+    : false
+  : false;
 
 type EventsKeysSubsetForExtend<
   W extends AnyWorkflowHeader,
@@ -1208,11 +1565,6 @@ type MetadataCompatibleForExtend<
   TW extends AnyWorkflowHeader,
 > = MutuallyAssignable<InferWorkflowMetadata<W>, InferWorkflowMetadata<TW>>;
 
-/**
- * True when `TW` is a safe static widen of the graph-minimal header `W`
- * (same `name`, mutually assignable args/result/metadata where present, and
- * every channel/stream key on `W` exists on `TW` with mutually assignable schemas).
- */
 type VerifyExtendPublicContract<
   W extends AnyWorkflowHeader,
   TW extends AnyWorkflowHeader,
@@ -1237,84 +1589,72 @@ type VerifyExtendPublicContract<
 type ExtendPublicContract<W extends AnyWorkflowHeader, TW extends AnyWorkflowHeader> =
   VerifyExtendPublicContract<W, TW> extends true ? unknown : never;
 
-type HeaderOnlyExtendForWorkflowHandle<W extends AnyWorkflowHeader> =
-  IsHeaderAuthoringKind<W> extends true
-    ? {
-        /**
-         * Widen static knowledge when the handle type parameter is a graph-minimal
-         * `WorkflowHeader` from `defineWorkflowHeader`. Pass a `WorkflowInterface` or
-         * full `WorkflowDefinition` for the same workflow identity.
-         *
-         * `TW` must match `W` on **`name`**, decoded **`args` / `result` / `metadata`**,
-         * and every **`channels` / `streams` / `events`** key on `W` must exist on
-         * `TW` with mutually assignable schemas.
-         */
-        extend<const TW extends AnyWorkflowHeader>(
-          contract: TW & ExtendPublicContract<W, TW>,
-        ): WorkflowHandleExternalBase<TW> & HeaderOnlyExtendForWorkflowHandle<TW>;
-      }
-    : { extend?: never };
+type HeaderOnlyExtendForWorkflowHandle<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> = IsHeaderAuthoringKind<W> extends true
+  ? {
+      extend<const TW extends AnyWorkflowHeader>(
+        contract: TW & ExtendPublicContract<W, TW>,
+      ): WorkflowHandleExternal<TW, TMode>;
+    }
+  : NoDefinitionExtension;
 
-export type WorkflowHandleExternal<W extends AnyWorkflowHeader> =
-  WorkflowHandleExternalBase<W> & HeaderOnlyExtendForWorkflowHandle<W>;
+export type WorkflowHandleExternal<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> = WorkflowHandleExternalBase<W, TMode> &
+  HeaderOnlyExtendForWorkflowHandle<W, TMode>;
 
 // =============================================================================
-// START WORKFLOW OPTIONS
+// START WORKFLOW OPTIONS & RESULT
 // =============================================================================
 
-/**
- * Options for starting a workflow at engine / client level.
- */
-export type StartWorkflowOptions<
-  TArgsInput,
-  TMetadataInput = void,
-> = WorkflowInvocationBaseOptions<TArgsInput, TMetadataInput> & {
-  retention?: number | RetentionSetter<"complete" | "failed" | "terminated">;
-} & DeadlineOptions;
-
-/**
- * The `identity` slot on a start call, conditional on `deriveIdentity`:
- * - `deriveIdentity` present → omit `identity` (engine derives from args + metadata).
- * - `deriveIdentity` absent  → caller **must** supply explicit `identity`.
- */
 export type IdentityStartField<W extends AnyWorkflowHeader> =
   HasDeriveIdentity<W> extends true
     ? { readonly identity?: never }
     : { readonly identity: InferWorkflowIdentityInput<W> };
 
 /**
- * Start options for `client.workflows.<def>.start` / `.execute`.
+ * Options bag for `client.workflows.<def>.start(args, opts)` (and `s.workflows.<def>.start`).
  */
-export type WorkflowStartOptions<W extends AnyWorkflowHeader> = Omit<
-  StartWorkflowOptions<InferWorkflowArgsInput<W>, InferWorkflowMetadataInput<W>>,
-  "idempotencyKey"
-> &
-  IdentityStartField<W>;
+export type WorkflowStartOptions<W extends AnyWorkflowHeader> =
+  WorkflowInvocationOptions<InferWorkflowMetadataInput<W>> &
+    IdentityStartField<W>;
 
 /**
- * Identity lookup arguments for `.get(...)` — always the decoded identity schema
- * output, never a raw idempotency key string.
+ * Options bag for `client.workflows.<def>.execute(args, opts)`.
  */
+export type WorkflowExecuteOptions<W extends AnyWorkflowHeader> =
+  WorkflowStartOptions<W> & ExternalWaitOptions;
+
+/**
+ * Result of `client.workflows.<def>.start(args, opts)` — `{ handle, created }`.
+ * `created` is `true` when a new instance row was inserted, `false` when the
+ * call idempotently attached to an existing live or retained instance.
+ */
+export interface WorkflowStartResult<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> {
+  readonly handle: WorkflowHandleExternal<W, TMode>;
+  readonly created: boolean;
+}
+
 export type WorkflowGetArgs<W extends AnyWorkflowHeader> = [
   identity: InferWorkflowIdentityOutput<W>,
 ];
 
 // =============================================================================
 // CLIENT-LEVEL WORKFLOW ACCESSOR
-//
-// Per `REFACTOR.MD` Part 5 §"`client.workflows.<def>` surface" — gain the
-// unified queryable namespace surface alongside `start` / `execute` / `get`.
-//
-// `find` automatically excludes attached child workflows (Part 5 §"Global
-// queries filter out attached child workflows" — the filter is a runtime guarantee;
-// the type-level surface returns the same `WorkflowHandleExternal<W>` shape
-// regardless).
 // =============================================================================
 
-export interface WorkflowClientAccessor<W extends AnyWorkflowHeader>
-  extends Omit<
+export interface WorkflowClientAccessorBase<
+  W extends TopLevelWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> extends Omit<
     QueryableNamespace<
-      WorkflowHandleExternal<W>,
+      WorkflowHandleExternal<W, TMode>,
       WorkflowWhereTemplate<
         InferWorkflowArgs<W>,
         InferWorkflowResult<W>,
@@ -1330,59 +1670,128 @@ export interface WorkflowClientAccessor<W extends AnyWorkflowHeader>
     "get"
   > {
   /**
-   * Start a new instance of this workflow and return a typed externalWorkflows handle.
+   * Start a new instance of this workflow (or idempotently attach to an
+   * existing live/archived row sharing the derived idempotency key).
    */
-  start<TRaw>(
-    session: OperatorSession<TRaw>,
+  start(
+    args: SchemaInvocationInput<InferWorkflowArgsSchema<W>>,
     options: WorkflowStartOptions<W>,
-  ): Promise<WorkflowHandleExternal<W>>;
+  ): Promise<WorkflowStartResult<W, TMode>>;
 
   /**
-   * Start and wait for the workflow's terminal outcome (start + handle.wait()
-   * one-shot convenience).
+   * Construct a handle to an existing workflow instance by its decoded identity
+   * (schema output). Synchronous; no I/O.
    */
-  execute<TRaw>(
-    session: OperatorSession<TRaw>,
-    options: WorkflowStartOptions<W>,
-  ): Promise<
-    WorkflowResult<InferWorkflowResult<W>, ErrorValue<InferWorkflowErrors<W>>>
-  >;
-
-  /**
-   * Get an externalWorkflows handle to an existing workflow instance by its
-   * decoded identity (schema output). Synchronous; no I/O.
-   */
-  get(...lookup: WorkflowGetArgs<W>): WorkflowHandleExternal<W>;
+  get(...lookup: WorkflowGetArgs<W>): WorkflowHandleExternal<W, TMode>;
 }
+
+export type WorkflowClientAccessor<
+  W extends TopLevelWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> = WorkflowClientAccessorBase<W, TMode> &
+  (TMode extends "unbound"
+    ? {
+        /**
+         * Start (or attach) and wait for the workflow's terminal outcome.
+         * Watch IO — omitted on session-bound clients.
+         */
+        execute(
+          args: SchemaInvocationInput<InferWorkflowArgsSchema<W>>,
+          options: WorkflowExecuteOptions<W>,
+        ): Promise<
+          WorkflowResult<
+            InferWorkflowResult<W>,
+            ErrorValue<InferWorkflowErrors<W>>
+          >
+        >;
+      }
+    : NoDefinitionExtension);
+
+// =============================================================================
+// WORKFLOW CLIENT & SESSION-BOUND CLIENT SURFACE
+// =============================================================================
+
+export interface WorkflowClientOptions<
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
+  TTopics extends TopicDefinitions = Record<string, never>,
+> {
+  readonly schedules?: TSchedules;
+  readonly topics?: TTopics;
+}
+
+export interface WorkflowClientSurface<
+  TWfs extends Record<string, TopLevelWorkflowHeader> = Record<string, never>,
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
+  TTopics extends TopicDefinitions = Record<string, never>,
+  TMode extends ClientMode = "unbound",
+> {
+  readonly workflows: {
+    [K in keyof TWfs]: WorkflowClientAccessor<TWfs[K], TMode>;
+  };
+  readonly requests: WorkflowClientRequestNamespaces<TWfs, TMode>;
+  readonly queues: WorkflowClientQueueNamespaces<TWfs, TMode>;
+  readonly topics: WorkflowClientTopicNamespaces<TWfs, TTopics, TMode>;
+  readonly schedules: WorkflowClientScheduleNamespaces<TWfs, TSchedules>;
+  readonly compensations: WorkflowClientCompensationsTree<TWfs, TMode>;
+}
+
+export type SessionBoundClient<
+  TWfs extends Record<string, TopLevelWorkflowHeader> = Record<string, never>,
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
+  TTopics extends TopicDefinitions = Record<string, never>,
+> = WorkflowClientSurface<TWfs, TSchedules, TTopics, "session">;
+
+export type BoundOperatorSession<
+  TRaw,
+  TOrigin extends SessionOrigin = SessionOrigin,
+  TWfs extends Record<string, TopLevelWorkflowHeader> = Record<string, never>,
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
+  TTopics extends TopicDefinitions = Record<string, never>,
+> = OperatorSession<TRaw, TOrigin> &
+  SessionBoundClient<TWfs, TSchedules, TTopics>;
 
 /**
  * Client-facing workflow API surface shared by dedicated clients and the engine.
  */
 export interface WorkflowClient<
-  TWfs extends Record<string, AnyWorkflowHeader> = Record<string, never>,
+  TWfs extends Record<string, TopLevelWorkflowHeader> = Record<string, never>,
   TDriver extends StorageDriver<any> = StorageDriver<any>,
-> {
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
+  TTopics extends TopicDefinitions = Record<string, never>,
+> extends WorkflowClientSurface<TWfs, TSchedules, TTopics, "unbound"> {
   readonly driver: TDriver;
 
   session<R>(
-    fn: (session: OperatorSession<InferSessionRaw<TDriver>, "engine">) => Promise<R>,
+    fn: (
+      session: BoundOperatorSession<
+        InferSessionRaw<TDriver>,
+        "engine",
+        TWfs,
+        TSchedules,
+        TTopics
+      >,
+    ) => Promise<R>,
   ): Promise<R>;
 
   adoptSession(
     raw: InferSessionRaw<TDriver>,
-  ): OperatorSession<InferSessionRaw<TDriver>, "adopted">;
-
-  readonly workflows: {
-    [K in keyof TWfs]: WorkflowClientAccessor<TWfs[K]>;
-  };
-  readonly requests: WorkflowClientRequestNamespaces<TWfs>;
-  readonly queues: WorkflowClientQueueNamespaces<TWfs>;
-  readonly compensations: WorkflowClientCompensationsTree<TWfs>;
+  ): BoundOperatorSession<
+    InferSessionRaw<TDriver>,
+    "adopted",
+    TWfs,
+    TSchedules,
+    TTopics
+  >;
 }
 
 /**
  * Workflow accessor specialization used by the executable engine.
- * Restricts registrations to full workflow definitions.
+ * Restricts registrations to full top-level workflow definitions.
  */
-export type EngineWorkflowAccessor<W extends AnyWorkflowDefinition> =
-  WorkflowClientAccessor<W>;
+export type EngineWorkflowAccessor<
+  W extends TopLevelWorkflowDefinition,
+  TMode extends ClientMode = "unbound",
+> = WorkflowClientAccessor<W, TMode>;
+
+/** @deprecated Internal alias preserved for type compatibility where AnyWorkflowDefinition is referenced. */
+export type AnyEngineWorkflowDefinition = AnyWorkflowDefinition;

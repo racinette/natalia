@@ -1,0 +1,185 @@
+# PostgreSQL & TimescaleDB Storage Architecture
+
+Physical table layout, write paths, HOT-update discipline, fencing, and retention mechanics for Natalia on PostgreSQL (with optional TimescaleDB acceleration).
+
+---
+
+## Design Principles
+
+1. **Per-definition table isolation (except steps):** Every top-level workflow, queue, request, topic, and schedule definition owns its own table family. Steps and replay operations are internal to a workflow run and stay grouped per *workflow* definition so replaying an instance reads one sequential log.
+2. **Active working set (`_live`) separated from terminal history (`_archive`):** Running entities live in compact `_live` tables sized to active concurrency rather than historical volume. On terminal settlement, rows and their replay logs move atomically into append-only `_archive` tables.
+3. **No foreign keys:** Eliminating cross-table FK checks removes trigger lock contention on `_live` writes and permits `_archive` and `topic_<name>` tables to run as partitioned tables or TimescaleDB hypertables.
+4. **HOT updates on mutable control rows:** `_live` tables use lowered `fillfactor` and avoid secondary indexes on frequently mutated columns so state heartbeats and cursor advances execute as Postgres Heap-Only Tuple (HOT) updates.
+5. **Append-only workflow event log without `UNIQUE` constraints:** Replay history (`wf_<name>_events_*`) never updates rows in place and carries no unique index; single-writer safety is enforced by fencing `lease_epoch` on the workflow's `_live` control row.
+
+---
+
+## Table Topology
+
+| Entity | Live tables (working set) | Archive / log tables (append-only) |
+| --- | --- | --- |
+| **Workflow (`<wf>`)** | `wf_<wf>_live`, `wf_<wf>_events_live`, `wf_<wf>_children_live`, `wf_<wf>_links_live`, `wf_<wf>_comp_live` | `wf_<wf>_archive`, `wf_<wf>_events_archive`, `wf_<wf>_children_archive`, `wf_<wf>_links_archive`, `wf_<wf>_comp_archive` |
+| **Queue (`<q>`)** | `queue_<q>_live` (active/delayed), `queue_<q>_dead_letters`, `queue_<q>_attempts_live` | `queue_<q>_archive` (`processed`), `queue_<q>_attempts_archive` |
+| **Request (`<req>`)** | `req_<req>_live` (`pending` / `manual`), `req_<req>_attempts_live`, `req_<req>_comp_live` | `req_<req>_archive` (`resolved` / `cancelled`), `req_<req>_attempts_archive`, `req_<req>_comp_archive` |
+| **Topic (`<topic>`)** | `topic_<topic>_consumers` (`fillfactor = 50`), `topic_<topic>_attempts` | `topic_<topic>` (append-only record log) |
+| **Schedule (`<sched>`)** | `sched_<sched>_live` (`active` / `paused`) | `sched_<sched>_archive` (`deleted`) |
+
+### Why step entries group by workflow definition
+
+- **Single-scan replay:** Replaying a workflow instance reads `SELECT * FROM wf_<wf>_events_live WHERE workflow_id = $1 ORDER BY seq ASC`. Splitting by step definition would scatter one workflow's history across $N$ step tables and require an $N$-way `UNION` on every wake.
+- **No cross-workflow step queries:** The client exposes per-definition namespaces for workflows, queues, requests, topics, and schedules, never `client.steps.<name>`.
+- **Aligned retention:** Step history shares the lifetime of its workflow instance. Partitioning `wf_<wf>_events_archive` by the workflow's `finished_at` timestamp drops workflow rows and their event logs together without orphans.
+
+---
+
+## Workflow Live Control Row & Zombie-Worker Fencing
+
+```sql
+CREATE TABLE wf_order_live (
+  id                UUID PRIMARY KEY,
+  idempotency_key   TEXT NOT NULL UNIQUE,
+  status            TEXT NOT NULL,          -- 'running' | 'halted' | 'compensating'
+  lease_owner       TEXT,
+  lease_epoch       BIGINT NOT NULL DEFAULT 0,
+  lease_expires_at  TIMESTAMPTZ,
+  wake_at           TIMESTAMPTZ,
+  last_seq          INT NOT NULL DEFAULT 0,
+  args              JSONB NOT NULL,
+  metadata          JSONB,
+  attributes        JSONB NOT NULL DEFAULT '{}'::jsonb,
+  patches           JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  started_at        TIMESTAMPTZ
+) WITH (fillfactor = 70);
+```
+
+### Append-only replay event log (no `UNIQUE` index)
+
+```sql
+CREATE TABLE wf_order_events_live (
+  workflow_id  UUID NOT NULL,
+  seq          INT NOT NULL,
+  kind         TEXT NOT NULL,     -- 'step_attempt_started' | 'step_settled' | 'stream_written' | 'event_set' | 'patch_recorded' | ...
+  slot         TEXT,
+  payload      JSONB,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Non-unique read index for replay sequential scans:
+CREATE INDEX ON wf_order_events_live (workflow_id, seq);
+```
+
+### Batch commit & lease-epoch fencing
+
+A single worker owns an active workflow run at a time. To prevent a stalled worker whose lease expired (e.g. during a GC pause) from appending duplicate `seq` entries after a new worker has taken over, every batch commit fences on `lease_epoch` in the same transaction:
+
+```sql
+BEGIN;
+
+UPDATE wf_order_live
+SET last_seq = $new_seq,
+    lease_expires_at = NOW() + $lease_duration,
+    attributes = $attributes,
+    patches = $patches
+WHERE id = $workflow_id
+  AND lease_epoch = $expected_epoch;
+-- If 0 rows updated: lease was stolen; ROLLBACK immediately.
+
+INSERT INTO wf_order_events_live (workflow_id, seq, kind, slot, payload)
+SELECT $workflow_id, u.seq, u.kind, u.slot, u.payload
+FROM UNNEST($seqs::int[], $kinds::text[], $slots::text[], $payloads::jsonb[]) AS u(seq, kind, slot, payload);
+
+COMMIT;
+```
+
+Because `UPDATE wf_order_live` acquires the row lock and validates `lease_epoch`, two transactions can never concurrently append events for the same `workflow_id`. No `UNIQUE (workflow_id, seq)` constraint is needed on either `_events_live` or `_events_archive`.
+
+---
+
+## HOT Update Discipline
+
+Postgres executes an `UPDATE` as a **Heap-Only Tuple (HOT)** update — bypassing all index writes and allowing single-page opportunistic pruning without vacuum — only when:
+
+1. **No indexed column is modified** by the `UPDATE`, and
+2. Free space exists on the same 8 KB heap page.
+
+To preserve HOT updates on `_live` tables:
+- Keep `_live` secondary indexes restricted to immutable columns (`id`, `idempotency_key`). Because `_live` holds only active instances, avoiding secondary indexes on mutable columns (`last_seq`, `attributes`, `patches`, `lease_expires_at`, `status`) keeps batch commits and lease heartbeats eligible for HOT updates.
+- Configure `fillfactor = 70` on `_live` tables (`fillfactor = 50` on `topic_<name>_consumers`, where `(last_xid, last_id)` updates on every batch/leapfrog and has zero secondary indexes).
+
+---
+
+## Live-to-Archive Finalization
+
+Keeping live events in `wf_<wf>_events_live` until the workflow settles ensures long-running workflows (e.g. waiting weeks on a human request) never lose early replay events to archive chunk expiration.
+
+When a workflow reaches a terminal status (`completed`, `failed`, or `terminated`), finalization moves the control row, its event log, attached children, lineage links (`wf_<wf>_links_*`), and compensation rows into `_archive` inside one transaction, stamping every archived row with the workflow's `finished_at`:
+
+```sql
+WITH deleted_wf AS (
+  DELETE FROM wf_order_live
+  WHERE id = $workflow_id AND lease_epoch = $expected_epoch
+  RETURNING *
+),
+ins_wf AS (
+  INSERT INTO wf_order_archive (
+    finished_at, id, idempotency_key, status, result, error, termination_reason,
+    args, metadata, attributes, patches, created_at, started_at
+  )
+  SELECT
+    $finished_at, id, idempotency_key, $terminal_status, $result, $error, $reason,
+    args, metadata, attributes, patches, created_at, started_at
+  FROM deleted_wf
+),
+moved_events AS (
+  DELETE FROM wf_order_events_live
+  WHERE workflow_id = $workflow_id
+  RETURNING *
+)
+INSERT INTO wf_order_events_archive (finished_at, workflow_id, seq, kind, slot, payload, created_at)
+SELECT $finished_at, workflow_id, seq, kind, slot, payload, created_at
+FROM moved_events;
+```
+
+---
+
+## Cross-Table Idempotency & Introspection
+
+### Duplicate `start` (#12)
+
+A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Duplicate starts are serialized per `(workflow_name, idempotency_key)` with a transaction-scoped advisory lock:
+
+```sql
+SELECT pg_advisory_xact_lock(hashtextextended($wf_name || ':' || $idempotency_key, 0));
+
+-- 1. Check wf_<wf>_live WHERE idempotency_key = $key
+-- 2. If absent, check wf_<wf>_archive WHERE idempotency_key = $key ORDER BY finished_at DESC LIMIT 1
+-- 3. If found in either: attach and return { handle, created: false }
+-- 4. Otherwise: INSERT INTO wf_<wf>_live and return { handle, created: true }
+```
+
+ Once retention purges the archived row, step 2 finds nothing and the identity becomes reusable automatically.
+
+### Operator queries (`find`, `count`, `fetchRow`)
+
+Each workflow, queue, request, and schedule exposes a `UNION ALL` read surface over `_live` and `_archive`:
+- Predicates filtering purely active statuses (`status IN ('running', 'halted')`) touch only `_live`.
+- Predicates filtering purely terminal statuses (`status IN ('completed', 'failed', 'terminated')`) touch only `_archive`.
+- Unfiltered queries read `_live UNION ALL _archive`.
+
+---
+
+## Retention Execution: TimescaleDB vs. Plain PostgreSQL
+
+Every definition carries a flat declarative `retention?: number | null` (seconds, or `null` to retain indefinitely; queues also carry `deadLetterRetention?: number | null` on `queue_<q>_dead_letters`). Because retention is uniform per table rather than per row, archive and topic tables require no per-row `retention_deadline_at` column.
+
+### Mode A: TimescaleDB available
+
+- Convert `_archive` tables (partitioned on `finished_at`) and `topic_<name>` tables (partitioned on `created_at`) into hypertables via `create_hypertable(...)`.
+- When `retention` is a number, register `add_retention_policy('<table_name>', drop_after => make_interval(secs => $retention))` so expired history is reclaimed in $O(1)$ via `drop_chunks` without table bloat or vacuum write amplification.
+- Enable columnar compression on `wf_<wf>_events_archive` (`timescaledb.compress_segmentby = 'workflow_id'`, `timescaledb.compress_orderby = 'seq ASC'`) for compact historical replay/audit storage.
+
+### Mode B: Standard PostgreSQL fallback
+
+- Index `(finished_at)` on `_archive` tables (and `(created_at)` on `topic_<name>` tables).
+- A background sweeper periodically deletes expired batches (`DELETE FROM <table_name> WHERE ctid IN (SELECT ctid FROM <table_name> WHERE finished_at < NOW() - make_interval(secs => $retention) LIMIT 5000)`).

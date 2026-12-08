@@ -5,13 +5,11 @@ import type { RequestCompensationConfig } from "./requests";
 import type { RequestCompensationInfo } from "./steps";
 import type {
   QueueErrorFactories,
-  QueueHandlerAttempt,
   RequestErrorFactories,
-  RequestHandlerAttempt,
+  TopicErrorFactories,
 } from "../results";
-import type { DeadLetterReason } from "../schema";
 import type { RetryPolicyOptions } from "./policies";
-import type { HandlerAttemptsReadNamespace } from "../introspection";
+import type { WhereFn } from "../search-query";
 
 /**
  * Function returned by client/runtime handler registration APIs.
@@ -19,7 +17,7 @@ import type { HandlerAttemptsReadNamespace } from "../introspection";
 export type Unsubscribe = () => void;
 
 /**
- * Runtime opts passed to externalWorkflows handlers (abort signal per attempt).
+ * Runtime opts passed to retried handlers (abort signal per attempt).
  */
 export interface HandlerContext {
   readonly signal: AbortSignal;
@@ -64,88 +62,14 @@ export interface QueueHandlerRetryPolicy extends RetryPolicyOptions {
 }
 
 /**
- * Terminal queue message status passed to {@link QueueRetentionPolicy} at
- * finalize time (after processing succeeds or the message is dead-lettered).
+ * Terminal queue message status.
  */
 export type QueueTerminalStatus = "processed" | "dead_lettered";
 
 /**
- * Context for {@link QueueRetentionPolicy} — terminal row snapshot plus lazy
- * access to persisted handler attempt records. The engine invokes the policy
- * once when the message becomes terminal; `null` retains the row forever.
+ * Terminal forward request status (`manual` is non-terminal).
  */
-export type QueueRetentionContext<
-  TErrors extends ErrorDefinitions = Record<string, never>,
-  TMessage = unknown,
-> = {
-  readonly status: QueueTerminalStatus;
-  /** Set when `status === "dead_lettered"`; `null` when processed successfully. */
-  readonly reason: DeadLetterReason | null;
-  readonly message: TMessage;
-  readonly attempts: HandlerAttemptsReadNamespace<
-    QueueHandlerAttempt<TErrors>
-  >;
-};
-
-/**
- * Assigns row retention in seconds from finalize time, or `null` to keep forever.
- *
- * Should depend only on {@link QueueRetentionContext} (terminal message and
- * attempt history). The engine runs this once per terminal message before
- * persisting `retention_deadline_at`.
- */
-export type QueueRetentionPolicy<
-  TErrors extends ErrorDefinitions = Record<string, never>,
-  TMessage = unknown,
-> = (ctx: QueueRetentionContext<TErrors, TMessage>) => Promise<number | null>;
-
-/**
- * Terminal forward request status passed to {@link RequestRetentionPolicy} at
- * finalize time. `manual` is not terminal — retention runs only after
- * `resolved`, `timedOut`.
- */
-export type RequestTerminalStatus = "resolved" | "timedOut";
-
-/**
- * Context for {@link RequestRetentionPolicy} — terminal row snapshot plus lazy
- * access to persisted handler attempt records. The engine invokes the policy
- * once when the invocation becomes terminal; `null` retains the row forever.
- */
-export type RequestRetentionContext<
-  TErrors extends ErrorDefinitions = Record<string, never>,
-  TPayload = unknown,
-  TResponse = unknown,
-> =
-  | {
-      readonly status: "resolved";
-      readonly payload: TPayload;
-      readonly response: TResponse;
-      readonly attempts: HandlerAttemptsReadNamespace<
-        RequestHandlerAttempt<TErrors>
-      >;
-    }
-  | {
-      readonly status: "timedOut";
-      readonly payload: TPayload;
-      readonly attempts: HandlerAttemptsReadNamespace<
-        RequestHandlerAttempt<TErrors>
-      >;
-    };
-
-/**
- * Assigns row retention in seconds from finalize time, or `null` to keep forever.
- *
- * Should depend only on {@link RequestRetentionContext} (terminal payload,
- * response when resolved, and attempt history). The engine runs this once per
- * terminal invocation before persisting `retention_deadline_at`.
- */
-export type RequestRetentionPolicy<
-  TErrors extends ErrorDefinitions = Record<string, never>,
-  TPayload = unknown,
-  TResponse = unknown,
-> = (
-  ctx: RequestRetentionContext<TErrors, TPayload, TResponse>,
-) => Promise<number | null>;
+export type RequestTerminalStatus = "resolved" | "cancelled";
 
 /**
  * Request handler context for the forward handler body (retried attempts).
@@ -181,7 +105,7 @@ export interface RequestCompensationHandlerContext<
  * Retry policy for forward request handler registration.
  *
  * `maxAttempts: null` retries without an attempt cap until the handler returns
- * a response, the workflow call times out, or `throw ctx.errors.X(..., {
+ * a response, the workflow call cancels/times out, or `throw ctx.errors.X(..., {
  * manual: true })`.
  */
 export interface RequestHandlerRetryPolicy extends RetryPolicyOptions {
@@ -243,7 +167,6 @@ export type RequestHandlerRegistrationOptions<
 > = {
   readonly retryPolicy?: RequestHandlerRetryPolicy;
   readonly maxConcurrent?: number;
-  readonly retentionPolicy?: RequestRetentionPolicy<TErrors, TPayload, TResponse>;
 } & ([TCompensation] extends [undefined]
   ? { readonly compensation?: never }
   : {
@@ -256,13 +179,88 @@ export type RequestHandlerRegistrationOptions<
       >;
     });
 
-/**
- * Topic consumer context.
- */
-export type TopicConsumerContext = HandlerContext;
+// =============================================================================
+// TOPIC CONSUMERS
+// =============================================================================
 
 /**
- * Options for externalWorkflows retried handlers.
+ * One delivered topic record item inside a batch consumer handler.
+ */
+export interface TopicDeliveredRecord<TRecord = unknown, TMetadata = undefined> {
+  readonly id: number;
+  readonly record: TRecord;
+  readonly metadata: TMetadata;
+}
+
+/**
+ * Single-record topic consumer handler context (`client.topics.<name>.registerConsumer`).
+ */
+export interface TopicConsumerContext<
+  TErrors extends ErrorDefinitions = Record<string, never>,
+  TRecord = unknown,
+  TMetadata = undefined,
+> extends HandlerContext {
+  readonly id: number;
+  readonly record: TRecord;
+  readonly metadata: TMetadata;
+  readonly errors: TopicErrorFactories<TErrors>;
+}
+
+/**
+ * Batch topic consumer handler context (`client.topics.<name>.registerBatchConsumer`).
+ */
+export interface TopicBatchConsumerContext<
+  TErrors extends ErrorDefinitions = Record<string, never>,
+  TRecord = unknown,
+  TMetadata = undefined,
+> extends HandlerContext {
+  readonly records: readonly TopicDeliveredRecord<TRecord, TMetadata>[];
+  readonly errors: TopicErrorFactories<TErrors>;
+}
+
+/**
+ * Retry policy for topic consumer handlers.
+ */
+export interface TopicConsumerRetryPolicy extends RetryPolicyOptions {
+  readonly maxAttempts: number | null;
+}
+
+/**
+ * Batch flush window (`maxRecords` size cap OR `intervalSeconds` timer).
+ */
+export interface TopicBatchOptions {
+  readonly maxRecords: number;
+  readonly intervalSeconds: number;
+}
+
+export type TopicFailureDisposition = "skip" | "halt";
+
+export type TopicFilterTemplate<TRecord, TMetadata> = [TMetadata] extends [undefined]
+  ? { readonly record: TRecord }
+  : { readonly record: TRecord; readonly metadata: TMetadata };
+
+export interface TopicConsumerRegistrationOptions<
+  TRecord = unknown,
+  TMetadata = undefined,
+  TErrors extends ErrorDefinitions = Record<string, never>,
+> {
+  readonly errors?: TErrors;
+  readonly filter?: WhereFn<TopicFilterTemplate<TRecord, TMetadata>>;
+  readonly retryPolicy: TopicConsumerRetryPolicy;
+  readonly onAttemptsExhausted?: TopicFailureDisposition;
+  readonly onOffsetExpired?: TopicFailureDisposition;
+}
+
+export interface TopicBatchConsumerRegistrationOptions<
+  TRecord = unknown,
+  TMetadata = undefined,
+  TErrors extends ErrorDefinitions = Record<string, never>,
+> extends TopicConsumerRegistrationOptions<TRecord, TMetadata, TErrors> {
+  readonly batch: TopicBatchOptions;
+}
+
+/**
+ * Options for retried handlers.
  */
 export interface HandlerRetryOptions extends RetryPolicyOptions {
   readonly maxAttempts?: number;

@@ -1,4 +1,5 @@
 import type { StandardSchemaV1 } from "../standard-schema";
+import type { InferRequestCompensationDef } from "../helpers";
 import type { JsonObjectSchemaConstraint, JsonSchemaConstraint } from "../json-input";
 import type { WorkflowExecuteContext } from "../context/context-interfaces";
 import type { ErrorDefinitions, WorkflowErrorDefinitions } from "./errors";
@@ -15,22 +16,24 @@ import type {
   RequestDefinition,
   NonCompensableRequestDefinitions,
 } from "./requests";
-import type { RetryPolicyOptions } from "./policies";
+import type { RetentionValue, RetryPolicyOptions, TimeBoundary } from "./policies";
 import type { RngDefinitions } from "./rng";
+import type { ScheduleDefinitions } from "./schedules";
 import type {
   NonCompensableStepDefinitions,
   StepCompensationDefinition,
 } from "./steps";
 import type { StepExecuteContext } from "./handlers";
-import type { AnyWorkflowIdentity, WorkflowHeader, WorkflowDefinitions } from "./workflow-headers";
+import type { NoDefinitionExtension } from "./type-augmentation";
+import type {
+  AnyWorkflowIdentity,
+  TopLevelWorkflowDefinitions,
+  WorkflowHeader,
+  WorkflowDefinitions,
+} from "./workflow-headers";
 
 /**
  * Step compensation contract without `undo` or `externalWorkflows` (declarative slice only).
- *
- * Dependency maps default to their **definition upper bounds** (not `Record<string, never>`)
- * so authoring literals with real `channels`, `steps`, etc. type-check without casts.
- *
- * Declare **`externalWorkflows`** on **`.implement({ compensation: { externalWorkflows, undo } })`** only.
  */
 export type StepCompensationInterface<
   TArgsSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
@@ -45,6 +48,7 @@ export type StepCompensationInterface<
   TTopics extends TopicDefinitions = TopicDefinitions,
   TChildren extends WorkflowDefinitions = WorkflowDefinitions,
   TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
+  TSchedules extends ScheduleDefinitions = ScheduleDefinitions,
 > = Omit<
   StepCompensationDefinition<
     TArgsSchema,
@@ -58,8 +62,9 @@ export type StepCompensationInterface<
     TQueues,
     TTopics,
     TChildren,
-    WorkflowDefinitions,
-    TResultSchema
+    TopLevelWorkflowDefinitions,
+    TResultSchema,
+    TSchedules
   >,
   "undo" | "externalWorkflows"
 >;
@@ -84,7 +89,8 @@ export type StepCompensationFromInterface<
   infer TQ,
   infer TT,
   infer TChild,
-  infer TRes
+  infer TRes,
+  infer TSched
 >
   ? C & {
       readonly undo: StepCompensationDefinition<
@@ -99,10 +105,11 @@ export type StepCompensationFromInterface<
         TQ,
         TT,
         TChild,
-        WorkflowDefinitions,
-        TRes
+        TopLevelWorkflowDefinitions,
+        TRes,
+        TSched
       >["undo"];
-      readonly externalWorkflows?: WorkflowDefinitions;
+      readonly externalWorkflows?: TopLevelWorkflowDefinitions;
     }
   : never;
 
@@ -126,7 +133,7 @@ export type StepDefinitionFromInterface<
         TCompensation
       >;
     }
-  : Record<string, never>);
+  : NoDefinitionExtension);
 
 /**
  * Step contract without `execute` / `undo` (see `defineStepInterface`).
@@ -167,7 +174,7 @@ export type QueueInterfaces = Record<
     string,
     JsonSchemaConstraint,
     ErrorDefinitions,
-    number | Date | null | undefined
+    TimeBoundary | null | undefined
   >
 >;
 
@@ -179,6 +186,8 @@ export type TopicInterfaces = Record<
     JsonSchemaConstraint | undefined
   >
 >;
+
+export type ScheduleInterfaces = ScheduleDefinitions;
 
 export type StepsFromInterfaces<T extends StepInterfaces> = {
   [K in keyof T]: T[K] extends StepInterface<infer N, infer A, infer R, infer C>
@@ -193,19 +202,17 @@ type RequestErrorsFromInterfaceSlice<T> = T extends { readonly errors: infer E }
   : Record<string, never>;
 
 export type RequestsFromInterfaces<T extends RequestInterfaces> = {
-  [K in keyof T]: T[K] extends RequestDefinition<
-    infer N,
-    infer P,
-    infer R,
-    any,
-    infer Comp
-  >
+  [K in keyof T]: T[K] extends {
+    readonly name: infer N extends string;
+    readonly payload: infer P extends JsonSchemaConstraint;
+    readonly response: infer R extends JsonSchemaConstraint;
+  }
     ? RequestDefinition<
         N,
         P,
         R,
         RequestErrorsFromInterfaceSlice<T[K]>,
-        Comp
+        InferRequestCompensationDef<T[K]>
       >
     : never;
 };
@@ -215,6 +222,10 @@ export type QueuesFromInterfaces<T extends QueueInterfaces> = {
 };
 
 export type TopicsFromInterfaces<T extends TopicInterfaces> = {
+  [K in keyof T]: T[K];
+};
+
+export type SchedulesFromInterfaces<T extends ScheduleInterfaces> = {
   [K in keyof T]: T[K];
 };
 
@@ -229,15 +240,16 @@ export type WorkflowImplementInput<
   TQueues extends QueueInterfaces,
   TTopics extends TopicInterfaces,
   TChildren extends WorkflowDefinitions,
-  TExternalWorkflows extends WorkflowDefinitions,
+  TExternalWorkflows extends TopLevelWorkflowDefinitions,
   TResultSchema extends JsonSchemaConstraint,
   TArgs extends JsonSchemaConstraint,
   _TMetadata extends JsonObjectSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions,
   TPatches extends PatchDefinitions,
   TRng extends RngDefinitions,
+  TSchedules extends ScheduleInterfaces = Record<string, never>,
 > = {
-  /** Other workflows reachable from `execute` via `ctx.externalWorkflows` — implementation-only, not part of `WorkflowInterface`. */
+  /** Other top-level workflows reachable from `execute` via `ctx.externalWorkflows` — implementation-only. */
   readonly externalWorkflows?: TExternalWorkflows;
   execute: (
     ctx: WorkflowExecuteContext<
@@ -254,7 +266,8 @@ export type WorkflowImplementInput<
       TPatches,
       TRng,
       TErrors,
-      TArgs
+      TArgs,
+      SchedulesFromInterfaces<TSchedules>
     >,
   ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
 } & ([TSteps] extends [Record<string, never>]
@@ -264,18 +277,10 @@ export type WorkflowImplementInput<
     ? { requests?: RequestsFromInterfaces<TRequests> }
     : { requests: RequestsFromInterfaces<TRequests> });
 
-
 /**
  * Full declarative workflow contract without `execute` or step bodies.
- *
- * Prefer `defineWorkflowHeader(...).extend({ ... })` for the header → interface
- * transition so header fields cannot be overridden. Additive fields (streams,
- * events, childWorkflows, requests, step interfaces, …) complete the public contract.
- *
- * Declaring **`externalWorkflows`** workflows belongs on **`.implement({ externalWorkflows, … })`** only
- * — they wire `ctx.externalWorkflows` for the implementation and are not part of this public surface.
  */
-export interface WorkflowInterface<
+export type WorkflowInterface<
   TName extends string = string,
   TChannels extends ChannelDefinitions = Record<string, never>,
   TStreams extends StreamDefinitions = Record<string, never>,
@@ -290,41 +295,36 @@ export interface WorkflowInterface<
   TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
-  TIdentity extends AnyWorkflowIdentity = AnyWorkflowIdentity,
+  TIdentity extends AnyWorkflowIdentity | undefined = AnyWorkflowIdentity | undefined,
   TPatches extends PatchDefinitions = Record<string, never>,
   TRng extends RngDefinitions = Record<string, never>,
-> extends WorkflowHeader<
-    TName,
-    TChannels,
-    TStreams,
-    TEvents,
-    TAttributes,
-    TArgs,
-    TMetadata,
-    TResultSchema,
-    TErrors,
-    TIdentity
-  > {
+  TSchedules extends ScheduleInterfaces = Record<string, never>,
+> = WorkflowHeader<
+  TName,
+  TChannels,
+  TStreams,
+  TEvents,
+  TAttributes,
+  TArgs,
+  TMetadata,
+  TResultSchema,
+  TErrors,
+  TIdentity
+> & {
   readonly steps?: TSteps;
   readonly requests?: TRequests;
   readonly queues?: TQueues;
   readonly topics?: TTopics;
+  readonly schedules?: TSchedules;
   readonly childWorkflows?: TChildren;
   readonly patches?: TPatches;
   readonly rng?: TRng;
-  readonly retention?:
-    | number
-    | {
-        readonly complete: number | null;
-        readonly failed: number | null;
-        readonly terminated: number | null;
-      };
+  readonly retention?: RetentionValue;
   readonly evictAfterSeconds?: number | null;
-}
+};
 
 /**
- * Header-locked keys: not allowed on `defineWorkflowHeader(...).extend({ ... })` so
- * callers cannot override the header slice when moving to a `WorkflowInterface`.
+ * Header-locked keys: not allowed on `defineWorkflowHeader(...).extend({ ... })`.
  */
 export const WORKFLOW_HEADER_LOCKED_IN_EXTEND = [
   "name",
@@ -339,7 +339,7 @@ export const WORKFLOW_HEADER_LOCKED_IN_EXTEND = [
 type WorkflowHeaderLockedForExtend =
   (typeof WORKFLOW_HEADER_LOCKED_IN_EXTEND)[number];
 
-/** Rejects header-locked keys on `.extend({ ... })` payloads at compile time. */
+/** Rejects header-locked keys on `.extend({ ... })` payloads at compile time; also blocks a second `.extend()` call. */
 export type ForbidWorkflowHeaderLockedFieldsInExtend = {
   readonly [K in WorkflowHeaderLockedForExtend]?: never;
 };
@@ -359,7 +359,8 @@ export type AnyWorkflowInterface = WorkflowInterface<
   JsonSchemaConstraint,
   JsonObjectSchemaConstraint,
   WorkflowErrorDefinitions,
-  AnyWorkflowIdentity,
+  AnyWorkflowIdentity | undefined,
   PatchDefinitions,
-  RngDefinitions
+  RngDefinitions,
+  ScheduleInterfaces
 >;

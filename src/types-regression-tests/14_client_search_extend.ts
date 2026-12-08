@@ -34,7 +34,6 @@ import {
   type SearchSort,
 } from "../types/search-query";
 import type { Assert, IsEqual } from "./type-assertions";
-import { session } from "./test-session";
 import { explicitKeyIdentity, flagArgIdentity } from "./test-identity";
 
 // =============================================================================
@@ -179,19 +178,20 @@ async function _client14SearchSurface(
     workerWeak: typeof workerHeader;
   }>,
 ) {
-  const _catalogCount = await c.workflows.catalog.count(session, (s) =>
+  const _catalogCount = await c.workflows.catalog.count((s) =>
     in_(s.status, ["running", "pending"] as const),
   );
   type _CatalogCount = Assert<IsEqual<typeof _catalogCount, number>>;
 
-  const _catalogFind = await c.workflows.catalog.find(session, (s) =>
-    and(
-      eq(s.status, "completed"),
-      eq(s.args.sku, "A-1"),
-      eq(s.metadata.region, "eu"),
-      not(eq(s.idempotencyKey, "exclude-me")),
-      ne(s.definitionName, "other"),
-    ),
+  const _catalogFind = await c.workflows.catalog.find(
+    (s) =>
+      and(
+        eq(s.status, "completed"),
+        eq(s.args.sku, "A-1"),
+        eq(s.metadata.region, "eu"),
+        not(eq(s.idempotencyKey, "exclude-me")),
+        ne(s.definitionName, "other"),
+      ),
     { limit: 2 },
   );
   type _CatalogFind = Assert<
@@ -203,7 +203,6 @@ async function _client14SearchSurface(
   void _catalogFind;
 
   const catalogMany = c.workflows.catalog.find(
-    session,
     (s) =>
       or(
         eq(s.status, "halted"),
@@ -229,7 +228,7 @@ async function _client14SearchSurface(
   >;
   void catalogManyRows;
 
-  const _shadowFind = await c.workflows.shadow.find(session, (s) => eq(s.args.flag, true));
+  const _shadowFind = await c.workflows.shadow.find((s) => eq(s.args.flag, true));
   type _ShadowFind = Assert<
     IsEqual<
       typeof _shadowFind,
@@ -243,7 +242,7 @@ async function _client14SearchSurface(
     IsEqual<typeof orch, WorkflowHandleExternal<typeof orchestratorWorkflow>>
   >;
 
-  const workerMany = orch.childWorkflows.worker.find(session, (s) =>
+  const workerMany = orch.childWorkflows.worker.find((s) =>
     eq(s.args.task, "ping"),
   );
   type _WorkerManyHandle = Assert<
@@ -261,20 +260,20 @@ async function _client14SearchSurface(
   >;
   void workerManyRows;
 
-  const workerCount = await orch.childWorkflows.worker.count(session, (s) =>
+  const workerCount = await orch.childWorkflows.worker.count((s) =>
     gt(s.createdAt, new Date(0)),
   );
   type _WorkerCount = Assert<IsEqual<typeof workerCount, number>>;
   void workerCount;
 
   // @ts-expect-error — `shadow` rows have `{ flag: boolean }` args, not `sku`
-  await c.workflows.shadow.find(session, (s) => eq(s.args.sku, "nope"));
+  await c.workflows.shadow.find((s) => eq(s.args.sku, "nope"));
 
   // @ts-expect-error — not a valid `WorkflowStatus` literal
-  await c.workflows.catalog.find(session, (s) => eq(s.status, "not-a-status"));
+  await c.workflows.catalog.find((s) => eq(s.status, "not-a-status"));
 
   // @ts-expect-error — child namespace is typed to worker args (`task`), not catalog `sku`
-  await orch.childWorkflows.worker.find(session, (s) => eq(s.args.sku, "x"));
+  await orch.childWorkflows.worker.find((s) => eq(s.args.sku, "x"));
 }
 
 void _client14SearchSurface(client14);
@@ -301,6 +300,9 @@ async function _client14ExtendSurface(
   >;
   void catalogRoot.streams.out;
 
+  type _CatalogNoExtendKey = Assert<
+    IsEqual<"extend" extends keyof typeof catalogRoot ? true : false, false>
+  >;
   // @ts-expect-error — catalog registry entry is `WorkflowInterface`: handle has no `extend`
   void catalogRoot.extend(catalogInterface);
 
@@ -316,8 +318,11 @@ async function _client14ExtendSurface(
       : false
   >;
   void workerStrong.streams.progress.read(0);
-  void workerStrong.events.done.isSet(session);
-  // @ts-expect-error — after widen, `extend` is omitted / possibly undefined (`extend?: never`); cannot invoke
+  void workerStrong.events.done.isSet();
+  type _WorkerStrongNoExtendKey = Assert<
+    IsEqual<"extend" extends keyof typeof workerStrong ? true : false, false>
+  >;
+  // @ts-expect-error — after widen, `extend` is completely absent from the handle type
   void workerStrong.extend(workerInterface);
 
   const orch2 = c.workflows.orchestrator.get({ ref: "idem-orch-2" });

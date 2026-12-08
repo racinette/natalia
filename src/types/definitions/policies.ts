@@ -1,8 +1,13 @@
-
-
 // =============================================================================
-// RETRY POLICY
+// TIME & RETRY POLICIES
 // =============================================================================
+
+/**
+ * Universal wall-clock time bound across Natalia:
+ * - `number` — relative duration in seconds
+ * - `Date` — absolute point in time
+ */
+export type TimeBoundary = number | Date;
 
 /**
  * Retry **strategy** for a retried operation (step definition default, per-call
@@ -25,12 +30,16 @@ export interface RetryPolicyOptions {
 }
 
 /**
- * Mutually exclusive deadline options for workflow start boundaries.
+ * Optional start delay and execution deadline for workflow invocations.
+ *
+ * - `delay`: relative seconds or absolute `Date` before the workflow becomes eligible.
+ * - `deadline`: execution window measured from eligibility (when numeric seconds)
+ *   or absolute timestamp (`Date`).
  */
-export type DeadlineOptions =
-  | { deadlineSeconds: number; deadlineUntil?: never }
-  | { deadlineUntil: Date | number; deadlineSeconds?: never }
-  | { deadlineSeconds?: undefined; deadlineUntil?: undefined };
+export interface DeadlineOptions {
+  readonly delay?: TimeBoundary;
+  readonly deadline?: TimeBoundary;
+}
 
 /**
  * Required invocation field: when the schema decodes to `undefined`, callers
@@ -42,24 +51,21 @@ export type RequiredInvocationField<
 > = [T] extends [undefined] ? { readonly [P in K]: undefined } : { readonly [P in K]: T };
 
 /**
- * Base invocation options for workflow starts/calls.
+ * Base invocation options bag for workflow starts and child calls (positional
+ * `args` is passed as the first argument).
  */
-export type WorkflowInvocationBaseOptions<TArgsInput, TMetadataInput> =
-  RequiredInvocationField<"args", TArgsInput> &
-    RequiredInvocationField<"metadata", TMetadataInput> & {
-      /** Optional deterministic RNG seed override for the child workflow instance. */
-      seed?: string;
-    };
+export type WorkflowInvocationOptions<TMetadataInput> =
+  RequiredInvocationField<"metadata", TMetadataInput> & {
+    /** Optional deterministic RNG seed override for the workflow instance. */
+    readonly seed?: string;
+  } & DeadlineOptions;
 
 // =============================================================================
 // RETENTION
 // =============================================================================
 
 /**
- * Per-status retention policy. Maps each terminal status to how long rows at
- * that status should be kept in the database (seconds). null means never delete.
- * Omitting a status means no retention override for that status.
+ * Declarative definition-level retention duration in seconds, or `null` to
+ * retain archived rows indefinitely.
  */
-export type RetentionSetter<TStatus extends string> = {
-  readonly [K in TStatus]?: number | null;
-};
+export type RetentionValue = number | null;

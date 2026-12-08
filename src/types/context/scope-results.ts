@@ -12,9 +12,6 @@ export type EntryResult<E> = E extends AwaitableEntry<infer T> ? T : never;
 
 /**
  * A scope entry is an unstarted typed workflow entry.
- *
- * The new model orchestrates steps, requests, and child workflows under
- * scopes — there is no "branch entry" kind.
  */
 export type ScopeEntry<T = unknown> =
   | StepEntry<T>
@@ -34,7 +31,6 @@ type InvalidScopeEntryStructure = [
   "Scope input must be a top-level object whose properties are typed entries, arrays/tuples of entries, or maps of entries",
 ];
 
- 
 type ScopeEntryPropertyValidation<E> =
   E extends AwaitableEntry<any>
     ? []
@@ -60,18 +56,16 @@ export type ScopeEntryValidation<E> = E extends (...args: any[]) => any
         ? []
         : InvalidScopeEntryStructure
       : InvalidScopeEntryStructure;
- 
 
-type TupleIndexKeys<T extends readonly unknown[]> = Exclude<
+export type TupleIndexKeys<T extends readonly unknown[]> = Exclude<
   keyof T,
   keyof (readonly unknown[])
 >;
 
-type TupleIndex<K> = K extends `${infer N extends number}` ? N : never;
+export type TupleIndex<K> = K extends `${infer N extends number}` ? N : never;
 
-type TupleIndexes<T extends readonly unknown[]> = TupleIndex<TupleIndexKeys<T>>;
+export type TupleIndexes<T extends readonly unknown[]> = TupleIndex<TupleIndexKeys<T>>;
 
- 
 type EntrySuccessFromValue<T> = [
   Extract<T, { ok: true; result: any }>,
 ] extends [never]
@@ -79,7 +73,6 @@ type EntrySuccessFromValue<T> = [
   : Extract<T, { ok: true; result: any }> extends { ok: true; result: infer R }
     ? R
     : never;
- 
 
 export type ScopeSuccessResults<E> =
   E extends AwaitableEntry<infer T>
@@ -116,7 +109,6 @@ type TupleKeyedFailure<
     : never;
 }[TupleIndexKeys<E>];
 
- 
 type KeyedSuccessForProperty<TKey extends PropertyKey, TValue> =
   TValue extends AwaitableEntry<any>
     ? { key: TKey; value: ScopeSuccessResults<TValue> }
@@ -133,7 +125,6 @@ type KeyedSuccessForProperty<TKey extends PropertyKey, TValue> =
       : TValue extends ReadonlyMap<infer K extends PropertyKey, infer V>
         ? { key: TKey; mapKey: K; value: ScopeSuccessResults<V> }
         : never;
- 
 
 type KeyedFailureForProperty<TKey extends PropertyKey, TValue> =
   TValue extends AwaitableEntry<infer T>
@@ -205,8 +196,7 @@ export interface QuorumNotMet<E> {
 /**
  * Maps an entry structure to its corresponding handle structure inside a scope
  * body. Each entry is replaced by its awaitable handle form; attached child
- * entries additionally gain `channels.*.send`. The structural shape (objects,
- * arrays, maps) is preserved.
+ * entries additionally gain `channels.*.send`.
  */
 export type ScopeHandles<E> =
   E extends AttachedChildWorkflowEntry<infer W, infer TAwaited>
@@ -222,31 +212,31 @@ export type ScopeHandles<E> =
           : never;
 
 /**
- * Result type for `ctx.first()` — the first successful entry as a keyed value.
+ * Keyed entry settlement event yielded by `ctx.select()`.
  */
 export type MatchEvent<TKey extends PropertyKey, TResult> = {
   key: TKey;
   result: TResult;
 };
 
-type TupleResultUnion<E extends readonly unknown[]> = {
-  [K in TupleIndexKeys<E>]: ScopeSuccessResults<E[K]>;
+type TupleEntrySettlementUnion<E extends readonly unknown[]> = {
+  [K in TupleIndexKeys<E>]: EntryResult<E[K]>;
 }[TupleIndexKeys<E>];
 
-type MatchEventForProperty<TKey extends PropertyKey, TValue> =
+export type MatchEventForProperty<TKey extends PropertyKey, TValue> =
   TValue extends AwaitableEntry<infer T>
-    ? MatchEvent<TKey, EntrySuccessFromValue<T>>
+    ? MatchEvent<TKey, T>
     : TValue extends readonly unknown[]
       ? number extends TValue["length"]
         ? MatchEvent<
             TKey,
-            TValue extends readonly (infer V)[] ? ScopeSuccessResults<V> : never
+            TValue extends readonly (infer V)[] ? EntryResult<V> : never
           > & { index: number }
-        : MatchEvent<TKey, TupleResultUnion<TValue>> & {
+        : MatchEvent<TKey, TupleEntrySettlementUnion<TValue>> & {
             index: TupleIndexes<TValue>;
           }
       : TValue extends ReadonlyMap<infer K extends PropertyKey, infer V>
-        ? MatchEvent<TKey, ScopeSuccessResults<V>> & { mapKey: K }
+        ? MatchEvent<TKey, EntryResult<V>> & { mapKey: K }
         : never;
 
 export type MatchEvents<E> = E extends object

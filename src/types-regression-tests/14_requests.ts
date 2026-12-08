@@ -16,18 +16,19 @@ import type {
   RequestCompensationHandlerContext,
   RequestCompensationInfo,
   RequestCompensationUniqueHandleExternal,
+  RequestEscalateToManualOutcome,
   RequestHandlerAttempt,
   RequestHandlerAttemptDetails,
   RequestHandlerContext,
   RequestHandlerRegistrationOptions,
   RequestManualEscalationInput,
-  RequestRetentionContext,
-  RequestRetentionPolicy,
+  RequestResolveOutcome,
   RequestTerminalStatus,
   RequestHandleExternal,
   RequestCompensationResultFromBlock,
   RequestNamespaceExternal,
   RequestRow,
+  RetentionValue,
   UnhandledRequestHandlerAttempt,
   Unsubscribe,
 } from "../types";
@@ -41,7 +42,6 @@ import type {
 } from "../types/helpers";
 import type { Assert, IsEqual } from "./type-assertions";
 import { explicitKeyIdentity } from "./test-identity";
-import { session } from "./test-session";
 
 const approvalRequest = defineRequest({
   name: "approvalRequestAcceptance",
@@ -51,6 +51,7 @@ const approvalRequest = defineRequest({
     NeedsHumanReview: true,
     RulesEngineRejected: z.object({ ruleId: z.string() }),
   },
+  retention: 86400 * 30,
   compensation: {
     result: z.object({ cancelled: z.boolean() }),
     errors: {
@@ -378,99 +379,25 @@ type _RequestHandlerAttemptUnion = Assert<
 >;
 
 // =============================================================================
-// `retentionPolicy` — ROW RETENTION AT FINALIZE
+// DECLARATIVE DEFINITION-LEVEL RETENTION & TERMINAL STATUSES (#8, #24)
 // =============================================================================
 
-type _ApprovalPayload = { documentId: string; tenantId: string };
-type _ApprovalResponse = { approved: boolean; reviewerId: string };
 type _ApprovalErrors = InferRequestErrors<typeof approvalRequest>;
 
-type _RetentionContext = Assert<
-  IsEqual<
-    RequestRetentionContext<_ApprovalErrors, _ApprovalPayload, _ApprovalResponse>,
-    | {
-        readonly status: "resolved";
-        readonly payload: _ApprovalPayload;
-        readonly response: _ApprovalResponse;
-        readonly attempts: HandlerAttemptsReadNamespace<
-          RequestHandlerAttempt<_ApprovalErrors>
-        >;
-      }
-    | {
-        readonly status: "timedOut";
-        readonly payload: _ApprovalPayload;
-        readonly attempts: HandlerAttemptsReadNamespace<
-          RequestHandlerAttempt<_ApprovalErrors>
-        >;
-      }
-  >
+type _RequestTerminalStatuses = Assert<
+  IsEqual<RequestTerminalStatus, "resolved" | "cancelled">
 >;
 
-const retentionPolicy: RequestRetentionPolicy<
-  _ApprovalErrors,
-  _ApprovalPayload,
-  _ApprovalResponse
-> = async (ctx) => {
-  type _Ctx = Assert<
-    IsEqual<
-      typeof ctx,
-      RequestRetentionContext<_ApprovalErrors, _ApprovalPayload, _ApprovalResponse>
-    >
-  >;
-  type _TerminalStatus = Assert<IsEqual<RequestTerminalStatus, typeof ctx.status>>;
-
-  if (ctx.status === "resolved") {
-    type _Response = IsEqual<typeof ctx.response, _ApprovalResponse>;
-    void 0 as unknown as _Response;
-    return 86400;
-  }
-  const count = await ctx.attempts.count();
-  return count > 3 ? 86400 * 7 : 86400;
-};
-
-type _RetentionPolicyReturn = Assert<
-  Awaited<ReturnType<typeof retentionPolicy>> extends number | null ? true : false
+type _RequestRetentionField = Assert<
+  IsEqual<typeof approvalRequest.retention, RetentionValue | undefined>
 >;
-
-const _registrationWithRetention: RequestHandlerRegistrationOptions<
-  _ApprovalErrors,
-  _ApprovalPayload,
-  _ApprovalResponse
-> = {
-  retryPolicy: { maxAttempts: 3 },
-  retentionPolicy,
-};
-void _registrationWithRetention;
 
 client.requests.approvalRequestAcceptance.registerHandler(
   async (_ctx) => ({ approved: true, reviewerId: "retention-test" }),
   {
     retryPolicy: { maxAttempts: 1 },
-    retentionPolicy: async (ctx) => {
-      type _CtxShape = Assert<
-        typeof ctx extends RequestRetentionContext<
-          _ApprovalErrors,
-          _ApprovalPayload,
-          _ApprovalResponse
-        >
-          ? true
-          : false
-      >;
-      if (ctx.status === "resolved") {
-        void ctx.response.approved;
-      }
-      await ctx.attempts.find();
-      return null;
-    },
-  },
-);
-
-client.requests.approvalRequestAcceptance.registerHandler(
-  async (_ctx) => ({ approved: true, reviewerId: "retention-test" }),
-  {
-    retryPolicy: { maxAttempts: 1 },
-    // @ts-expect-error retentionPolicy must return number | null
-    retentionPolicy: async () => "forever",
+    // @ts-expect-error retentionPolicy callbacks were replaced by declarative retention on defineRequest
+    retentionPolicy: async () => null,
   },
 );
 
@@ -497,7 +424,6 @@ type _RegistrationOptionsShape = Assert<
   > extends {
     retryPolicy?: unknown;
     maxConcurrent?: unknown;
-    retentionPolicy?: unknown;
     compensation?: unknown;
   }
     ? true
@@ -596,7 +522,6 @@ void (0 as unknown as _HandlerAttemptsNamespaceShape);
 
 async function manualResolution(): Promise<void> {
   const requestMany = client.requests.approvalRequestAcceptance.find(
-    session,
     ({ status, payload }) =>
       and(eq(status, "manual"), eq(payload.documentId, "doc-1")),
     {
@@ -642,24 +567,28 @@ async function manualResolution(): Promise<void> {
     return;
   }
 
-  await request.resolve(session, {
+  const _resolveOut = await request.resolve({
     approved: true,
     reviewerId: "manual-reviewer",
   });
-  await request.escalateToManual(session, {
+  type _ResolveOut = Assert<IsEqual<typeof _resolveOut, RequestResolveOutcome>>;
+  const _escalateOut = await request.escalateToManual({
     code: "NeedsHumanReview",
     message: "Escalated while reviewing queue",
   });
+  type _EscalateOut = Assert<
+    IsEqual<typeof _escalateOut, RequestEscalateToManualOutcome>
+  >;
 
   const requestId = "request-id" as RequestId<"approvalRequestAcceptance">;
   const requestHandle = client.requests.approvalRequestAcceptance.get(requestId);
 
-  await requestHandle.escalateToManual(session, {
+  await requestHandle.escalateToManual({
     message: "Stop automation",
     type: "AdminConsole",
   });
 
-  const fetched = await requestHandle.fetchRow(session, {
+  const fetched = await requestHandle.fetchRow({
     fields: { payload: true, status: true },
   });
   void fetched;
@@ -677,19 +606,18 @@ async function manualResolution(): Promise<void> {
   >;
   void (0 as unknown as _HasCompensation);
 
-  await requestHandle.compensation.fetchRow(session, { fields: { status: true } });
-  const _forwardAttempts = await requestHandle.attempts.find(session, {
+  await requestHandle.compensation.fetchRow({ fields: { status: true } });
+  const _forwardAttempts = await requestHandle.attempts.find({
     fields: { manual: true },
   });
   void _forwardAttempts[0]?.row.manual;
 
-  const count = await client.requests.approvalRequestAcceptance.count(session, (scope) =>
+  const count = await client.requests.approvalRequestAcceptance.count((scope) =>
     eq(scope.status, "manual"),
   );
   void count;
 
   const found = await client.requests.approvalRequestAcceptance.find(
-    session,
     ({ payload }) => eq(payload.documentId, "doc-1"),
   );
   void found;
@@ -714,9 +642,8 @@ async function manualResolution(): Promise<void> {
   // @ts-expect-error request ids are branded by request definition name
   client.requests.approvalRequestAcceptance.get("plain-id");
   // @ts-expect-error resolve payload must match the request response schema
-  await requestHandle.resolve(session, { approved: true });
+  await requestHandle.resolve({ approved: true });
   client.requests.approvalRequestAcceptance.find(
-    session,
     // @ts-expect-error predicates are typed to the request payload shape
     ({ payload }) => eq(payload.unknownField, "x"),
   );

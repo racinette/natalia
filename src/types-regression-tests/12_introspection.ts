@@ -19,12 +19,14 @@ import type {
   CompensationBlockUniqueHandleExternal,
   CompensationId,
   ErrorValue,
+  ExternalWorkflowLineageNamespaceExternal,
   FetchableHandle,
   FieldsMask,
   FindResult,
   HandleWithRow,
   HaltsNamespaceExternal,
   HaltHandle,
+  InferWorkflowErrors,
   OperatorAttemptsNamespaceExternal,
   ProjectedKeys,
   QueryableNamespace,
@@ -32,20 +34,24 @@ import type {
   RequestCompensationInstanceId,
   RequestCompensationNamespaceExternal,
   RequestCompensationRow,
+  RequestCompensationTerminalStatus,
   RequestCompensationUniqueHandleExternal,
   RequestHandlerAttempt,
   SkipOutcome,
+  StepCompensationTerminalStatus,
   StreamReaderAccessorExternal,
   EventAccessorExternal,
+  TopLevelWorkflowHeader,
   WorkflowClientAccessor,
   WorkflowClientCompensationsTree,
   WorkflowHandleExternal,
   WorkflowId,
   WorkflowResult,
   WorkflowRow,
+  WorkflowStartResult,
+  WorkflowWaitResult,
 } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
-import { session } from "./test-session";
 import { orderIdIdentity, tenantOrderIdentity } from "./test-identity";
 
 // =============================================================================
@@ -77,6 +83,7 @@ const chargeStep = defineStep({
   result: z.object({ chargeId: z.string() }),
   compensation: {
     steps: { refundStep },
+    childWorkflows: { followUp: followUpHeader },
     streams: {
       undoAudit: z.object({ entry: z.string() }),
     },
@@ -219,11 +226,11 @@ declare const fetchable: FetchableHandle<ExampleRow>;
 
 async function _fetchRow(): Promise<void> {
   // No fields → entire row.
-  const _full = await fetchable.fetchRow(session);
+  const _full = await fetchable.fetchRow();
   type _FullShape = Assert<IsEqual<typeof _full, ExampleRow | undefined>>;
 
   // With fields mask → typed projection.
-  const _projected = await fetchable.fetchRow(session, {
+  const _projected = await fetchable.fetchRow({
     fields: { id: true, status: true },
   });
   type _ProjectedShape = Assert<
@@ -232,10 +239,6 @@ async function _fetchRow(): Promise<void> {
       Pick<ExampleRow, "id" | "status"> | undefined
     >
   >;
-
-  // FetchRow accepts session as the first argument.
-  const _withOpts = await fetchable.fetchRow(session);
-  void _withOpts;
 }
 
 type _FieldsMaskShape = Assert<
@@ -281,7 +284,7 @@ void ns.get(someAttachedId, { id: true, status: true });
 
 // Prefetch attaches `.row` on query results only.
 async function _findWithPrefetch(): Promise<void> {
-  const handles = await ns.find(session, { fields: { id: true, status: true } });
+  const handles = await ns.find({ fields: { id: true, status: true } });
   const first = handles[0];
   if (first) {
     type _Row = Assert<
@@ -300,7 +303,7 @@ void _findWithPrefetch;
 
 // `find` returns `Promise<readonly Handle[]>`.
 async function _findShape(): Promise<void> {
-  const _handles = await ns.find(session);
+  const _handles = await ns.find();
   type _FindType = Assert<
     IsEqual<
       typeof _handles,
@@ -313,7 +316,7 @@ void _findShape;
 
 // `count` resolves to a number.
 async function _countShape(): Promise<void> {
-  const _c = await ns.count(session);
+  const _c = await ns.count();
   type _CountType = Assert<IsEqual<typeof _c, number>>;
 }
 
@@ -367,29 +370,19 @@ type _HandleHasSigterm = Assert<
     ? true
     : false
 >;
-type _HandleHasSkip = Assert<
-  typeof workflowHandle extends { skip(...args: never[]): unknown } ? true : false
+type _HandleHasNoSkip = Assert<
+  "skip" extends keyof typeof workflowHandle ? false : true
 >;
 
-// `skip` requires a result argument because the workflow has a non-void result.
-async function _exerciseSkip(): Promise<void> {
-  const _r = await workflowHandle.skip(session, { ok: true });
-  type _SkipReturn = Assert<IsEqual<typeof _r, SkipOutcome>>;
+// @ts-expect-error workflows do not support skip
+void workflowHandle.skip;
 
-  await workflowHandle.skip(session, { ok: true }, { strategy: "sigterm" });
-  await workflowHandle.skip(session, { ok: true }, { strategy: "sigkill" });
-
-  // @ts-expect-error result is required when the workflow result schema is non-void
-  await workflowHandle.skip(session);
-
-  // @ts-expect-error result must conform to the workflow's result schema
-  await workflowHandle.skip(session, { wrong: true });
-}
-void _exerciseSkip;
+// @ts-expect-error setRetention was replaced by declarative definition-level retention
+void workflowHandle.setRetention;
 
 // FetchableHandle methods.
 async function _exerciseFetchRow(): Promise<void> {
-  const full = await workflowHandle.fetchRow(session);
+  const full = await workflowHandle.fetchRow();
   if (full) {
     type _Full = Assert<
       IsEqual<
@@ -400,7 +393,7 @@ async function _exerciseFetchRow(): Promise<void> {
     void (0 as unknown as _Full);
   }
 
-  const masked = await workflowHandle.fetchRow(session, {
+  const masked = await workflowHandle.fetchRow({
     fields: { status: true, idempotencyKey: true },
   });
   if (masked) {
@@ -422,28 +415,29 @@ async function _exerciseFetchRow(): Promise<void> {
 }
 void _exerciseFetchRow;
 
-// Wait for terminal outcome.
+// Wait for terminal outcome (includes "not_found" on grounded handles).
 async function _exerciseWait(): Promise<void> {
   const _r = await workflowHandle.wait();
   type _WaitReturn = Assert<
     IsEqual<
       typeof _r,
-      WorkflowResult<{ ok: boolean }, ErrorValue<{ OrderInvalid: unknown }>>
-    > extends boolean
-      ? true
-      : false
+      WorkflowWaitResult<
+        { ok: boolean },
+        ErrorValue<InferWorkflowErrors<typeof _orderWorkflow>>
+      >
+    >
   >;
 }
 void _exerciseWait;
 
 // Halts namespace — queryable like other introspection surfaces.
 async function _exerciseHalts(): Promise<void> {
-  const _many = await workflowHandle.halts.find(session);
+  const _many = await workflowHandle.halts.find();
   type _HaltsMany = Assert<
     IsEqual<typeof _many, readonly HaltHandle[]>
   >;
 
-  // @ts-expect-error halts namespace has no skip(); resolution is patch+replay or skip on the workflow itself
+  // @ts-expect-error halts namespace has no skip()
   void workflowHandle.halts.skip;
 }
 void _exerciseHalts;
@@ -505,7 +499,7 @@ type _ChargeCompGetReturn = Assert<
 >;
 
 async function _exerciseChargeCompensationNamespace(): Promise<void> {
-  const handles = await workflowHandle.compensations.steps.chargeStep.find(session);
+  const handles = await workflowHandle.compensations.steps.chargeStep.find();
   const found = handles[0];
   if (found) {
     type _FoundHandle = Assert<
@@ -519,7 +513,7 @@ async function _exerciseChargeCompensationNamespace(): Promise<void> {
       >
     >;
 
-    const _row = await found.fetchRow(session, {
+    const _row = await found.fetchRow({
       fields: { id: true, result: true },
     });
     type _FetchedRow = Assert<
@@ -539,7 +533,7 @@ async function _exerciseChargeCompensationNamespace(): Promise<void> {
     void (0 as unknown as _FetchedRow);
   }
 
-  const _many = await workflowHandle.compensations.steps.chargeStep.find(session, {
+  const _many = await workflowHandle.compensations.steps.chargeStep.find({
     fields: { id: true, status: true },
   });
   type _ManyWithFields = Assert<
@@ -590,7 +584,7 @@ void workflowHandle.requestCompensations;
 
 async function _exerciseRequestCompensationNamespace(): Promise<void> {
   const handles =
-    await workflowHandle.compensations.requests.approvalRequest.find(session);
+    await workflowHandle.compensations.requests.approvalRequest.find();
   const found = handles[0];
   if (found) {
     type _FoundHandle = Assert<
@@ -603,7 +597,7 @@ async function _exerciseRequestCompensationNamespace(): Promise<void> {
       >
     >;
 
-    const _reqRow = await found.fetchRow(session, {
+    const _reqRow = await found.fetchRow({
       fields: { id: true, payload: true },
     });
     type _FetchedRow = Assert<
@@ -623,7 +617,7 @@ async function _exerciseRequestCompensationNamespace(): Promise<void> {
   }
 
   const _reqMany =
-    await workflowHandle.compensations.requests.approvalRequest.find(session, {
+    await workflowHandle.compensations.requests.approvalRequest.find({
       fields: { id: true, status: true },
     });
   type _ManyWithFields = Assert<
@@ -669,7 +663,7 @@ type _FollowUpAttachedType = Assert<
   >
 >;
 async function _attachedFindShape(): Promise<void> {
-  const handles = await workflowHandle.childWorkflows.followUp.find(session);
+  const handles = await workflowHandle.childWorkflows.followUp.find();
   const found = handles[0];
   if (found) {
     type _AttachedHandle = Assert<
@@ -750,9 +744,16 @@ void opsChildAttachedHandle.streams.typo;
 // @ts-expect-error undeclared ops child event should be absent
 void opsChildAttachedHandle.events.typo;
 
-// externalWorkflows operator handle: a DIRECT full handle per declared name
-// (independent root) — not a queryable attached namespace.
-const _auditExternal = workflowHandle.externalWorkflows.audit;
+// externalWorkflows lineage namespace (#18): QueryableNamespace over independent
+// roots started by this instance via `ctx.externalWorkflows.<slot>.start(...)`.
+const _auditExternalNs = workflowHandle.externalWorkflows.audit;
+type _AuditExternalNsType = Assert<
+  IsEqual<
+    typeof _auditExternalNs,
+    ExternalWorkflowLineageNamespaceExternal<typeof auditHeader>
+  >
+>;
+const _auditExternal = _auditExternalNs.get({ orderId: "o-audit" });
 type _AuditExternalType = Assert<
   IsEqual<typeof _auditExternal, WorkflowHandleExternal<typeof auditHeader>>
 >;
@@ -765,9 +766,19 @@ type _AuditExternalHasIdempotencyKey = Assert<
   IsEqual<typeof _auditExternal.idempotencyKey, string>
 >;
 
-const opsChildExternalHandle = workflowHandle.externalWorkflows.opsChild;
+const opsChildExternalNs = workflowHandle.externalWorkflows.opsChild;
+type _OpsChildExternalNs = Assert<
+  IsEqual<
+    typeof opsChildExternalNs,
+    ExternalWorkflowLineageNamespaceExternal<typeof opsChildWorkflow>
+  >
+>;
+const opsChildExternalHandle = opsChildExternalNs.get({ orderId: "o-ops" });
 type _OpsChildExternalHandle = Assert<
-  IsEqual<typeof opsChildExternalHandle, WorkflowHandleExternal<typeof opsChildWorkflow>>
+  IsEqual<
+    typeof opsChildExternalHandle,
+    WorkflowHandleExternal<typeof opsChildWorkflow>
+  >
 >;
 type _OpsChildExternalChannelTyped = Assert<
   IsEqual<
@@ -830,7 +841,10 @@ type _HeaderOnlyChildWorkflowsFallback = Assert<
 type _HeaderOnlyExternalWorkflowsFallback = Assert<
   IsEqual<
     typeof _headerOnlyHandle.externalWorkflows,
-    Record<string, WorkflowHandleExternal<AnyWorkflowHeader>>
+    Record<
+      string,
+      ExternalWorkflowLineageNamespaceExternal<TopLevelWorkflowHeader>
+    >
   >
 >;
 
@@ -862,16 +876,30 @@ void compHandle.events.typo;
 // @ts-expect-error chargeStep compensation does not declare channels
 void compHandle.channels.typo;
 
+type _CompHandleHalts = Assert<
+  IsEqual<typeof compHandle.halts, HaltsNamespaceExternal>
+>;
+type _CompHandleChildWorkflows = Assert<
+  IsEqual<
+    typeof compHandle.childWorkflows.followUp,
+    AttachedChildWorkflowNamespaceExternal<typeof followUpHeader>
+  >
+>;
+// @ts-expect-error undeclared compensation child workflow should be absent
+void compHandle.childWorkflows.typo;
+
 async function _exerciseCompSkip(): Promise<void> {
-  const _r = await compHandle.skip(session, { status: "refunded" });
-  type _SkipReturn = Assert<IsEqual<typeof _r, SkipOutcome>>;
+  const _r = await compHandle.skip({ status: "refunded" });
+  type _SkipReturn = Assert<
+    IsEqual<typeof _r, SkipOutcome<StepCompensationTerminalStatus>>
+  >;
 
   // @ts-expect-error compensation blocks have no sigkill
   void compHandle.sigkill;
   // @ts-expect-error compensation blocks have no sigterm
   void compHandle.sigterm;
   // @ts-expect-error compensation skip has no strategy option
-  await compHandle.skip(session, { status: "refunded" }, { strategy: "sigkill" });
+  await compHandle.skip({ status: "refunded" }, { strategy: "sigkill" });
 }
 void _exerciseCompSkip;
 
@@ -900,7 +928,7 @@ type _ReqCompAttemptsNs = Assert<
 void (0 as unknown as _ReqCompAttemptsNs);
 
 async function _exerciseReqCompAttempts(): Promise<void> {
-  const _many = await reqCompHandle.attempts.find(session);
+  const _many = await reqCompHandle.attempts.find();
   type _Attempts = Assert<
     IsEqual<
       (typeof _many)[number],
@@ -911,13 +939,15 @@ async function _exerciseReqCompAttempts(): Promise<void> {
 void _exerciseReqCompAttempts;
 
 async function _exerciseReqCompSkip(): Promise<void> {
-  const _r = await reqCompHandle.skip(session, { cancelled: true });
-  type _Return = Assert<IsEqual<typeof _r, SkipOutcome>>;
+  const _r = await reqCompHandle.skip({ cancelled: true });
+  type _Return = Assert<
+    IsEqual<typeof _r, SkipOutcome<RequestCompensationTerminalStatus>>
+  >;
 }
 void _exerciseReqCompSkip;
 
 async function _exerciseReqCompEscalateToManual(): Promise<void> {
-  const _e = await reqCompHandle.escalateToManual(session, {
+  const _e = await reqCompHandle.escalateToManual({
     message: "Operator must release manually",
     type: "OpsConsole",
   });
@@ -934,20 +964,33 @@ void _exerciseReqCompEscalateToManual;
 declare const clientAcc: WorkflowClientAccessor<typeof _orderWorkflow>;
 
 async function _exerciseClient(): Promise<void> {
-  const _handle = await clientAcc.start(session, {
-    args: { orderId: "o-1" },
-    metadata: { tenantId: "acme" },
-  });
+  const _started = await clientAcc.start(
+    { orderId: "o-1" },
+    { metadata: { tenantId: "acme" } },
+  );
   type _StartReturn = Assert<
-    IsEqual<typeof _handle, WorkflowHandleExternal<typeof _orderWorkflow>>
+    IsEqual<typeof _started, WorkflowStartResult<typeof _orderWorkflow>>
   >;
+  type _StartedHandle = Assert<
+    IsEqual<
+      typeof _started.handle,
+      WorkflowHandleExternal<typeof _orderWorkflow>
+    >
+  >;
+  type _StartedCreated = Assert<IsEqual<typeof _started.created, boolean>>;
 
-  const _result = await clientAcc.execute(session, {
-    args: { orderId: "o-2" },
-    metadata: { tenantId: "acme" },
-  });
+  const _result = await clientAcc.execute(
+    { orderId: "o-2" },
+    { metadata: { tenantId: "acme" } },
+  );
   type _ExecuteReturn = Assert<
-    typeof _result extends WorkflowResult<{ ok: boolean }, unknown> ? true : false
+    IsEqual<
+      typeof _result,
+      WorkflowResult<
+        { ok: boolean },
+        ErrorValue<InferWorkflowErrors<typeof _orderWorkflow>>
+      >
+    >
   >;
 
   const _synchronousHandle = clientAcc.get({ tenantId: "acme", orderId: "o-3" });
@@ -959,7 +1002,7 @@ async function _exerciseClient(): Promise<void> {
   >;
 
   // find / count from the unified queryable surface.
-  const _handles = await clientAcc.find(session);
+  const _handles = await clientAcc.find();
   type _FindValue = Assert<
     IsEqual<
       typeof _handles,
@@ -968,7 +1011,7 @@ async function _exerciseClient(): Promise<void> {
   >;
   void (0 as unknown as _FindValue);
 
-  const _total = await clientAcc.count(session);
+  const _total = await clientAcc.count();
   type _CountReturn = Assert<IsEqual<typeof _total, number>>;
 }
 void _exerciseClient;
@@ -1033,7 +1076,7 @@ type _ClientChargeCompNs = Assert<
 
 async function _exerciseClientCompensations(): Promise<void> {
   const _handles =
-    await _introspectionClient.compensations.requests.introspectionApprovalRequest.find(session);
+    await _introspectionClient.compensations.requests.introspectionApprovalRequest.find();
   type _Found = Assert<
     IsEqual<
       typeof _handles,
@@ -1046,7 +1089,7 @@ async function _exerciseClientCompensations(): Promise<void> {
   void (0 as unknown as _Found);
 
   const _blocks =
-    await _introspectionClient.compensations.steps.introspectionChargeStep.find(session, {
+    await _introspectionClient.compensations.steps.introspectionChargeStep.find({
       limit: 5,
     });
   type _BlockId = Assert<

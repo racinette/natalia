@@ -11,19 +11,19 @@ import type {
 } from "./primitives";
 import type { QueueDefinitions, TopicDefinitions } from "./messaging";
 import type { RequestDefinitions } from "./requests";
-import type { RetentionSetter } from "./policies";
+import type { RetentionValue } from "./policies";
 import type { RngDefinitions } from "./rng";
+import type { ScheduleDefinitions } from "./schedules";
 import type { StepDefinitions } from "./steps";
 import type {
   AnyWorkflowIdentity,
+  TopLevelWorkflowDefinitions,
   WorkflowHeader,
   WorkflowDefinitions,
 } from "./workflow-headers";
 
 /**
- * Any workflow definition shape.
- * Useful for avoiding repeated `WorkflowDefinition<...>` constraints at each
- * type parameter's upper bound.
+ * Any workflow definition shape (includes child-only workflows).
  */
 export type AnyWorkflowDefinition = WorkflowDefinition<
   string,
@@ -36,14 +36,40 @@ export type AnyWorkflowDefinition = WorkflowDefinition<
   QueueDefinitions,
   TopicDefinitions,
   WorkflowDefinitions,
-  WorkflowDefinitions,
+  TopLevelWorkflowDefinitions,
   JsonSchemaConstraint,
   JsonSchemaConstraint,
   JsonObjectSchemaConstraint,
   WorkflowErrorDefinitions,
   PatchDefinitions,
   RngDefinitions,
-  AnyWorkflowIdentity
+  AnyWorkflowIdentity | undefined,
+  ScheduleDefinitions
+>;
+
+/**
+ * Top-level workflow definition shape (requires an `identity` block).
+ */
+export type TopLevelWorkflowDefinition = WorkflowDefinition<
+  string,
+  ChannelDefinitions,
+  StreamDefinitions,
+  EventDefinitions,
+  AttributeDefinitions,
+  StepDefinitions,
+  RequestDefinitions,
+  QueueDefinitions,
+  TopicDefinitions,
+  WorkflowDefinitions,
+  TopLevelWorkflowDefinitions,
+  JsonSchemaConstraint,
+  JsonSchemaConstraint,
+  JsonObjectSchemaConstraint,
+  WorkflowErrorDefinitions,
+  PatchDefinitions,
+  RngDefinitions,
+  AnyWorkflowIdentity,
+  ScheduleDefinitions
 >;
 
 // =============================================================================
@@ -52,12 +78,8 @@ export type AnyWorkflowDefinition = WorkflowDefinition<
 
 /**
  * Workflow definition — the blueprint for workflow instances.
- *
- * The body is a single sequential program. Concurrency comes from dispatched
- * entries (steps, requests, child workflows) the body awaits. There
- * is no user-facing branch primitive.
  */
-export interface WorkflowDefinition<
+export type WorkflowDefinition<
   TName extends string = string,
   TChannels extends ChannelDefinitions = Record<string, never>,
   TStreams extends StreamDefinitions = Record<string, never>,
@@ -68,29 +90,27 @@ export interface WorkflowDefinition<
   TQueues extends QueueDefinitions = Record<string, never>,
   TTopics extends TopicDefinitions = Record<string, never>,
   TChildren extends WorkflowDefinitions = Record<string, never>,
-  TExternalWorkflows extends WorkflowDefinitions = Record<string, never>,
+  TExternalWorkflows extends TopLevelWorkflowDefinitions = Record<string, never>,
   TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
-  TArgs extends JsonSchemaConstraint = StandardSchemaV1<
-    void,
-    void
-  >,
+  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
   TPatches extends PatchDefinitions = Record<string, never>,
   TRng extends RngDefinitions = Record<string, never>,
-  TIdentity extends AnyWorkflowIdentity = AnyWorkflowIdentity,
-> extends WorkflowHeader<
-    TName,
-    TChannels,
-    TStreams,
-    TEvents,
-    TAttributes,
-    TArgs,
-    TMetadata,
-    TResultSchema,
-    TErrors,
-    TIdentity
-  > {
+  TIdentity extends AnyWorkflowIdentity | undefined = AnyWorkflowIdentity | undefined,
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
+> = WorkflowHeader<
+  TName,
+  TChannels,
+  TStreams,
+  TEvents,
+  TAttributes,
+  TArgs,
+  TMetadata,
+  TResultSchema,
+  TErrors,
+  TIdentity
+> & {
   /** Step definitions */
   readonly steps?: TSteps;
 
@@ -103,14 +123,16 @@ export interface WorkflowDefinition<
   /** Topic definitions (for ctx.topics) */
   readonly topics?: TTopics;
 
+  /** Schedule definitions (for ctx.schedules) */
+  readonly schedules?: TSchedules;
+
   /**
    * Child workflow definitions. Child workflows are always parent-owned and
-   * awaitable. To start an independent root, declare the target under
-   * `externalWorkflows` and call `ctx.externalWorkflows.<name>.start(...)`.
+   * awaitable.
    */
   readonly childWorkflows?: TChildren;
 
-  /** External workflow definitions (for ctx.externalWorkflows) */
+  /** External workflow definitions (for ctx.externalWorkflows — must have identity) */
   readonly externalWorkflows?: TExternalWorkflows;
 
   /**
@@ -124,9 +146,9 @@ export interface WorkflowDefinition<
   readonly rng?: TRng;
 
   /**
-   * Workflow retention policy for garbage collection.
+   * Declarative archive retention duration in seconds, or `null` to keep forever.
    */
-  readonly retention?: number | RetentionSetter<"complete" | "failed" | "terminated">;
+  readonly retention?: RetentionValue;
 
   /**
    * Passivation threshold for this workflow definition.
@@ -151,7 +173,8 @@ export interface WorkflowDefinition<
       TPatches,
       TRng,
       TErrors,
-      TArgs
+      TArgs,
+      TSchedules
     >,
   ): Promise<StandardSchemaV1.InferInput<TResultSchema>>;
-}
+};

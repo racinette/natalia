@@ -38,6 +38,20 @@ const channelDeadlineWorkflow = defineWorkflow({
     await bySeconds;
     await byDate;
     await withDefault;
+
+    for await (const ev of ctx.select({
+      once: ctx.channels.inbox.receive(10),
+      stream: ctx.channels.inbox,
+    })) {
+      if (ev.key === "once") {
+        type _OnceMsg = Assert<
+          IsEqual<typeof ev.message, { text: string } | undefined>
+        >;
+      } else {
+        type _StreamMsg = Assert<IsEqual<typeof ev.message, { text: string }>>;
+      }
+      break;
+    }
   },
 });
 

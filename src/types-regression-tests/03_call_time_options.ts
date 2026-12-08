@@ -10,6 +10,7 @@ import type {
   ExternalWorkflowHandle,
   RetryPolicyOptions,
   StepBoundary,
+  TimeBoundary,
 } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
 import { explicitKeyIdentity, idArgIdentity } from "./test-identity";
@@ -28,7 +29,15 @@ const _retryPolicy: RetryPolicyOptions = {
 };
 
 // @ts-expect-error retry policy no longer owns total workflow-side deadlines
-const _retryPolicyNoDeadlineSeconds: RetryPolicyOptions = { metadata: undefined, deadlineSeconds: 30 };
+const _retryPolicyNoDeadline: RetryPolicyOptions = { deadline: 30 };
+
+const _timeBoundaryRel: TimeBoundary = 30;
+const _timeBoundaryAbs: TimeBoundary = new Date("2027-01-01T00:00:00.000Z");
+void _timeBoundaryRel;
+void _timeBoundaryAbs;
+// @ts-expect-error TimeBoundary rejects attempt-cap objects (those belong on StepBoundary only)
+const _badTimeBoundary: TimeBoundary = { maxAttempts: 3 };
+void _badTimeBoundary;
 
 // =============================================================================
 // STEP BOUNDARY — workflow-side observation boundary.
@@ -147,12 +156,11 @@ export const callTimeOptionsAcceptanceWorkflow = defineWorkflow({
     // -------------------------------------------------------------------------
     // CHILD WORKFLOWS
     //
-    // Two overloads:
-    //   - (args)                  → success-or-failure union
-    //   - (args, { timeout, ... }) → success-or-failure-or-timeout union
+    // Overloads:
+    //   - (args, { metadata, delay? })            → success-or-failure union
+    //   - (args, { metadata, deadline, delay? })  → success-or-failure-or-timeout union
     //
-    // Children are not retried by the parent; there is no `retry`-only call
-    // overload.
+    // Children are not retried by the parent; there is no `retry` option.
     //
     // AttachedChildWorkflowEntry: awaitable for the success/failure union only
     // (no `channels.*.send` on the direct entry; no `identity` on invocation opts).
@@ -175,7 +183,7 @@ export const callTimeOptionsAcceptanceWorkflow = defineWorkflow({
     ctx.childWorkflows.child(
       { id: "c-1" },
       // @ts-expect-error child workflow options omit identity (independent roots use externalWorkflows.start)
-      { identity: { id: "c-1" } },
+      { metadata: undefined, identity: { id: "c-1" } },
     );
 
     // The entry is awaitable for the success/failure union:
@@ -208,21 +216,31 @@ export const callTimeOptionsAcceptanceWorkflow = defineWorkflow({
       },
     );
 
-    // Timeout overload adds `{ ok: false; status: "timeout" }`.
-    const _timedChild = await ctx.childWorkflows.child({ id: "c-2" }, { metadata: undefined, deadlineSeconds: 60 });
+    // Deadline overload (`deadline: TimeBoundary`) adds `{ ok: false; status: "timeout" }`.
+    const _timedChild = await ctx.childWorkflows.child(
+      { id: "c-2" },
+      { metadata: undefined, delay: 5, deadline: 60 },
+    );
     type _TimedChildHasTimeout = Assert<
       Extract<typeof _timedChild, { ok: false; status: "timeout" }> extends never
         ? false
         : true
     >;
 
-    // No retry-only overload on child workflows: passing `retry` without
-    // `timeout` is rejected because the only options-bag overload requires
-    // `timeout`.
+    const _absDeadlineChild = await ctx.childWorkflows.child(
+      { id: "c-2b" },
+      { metadata: undefined, deadline: new Date("2027-01-01T00:00:00.000Z") },
+    );
+    type _AbsTimedChildHasTimeout = Assert<
+      Extract<typeof _absDeadlineChild, { ok: false; status: "timeout" }> extends never
+        ? false
+        : true
+    >;
+
     ctx.childWorkflows.child(
       { id: "c-3" },
       // @ts-expect-error `retry` is not a child-call option (workflows are not retried)
-      { retry: { intervalSeconds: 1 } },
+      { metadata: undefined, retry: { intervalSeconds: 1 } },
     );
 
     // -------------------------------------------------------------------------
@@ -287,9 +305,17 @@ export const callTimeOptionsAcceptanceWorkflow = defineWorkflow({
       >
     >;
 
-    // priority alone (without timeout) is rejected — no priority-only overload.
-    // @ts-expect-error requests require `timeout` when an options bag is supplied
-    ctx.requests.humanReview({ documentId: "d-3" }, { priority: 5 });
+    // priority alone (without timeout) is valid (#22b) and returns response directly.
+    const _priorityOnlyRequest = await ctx.requests.humanReview(
+      { documentId: "d-3" },
+      { priority: 5 },
+    );
+    type _PriorityOnlyDirect = Assert<
+      IsEqual<typeof _priorityOnlyRequest, { approved: boolean }>
+    >;
+
+    // @ts-expect-error request timeout takes TimeBoundary, not StepBoundary maxAttempts
+    ctx.requests.humanReview({ documentId: "d-4" }, { timeout: { maxAttempts: 3 } });
 
     // -------------------------------------------------------------------------
     // BUILDER METHODS REMOVED ON ENTRIES

@@ -14,8 +14,9 @@ import type {
 } from "./primitives";
 import type { RetryPolicyOptions } from "./policies";
 import type { NonCompensableRequestDefinitions } from "./requests";
+import type { ScheduleDefinitions } from "./schedules";
 import type { NoDefinitionExtension } from "./type-augmentation";
-import type { WorkflowDefinitions } from "./workflow-headers";
+import type { TopLevelWorkflowDefinitions, WorkflowDefinitions } from "./workflow-headers";
 
 // =============================================================================
 // STEP DEFINITION
@@ -25,13 +26,6 @@ import type { WorkflowDefinitions } from "./workflow-headers";
  * Step definition - created via defineStep().
  *
  * Steps are durable, idempotent operations executed outside the workflow.
- *
- * Use your own application logger (console.log, Winston, Pino, etc.) inside
- * step implementations — workflow-level logging is separate via ctx.logger.
- *
- * The trailing `& ([TCompensation] extends [undefined] ? NoDefinitionExtension : { … })` uses
- * {@link NoDefinitionExtension} so “no compensation” is spelled explicitly at the type level
- * (see `type-augmentation.ts`).
  */
 export type StepDefinition<
   TName extends string = string,
@@ -43,7 +37,7 @@ export type StepDefinition<
     | StepCompensationDefinition<
         TArgsSchema,
         TResultSchema,
-         
+        any,
         any,
         any,
         any,
@@ -55,7 +49,6 @@ export type StepDefinition<
         any,
         any,
         any
-         
       >
     | undefined = undefined,
 > = {
@@ -84,22 +77,31 @@ export type StepDefinition<
       readonly compensation: TCompensation;
     });
 
- 
 export type NonCompensableStepDefinition = StepDefinition<string, any, any, undefined> & {
   readonly compensation?: never;
 };
- 
 
 export type NonCompensableStepDefinitions = Record<
   string,
   NonCompensableStepDefinition
 >;
 
+export type StepCancellationReason =
+  | "timeout"
+  | "attempts_exhausted"
+  | "scope_exit"
+  | "workflow_ended";
+
+export type RequestCancellationReason =
+  | "timeout"
+  | "scope_exit"
+  | "workflow_ended";
+
 /**
  * Forward step outcome on step compensation `undo` `ctx.info`.
  *
- * `attempts` lists every persisted execution attempt on that forward step. At
- * least one attempt exists whenever `undo` runs.
+ * `attempts` lists every execution attempt whose start was persisted on that
+ * forward step. At least one attempt exists whenever `undo` runs.
  */
 export type CompensationInfo<TResult> =
   | {
@@ -108,22 +110,17 @@ export type CompensationInfo<TResult> =
       readonly attempts: HandlerAttemptsReadNamespace<Attempt>;
     }
   | {
-      readonly status: "timed_out";
-      readonly reason: "attempts_exhausted" | "deadline";
-      readonly attempts: HandlerAttemptsReadNamespace<Attempt>;
-    }
-  | {
-      readonly status: "terminated";
+      readonly status: "cancelled";
+      readonly reason: StepCancellationReason;
       readonly attempts: HandlerAttemptsReadNamespace<Attempt>;
     };
 
 /**
  * Forward request outcome snapshot on request compensation handler `ctx.forward`.
  *
- * `attempts` lists forward handler tries the engine persisted for that
- * request invocation. Use with forward settlement status — on `"completed"`,
- * read the typed outcome from `response`; when forward did not complete
- * cleanly, inspect attempts for reachability hints.
+ * `attempts` lists forward handler tries whose start was persisted for that
+ * request invocation. On `"completed"`, read `response`; on `"cancelled"`,
+ * reconcile against remote state.
  */
 export type RequestCompensationInfo<
   TResponse,
@@ -137,14 +134,8 @@ export type RequestCompensationInfo<
       >;
     }
   | {
-      readonly status: "timed_out";
-      readonly reason: "attempts_exhausted" | "deadline";
-      readonly attempts: HandlerAttemptsReadNamespace<
-        RequestHandlerAttempt<TForwardErrors>
-      >;
-    }
-  | {
-      readonly status: "terminated";
+      readonly status: "cancelled";
+      readonly reason: RequestCancellationReason;
       readonly attempts: HandlerAttemptsReadNamespace<
         RequestHandlerAttempt<TForwardErrors>
       >;
@@ -152,22 +143,6 @@ export type RequestCompensationInfo<
 
 /**
  * Step-local compensation block definition.
- *
- * Per `REFACTOR.MD` Part 2, each compensable step's compensation block can
- * declare:
- *
- * - **Per-instance primitives** — each compensation block instance gets its
- *   own private set of `channels`, `streams`, `events`, `attributes` (these
- *   are isolated from the workflow body's primitives).
- * - **Dependencies** — non-compensable steps and requests, queues, topics,
- *   childWorkflows, and external workflows. Compensable steps and requests are
- *   rejected at compile time to prevent recursive compensation chains.
- *   Child workflows are exempt because each child owns its own compensation
- *   lifecycle.
- * - **Result schema** — optional; if omitted the compensation reports `void`.
- *
- * The `undo` callback's `ctx` is wired through the compensation context with
- * the declared per-instance primitives and dependency surface.
  */
 export interface StepCompensationDefinition<
   TArgsSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
@@ -181,8 +156,9 @@ export interface StepCompensationDefinition<
   TQueues extends QueueDefinitions = Record<string, never>,
   TTopics extends TopicDefinitions = Record<string, never>,
   TChildren extends WorkflowDefinitions = Record<string, never>,
-  TExternalWorkflows extends WorkflowDefinitions = Record<string, never>,
+  TExternalWorkflows extends TopLevelWorkflowDefinitions = Record<string, never>,
   TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
 > {
   /** Per-instance channels for this compensation block. */
   readonly channels?: TChannels;
@@ -202,15 +178,15 @@ export interface StepCompensationDefinition<
   readonly topics?: TTopics;
   /** Declared child workflow dependencies (exempt from compensable filter). */
   readonly childWorkflows?: TChildren;
-  /** Declared external workflow dependencies. */
+  /** Declared external workflow dependencies (must have identity). */
   readonly externalWorkflows?: TExternalWorkflows;
+  /** Declared schedule dependencies. */
+  readonly schedules?: TSchedules;
   /** Compensation outcome schema (`z.void()` when there is no structured return). */
   readonly result: TResultSchema;
   /**
    * Compensation body. Receives forward step args on `ctx.args` and the
-   * forward operation's settlement snapshot on `ctx.info`. Compensation reports
-   * its outcome by return value — there is no `ctx.errors` and no throw
-   * machinery for declared business failures (Part 4).
+   * forward operation's settlement snapshot on `ctx.info`.
    */
   readonly undo: (
     ctx: CompensationContext<
@@ -228,7 +204,8 @@ export interface StepCompensationDefinition<
       Record<string, never>,
       [],
       TArgsSchema,
-      TForwardResultSchema
+      TForwardResultSchema,
+      TSchedules
     >,
   ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
 }
@@ -248,19 +225,18 @@ export type MaximalStepCompensationDefinition = StepCompensationDefinition<
   QueueDefinitions,
   TopicDefinitions,
   WorkflowDefinitions,
-  WorkflowDefinitions,
-  JsonSchemaConstraint
+  TopLevelWorkflowDefinitions,
+  JsonSchemaConstraint,
+  ScheduleDefinitions
 >;
 
 /** Upper-bound step shape used by compensation block typing. */
- 
 export type WidestStepDefinition = StepDefinition<string, any, any, any>;
 
 /**
  * Map of step definitions.
  */
 export type StepDefinitions = Record<string, StepDefinition<string, any, any, any>>;
- 
 
 export type CompensationBlockStatus =
   | "pending"

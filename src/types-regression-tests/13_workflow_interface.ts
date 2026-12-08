@@ -37,15 +37,15 @@ import type {
   IsHeaderAuthoringKind,
   JoinResult,
   KeyedSuccess,
-  Listener,
-  MatchEvents,
   NoEntryCompleted,
   QuorumNotMet,
-  ScheduleHandle,
   ScopeSuccessResults,
+  SelectEvents,
+  Selector,
   SomeEntriesFailed,
   StepEntry,
   StepInterface,
+  TicksHandle,
   WorkflowInterface,
 } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
@@ -223,13 +223,13 @@ const ctx13FullInterface = ctx13MainHeader.extend({
   childWorkflows: { childA: ctx13ChildWorkflow, childD: ctx13DetachedWorkflow },
 });
 
+// @ts-expect-error — `externalWorkflows` is not on `WorkflowInterface`; pass it to `.implement({ externalWorkflows })` only
 void defineWorkflowInterface({
   name: "ctx13ExternalWorkflowsReject",
   args: z.undefined(),
   metadata: z.undefined(),
   result: z.void(),
   identity: explicitKeyIdentity,
-  // @ts-expect-error — `externalWorkflows` is not on `WorkflowInterface`; pass it to `.implement({ externalWorkflows })` only
   externalWorkflows: { partner: ctx13ExtWorkflow },
 });
 
@@ -255,6 +255,9 @@ const ctx13FullWorkflow = ctx13FullInterface.implement({
     void ctx.events.evReady.set;
     void ctx.events.evDone.set;
 
+    type _PatchAlphaBool = Assert<
+      IsEqual<typeof ctx.patches.patchAlpha, boolean>
+    >;
     void ctx.patches.patchAlpha;
     void ctx.patches.patchBeta;
 
@@ -301,14 +304,14 @@ const ctx13FullWorkflow = ctx13FullInterface.implement({
       typeof _sleepUntil1 extends PromiseLike<void> ? true : false
     >;
 
-    const _sched13 = ctx.schedule("*/5 * * * *");
-    type _Sched13 = Assert<IsEqual<typeof _sched13, ScheduleHandle>>;
+    const _sched13 = ctx.ticks("*/5 * * * *");
+    type _Sched13 = Assert<IsEqual<typeof _sched13, TicksHandle>>;
 
-    const _listen13 = ctx.listen({ a: ctx.channels.cIn });
-    type _Listen13 = Assert<
-      IsEqual<typeof _listen13, Listener<{ a: typeof ctx.channels.cIn }>>
+    const _select13 = ctx.select({ a: ctx.channels.cIn });
+    type _Select13 = Assert<
+      IsEqual<typeof _select13, Selector<{ a: typeof ctx.channels.cIn }>>
     >;
-    void _listen13;
+    void _select13;
 
     const _scope13Out = await ctx.scope(
       "scope13",
@@ -330,8 +333,8 @@ const ctx13FullWorkflow = ctx13FullInterface.implement({
           IsEqual<typeof _joinPe, JoinResult<(typeof handles)["pe"]>>
         >;
         void _joinPe;
-        // @ts-expect-error — scope context omits `schedule` vs root `WorkflowContext`
-        void sctx.schedule;
+        // @ts-expect-error — scope context omits `ticks` vs root `WorkflowContext`
+        void sctx.ticks;
         return 0;
       },
     );
@@ -387,9 +390,9 @@ const ctx13FullWorkflow = ctx13FullInterface.implement({
     >;
     void _sm13;
 
-    for await (const _ev of ctx.match({ pe: ctx.steps.plain({ factor: 8 }) })) {
-      type _MatchEv = Assert<
-        IsEqual<typeof _ev, MatchEvents<_Orchestrate13Entries>>
+    for await (const _ev of ctx.select({ pe: ctx.steps.plain({ factor: 8 }) })) {
+      type _SelectEv = Assert<
+        IsEqual<typeof _ev, SelectEvents<_Orchestrate13Entries>>
       >;
       void _ev;
       break;

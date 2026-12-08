@@ -2,12 +2,13 @@ import { z } from "zod";
 import {
   defineQueue,
   defineRequest,
+  defineSchedule,
   defineStep,
   defineTopic,
   defineWorkflow,
   defineWorkflowHeader,
 } from "../workflow";
-import type { AttachedChildWorkflowId, CompensationId } from "../types";
+import type { AttachedChildWorkflowId, CompensationId, ScheduleId } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
 import { explicitKeyIdentity, idArgIdentity } from "./test-identity";
 
@@ -197,6 +198,33 @@ const _topicFoo = defineTopic({
 });
 
 type _TopicFooName = Assert<IsEqual<typeof _topicFoo.name, "topicFoo">>;
+
+// =============================================================================
+// 6b. defineSchedule preserves the name literal.
+// =============================================================================
+
+const _scheduleFoo = defineSchedule({
+  name: "scheduleFoo",
+  workflow: _fooWorkflow,
+  params: z.undefined(),
+  metadata: z.undefined(),
+  identity: explicitKeyIdentity,
+  expression: "0 * * * *",
+  start: () => ({
+    args: undefined,
+    metadata: undefined,
+    identity: { key: "foo" },
+  }),
+});
+
+type _ScheduleFooName = Assert<
+  IsEqual<typeof _scheduleFoo.name, "scheduleFoo">
+>;
+declare const _schedFooId: ScheduleId<typeof _scheduleFoo.name>;
+declare const _schedBarId: ScheduleId<"scheduleBar">;
+type _ScheduleBrandSeparation = Assert<
+  IsEqual<typeof _schedFooId, typeof _schedBarId> extends false ? true : false
+>;
 
 // =============================================================================
 // 7. NEGATIVE: a wide `string` name is allowed (default TName = string) but

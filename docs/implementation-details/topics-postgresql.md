@@ -1,385 +1,207 @@
 # Topics — PostgreSQL implementation
 
-Postgres schema, locks, queries, and client-side scheduling for topics. For the authoring model and registration API, see [topics.md](../primitives/topics.md).
+Postgres schema, `xid8` transaction-watermark ordering, queries, and client-side scheduling for topics. For the authoring model and consumer registration API, see [topics.md](../primitives/topics.md) and [storage-postgresql.md](./storage-postgresql.md).
 
 ---
 
 ## Overview
 
-Topics persist as an append-only log in `topic_records`. Each named consumer keeps a durable read position in `topic_consumers.last_id`. Filters compile to SQL and run in Postgres — the client does not re-filter fetched rows.
+Each `defineTopic({ name })` persists to its own append-only log table `topic_<name>` (a TimescaleDB hypertable partitioned on `created_at` when TimescaleDB is available, or a standard table with an indexed `(created_at)` sweeper). Each named consumer keeps a durable composite cursor `(last_xid, last_id)` in `topic_<name>_consumers`. Filters compile to SQL and run in Postgres — the client does not re-filter fetched rows.
 
-On the client, one **fetcher** coroutine owns `LISTEN`, fetch scheduling, and a single global `SELECT` per wake. Each registered consumer runs as its own coroutine with an in-memory buffer and batch rules. One connection serves all topics and all consumers registered on that client.
+On the client, one **fetcher** coroutine per connection owns `LISTEN`, watermark snapshotting, and batched fetches across eligible consumers. Each registered consumer runs as its own coroutine with an in-memory buffer and size/timer flush rules.
 
 ```
-publish (workflow commit) → INSERT + NOTIFY
-                                    ↓
-fetcher: NOTIFY / poll → global SELECT → dispatch rows
-                                    ↓
-consumer coroutines: buffer → handler when buffer.length >= min
+publish (workflow commit) → lock-free INSERT (with pg_current_xact_id()) + NOTIFY
+                                     ↓
+fetcher: NOTIFY / poll → xid < pg_snapshot_xmin watermark SELECT → dispatch rows
+                                     ↓
+consumer coroutines: buffer → handler on buffer.length >= maxRecords OR intervalSeconds timer
 ```
 
 ---
 
-## Runtime architecture
+## Schema (Per Topic `<name>`)
 
-### Fetcher
-
-The fetcher maintains:
-
-- `LISTEN` on per-topic append channels
-- Per-topic **notify counters** since the last completed fetch
-- A **debounce slot** for proactive wakes (non-trailing)
-- A **poll timer**
-- At most one in-flight global `SELECT`
-
-On each wake it runs one cross-topic query including only **eligible** consumers (see [In-flight exclusion](#in-flight-exclusion)), dispatches returned rows, and resets notify counters as appropriate.
-
-### Consumer coroutines
-
-Each consumer maintains:
-
-| State | Storage |
-| --- | --- |
-| Committed offset (`last_id`) | `topic_consumers` row |
-| Ghost offset (`ghost_offset`) | In-memory |
-| Buffer | In-memory matched rows |
-| Batch config (`min`, `max`) | Registration options |
-
-After registration and lock acquisition, the fetcher runs a catch-up fetch. The consumer coroutine invokes the handler when `buffer.length >= min`, taking up to `max` records per call (default `min: 1`, `max` unbounded).
-
-### Invoke rule
-
-The handler runs only when the buffer holds at least `min` matching records. There is no partial flush below `min`.
-
----
-
-## Schema
-
-### Topic catalog
-
-Topics are stable catalog rows — not created per publish. Every `defineTopic()` name is upserted once at client bootstrap.
+No foreign keys are used so `topic_<name>` can drop expired TimescaleDB chunks or run batched retention deletes cleanly, and `topic_<name>_consumers` uses `fillfactor = 50` with no secondary indexes on cursor columns so every offset commit executes as a Postgres HOT update.
 
 ```sql
-CREATE TABLE topics (
-  id                SERIAL PRIMARY KEY,
-  name              TEXT NOT NULL UNIQUE,
-  retention_seconds INT
-);
-```
-
-```sql
-INSERT INTO topics (name, retention_seconds)
-VALUES ($name, $retention_seconds)
-ON CONFLICT (name) DO UPDATE SET
-  retention_seconds = EXCLUDED.retention_seconds;
-```
-
-The client caches `name → topics.id` in memory.
-
-### Log, consumers, attempts
-
-```sql
-CREATE TABLE topic_records (
-  id         BIGSERIAL PRIMARY KEY,
-  topic_id   INT NOT NULL REFERENCES topics(id),
-  payload    JSONB NOT NULL,
+CREATE TABLE topic_audit (
+  xid        xid8 NOT NULL DEFAULT pg_current_xact_id(),
+  id         BIGSERIAL NOT NULL,
+  record     JSONB NOT NULL,
   metadata   JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX ON topic_records (topic_id, id);
+CREATE INDEX ON topic_audit (xid, id);
+CREATE INDEX ON topic_audit (created_at);
 
-CREATE TABLE topic_consumers (
-  id             SERIAL PRIMARY KEY,
-  topic_id       INT NOT NULL REFERENCES topics(id),
-  name           TEXT NOT NULL,
+CREATE TABLE topic_audit_consumers (
+  name           TEXT PRIMARY KEY,
+  lock_id        INT NOT NULL UNIQUE,   -- stable int4 for pg_advisory_lock(2, lock_id)
+  status         TEXT NOT NULL DEFAULT 'active', -- 'active' | 'halted' | 'offset_expired'
+  last_xid       xid8 NOT NULL DEFAULT '0'::xid8,
   last_id        BIGINT NOT NULL DEFAULT 0,
-  offset_expired BOOLEAN NOT NULL DEFAULT FALSE,
-  never_expire   BOOLEAN NOT NULL DEFAULT FALSE,
-  last_seen_at   TIMESTAMPTZ,
-  UNIQUE (topic_id, name)
-);
+  last_error     JSONB,
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+) WITH (fillfactor = 50);
 
-CREATE TABLE topic_consumer_attempt (
+CREATE TABLE topic_audit_attempts (
   id              BIGSERIAL PRIMARY KEY,
-  consumer_id     INT NOT NULL REFERENCES topic_consumers(id) ON DELETE CASCADE,
-  from_record_id  BIGINT NOT NULL REFERENCES topic_records(id) ON DELETE CASCADE,
-  to_record_id    BIGINT NOT NULL REFERENCES topic_records(id) ON DELETE CASCADE,
-  attempt         INT NOT NULL,
+  consumer_name   TEXT NOT NULL,
+  from_xid        xid8 NOT NULL,
+  from_id         BIGINT NOT NULL,
+  to_xid          xid8 NOT NULL,
+  to_id           BIGINT NOT NULL,
+  attempt_number  INT NOT NULL,
+  error_code      TEXT,
   error_message   TEXT,
-  error_type      TEXT,
   error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   failed_at       TIMESTAMPTZ NOT NULL
 );
 ```
 
-| Column | Role |
-| --- | --- |
-| `topic_records.id` | Global `BIGSERIAL` ordering key across all topics |
-| `topic_records.payload` / `metadata` | Filter predicates compile against these columns |
-| `topic_consumers.last_id` | Durable committed offset |
-| `topic_consumers.id` | Consumer session lock identity |
-| `topic_consumer_attempt.from_record_id` / `to_record_id` | Inclusive failed batch range |
+---
+
+## Lock-Free Publish & `xid8` Watermark Ordering
+
+Sequence values (`BIGSERIAL`) are assigned at `INSERT` time rather than `COMMIT` time: transaction $T_2$ (`id = 101`) can commit before transaction $T_1$ (`id = 100`). Rather than serializing publishers with per-topic advisory locks (which would serialize unrelated workflow commits on hot topics and risk cross-topic lock-order deadlocks), Natalia uses PgQ-style transaction-id watermarking:
+
+1. **Publish commit (lock-free):**
+   ```sql
+   INSERT INTO topic_audit (record, metadata) VALUES ($record, $metadata);
+   NOTIFY natalia_topic_audit;
+   ```
+   Publishers never block each other.
+
+2. **Safe visibility watermark on fetch:**
+   Consumers only read rows whose inserting transaction `xid` is strictly older than `pg_snapshot_xmin(pg_current_snapshot())` (the oldest currently running transaction in the database), ordered by `(xid, id) ASC`:
+   ```sql
+   WHERE (xid, id) > ($ghost_xid, $ghost_id)
+     AND xid < pg_snapshot_xmin(pg_current_snapshot())
+   ORDER BY xid ASC, id ASC
+   ```
+   Because no transaction with `xid < xmin` is still in flight, no late-committing row can ever appear behind `(ghost_xid, ghost_id)`.
+
+3. **Operational trade-off:**
+   - Records are delivered in a deterministic, stable per-topic order `(xid, id)`.
+   - A long-running transaction *anywhere* in the PostgreSQL database holds back `pg_snapshot_xmin`, adding delivery latency without affecting correctness.
 
 ---
 
-## Advisory locks
+## Consumer Singleton Lock
 
-Postgres two-int advisory locks: `pg_advisory_lock(classid, objid)` / `pg_advisory_xact_lock(classid, objid)`. `classid` namespaces the resource kind; `objid` is a stable `int4` catalog row id.
-
-| `classid` | Name | Function | `objid` |
-| --- | --- | --- | --- |
-| `1` | `TOPIC_PUBLISH` | `pg_advisory_xact_lock` | `topics.id` |
-| `2` | `TOPIC_CONSUMER` | `pg_advisory_lock` (session) | `topic_consumers.id` |
-
-Publish (transaction-scoped, per append within the workflow commit):
+Only one client process may actively run a named consumer for a topic at a time, enforced via a session-level advisory lock on `topic_<name>_consumers.lock_id`:
 
 ```sql
-SELECT pg_advisory_xact_lock(1, $topic_id);
+SELECT pg_try_advisory_lock(2, $lock_id);
 ```
 
-Consumer singleton (session-scoped, held for the life of the registration):
-
-```sql
-SELECT pg_advisory_lock(2, $topic_consumer_id);
-```
-
-`topic_consumers.id` is globally unique. Do not recycle ids while a session lock may still exist.
+If another worker holds the lock, registration retries lock acquisition in the background.
 
 ---
 
-## Publish commit
+## Consumer Cursors & Buffer-Safe Leapfrog
 
-Within the workflow durable commit transaction, per buffered append:
-
-1. Resolve `topic_id` from the in-memory catalog cache.
-2. `SELECT pg_advisory_xact_lock(1, $topic_id)` — serializes commits for the same topic so consumers never observe a higher `id` before a lower one from an in-flight publisher.
-3. `INSERT INTO topic_records (topic_id, payload, metadata, ...)`.
-4. `NOTIFY` on a per-topic channel. Payload carries append metadata only (`topic_id`, optional new record `id`). Payload is not filterable; notifications are transient.
-
----
-
-## Consumer registration
-
-```sql
-INSERT INTO topic_consumers (topic_id, name)
-VALUES ($topic_id, $consumer_name)
-ON CONFLICT (topic_id, name) DO UPDATE SET name = EXCLUDED.name
-RETURNING id;
-```
-
-Then `SELECT pg_advisory_lock(2, $id)`. If the lock is not granted immediately, another instance holds it — retry per `registration.retryPolicy`.
-
-The lock holder updates `topic_consumers.last_seen_at` periodically. The retention sweeper classifies consumers as **live** (holds the session lock, `last_seen_at` within grace) or **dead**.
-
-After lock acquisition: `ghost_offset = last_id`, buffer empty, fetcher runs a catch-up fetch, consumer coroutine starts.
-
----
-
-## Consumer offsets
-
-Each consumer tracks three positions. Only **committed** is durable.
+Each consumer tracks three positions using composite `(xid, id)` cursors:
 
 | Position | Storage | Meaning |
 | --- | --- | --- |
-| **Committed** (`last_id`) | Database | Handler-success high water; leapfrog filter-skips persisted immediately |
-| **Ghost** (`ghost_offset`) | In-memory | Highest `topic_records.id` ingested from SQL; drives the next fetch disjunct |
-| **Buffer** | In-memory | Rows with `affected_consumers[consumer] = true` not yet successfully handled |
+| **Committed** (`(last_xid, last_id)`) | `topic_<name>_consumers` | Safe crash-recovery resume point |
+| **Ghost** (`ghost_cursor`) | In-memory | Highest `(xid, id)` scanned from SQL; drives the next fetch query |
+| **Buffer** | In-memory | Matched rows awaiting handler completion (`maxRecords` / `intervalSeconds`) |
+
+### Invariant
+
+The committed database cursor must **never** advance past a row still sitting in the in-memory buffer:
 
 ```
-committed ≤ ghost_offset
-buffer rows have id > committed and id ≤ ghost_offset
+committed_cursor < buffer[0].cursor ≤ buffer[last].cursor ≤ ghost_cursor
 ```
 
-Ghost records SQL scan progress separately from handler progress. A fetch can return matching rows that sit in the buffer while `last_id` stays put — for example when `buffer.length < min`. The next fetch uses `id > ghost_offset` so buffered rows are not re-read.
+### Committed cursor formula
 
-### Row dispatch
+Whenever persisting progress — whether after a batch succeeds **or** when leapfrogging a non-matching row fetched on behalf of another consumer on the same topic — compute the persisted cursor as:
 
-For each returned row `R` in global `id` order, for each eligible consumer `C`:
+```
+committed_cursor = buffer.empty
+  ? ghost_cursor
+  : predecessor(buffer[0].cursor)   -- i.e. (buffer[0].xid, buffer[0].id - 1)
+```
 
-| Condition | Ghost | Buffer | Committed (`last_id`) |
-| --- | --- | --- | --- |
-| `R.id <= C.ghost_offset` | — | — | — |
-| `affected[C] = true` | `R.id` | append `R` | unchanged |
-| `affected[C] = false` (leapfrog) | `R.id` | — | `R.id` (persist) |
-
-Leapfrog covers a row that entered the result set via another consumer's disjunct but does not match `C`'s filter. `C` advances past it without invoking the handler.
-
-### Lifecycle transitions
-
-| Event | Ghost | Buffer | Committed |
-| --- | --- | --- | --- |
-| Lock acquired / restart | `last_id` | empty | unchanged |
-| Handler success on batch | already `≥` batch high `id` | remove batch rows | batch high `id` |
-| Handler failure | unchanged | retained | unchanged; insert `topic_consumer_attempt` |
-| Process restart after failure | `last_id` | empty (lost) | unchanged; rows re-fetched (at-least-once) |
+- When `buffer` is empty, leapfrog advances `(last_xid, last_id)` all the way to `ghost_cursor` so non-matching stretches are never scanned again after a restart.
+- When `buffer` holds pending rows (e.g. waiting for `maxRecords` or `intervalSeconds`), `ghost_cursor` advances in memory so the live fetcher does not re-read rows, while `(last_xid, last_id)` stays pinned right before `buffer[0]`. If the process crashes before the buffered batch flushes, restart resumes from `buffer[0]` with zero lost records.
 
 ---
 
-## In-flight exclusion
+## Batch Flush Rules
 
-While consumer `C` is handling a batch (first attempt or retry), `C` is **ineligible** for fetch:
+- **Single-record consumers** (`registerConsumer`) invoke the handler per record (`maxRecords = 1`).
+- **Batch consumers** (`registerBatchConsumer`) configure `{ maxRecords, intervalSeconds }` and flush whenever **either** condition triggers:
+  1. `buffer.length >= maxRecords` (size trigger), or
+  2. The oldest row in `buffer` has waited `intervalSeconds` (timer trigger, preventing low-traffic topics from stalling indefinitely).
 
-- `C`'s disjunct is omitted from the global `WHERE` and `affected_consumers` for that wake
-- `C`'s ghost does not advance
-- `C`'s buffer does not grow
-
-Other consumers keep their own disjuncts and progress independently. When `C`'s batch settles (success or terminal `onConsumeError` outcome), `C` becomes eligible again. The next fetch uses `id > ghost_C` and normal dispatch resumes — matches and leapfrogs catch up in order.
-
-If every registered consumer is in-flight at once, the fetcher skips the `SELECT` for that wake.
+While a consumer's handler is in flight (including retries), that consumer is excluded from fetch queries so its buffer does not grow mid-attempt.
 
 ---
 
-## Global fetch query
+## Multi-Consumer Topic Fetch Query
 
-Each wake issues one `SELECT` for all **eligible** consumers across all topics on the connection. `topic_records.id` is global; the result includes `topic_id` for routing.
-
-Each consumer contributes one `OR` disjunct and one `affected_consumers` entry:
+For a given topic with eligible (non-in-flight, `active`) consumers, one query evaluates all consumer filters in SQL and tags matching consumers in `affected_consumers`:
 
 ```sql
-(topic_id = $topic_id AND id > $ghost_offset AND <filter SQL>)
-```
-
-`id > min(ghost_offset)` across eligible consumers is an optional index lower bound — not a shared cursor.
-
-### Worked example
-
-| Consumer | Eligible | `topic_id` | `ghost_offset` | Filter |
-| --- | --- | --- | --- | --- |
-| `analytics` | yes | 7 | 1042 | `tenantId = 'acme'` AND `payload.type = 'booking.confirmed'` |
-| `billing` | no (in-flight) | 12 | 5098 | `metadata.type = 'payment'` |
-
-Only `analytics` appears in the query:
-
-```sql
+WITH snap AS (
+  SELECT pg_snapshot_xmin(pg_current_snapshot()) AS xmin
+)
 SELECT
-  id,
-  topic_id,
-  payload,
-  metadata,
+  r.xid,
+  r.id,
+  r.record,
+  r.metadata,
   jsonb_build_object(
     'analytics',
-      (topic_id = 7
-       AND id > 1042
-       AND metadata->>'tenantId' = 'acme'
-       AND payload->>'type' = 'booking.confirmed')
+      ((r.xid, r.id) > ($g1_xid, $g1_id)
+       AND r.metadata->>'tenantId' = 'acme'
+       AND r.record->>'type' = 'booking.confirmed'),
+    'warehouseSync',
+      ((r.xid, r.id) > ($g2_xid, $g2_id)
+       AND r.metadata->>'tenantId' = 'acme')
   ) AS affected_consumers
-FROM topic_records
-WHERE id > 1042
+FROM topic_audit r, snap
+WHERE r.xid < snap.xmin
   AND (
-    topic_id = 7
-    AND id > 1042
-    AND metadata->>'tenantId' = 'acme'
-    AND payload->>'type' = 'booking.confirmed'
+    ((r.xid, r.id) > ($g1_xid, $g1_id)
+     AND r.metadata->>'tenantId' = 'acme'
+     AND r.record->>'type' = 'booking.confirmed')
+    OR
+    ((r.xid, r.id) > ($g2_xid, $g2_id)
+     AND r.metadata->>'tenantId' = 'acme')
   )
-ORDER BY id ASC
-LIMIT 100;
+ORDER BY r.xid ASC, r.id ASC
+LIMIT $limit;
 ```
-
-Row `id = 2500`, `topic_id = 7`, `affected_consumers = {"analytics": true}`: append to `analytics` buffer, `ghost_offset = 2500`, `last_id` unchanged.
-
-With `min = 50` and 40 rows already buffered, `last_id` stays at the last successful batch high water while `ghost_offset` advances — extra matches wait in the buffer.
 
 ### Predicate compilation
 
-Authoring filters compile to boolean SQL over `metadata` and `payload`. The same expression appears in the `WHERE` disjunct and the matching `affected_consumers` entry.
+Consumer `filter: ({ record, metadata }) => ...` predicates use the functional `natalia/search` combinators and compile directly to boolean SQL:
 
 | Authoring pattern | Compiled SQL |
 | --- | --- |
-| `q.metadata.tenantId.eq("acme")` | `metadata->>'tenantId' = 'acme'` |
-| `q.payload.type.eq("payment")` | `payload->>'type' = 'payment'` |
-| `q.and(A, B)` | `(<A>) AND (<B>)` |
-| `q.or(A, B)` | `(<A>) OR (<B>)` |
-| `q.payload.amount.gte(100)` | `(payload->>'amount')::numeric >= 100` |
-
-Compile-time restrictions:
-
-- String equality uses `->>` text extraction.
-- Numeric ranges only on homogeneous numeric schema fields; cast via `::numeric`.
-- Heterogeneous unions — equality only.
-- Only fields declared on the topic `record` / `metadata` schemas.
+| `eq(metadata.tenantId, "acme")` | `metadata->>'tenantId' = 'acme'` |
+| `eq(record.type, "payment")` | `record->>'type' = 'payment'` |
+| `and(A, B)` | `(<A>) AND (<B>)` |
+| `or(A, B)` | `(<A>) OR (<B>)` |
+| `gte(record.amount, 100)` | `(record->>'amount')::numeric >= 100` |
 
 ---
 
-## Fetch scheduling
+## Per-Topic Retention & Expired Offsets
 
-Two paths trigger the same global `SELECT`. At most one fetch runs at a time; NOTIFYs during an in-flight fetch bump per-topic counters and may schedule a follow-up fetch after completion.
+Topic retention is purely time-based per `defineTopic({ retention })` (`number` seconds or `null` to keep forever) and has **no consumer awareness**:
+- On TimescaleDB, `topic_<name>` uses `add_retention_policy('topic_<name>', drop_after => ...)`.
+- On plain Postgres, a sweeper deletes rows where `created_at < NOW() - make_interval(secs => $retention)` in bounded batches, tracking the highest purged `(xid, id)` watermark per topic.
 
-### Proactive — `LISTEN` / `NOTIFY`
-
-On `NOTIFY` for topic `T`:
-
-1. Increment `notifyCount[T]` (since last completed fetch).
-2. If a fetch is already scheduled or in-flight, do nothing.
-3. Else if the **optimism gate** passes, schedule a fetch at `now + debounce`.
-
-**Optimism gate** (proactive only):
-
-```
-∃ consumer C on topic T where C is eligible:
-  notifyCount[T] + C.buffer.length >= C.min
-```
-
-NOTIFY counts are per-topic, not per-consumer. The gate is exact for unfiltered consumers and approximate for filtered ones — a passing gate may yield fewer SQL matches than expected.
-
-**Debounce** is non-trailing: the first NOTIFY in a quiet window schedules one fetch; later NOTIFYs before that fetch runs do not push the deadline. `debounce: 0` schedules immediately when the gate passes.
-
-When the scheduled fetch runs, execute the global `SELECT` and reset notify counters.
-
-### Safety — poll
-
-On each `pollInterval` tick, run the global `SELECT` unconditionally. No optimism gate. This path keeps consumers moving when `LISTEN` / `NOTIFY` is broken, optimism is wrong, or filtered consumers need progress without enough NOTIFYs.
-
-### Engine defaults
-
-Configured at client level (not per consumer registration):
-
-| Option | Role |
-| --- | --- |
-| `debounce` | Proactive fetch coalescing after NOTIFY (milliseconds) |
-| `pollInterval` | Unconditional periodic fetch (milliseconds) |
-
----
-
-## Failed attempts
-
-```sql
-INSERT INTO topic_consumer_attempt (
-  consumer_id, from_record_id, to_record_id,
-  attempt, error_message, error_type, error_details,
-  started_at, failed_at
-) VALUES (...);
-```
-
-Only failures are recorded. Success advances `last_id` only.
-
----
-
-## Retention sweeper
-
-Delete `topic_records` row `r` when:
-
-- `now() - r.created_at > topics.retention_seconds` for `r.topic_id`, and
-- every **live** consumer on that topic has `last_id >= r.id`, and
-- no live consumer with `never_expire = true` has `last_id < r.id`
-
-For dead consumers whose `last_id` points at purged rows, set `offset_expired = TRUE`.
-
----
-
-## Invariants
-
-| Invariant | Mechanism |
-| --- | --- |
-| Stable topic identity | `topics` catalog row per `defineTopic()` name |
-| Publish ordering per topic | `pg_advisory_xact_lock(1, topics.id)` on commit |
-| One active consumer instance | `pg_advisory_lock(2, topic_consumers.id)` |
-| Filters evaluated in SQL | Predicates in `WHERE` and `affected_consumers` |
-| No universally irrelevant rows in a fetch | `OR` of eligible per-consumer disjuncts |
-| One round trip per wake | Single `SELECT` across all topics and eligible consumers |
-| Independent consumer progress | Per-consumer `ghost_offset` and `last_id` |
-| Leapfrog over filter gaps | Persist `last_id` on non-match rows returned via another disjunct |
-| Buffered work not durably committed | `last_id` advances on handler success only |
-| At-least-once delivery | Restart replays from `last_id`; buffer is not persisted |
-| No buffer growth during handler | In-flight consumers omitted from fetch disjuncts |
+When an offline consumer reconnects and its `(last_xid, last_id)` precedes the topic's oldest surviving watermark (and `last_id > 0`), the engine detects an **expired offset** and applies the consumer's `onOffsetExpired` policy:
+- `"skip"` (default): advance `(last_xid, last_id)` to just before the oldest surviving row and resume consumption.
+- `"halt"`: transition `topic_<name>_consumers.status` to `'offset_expired'` and stop until an operator calls `consumer.skip()` or `consumer.delete()`.

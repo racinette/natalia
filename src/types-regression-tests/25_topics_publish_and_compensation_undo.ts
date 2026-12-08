@@ -16,14 +16,12 @@
  * - Compensation undo cannot set workflow-level attributes; workflow body cannot set
  *   compensation block attributes.
  *
- * ### C. Compensation undo — topics/queues (already shipped; isolation only here)
+ * ### C. Compensation undo — topics/queues (isolation)
  * - Compensation `undo` keeps typed access to declared `topics` and `queues`.
  * - Workflow body cannot publish to compensation-only topics.
  *
- * ### Out of scope (this tranche)
- * - `client.registerTopicConsumer` / batch consumers / engine publish runtime.
- *
- * Implementation must not land until this file fails typecheck at the expected sites.
+ * Each `@ts-expect-error` row verifies compile-time rejection of undeclared
+ * topic/attribute keys or mismatched payload schemas.
  */
 
 import { z } from "zod";

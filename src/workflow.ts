@@ -12,16 +12,26 @@ import type {
   QueueDefinitions,
   TopicDefinition,
   TopicDefinitions,
+  ScheduleDefinition,
+  ScheduleDefinitions,
+  ScheduleIdentityBlock,
+  ScheduleTickStartPayload,
+  ScheduleTick,
+  RetentionValue,
   RetryPolicyOptions,
+  TimeBoundary,
   AttributeDefinitions,
   ChannelDefinitions,
   StreamDefinitions,
   EventDefinitions,
   StepDefinitions,
   RequestDefinitions,
+  TopLevelWorkflowDefinitions,
+  TopLevelWorkflowReference,
   WorkflowDefinitions,
   WorkflowDefinition,
   AnyWorkflowIdentity,
+  WorkflowIdentityBlock,
   WorkflowReference,
   JsonSchemaConstraint,
   JsonObjectSchemaConstraint,
@@ -36,6 +46,7 @@ import type {
   RequestInterfaces,
   QueueInterfaces,
   TopicInterfaces,
+  ScheduleInterfaces,
   StepInterface,
   StepCompensationInterface,
   StepExecuteContext,
@@ -45,6 +56,7 @@ import type {
   RequestsFromInterfaces,
   QueuesFromInterfaces,
   TopicsFromInterfaces,
+  SchedulesFromInterfaces,
   ForbidWorkflowHeaderLockedFieldsInExtend,
   StepDefinitionFromInterface,
 } from "./types/definitions/workflow-contract";
@@ -54,8 +66,9 @@ export {
   AttemptError,
   QueueHandlerDeclaredError,
   RequestHandlerDeclaredError,
-  UnrecoverableError,
+  TopicHandlerDeclaredError,
 } from "./types/results";
+export { SessionClosedError } from "./internal/errors";
 
 function isStandardSchema(value: unknown): value is JsonSchemaConstraint {
   return (
@@ -63,6 +76,41 @@ function isStandardSchema(value: unknown): value is JsonSchemaConstraint {
     typeof value === "object" &&
     "~standard" in value
   );
+}
+
+function validateRetentionValue(retention: unknown, label: string): void {
+  if (retention === undefined || retention === null) {
+    return;
+  }
+  if (typeof retention !== "number" || retention < 0) {
+    throw new Error(`${label} must be a non-negative number (seconds) or null`);
+  }
+}
+
+function validateIdentityBlock(identity: unknown): void {
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    !("schema" in identity) ||
+    !identity.schema ||
+    typeof identity.schema !== "object" ||
+    !("~standard" in identity.schema)
+  ) {
+    throw new Error("identity.schema must be a standard schema");
+  }
+  if (
+    !("deriveIdempotencyKey" in identity) ||
+    typeof identity.deriveIdempotencyKey !== "function"
+  ) {
+    throw new Error("identity.deriveIdempotencyKey must be a function");
+  }
+  if (
+    "deriveIdentity" in identity &&
+    identity.deriveIdentity !== undefined &&
+    typeof identity.deriveIdentity !== "function"
+  ) {
+    throw new Error("identity.deriveIdentity must be a function when provided");
+  }
 }
 
 function validateErrorDefinitions(
@@ -85,69 +133,6 @@ function validateErrorDefinitions(
 // DEFINE STEP
 // =============================================================================
 
-/**
- * Define a reusable step.
- *
- * Steps are durable, idempotent operations that:
- * - Are automatically retried on failure per their retry policy
- * - Have their results cached for deterministic replay
- *
- * Author `execute` and optional `retryPolicy` for the forward path. When the step
- * must be undoable, supply `compensation` with an `undo` callback (and optional
- * nested primitives); that lives on the definition, not on each call site.
- *
- * In both `WorkflowContext` and `CompensationContext`, `ctx.steps.<name>` is a
- * `StepAccessor`: calling it returns a `StepEntry` of the declared result type.
- * Pass `{ retry }` to override retries for that invocation, or `{ timeout, retry? }`
- * to get a `StepEntry` that resolves to `TimeoutResult` instead of the raw result.
- * Unhandled step failures in the workflow body terminate the workflow via the
- * declared error model.
- *
- * Compensation `undo` runs under `CompensationContext` with the same accessor
- * shape; it must not throw—handle failures inside `undo` and surface outcomes via
- * the optional compensation `result` schema when you need structured data.
- *
- * LOGGING: Use your own application logger (console.log, Winston, Pino, etc.)
- * inside step implementations. Workflow-level logging is separate via ctx.logger.
- *
- * @example
- * ```typescript
- * const FlightBookingResult = z.object({
- *   id: z.string(),
- *   price: z.number(),
- * });
- *
- * const bookFlight = defineStep({
- *   name: 'bookFlight',
- *   args: z.object({ destination: z.string(), customerId: z.string() }),
- *   result: FlightBookingResult,
- *   execute: async (ctx) => {
- *     const res = await fetch('https://api.flights.com/book', {
- *       method: 'POST',
- *       body: JSON.stringify(ctx.args),
- *       signal: ctx.signal,
- *     });
- *     return res.json();
- *   },
- *   retryPolicy: { intervalSeconds: 2, backoffRate: 1.5 },
- * });
- *
- * const cancelFlight = defineStep({
- *   name: 'cancelFlight',
- *   args: z.object({ destination: z.string(), customerId: z.string() }),
- *   result: z.object({ ok: z.boolean() }),
- *   execute: async (ctx) => {
- *     await fetch('https://api.flights.com/cancel-by-route', {
- *       method: 'POST',
- *       body: JSON.stringify(ctx.args),
- *       signal: ctx.signal,
- *     });
- *     return { ok: true };
- *   },
- *   retryPolicy: { intervalSeconds: 5, backoffRate: 1.2 },
- * });
- * ```
- */
 export function defineStep<
   TName extends string,
   TArgsSchema extends JsonSchemaConstraint,
@@ -162,7 +147,8 @@ export function defineStep<
   TCompQueues extends QueueDefinitions = Record<string, never>,
   TCompTopics extends TopicDefinitions = Record<string, never>,
   TCompChildren extends WorkflowDefinitions = Record<string, never>,
-  TCompExternalWorkflows extends WorkflowDefinitions = Record<string, never>,
+  TCompExternalWorkflows extends TopLevelWorkflowDefinitions = Record<string, never>,
+  TCompSchedules extends ScheduleDefinitions = Record<string, never>,
 >(config: {
   name: TName;
   args: TArgsSchema;
@@ -180,7 +166,8 @@ export function defineStep<
     TCompTopics,
     TCompChildren,
     TCompExternalWorkflows,
-    TCompensationResultSchema
+    TCompensationResultSchema,
+    TCompSchedules
   >;
   execute: (
     ctx: StepExecuteContext<TArgsSchema>,
@@ -203,7 +190,8 @@ export function defineStep<
     TCompTopics,
     TCompChildren,
     TCompExternalWorkflows,
-    TCompensationResultSchema
+    TCompensationResultSchema,
+    TCompSchedules
   >
 >;
 export function defineStep<
@@ -276,10 +264,6 @@ export function defineStep(config: {
 // DEFINE STEP INTERFACE
 // =============================================================================
 
-/**
- * Declare a step contract without `execute` / `undo`, then call `.implement()`
- * for a type-checked `StepDefinition`.
- */
 export function defineStepInterface<
   TName extends string,
   TArgsSchema extends JsonSchemaConstraint,
@@ -314,7 +298,7 @@ export function defineStepInterface<
             QueueDefinitions,
             TopicDefinitions,
             WorkflowDefinitions,
-            WorkflowDefinitions,
+            TopLevelWorkflowDefinitions,
             TCompensation extends StepCompensationInterface<
               TArgsSchema,
               TResultSchema,
@@ -330,7 +314,8 @@ export function defineStepInterface<
               infer TCompRes
             >
               ? TCompRes
-              : JsonSchemaConstraint
+              : JsonSchemaConstraint,
+            ScheduleDefinitions
           >;
         },
   ) => StepDefinitionFromInterface<TName, TArgsSchema, TResultSchema, TCompensation>;
@@ -355,7 +340,7 @@ export function defineStepInterface<
     ) {
       throw new Error("Step compensation must be an object");
     }
-    if ((config.compensation as { undo?: unknown }).undo === "function") {
+    if (typeof (config.compensation as { undo?: unknown }).undo === "function") {
       throw new Error("Step interface compensation must not include undo — add it in implement()");
     }
     if (
@@ -428,7 +413,7 @@ export function defineStepInterface<
               QueueDefinitions,
               TopicDefinitions,
               WorkflowDefinitions,
-              WorkflowDefinitions,
+              TopLevelWorkflowDefinitions,
               TCompensation extends StepCompensationInterface<
                 TArgsSchema,
                 TResultSchema,
@@ -444,7 +429,8 @@ export function defineStepInterface<
                 infer TCompRes
               >
                 ? TCompRes
-                : JsonSchemaConstraint
+                : JsonSchemaConstraint,
+              ScheduleDefinitions
             >;
           },
     ) => StepDefinitionFromInterface<TName, TArgsSchema, TResultSchema, TCompensation>;
@@ -455,12 +441,6 @@ export function defineStepInterface<
 // DEFINE REQUEST
 // =============================================================================
 
-/**
- * Define a typed request-response interaction.
- *
- * See `RequestDefinition` for compensation shapes. Handlers register on
- * `client.requests.<definitionName>`.
- */
 export function defineRequest<
   TName extends string,
   TPayloadSchema extends JsonSchemaConstraint,
@@ -473,6 +453,7 @@ export function defineRequest<
   payload: TPayloadSchema;
   response: TResponseSchema;
   errors: TErrors;
+  retention?: RetentionValue;
   compensation: RequestCompensationConfig<
     TCompensationResultSchema,
     TCompensationErrors
@@ -494,6 +475,7 @@ export function defineRequest<
   name: TName;
   payload: TPayloadSchema;
   response: TResponseSchema;
+  retention?: RetentionValue;
   compensation: RequestCompensationConfig<
     TCompensationResultSchema,
     TCompensationErrors
@@ -515,6 +497,7 @@ export function defineRequest<
   payload: TPayloadSchema;
   response: TResponseSchema;
   errors: TErrors;
+  retention?: RetentionValue;
 }): RequestDefinition<TName, TPayloadSchema, TResponseSchema, TErrors>;
 export function defineRequest<
   TName extends string,
@@ -524,6 +507,7 @@ export function defineRequest<
   name: TName;
   payload: TPayloadSchema;
   response: TResponseSchema;
+  retention?: RetentionValue;
 }): RequestDefinition<
   TName,
   TPayloadSchema,
@@ -531,27 +515,22 @@ export function defineRequest<
   Record<string, never>,
   undefined
 >;
-export function defineRequest<
-  TName extends string,
-  TPayloadSchema extends JsonSchemaConstraint,
-  TResponseSchema extends JsonSchemaConstraint,
-  TErrors extends ErrorDefinitions = Record<string, never>,
-  TCompensation extends RequestCompensationDefinition<
+export function defineRequest(config: {
+  name: string;
+  payload: JsonSchemaConstraint;
+  response: JsonSchemaConstraint;
+  errors?: ErrorDefinitions;
+  retention?: RetentionValue;
+  compensation?: RequestCompensationDefinition<
     JsonSchemaConstraint,
     ErrorDefinitions
-  > | undefined = undefined,
->(config: {
-  name: TName;
-  payload: TPayloadSchema;
-  response: TResponseSchema;
-  errors?: TErrors;
-  compensation?: TCompensation;
+  >;
 }): RequestDefinition<
-  TName,
-  TPayloadSchema,
-  TResponseSchema,
-  TErrors,
-  TCompensation
+  string,
+  JsonSchemaConstraint,
+  JsonSchemaConstraint,
+  ErrorDefinitions,
+  RequestCompensationDefinition<JsonSchemaConstraint, ErrorDefinitions> | undefined
 > {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Request name must be a non-empty string");
@@ -562,6 +541,7 @@ export function defineRequest<
   if (!config.response || !("~standard" in config.response)) {
     throw new Error("Request response must be a standard schema");
   }
+  validateRetentionValue(config.retention, "Request retention");
   if (config.errors !== undefined) {
     for (const [key, definition] of Object.entries(config.errors)) {
       if (definition !== true && !isStandardSchema(definition)) {
@@ -601,56 +581,56 @@ export function defineRequest<
     payload: config.payload,
     response: config.response,
     errors: config.errors,
-    compensation: config.compensation,
-  } as RequestDefinition<
-    TName,
-    TPayloadSchema,
-    TResponseSchema,
-    TErrors,
-    TCompensation
-  >;
+    retention: config.retention,
+    ...(config.compensation !== undefined
+      ? { compensation: config.compensation }
+      : {}),
+  };
 }
 
 // =============================================================================
 // DEFINE QUEUE
 // =============================================================================
 
-/**
- * Define a global durable queue.
- */
 export function defineQueue<
   TName extends string,
   TMessageSchema extends JsonSchemaConstraint,
-  TDefaultTtl extends number | Date | null | undefined = undefined,
+  TDefaultTtl extends TimeBoundary | null | undefined = undefined,
 >(config: {
   name: TName;
   message: TMessageSchema;
-  defaultDelay?: number | Date | 0;
+  defaultDelay?: TimeBoundary;
   defaultTtl?: TDefaultTtl;
+  retention?: RetentionValue;
+  deadLetterRetention?: RetentionValue;
 }): QueueDefinition<TName, TMessageSchema, Record<string, never>, TDefaultTtl>;
 export function defineQueue<
   TName extends string,
   TMessageSchema extends JsonSchemaConstraint,
   TErrors extends ErrorDefinitions,
-  TDefaultTtl extends number | Date | null | undefined = undefined,
+  TDefaultTtl extends TimeBoundary | null | undefined = undefined,
 >(config: {
   name: TName;
   message: TMessageSchema;
   errors: TErrors;
-  defaultDelay?: number | Date | 0;
+  defaultDelay?: TimeBoundary;
   defaultTtl?: TDefaultTtl;
+  retention?: RetentionValue;
+  deadLetterRetention?: RetentionValue;
 }): QueueDefinition<TName, TMessageSchema, TErrors, TDefaultTtl>;
 export function defineQueue<
   TName extends string,
   TMessageSchema extends JsonSchemaConstraint,
   TErrors extends ErrorDefinitions = Record<string, never>,
-  TDefaultTtl extends number | Date | null | undefined = undefined,
+  TDefaultTtl extends TimeBoundary | null | undefined = undefined,
 >(config: {
   name: TName;
   message: TMessageSchema;
   errors?: TErrors;
-  defaultDelay?: number | Date | 0;
+  defaultDelay?: TimeBoundary;
   defaultTtl?: TDefaultTtl;
+  retention?: RetentionValue;
+  deadLetterRetention?: RetentionValue;
 }): QueueDefinition<TName, TMessageSchema, TErrors, TDefaultTtl> {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Queue name must be a non-empty string");
@@ -658,6 +638,8 @@ export function defineQueue<
   if (!isStandardSchema(config.message)) {
     throw new Error("Queue message must be a standard schema");
   }
+  validateRetentionValue(config.retention, "Queue retention");
+  validateRetentionValue(config.deadLetterRetention, "Queue deadLetterRetention");
   if (config.errors !== undefined) {
     for (const [key, definition] of Object.entries(config.errors)) {
       if (definition !== true && !isStandardSchema(definition)) {
@@ -674,6 +656,8 @@ export function defineQueue<
     ...(config.errors !== undefined ? { errors: config.errors } : {}),
     defaultDelay: config.defaultDelay,
     defaultTtl: config.defaultTtl,
+    retention: config.retention,
+    deadLetterRetention: config.deadLetterRetention,
   };
 }
 
@@ -681,11 +665,6 @@ export function defineQueue<
 // DEFINE TOPIC
 // =============================================================================
 
-/**
- * Define a global ordered topic.
- *
- * Consumer registration will live on the client (not implemented yet).
- */
 export function defineTopic<
   TName extends string,
   TRecordSchema extends JsonSchemaConstraint,
@@ -694,13 +673,13 @@ export function defineTopic<
   name: TName;
   record: TRecordSchema;
   metadata?: TMetadataSchema;
-  retentionSeconds?: number;
+  retention?: RetentionValue;
 }): TopicDefinition<TName, TRecordSchema, TMetadataSchema>;
 export function defineTopic(config: {
   name: string;
   record: JsonSchemaConstraint;
   metadata?: JsonSchemaConstraint;
-  retentionSeconds?: number;
+  retention?: RetentionValue;
 }): TopicDefinition<string, JsonSchemaConstraint, JsonSchemaConstraint | undefined> {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Topic name must be a non-empty string");
@@ -711,12 +690,90 @@ export function defineTopic(config: {
   if (config.metadata !== undefined && !isStandardSchema(config.metadata)) {
     throw new Error("Topic metadata must be a standard schema");
   }
+  validateRetentionValue(config.retention, "Topic retention");
 
   return {
     name: config.name,
     record: config.record,
     metadata: config.metadata,
-    retentionSeconds: config.retentionSeconds,
+    retention: config.retention,
+  };
+}
+
+// =============================================================================
+// DEFINE SCHEDULE
+// =============================================================================
+
+export function defineSchedule<
+  TName extends string,
+  TWorkflow extends TopLevelWorkflowReference,
+  TParams extends JsonSchemaConstraint,
+  TMetadata extends JsonObjectSchemaConstraint,
+  TIdentitySchema extends JsonObjectSchemaConstraint,
+  const TIdentity extends ScheduleIdentityBlock<TIdentitySchema, TParams, TMetadata>,
+>(config: {
+  name: TName;
+  workflow: TWorkflow;
+  params: TParams;
+  metadata: TMetadata;
+  identity: TIdentity & ScheduleIdentityBlock<TIdentitySchema, TParams, TMetadata>;
+  expression:
+    | string
+    | ((input: {
+        readonly params: StandardSchemaV1.InferOutput<TParams>;
+        readonly metadata: StandardSchemaV1.InferOutput<TMetadata>;
+      }) => string);
+  timezone?:
+    | string
+    | ((input: {
+        readonly params: StandardSchemaV1.InferOutput<TParams>;
+        readonly metadata: StandardSchemaV1.InferOutput<TMetadata>;
+      }) => string);
+  retention?: RetentionValue;
+  start: (input: {
+    readonly tick: ScheduleTick;
+    readonly params: StandardSchemaV1.InferOutput<TParams>;
+    readonly metadata: StandardSchemaV1.InferOutput<TMetadata>;
+  }) => ScheduleTickStartPayload<TWorkflow>;
+}): ScheduleDefinition<TName, TWorkflow, TParams, TMetadata, TIdentity> {
+  if (!config.name || typeof config.name !== "string") {
+    throw new Error("Schedule name must be a non-empty string");
+  }
+  if (!config.workflow || typeof config.workflow !== "object" || !config.workflow.identity) {
+    throw new Error("Schedule target workflow must declare an identity block");
+  }
+  if (!isStandardSchema(config.params)) {
+    throw new Error("Schedule params must be a standard schema");
+  }
+  if (!isStandardSchema(config.metadata)) {
+    throw new Error("Schedule metadata must be a standard schema");
+  }
+  validateIdentityBlock(config.identity);
+  if (typeof config.expression !== "string" && typeof config.expression !== "function") {
+    throw new Error("Schedule expression must be a cron string or function");
+  }
+  if (
+    config.timezone !== undefined &&
+    typeof config.timezone !== "string" &&
+    typeof config.timezone !== "function"
+  ) {
+    throw new Error("Schedule timezone must be a string or function");
+  }
+  if (typeof config.start !== "function") {
+    throw new Error("Schedule start must be a function");
+  }
+  validateRetentionValue(config.retention, "Schedule retention");
+
+  return {
+    name: config.name,
+    workflow: config.workflow,
+    params: config.params,
+    metadata: config.metadata,
+    identity: config.identity,
+    expression: config.expression,
+    timezone: config.timezone,
+    retention: config.retention,
+    start: config.start,
   };
 }
 
@@ -766,6 +823,12 @@ type ExtTopicsSel<Ext> = Ext extends { topics?: infer T }
     : Record<string, never>
   : Record<string, never>;
 
+type ExtSchedulesSel<Ext> = Ext extends { schedules?: infer Sch }
+  ? Sch extends ScheduleInterfaces
+    ? Sch
+    : Record<string, never>
+  : Record<string, never>;
+
 type ExtChildrenSel<Ext> = Ext extends { childWorkflows?: infer C }
   ? C extends WorkflowDefinitions
     ? C
@@ -784,106 +847,15 @@ type ExtRngSel<Ext> = Ext extends { rng?: infer G }
     : Record<string, never>
   : Record<string, never>;
 
-function assertWorkflowHeaderExtendHasNoLockedKeys(extension: object): void {
-  for (const k of WORKFLOW_HEADER_LOCKED_IN_EXTEND) {
-    if (Object.prototype.hasOwnProperty.call(extension, k)) {
-      throw new Error(
-        `defineWorkflowHeader(...).extend() must not receive header field "${k}" — it is fixed on the header.`,
-      );
-    }
-  }
-}
-
-/**
- * Define a minimal workflow descriptor for use in `childWorkflows` and
- * `externalWorkflows` references before the full workflow is defined.
- *
- * A `WorkflowHeader` captures a lightweight authoring contract — `name`,
- * required `args`, and optional `channels`, `metadata`, and `result` — with no
- * implementation. It exists to break circular workflow dependencies and enable
- * self-referential definitions while keeping declarations as a single source
- * of truth.
- *
- * For the **header → interface** step, call **`.extend({ ... })`** so streams,
- * events, steps, and other public fields are additive only (header fields cannot
- * be overridden). Then call **`.implement({ execute, ... })`** for the runnable
- * workflow definition.
- *
- * The primary use case is breaking circular references between workflows that
- * reference each other, and enabling self-referential (recursive) workflows.
- *
- * @example
- * ```typescript
- * // Break a circular reference: worker ↔ manager
- * const workerHeader = defineWorkflowHeader({
- *   name: "worker",
- *   args: z.undefined(),
- *   metadata: z.undefined(),
- *   result: z.void(),
- *   channels: { task: TaskPayload },
- * });
- * const managerHeader = defineWorkflowHeader({
- *   name: "schedulerManager",
- *   args: z.undefined(),
- *   metadata: z.undefined(),
- *   result: z.void(),
- *   channels: { workerDone: WorkerDonePayload },
- * });
- *
- * const workerWorkflow = workerHeader.extend({}).implement({
- *   externalWorkflows: { manager: managerHeader },
- *   execute: async (ctx) => { ... },
- * });
- *
- * const managerWorkflow = managerHeader.extend({
- *   streams: { audit: AuditRow },
- *   steps: { notify: notifyStepInterface },
- * }).implement({
- *   childWorkflows: { attached: { worker: workerWorkflow } },
- *   steps: { notify: notifyStep },
- *   execute: async (ctx) => { ... },
- * });
- *
- * // Self-referential workflow (recursive tree)
- * const treeHeader = defineWorkflowHeader({
- *   name: "tree",
- *   args: TreeArgs,
- *   metadata: z.undefined(),
- *   result: z.void(),
- * });
- * const treeWorkflow = treeHeader.extend({
- *   childWorkflows: { attached: { subtree: treeHeader } },
- * }).implement({
- *   execute: async (ctx) => { ... },
- * });
- * ```
- */
-export function defineWorkflowHeader<
+type WorkflowHeaderReturn<
   TName extends string,
+  TChannels extends ChannelDefinitions,
   TArgs extends JsonSchemaConstraint,
   TMetadata extends JsonObjectSchemaConstraint,
   TResult extends JsonSchemaConstraint,
-  const TIdentity extends {
-    readonly schema: JsonObjectSchemaConstraint;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- widened identity input for contravariant deriveIdempotencyKey
-    readonly deriveIdempotencyKey: (identity: any) => string;
-    readonly deriveIdentity?: (input: {
-      readonly args: StandardSchemaV1.InferOutput<TArgs>;
-      readonly metadata: StandardSchemaV1.InferOutput<TMetadata>;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- widened return for optional deriveIdentity
-    }) => any;
-  },
-  TChannels extends ChannelDefinitions = Record<string, never>,
-  TErrors extends WorkflowErrorDefinitions = Record<string, never>,
->(config: {
-  name: TName;
-  args: TArgs;
-  metadata: TMetadata;
-  result: TResult;
-  identity: TIdentity;
-  channels?: TChannels;
-  errors?: TErrors;
-}): WorkflowReference<
+  TErrors extends WorkflowErrorDefinitions,
+  TIdentity extends AnyWorkflowIdentity | undefined,
+> = WorkflowReference<
   TName,
   TChannels,
   TArgs,
@@ -895,7 +867,7 @@ export function defineWorkflowHeader<
   readonly __nataliaAuthoringKind: "header";
   extend: <const Ext extends object>(
     extension: Ext & ForbidWorkflowHeaderLockedFieldsInExtend,
-  ) => WorkflowInterface<
+  ) => WorkflowInterfaceReturn<
     TName,
     TChannels,
     ExtStreamsSel<Ext>,
@@ -912,51 +884,172 @@ export function defineWorkflowHeader<
     TErrors,
     TIdentity,
     ExtPatchesSel<Ext>,
-    ExtRngSel<Ext>
-  > & {
-    readonly __nataliaAuthoringKind: "interface";
-    implement: <TExternalWorkflows extends WorkflowDefinitions = Record<string, never>>(
-      impl: WorkflowImplementInput<
-        TName,
-        TChannels,
-        ExtStreamsSel<Ext>,
-        ExtEventsSel<Ext>,
-        ExtAttributesSel<Ext>,
-        ExtStepsSel<Ext>,
-        ExtRequestsSel<Ext>,
-        ExtQueuesSel<Ext>,
-        ExtTopicsSel<Ext>,
-        ExtChildrenSel<Ext>,
-        TExternalWorkflows,
-        TResult,
-        TArgs,
-        TMetadata,
-        TErrors,
-        ExtPatchesSel<Ext>,
-        ExtRngSel<Ext>
-      >,
-    ) => WorkflowDefinition<
+    ExtRngSel<Ext>,
+    ExtSchedulesSel<Ext>
+  >;
+};
+
+type WorkflowInterfaceReturn<
+  TName extends string,
+  TChannels extends ChannelDefinitions,
+  TStreams extends StreamDefinitions,
+  TEvents extends EventDefinitions,
+  TAttributes extends AttributeDefinitions,
+  TSteps extends StepInterfaces,
+  TRequests extends RequestInterfaces,
+  TQueues extends QueueInterfaces,
+  TTopics extends TopicInterfaces,
+  TChildren extends WorkflowDefinitions,
+  TResultSchema extends JsonSchemaConstraint,
+  TArgs extends JsonSchemaConstraint,
+  TMetadata extends JsonObjectSchemaConstraint,
+  TErrors extends WorkflowErrorDefinitions,
+  TIdentity extends AnyWorkflowIdentity | undefined,
+  TPatches extends PatchDefinitions,
+  TRng extends RngDefinitions,
+  TSchedules extends ScheduleInterfaces,
+> = WorkflowInterface<
+  TName,
+  TChannels,
+  TStreams,
+  TEvents,
+  TAttributes,
+  TSteps,
+  TRequests,
+  TQueues,
+  TTopics,
+  TChildren,
+  TResultSchema,
+  TArgs,
+  TMetadata,
+  TErrors,
+  TIdentity,
+  TPatches,
+  TRng,
+  TSchedules
+> & {
+  readonly __nataliaAuthoringKind: "interface";
+  implement: <TExternalWorkflows extends TopLevelWorkflowDefinitions = Record<string, never>>(
+    impl: WorkflowImplementInput<
       TName,
       TChannels,
-      ExtStreamsSel<Ext>,
-      ExtEventsSel<Ext>,
-      ExtAttributesSel<Ext>,
-      StepsFromInterfaces<ExtStepsSel<Ext>>,
-      RequestsFromInterfaces<ExtRequestsSel<Ext>>,
-      QueuesFromInterfaces<ExtQueuesSel<Ext>>,
-      TopicsFromInterfaces<ExtTopicsSel<Ext>>,
-      ExtChildrenSel<Ext>,
+      TStreams,
+      TEvents,
+      TAttributes,
+      TSteps,
+      TRequests,
+      TQueues,
+      TTopics,
+      TChildren,
       TExternalWorkflows,
-      TResult,
+      TResultSchema,
       TArgs,
       TMetadata,
       TErrors,
-      ExtPatchesSel<Ext>,
-      ExtRngSel<Ext>,
-      TIdentity
-    > & { readonly __nataliaAuthoringKind: "definition" };
-  };
-} {
+      TPatches,
+      TRng,
+      TSchedules
+    >,
+  ) => WorkflowDefinition<
+    TName,
+    TChannels,
+    TStreams,
+    TEvents,
+    TAttributes,
+    StepsFromInterfaces<TSteps>,
+    RequestsFromInterfaces<TRequests>,
+    QueuesFromInterfaces<TQueues>,
+    TopicsFromInterfaces<TTopics>,
+    TChildren,
+    TExternalWorkflows,
+    TResultSchema,
+    TArgs,
+    TMetadata,
+    TErrors,
+    TPatches,
+    TRng,
+    TIdentity,
+    SchedulesFromInterfaces<TSchedules>
+  > & { readonly __nataliaAuthoringKind: "definition" };
+};
+
+function assertWorkflowHeaderExtendHasNoLockedKeys(extension: object): void {
+  for (const k of WORKFLOW_HEADER_LOCKED_IN_EXTEND) {
+    if (Object.prototype.hasOwnProperty.call(extension, k)) {
+      throw new Error(
+        `defineWorkflowHeader(...).extend() must not receive header field "${k}" — it is fixed on the header.`,
+      );
+    }
+  }
+}
+
+/**
+ * Define a minimal workflow descriptor for use in `childWorkflows` and
+ * `externalWorkflows` references before the full workflow is defined.
+ *
+ * Omit `identity` for child-only workflows.
+ */
+export function defineWorkflowHeader<
+  TName extends string,
+  TArgs extends JsonSchemaConstraint,
+  TMetadata extends JsonObjectSchemaConstraint,
+  TResult extends JsonSchemaConstraint,
+  TIdentitySchema extends JsonObjectSchemaConstraint,
+  const TIdentity extends WorkflowIdentityBlock<TIdentitySchema, TArgs, TMetadata>,
+  TChannels extends ChannelDefinitions = Record<string, never>,
+  TErrors extends WorkflowErrorDefinitions = Record<string, never>,
+>(config: {
+  name: TName;
+  args: TArgs;
+  metadata: TMetadata;
+  result: TResult;
+  identity: TIdentity &
+    WorkflowIdentityBlock<TIdentitySchema, TArgs, TMetadata>;
+  channels?: TChannels;
+  errors?: TErrors;
+}): WorkflowHeaderReturn<
+  TName,
+  TChannels,
+  TArgs,
+  TMetadata,
+  TResult,
+  TErrors,
+  TIdentity
+>;
+export function defineWorkflowHeader<
+  TName extends string,
+  TArgs extends JsonSchemaConstraint,
+  TMetadata extends JsonObjectSchemaConstraint,
+  TResult extends JsonSchemaConstraint,
+  TChannels extends ChannelDefinitions = Record<string, never>,
+  TErrors extends WorkflowErrorDefinitions = Record<string, never>,
+>(config: {
+  name: TName;
+  args: TArgs;
+  metadata: TMetadata;
+  result: TResult;
+  identity?: undefined;
+  channels?: TChannels;
+  errors?: TErrors;
+}): WorkflowHeaderReturn<
+  TName,
+  TChannels,
+  TArgs,
+  TMetadata,
+  TResult,
+  TErrors,
+  undefined
+>;
+export function defineWorkflowHeader(config: {
+  name: string;
+  args: JsonSchemaConstraint;
+  metadata: JsonObjectSchemaConstraint;
+  result: JsonSchemaConstraint;
+  identity?: AnyWorkflowIdentity;
+  channels?: ChannelDefinitions;
+  errors?: WorkflowErrorDefinitions;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- widened overload implementation return
+}): WorkflowHeaderReturn<any, any, any, any, any, any, any> {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Workflow name must be a non-empty string");
   }
@@ -994,94 +1087,31 @@ export function defineWorkflowHeader<
   if (config.errors !== undefined) {
     validateErrorDefinitions(config.errors, "errors");
   }
-  if (
-    !config.identity ||
-    typeof config.identity !== "object" ||
-    !("schema" in config.identity) ||
-    !config.identity.schema ||
-    typeof config.identity.schema !== "object" ||
-    !("~standard" in config.identity.schema)
-  ) {
-    throw new Error("identity.schema must be a standard schema");
+  if (config.identity !== undefined) {
+    validateIdentityBlock(config.identity);
   }
-  if (typeof config.identity.deriveIdempotencyKey !== "function") {
-    throw new Error("identity.deriveIdempotencyKey must be a function");
-  }
-  if (
-    config.identity.deriveIdentity !== undefined &&
-    typeof config.identity.deriveIdentity !== "function"
-  ) {
-    throw new Error("identity.deriveIdentity must be a function when provided");
-  }
-  const headerAuthoring = {
+  return {
     ...config,
     __nataliaAuthoringKind: "header" as const,
-    extend: <const Ext extends object>(
-      extension: Ext & ForbidWorkflowHeaderLockedFieldsInExtend,
-    ) => {
+    extend: (extension: Record<string, unknown>) => {
       assertWorkflowHeaderExtendHasNoLockedKeys(extension);
-      return defineWorkflowInterface<
-        TName,
-        TChannels,
-        ExtStreamsSel<Ext>,
-        ExtEventsSel<Ext>,
-        ExtAttributesSel<Ext>,
-        ExtStepsSel<Ext>,
-        ExtRequestsSel<Ext>,
-        ExtQueuesSel<Ext>,
-        ExtTopicsSel<Ext>,
-        ExtChildrenSel<Ext>,
-        TResult,
-        TArgs,
-        TMetadata,
-        TErrors,
-        TIdentity,
-        ExtPatchesSel<Ext>,
-        ExtRngSel<Ext>
-      >({
+      return defineWorkflowInterface({
         ...config,
         ...extension,
-      } as WorkflowInterface<
-        TName,
-        TChannels,
-        ExtStreamsSel<Ext>,
-        ExtEventsSel<Ext>,
-        ExtAttributesSel<Ext>,
-        ExtStepsSel<Ext>,
-        ExtRequestsSel<Ext>,
-        ExtQueuesSel<Ext>,
-        ExtTopicsSel<Ext>,
-        ExtChildrenSel<Ext>,
-        TResult,
-        TArgs,
-        TMetadata,
-        TErrors,
-        TIdentity,
-        ExtPatchesSel<Ext>,
-        ExtRngSel<Ext>
-      >);
+      } as unknown as Parameters<typeof defineWorkflowInterface>[0]);
     },
-  };
-  return headerAuthoring;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- matches widened overload implementation return
+  } as unknown as WorkflowHeaderReturn<any, any, any, any, any, any, any>;
 }
 
 // =============================================================================
 // DEFINE WORKFLOW INTERFACE
 // =============================================================================
 
-/**
- * Declare the full workflow contract (streams, events, childWorkflows, requests, step
- * interfaces, …) without `execute` or step bodies. Prefer
- * **`defineWorkflowHeader(...).extend({ ... })`** for the header → interface step
- * so header fields stay fixed, then call **`.implement()`** for a type-checked
- * `WorkflowDefinition`.
- *
- * **`externalWorkflows`** workflows are **not** part of this public contract — pass them on
- * **`.implement({ externalWorkflows, execute, … })`** so `ctx.externalWorkflows` is typed for the
- * implementation only.
- */
 export function defineWorkflowInterface<
   TName extends string,
+  TIdentitySchema extends JsonObjectSchemaConstraint,
+  const TIdentity extends WorkflowIdentityBlock<TIdentitySchema, TArgs, TMetadata>,
   TChannels extends ChannelDefinitions = Record<string, never>,
   TStreams extends StreamDefinitions = Record<string, never>,
   TEvents extends EventDefinitions = Record<string, never>,
@@ -1095,9 +1125,9 @@ export function defineWorkflowInterface<
   TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
-  const TIdentity extends AnyWorkflowIdentity = AnyWorkflowIdentity,
   TPatches extends PatchDefinitions = Record<string, never>,
   TRng extends RngDefinitions = Record<string, never>,
+  TSchedules extends ScheduleInterfaces = Record<string, never>,
 >(
   config: WorkflowInterface<
     TName,
@@ -1116,9 +1146,13 @@ export function defineWorkflowInterface<
     TErrors,
     TIdentity,
     TPatches,
-    TRng
-  >,
-): WorkflowInterface<
+    TRng,
+    TSchedules
+  > & {
+    readonly identity: TIdentity &
+      WorkflowIdentityBlock<TIdentitySchema, TArgs, TMetadata>;
+  },
+): WorkflowInterfaceReturn<
   TName,
   TChannels,
   TStreams,
@@ -1135,50 +1169,130 @@ export function defineWorkflowInterface<
   TErrors,
   TIdentity,
   TPatches,
-  TRng
-> & {
-  readonly __nataliaAuthoringKind: "interface";
-  implement: <TExternalWorkflows extends WorkflowDefinitions = Record<string, never>>(
-    impl: WorkflowImplementInput<
-      TName,
-      TChannels,
-      TStreams,
-      TEvents,
-      TAttributes,
-      TSteps,
-      TRequests,
-      TQueues,
-      TTopics,
-      TChildren,
-      TExternalWorkflows,
-      TResultSchema,
-      TArgs,
-      TMetadata,
-      TErrors,
-      TPatches,
-      TRng
-    >,
-  ) => WorkflowDefinition<
+  TRng,
+  TSchedules
+>;
+export function defineWorkflowInterface<
+  TName extends string,
+  TChannels extends ChannelDefinitions = Record<string, never>,
+  TStreams extends StreamDefinitions = Record<string, never>,
+  TEvents extends EventDefinitions = Record<string, never>,
+  TAttributes extends AttributeDefinitions = Record<string, never>,
+  TSteps extends StepInterfaces = Record<string, never>,
+  TRequests extends RequestInterfaces = Record<string, never>,
+  TQueues extends QueueInterfaces = Record<string, never>,
+  TTopics extends TopicInterfaces = Record<string, never>,
+  TChildren extends WorkflowDefinitions = Record<string, never>,
+  TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
+  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
+  TErrors extends WorkflowErrorDefinitions = Record<string, never>,
+  TPatches extends PatchDefinitions = Record<string, never>,
+  TRng extends RngDefinitions = Record<string, never>,
+  TSchedules extends ScheduleInterfaces = Record<string, never>,
+>(
+  config: WorkflowInterface<
     TName,
     TChannels,
     TStreams,
     TEvents,
     TAttributes,
-    StepsFromInterfaces<TSteps>,
-    RequestsFromInterfaces<TRequests>,
-    QueuesFromInterfaces<TQueues>,
-    TopicsFromInterfaces<TTopics>,
+    TSteps,
+    TRequests,
+    TQueues,
+    TTopics,
     TChildren,
-    TExternalWorkflows,
     TResultSchema,
     TArgs,
     TMetadata,
     TErrors,
+    undefined,
     TPatches,
     TRng,
-    TIdentity
-  > & { readonly __nataliaAuthoringKind: "definition" };
-} {
+    TSchedules
+  > & {
+    readonly identity?: undefined;
+  },
+): WorkflowInterfaceReturn<
+  TName,
+  TChannels,
+  TStreams,
+  TEvents,
+  TAttributes,
+  TSteps,
+  TRequests,
+  TQueues,
+  TTopics,
+  TChildren,
+  TResultSchema,
+  TArgs,
+  TMetadata,
+  TErrors,
+  undefined,
+  TPatches,
+  TRng,
+  TSchedules
+>;
+export function defineWorkflowInterface<
+  TName extends string,
+  TChannels extends ChannelDefinitions = Record<string, never>,
+  TStreams extends StreamDefinitions = Record<string, never>,
+  TEvents extends EventDefinitions = Record<string, never>,
+  TAttributes extends AttributeDefinitions = Record<string, never>,
+  TSteps extends StepInterfaces = Record<string, never>,
+  TRequests extends RequestInterfaces = Record<string, never>,
+  TQueues extends QueueInterfaces = Record<string, never>,
+  TTopics extends TopicInterfaces = Record<string, never>,
+  TChildren extends WorkflowDefinitions = Record<string, never>,
+  TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
+  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
+  TErrors extends WorkflowErrorDefinitions = Record<string, never>,
+  const TIdentity extends AnyWorkflowIdentity | undefined = AnyWorkflowIdentity | undefined,
+  TPatches extends PatchDefinitions = Record<string, never>,
+  TRng extends RngDefinitions = Record<string, never>,
+  TSchedules extends ScheduleInterfaces = Record<string, never>,
+>(
+  config: WorkflowInterface<
+    TName,
+    TChannels,
+    TStreams,
+    TEvents,
+    TAttributes,
+    TSteps,
+    TRequests,
+    TQueues,
+    TTopics,
+    TChildren,
+    TResultSchema,
+    TArgs,
+    TMetadata,
+    TErrors,
+    TIdentity,
+    TPatches,
+    TRng,
+    TSchedules
+  >,
+): WorkflowInterfaceReturn<
+  TName,
+  TChannels,
+  TStreams,
+  TEvents,
+  TAttributes,
+  TSteps,
+  TRequests,
+  TQueues,
+  TTopics,
+  TChildren,
+  TResultSchema,
+  TArgs,
+  TMetadata,
+  TErrors,
+  TIdentity,
+  TPatches,
+  TRng,
+  TSchedules
+> {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Workflow name must be a non-empty string");
   }
@@ -1188,6 +1302,9 @@ export function defineWorkflowInterface<
     !("~standard" in config.result)
   ) {
     throw new Error("result must be a standard schema");
+  }
+  if (config.identity !== undefined) {
+    validateIdentityBlock(config.identity);
   }
   if (config.channels !== undefined) {
     if (typeof config.channels !== "object" || Array.isArray(config.channels)) {
@@ -1361,6 +1478,16 @@ export function defineWorkflowInterface<
       }
     }
   }
+  if (config.schedules !== undefined) {
+    if (typeof config.schedules !== "object" || Array.isArray(config.schedules)) {
+      throw new Error("schedules must be an object");
+    }
+    for (const [name, sched] of Object.entries(config.schedules)) {
+      if (!sched || typeof sched !== "object" || !sched.name) {
+        throw new Error(`Schedule '${name}' must be a valid schedule definition`);
+      }
+    }
+  }
   if (config.childWorkflows !== undefined) {
     if (typeof config.childWorkflows !== "object" || Array.isArray(config.childWorkflows)) {
       throw new Error("childWorkflows must be an object");
@@ -1397,7 +1524,7 @@ export function defineWorkflowInterface<
     }
     for (const [name, value] of Object.entries(config.patches)) {
       if (typeof value !== "boolean") {
-        throw new Error(`Patch '${name}' must be a boolean (true = active, false = deprecated)`);
+        throw new Error(`Patch '${name}' must be a boolean`);
       }
     }
   }
@@ -1411,26 +1538,7 @@ export function defineWorkflowInterface<
       }
     }
   }
-  if (config.retention !== undefined) {
-    if (typeof config.retention === "number") {
-      if (config.retention < 0) {
-        throw new Error("retention must be a non-negative number (seconds)");
-      }
-    } else if (typeof config.retention === "object") {
-      const r = config.retention;
-      if (
-        (r.complete !== null && (typeof r.complete !== "number" || r.complete < 0)) ||
-        (r.failed !== null && (typeof r.failed !== "number" || r.failed < 0)) ||
-        (r.terminated !== null && (typeof r.terminated !== "number" || r.terminated < 0))
-      ) {
-        throw new Error(
-          "retention settings must have complete, failed, and terminated as non-negative numbers or null",
-        );
-      }
-    } else {
-      throw new Error("retention must be a number or RetentionSetter object");
-    }
-  }
+  validateRetentionValue(config.retention, "Workflow retention");
   if (config.evictAfterSeconds !== undefined && config.evictAfterSeconds !== null) {
     if (typeof config.evictAfterSeconds !== "number" || config.evictAfterSeconds <= 0) {
       throw new Error("evictAfterSeconds must be a positive number or null");
@@ -1440,7 +1548,7 @@ export function defineWorkflowInterface<
   return {
     ...config,
     __nataliaAuthoringKind: "interface" as const,
-    implement: <TExternalWorkflows extends WorkflowDefinitions = Record<string, never>>(
+    implement: <TExternalWorkflows extends TopLevelWorkflowDefinitions = Record<string, never>>(
       impl: WorkflowImplementInput<
         TName,
         TChannels,
@@ -1458,7 +1566,8 @@ export function defineWorkflowInterface<
         TMetadata,
         TErrors,
         TPatches,
-        TRng
+        TRng,
+        TSchedules
       >,
     ) => {
       if ((impl as { queues?: unknown }).queues !== undefined) {
@@ -1471,13 +1580,18 @@ export function defineWorkflowInterface<
           "topics must be declared on the workflow interface — pass them to extend(), not implement()",
         );
       }
+      if ((impl as { schedules?: unknown }).schedules !== undefined) {
+        throw new Error(
+          "schedules must be declared on the workflow interface — pass them to extend(), not implement()",
+        );
+      }
       if (impl.externalWorkflows !== undefined) {
         if (typeof impl.externalWorkflows !== "object" || Array.isArray(impl.externalWorkflows)) {
           throw new Error("externalWorkflows must be an object");
         }
         for (const [name, wf] of Object.entries(impl.externalWorkflows)) {
-          if (!wf || typeof wf !== "object") {
-            throw new Error(`External workflow '${name}' must be a valid workflow definition or header`);
+          if (!wf || typeof wf !== "object" || !wf.identity) {
+            throw new Error(`External workflow '${name}' must be a top-level workflow with an identity block`);
           }
           if (!(wf as { name?: unknown }).name || typeof (wf as { name: string }).name !== "string") {
             throw new Error(`External workflow '${name}' must have a name`);
@@ -1491,6 +1605,7 @@ export function defineWorkflowInterface<
         requests: impl.requests ?? ({} as RequestsFromInterfaces<TRequests>),
         queues: config.queues ?? ({} as QueuesFromInterfaces<TQueues>),
         topics: config.topics ?? ({} as TopicsFromInterfaces<TTopics>),
+        schedules: config.schedules ?? ({} as SchedulesFromInterfaces<TSchedules>),
         __nataliaAuthoringKind: "definition" as const,
       };
       return defineWorkflow(merged as unknown as Parameters<typeof defineWorkflow>[0]) as unknown as WorkflowDefinition<
@@ -1511,10 +1626,11 @@ export function defineWorkflowInterface<
         TErrors,
         TPatches,
         TRng,
-        TIdentity
+        TIdentity,
+        SchedulesFromInterfaces<TSchedules>
       > & { readonly __nataliaAuthoringKind: "definition" };
     },
-  } as WorkflowInterface<
+  } as WorkflowInterfaceReturn<
     TName,
     TChannels,
     TStreams,
@@ -1531,91 +1647,22 @@ export function defineWorkflowInterface<
     TErrors,
     TIdentity,
     TPatches,
-    TRng
-  > & {
-    readonly __nataliaAuthoringKind: "interface";
-    implement: <TExternalWorkflows extends WorkflowDefinitions = Record<string, never>>(
-      impl: WorkflowImplementInput<
-        TName,
-        TChannels,
-        TStreams,
-        TEvents,
-        TAttributes,
-        TSteps,
-        TRequests,
-        TQueues,
-        TTopics,
-        TChildren,
-        TExternalWorkflows,
-        TResultSchema,
-        TArgs,
-        TMetadata,
-        TErrors,
-        TPatches,
-        TRng
-      >,
-    ) => WorkflowDefinition<
-      TName,
-      TChannels,
-      TStreams,
-      TEvents,
-      TAttributes,
-      StepsFromInterfaces<TSteps>,
-      RequestsFromInterfaces<TRequests>,
-      QueuesFromInterfaces<TQueues>,
-      TopicsFromInterfaces<TTopics>,
-      TChildren,
-      TExternalWorkflows,
-      TResultSchema,
-      TArgs,
-      TMetadata,
-      TErrors,
-      TPatches,
-      TRng,
-      TIdentity
-    > & { readonly __nataliaAuthoringKind: "definition" };
-  };
+    TRng,
+    TSchedules
+  >;
 }
 
 // =============================================================================
 // DEFINE WORKFLOW
 // =============================================================================
 
-/**
- * Define a workflow with full type safety.
- *
- * The body is a single sequential program. Concurrency comes from dispatched
- * entries (steps, requests, child workflows) the body awaits.
- * Structured-concurrency orchestration is provided by `ctx.scope`, `ctx.all`,
- * `ctx.first`, `ctx.atLeast`, `ctx.atMost`, and `ctx.some`.
- *
- * Compensation is declared on the step or request that owns the action; each
- * invocation produces a per-instance compensation block.
- *
- * Errors are declared on `defineWorkflow.errors` and thrown via
- * `ctx.errors.X(message, details?)`.
- *
- * `args`, `metadata`, and `result` are required on every workflow. Use
- * `z.undefined()` when there is no start payload or metadata; use `z.void()`
- * when the workflow returns no terminal payload.
- *
- * See REFACTOR.MD for the authoritative public API.
- */
 export function defineWorkflow<
   TName extends string,
   TArgs extends JsonSchemaConstraint,
   TMetadata extends JsonObjectSchemaConstraint,
   TResultSchema extends JsonSchemaConstraint,
-  const TIdentity extends {
-    readonly schema: JsonObjectSchemaConstraint;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- widened identity input for contravariant deriveIdempotencyKey
-    readonly deriveIdempotencyKey: (identity: any) => string;
-    readonly deriveIdentity?: (input: {
-      readonly args: StandardSchemaV1.InferOutput<TArgs>;
-      readonly metadata: StandardSchemaV1.InferOutput<TMetadata>;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- widened return for optional deriveIdentity
-    }) => any;
-  },
+  TIdentitySchema extends JsonObjectSchemaConstraint,
+  const TIdentity extends WorkflowIdentityBlock<TIdentitySchema, TArgs, TMetadata>,
   TChannels extends ChannelDefinitions = Record<string, never>,
   TStreams extends StreamDefinitions = Record<string, never>,
   TEvents extends EventDefinitions = Record<string, never>,
@@ -1625,16 +1672,18 @@ export function defineWorkflow<
   TQueues extends QueueDefinitions = Record<string, never>,
   TTopics extends TopicDefinitions = Record<string, never>,
   TChildren extends WorkflowDefinitions = Record<string, never>,
-  TExternalWorkflows extends WorkflowDefinitions = Record<string, never>,
+  TExternalWorkflows extends TopLevelWorkflowDefinitions = Record<string, never>,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
   TPatches extends PatchDefinitions = Record<string, never>,
   TRng extends RngDefinitions = Record<string, never>,
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
 >(config: {
   name: TName;
   args: TArgs;
   metadata: TMetadata;
   result: TResultSchema;
-  identity: TIdentity;
+  identity: TIdentity &
+    WorkflowIdentityBlock<TIdentitySchema, TArgs, TMetadata>;
   channels?: TChannels;
   streams?: TStreams;
   events?: TEvents;
@@ -1643,18 +1692,13 @@ export function defineWorkflow<
   requests?: TRequests;
   queues?: TQueues;
   topics?: TTopics;
+  schedules?: TSchedules;
   childWorkflows?: TChildren;
   externalWorkflows?: TExternalWorkflows;
   patches?: TPatches;
   rng?: TRng;
   errors?: TErrors;
-  retention?:
-    | number
-    | {
-        complete: number | null;
-        failed: number | null;
-        terminated: number | null;
-      };
+  retention?: RetentionValue;
   evictAfterSeconds?: number | null;
   execute: (
     ctx: WorkflowExecuteContext<
@@ -1671,7 +1715,8 @@ export function defineWorkflow<
       TPatches,
       TRng,
       TErrors,
-      TArgs
+      TArgs,
+      TSchedules
     >,
   ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
 }): WorkflowDefinition<
@@ -1692,14 +1737,119 @@ export function defineWorkflow<
   TErrors,
   TPatches,
   TRng,
-  TIdentity
-> {
-  // Validate name
+  TIdentity,
+  TSchedules
+>;
+export function defineWorkflow<
+  TName extends string,
+  TArgs extends JsonSchemaConstraint,
+  TMetadata extends JsonObjectSchemaConstraint,
+  TResultSchema extends JsonSchemaConstraint,
+  TChannels extends ChannelDefinitions = Record<string, never>,
+  TStreams extends StreamDefinitions = Record<string, never>,
+  TEvents extends EventDefinitions = Record<string, never>,
+  TAttributes extends AttributeDefinitions = Record<string, never>,
+  TSteps extends StepDefinitions = Record<string, never>,
+  TRequests extends RequestDefinitions = Record<string, never>,
+  TQueues extends QueueDefinitions = Record<string, never>,
+  TTopics extends TopicDefinitions = Record<string, never>,
+  TChildren extends WorkflowDefinitions = Record<string, never>,
+  TExternalWorkflows extends TopLevelWorkflowDefinitions = Record<string, never>,
+  TErrors extends WorkflowErrorDefinitions = Record<string, never>,
+  TPatches extends PatchDefinitions = Record<string, never>,
+  TRng extends RngDefinitions = Record<string, never>,
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
+>(config: {
+  name: TName;
+  args: TArgs;
+  metadata: TMetadata;
+  result: TResultSchema;
+  identity?: undefined;
+  channels?: TChannels;
+  streams?: TStreams;
+  events?: TEvents;
+  attributes?: TAttributes;
+  steps?: TSteps;
+  requests?: TRequests;
+  queues?: TQueues;
+  topics?: TTopics;
+  schedules?: TSchedules;
+  childWorkflows?: TChildren;
+  externalWorkflows?: TExternalWorkflows;
+  patches?: TPatches;
+  rng?: TRng;
+  errors?: TErrors;
+  retention?: RetentionValue;
+  evictAfterSeconds?: number | null;
+  execute: (
+    ctx: WorkflowExecuteContext<
+      TChannels,
+      TStreams,
+      TEvents,
+      TAttributes,
+      TSteps,
+      TRequests,
+      TQueues,
+      TTopics,
+      TChildren,
+      TExternalWorkflows,
+      TPatches,
+      TRng,
+      TErrors,
+      TArgs,
+      TSchedules
+    >,
+  ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+}): WorkflowDefinition<
+  TName,
+  TChannels,
+  TStreams,
+  TEvents,
+  TAttributes,
+  TSteps,
+  TRequests,
+  TQueues,
+  TTopics,
+  TChildren,
+  TExternalWorkflows,
+  TResultSchema,
+  TArgs,
+  TMetadata,
+  TErrors,
+  TPatches,
+  TRng,
+  undefined,
+  TSchedules
+>;
+export function defineWorkflow(config: {
+  name: string;
+  args: JsonSchemaConstraint;
+  metadata: JsonObjectSchemaConstraint;
+  result: JsonSchemaConstraint;
+  identity?: AnyWorkflowIdentity;
+  channels?: ChannelDefinitions;
+  streams?: StreamDefinitions;
+  events?: EventDefinitions;
+  attributes?: AttributeDefinitions;
+  steps?: StepDefinitions;
+  requests?: RequestDefinitions;
+  queues?: QueueDefinitions;
+  topics?: TopicDefinitions;
+  schedules?: ScheduleDefinitions;
+  childWorkflows?: WorkflowDefinitions;
+  externalWorkflows?: TopLevelWorkflowDefinitions;
+  patches?: PatchDefinitions;
+  rng?: RngDefinitions;
+  errors?: WorkflowErrorDefinitions;
+  retention?: RetentionValue;
+  evictAfterSeconds?: number | null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- widened overload implementation ctx
+  execute: (ctx: any) => Promise<unknown>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- widened overload implementation return
+}): WorkflowDefinition<any, any, any, any, any, any, any, any, any, any, any, any, any, any, any, any, any, any, any> {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Workflow name must be a non-empty string");
   }
-
-  // Validate result schema
   if (
     !config.result ||
     typeof config.result !== "object" ||
@@ -1708,8 +1858,7 @@ export function defineWorkflow<
     throw new Error("result must be a standard schema");
   }
 
-  // Validate channels
-  const channels = config.channels ?? ({} as TChannels);
+  const channels = config.channels ?? {};
   if (config.channels !== undefined) {
     if (typeof config.channels !== "object" || Array.isArray(config.channels)) {
       throw new Error("channels must be an object");
@@ -1721,8 +1870,7 @@ export function defineWorkflow<
     }
   }
 
-  // Validate streams
-  const streams = config.streams ?? ({} as TStreams);
+  const streams = config.streams ?? {};
   if (config.streams !== undefined) {
     if (typeof config.streams !== "object" || Array.isArray(config.streams)) {
       throw new Error("streams must be an object");
@@ -1734,8 +1882,7 @@ export function defineWorkflow<
     }
   }
 
-  // Validate events
-  const events = config.events ?? ({} as TEvents);
+  const events = config.events ?? {};
   if (config.events !== undefined) {
     if (typeof config.events !== "object" || Array.isArray(config.events)) {
       throw new Error("events must be an object");
@@ -1747,8 +1894,7 @@ export function defineWorkflow<
     }
   }
 
-  // Validate attributes
-  const attributes = config.attributes ?? ({} as TAttributes);
+  const attributes = config.attributes ?? {};
   if (config.attributes !== undefined) {
     if (typeof config.attributes !== "object" || Array.isArray(config.attributes)) {
       throw new Error("attributes must be an object");
@@ -1760,8 +1906,7 @@ export function defineWorkflow<
     }
   }
 
-  // Validate steps
-  const steps = config.steps ?? ({} as TSteps);
+  const steps = config.steps ?? {};
   if (config.steps !== undefined) {
     if (typeof config.steps !== "object" || Array.isArray(config.steps)) {
       throw new Error("steps must be an object");
@@ -1776,8 +1921,7 @@ export function defineWorkflow<
     }
   }
 
-  // Validate requests
-  const requests = config.requests ?? ({} as TRequests);
+  const requests = config.requests ?? {};
   if (config.requests !== undefined) {
     if (typeof config.requests !== "object" || Array.isArray(config.requests)) {
       throw new Error("requests must be an object");
@@ -1798,8 +1942,7 @@ export function defineWorkflow<
     }
   }
 
-  // Validate queues
-  const queues = config.queues ?? ({} as TQueues);
+  const queues = config.queues ?? {};
   if (config.queues !== undefined) {
     if (typeof config.queues !== "object" || Array.isArray(config.queues)) {
       throw new Error("queues must be an object");
@@ -1817,8 +1960,7 @@ export function defineWorkflow<
     }
   }
 
-  // Validate topics
-  const topics = config.topics ?? ({} as TTopics);
+  const topics = config.topics ?? {};
   if (config.topics !== undefined) {
     if (typeof config.topics !== "object" || Array.isArray(config.topics)) {
       throw new Error("topics must be an object");
@@ -1842,8 +1984,19 @@ export function defineWorkflow<
     }
   }
 
-  // Validate childWorkflows
-  const childWorkflows = config.childWorkflows ?? ({} as TChildren);
+  const schedules = config.schedules ?? {};
+  if (config.schedules !== undefined) {
+    if (typeof config.schedules !== "object" || Array.isArray(config.schedules)) {
+      throw new Error("schedules must be an object");
+    }
+    for (const [name, sched] of Object.entries(config.schedules)) {
+      if (!sched || typeof sched !== "object" || !sched.name) {
+        throw new Error(`Schedule '${name}' must be a valid schedule definition`);
+      }
+    }
+  }
+
+  const childWorkflows = config.childWorkflows ?? {};
   if (config.childWorkflows !== undefined) {
     if (typeof config.childWorkflows !== "object" || Array.isArray(config.childWorkflows)) {
       throw new Error("childWorkflows must be an object");
@@ -1860,16 +2013,15 @@ export function defineWorkflow<
     }
   }
 
-  // Validate external workflows
-  const externalWorkflows = config.externalWorkflows ?? ({} as TExternalWorkflows);
+  const externalWorkflows = config.externalWorkflows ?? {};
   if (config.externalWorkflows !== undefined) {
     if (typeof config.externalWorkflows !== "object" || Array.isArray(config.externalWorkflows)) {
       throw new Error("externalWorkflows must be an object");
     }
     for (const [name, wf] of Object.entries(config.externalWorkflows)) {
-      if (!wf || typeof wf !== "object") {
+      if (!wf || typeof wf !== "object" || !wf.identity) {
         throw new Error(
-          `External workflow '${name}' must be a valid workflow definition or header`,
+          `External workflow '${name}' must be a top-level workflow with an identity block`,
         );
       }
       if (!wf.name || typeof wf.name !== "string") {
@@ -1878,12 +2030,9 @@ export function defineWorkflow<
     }
   }
 
-  // Validate execute
   if (typeof config.execute !== "function") {
     throw new Error("execute must be a function");
   }
-
-  // Validate args schema (required)
   if (
     !config.args ||
     typeof config.args !== "object" ||
@@ -1891,8 +2040,6 @@ export function defineWorkflow<
   ) {
     throw new Error("args must be a standard schema");
   }
-
-  // Validate metadata schema
   if (
     !config.metadata ||
     typeof config.metadata !== "object" ||
@@ -1901,48 +2048,26 @@ export function defineWorkflow<
     throw new Error("metadata must be a standard schema");
   }
 
-  // Validate identity block (required)
-  if (
-    !config.identity ||
-    typeof config.identity !== "object" ||
-    !("schema" in config.identity) ||
-    !config.identity.schema ||
-    typeof config.identity.schema !== "object" ||
-    !("~standard" in config.identity.schema)
-  ) {
-    throw new Error("identity.schema must be a standard schema");
-  }
-  if (typeof config.identity.deriveIdempotencyKey !== "function") {
-    throw new Error("identity.deriveIdempotencyKey must be a function");
-  }
-  if (
-    config.identity.deriveIdentity !== undefined &&
-    typeof config.identity.deriveIdentity !== "function"
-  ) {
-    throw new Error("identity.deriveIdentity must be a function when provided");
+  if (config.identity !== undefined) {
+    validateIdentityBlock(config.identity);
   }
 
-  // Validate errors if provided
-  const errors = config.errors ?? ({} as TErrors);
+  const errors = config.errors ?? {};
   if (config.errors !== undefined) {
     validateErrorDefinitions(config.errors, "errors");
   }
 
-  // Validate patches if provided
   if (config.patches !== undefined) {
     if (typeof config.patches !== "object" || Array.isArray(config.patches)) {
       throw new Error("patches must be an object");
     }
     for (const [name, value] of Object.entries(config.patches)) {
       if (typeof value !== "boolean") {
-        throw new Error(
-          `Patch '${name}' must be a boolean (true = active, false = deprecated)`,
-        );
+        throw new Error(`Patch '${name}' must be a boolean`);
       }
     }
   }
 
-  // Validate rng if provided
   if (config.rng !== undefined) {
     if (typeof config.rng !== "object" || Array.isArray(config.rng)) {
       throw new Error("rng must be an object");
@@ -1956,31 +2081,8 @@ export function defineWorkflow<
     }
   }
 
-  // Validate retention if provided
-  if (config.retention !== undefined) {
-    if (typeof config.retention === "number") {
-      if (config.retention < 0) {
-        throw new Error("retention must be a non-negative number (seconds)");
-      }
-    } else if (typeof config.retention === "object") {
-      const r = config.retention;
-      if (
-        (r.complete !== null &&
-          (typeof r.complete !== "number" || r.complete < 0)) ||
-        (r.failed !== null && (typeof r.failed !== "number" || r.failed < 0)) ||
-        (r.terminated !== null &&
-          (typeof r.terminated !== "number" || r.terminated < 0))
-      ) {
-        throw new Error(
-          "retention settings must have complete, failed, and terminated as non-negative numbers or null",
-        );
-      }
-    } else {
-      throw new Error("retention must be a number or RetentionSetter object");
-    }
-  }
+  validateRetentionValue(config.retention, "Workflow retention");
 
-  // Validate evictAfterSeconds if provided
   if (config.evictAfterSeconds !== undefined && config.evictAfterSeconds !== null) {
     if (
       typeof config.evictAfterSeconds !== "number" ||
@@ -1990,8 +2092,8 @@ export function defineWorkflow<
     }
   }
 
-  const patches = config.patches ?? ({} as TPatches);
-  const rng = config.rng ?? ({} as TRng);
+  const patches = config.patches ?? {};
+  const rng = config.rng ?? {};
 
   return {
     ...config,
@@ -2003,30 +2105,13 @@ export function defineWorkflow<
     requests,
     queues,
     topics,
+    schedules,
     childWorkflows,
     externalWorkflows,
     errors,
     patches,
     rng,
     __nataliaAuthoringKind: "definition" as const,
-  } as WorkflowDefinition<
-    TName,
-    TChannels,
-    TStreams,
-    TEvents,
-    TAttributes,
-    TSteps,
-    TRequests,
-    TQueues,
-    TTopics,
-    TChildren,
-    TExternalWorkflows,
-    TResultSchema,
-    TArgs,
-    TMetadata,
-    TErrors,
-    TPatches,
-    TRng,
-    TIdentity
-  >;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- matches widened overload implementation return
+  } as unknown as WorkflowDefinition<any, any, any, any, any, any, any, any, any, any, any, any, any, any, any, any, any, any, any>;
 }

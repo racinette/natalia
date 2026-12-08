@@ -10,7 +10,6 @@ import type {
   StreamReaderAccessorExternal,
 } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
-import { session } from "./test-session";
 import { explicitKeyIdentity } from "./test-identity";
 
 const auditStream = z.object({ line: z.string() });
@@ -62,11 +61,13 @@ const client = createTestWorkflowClient({
 });
 
 async function externalStreamReads(): Promise<void> {
-  const handle = await client.workflows.streamsRegressionWorkflow.start(session, {
-    metadata: undefined,
-    identity: { key: "streams-regression-1" },
-    args: undefined,
-  });
+  const { handle } = await client.workflows.streamsRegressionWorkflow.start(
+    undefined,
+    {
+      metadata: undefined,
+      identity: { key: "streams-regression-1" },
+    },
+  );
 
   type _LogReader = Assert<
     IsEqual<
@@ -78,11 +79,12 @@ async function externalStreamReads(): Promise<void> {
   const blocking: StreamReadResult<{ line: string }> =
     await handle.streams.log.read(0, { signal: AbortSignal.timeout(5_000) });
   type _BlockingShape = Assert<
-    typeof blocking extends
+    IsEqual<
+      typeof blocking,
       | { ok: true; status: "read"; data: { line: string }; offset: number }
       | { ok: false; status: "never" }
-      ? true
-      : false
+      | { ok: false; status: "not_found" }
+    >
   >;
 
   if (blocking.ok && blocking.status === "read") {
@@ -93,27 +95,19 @@ async function externalStreamReads(): Promise<void> {
   }
 
   const _nowait: StreamReadNowaitResult<{ line: string }> =
-    await handle.streams.log.readNowait(session, 0);
+    await handle.streams.log.readNowait(0);
   type _NowaitShape = Assert<
-    typeof _nowait extends
+    IsEqual<
+      typeof _nowait,
       | { ok: true; status: "read"; data: { line: string }; offset: number }
-      | { ok: false; status: "not_found" }
+      | { ok: false; status: "not_set" }
       | { ok: false; status: "never" }
-      ? true
-      : false
+      | { ok: false; status: "not_found" }
+    >
   >;
 
-  const _withDefault = await handle.streams.log.readNowait(session, 99, {
-    line: "placeholder",
-  });
-  type _DefaultShape = Assert<
-    typeof _withDefault extends
-      | { ok: true; status: "read"; data: { line: string }; offset: number }
-      | { ok: false; status: "never" }
-      | { line: string }
-      ? true
-      : false
-  >;
+  // @ts-expect-error readNowait(offset, defaultValue) overload was removed (#22a)
+  await handle.streams.log.readNowait(99, { line: "placeholder" });
 
   for (let n = 0; n < 100; n++) {
     const step = await handle.streams.metrics.read(n);
@@ -134,7 +128,7 @@ async function externalStreamReads(): Promise<void> {
   }
 
   const compNs = handle.compensations.steps.compStep;
-  const [compHandle] = await compNs.find(session, { limit: 1 });
+  const [compHandle] = await compNs.find({ limit: 1 });
   if (compHandle) {
     type _CompStreamReader = Assert<
       IsEqual<
@@ -142,7 +136,7 @@ async function externalStreamReads(): Promise<void> {
         StreamReaderAccessorExternal<{ line: string }>
       >
     >;
-    await compHandle.streams.undoAudit.readNowait(session, 0);
+    await compHandle.streams.undoAudit.readNowait(0);
   }
 }
 

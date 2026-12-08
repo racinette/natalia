@@ -1,8 +1,11 @@
 // =============================================================================
-// OPERATOR SESSION — unified IO execution context for client-side durable access.
+// OPERATOR SESSION — transactional execution context for client-side access.
 //
-// Snapshot/command operator IO requires an explicit session (first argument).
-// Watch IO (blocking reads, event/workflow waits) does not use sessions.
+// Unbound `client.*` calls run in an implicit one-shot session. Multi-operation
+// atomic reads/writes use `client.session(async (s) => ...)` or
+// `const s = client.adoptSession(raw)`, where `s` exposes both session metadata
+// (`capabilities`, `origin`, `raw`) and session-bound client namespaces (`s.*`)
+// that statically omit long-poll watch methods and handler registrations.
 // =============================================================================
 
 /** Declared backend semantics for an open operator session. */
@@ -17,8 +20,8 @@ export interface SessionCapabilities {
 export type SessionOrigin = "engine" | "adopted";
 
 /**
- * Operator-facing session handle. Wraps a driver-specific raw transaction (or
- * equivalent) exposed synchronously for the entire session lifetime.
+ * Operator-facing session metadata handle. Wraps a driver-specific raw
+ * transaction (or equivalent) exposed synchronously for the session lifetime.
  */
 export interface OperatorSession<
   TRaw,

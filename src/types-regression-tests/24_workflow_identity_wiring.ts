@@ -12,7 +12,10 @@ import {
   defineWorkflowInterface,
 } from "../workflow";
 import type { ExternalWorkflowStartOptions } from "../types/context/call-builders";
-import type { AnyWorkflowHeader, AnyWorkflowReference } from "../types/definitions/workflow-headers";
+import type {
+  AnyWorkflowHeader,
+  TopLevelWorkflowReference,
+} from "../types/definitions/workflow-headers";
 import type { WorkflowGetArgs, WorkflowStartOptions } from "../types/engine";
 import type { JsonInputObject } from "../types/json-input";
 import type {
@@ -44,7 +47,7 @@ type ClientStartIdentity<W extends AnyWorkflowHeader> =
 
 type ClientGetIdentity<W extends AnyWorkflowHeader> = WorkflowGetArgs<W>[0];
 
-type ExternalStartIdentity<W extends AnyWorkflowReference> =
+type ExternalStartIdentity<W extends TopLevelWorkflowReference> =
   HasDeriveIdentity<W> extends true ? never : ExternalWorkflowStartOptions<W>["identity"];
 
 // =============================================================================

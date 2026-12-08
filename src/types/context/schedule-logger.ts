@@ -1,13 +1,13 @@
 import type { BlockingResult } from "./deterministic-handles";
 
 // =============================================================================
-// SCHEDULE
+// IN-BODY TICKS (`ctx.ticks`)
 // =============================================================================
 
 /**
- * Options for cron-like schedule creation.
+ * Options for in-body cron-like tick generation via `ctx.ticks()`.
  */
-export interface ScheduleOptions {
+export interface TicksOptions {
   /** IANA timezone identifier (default: UTC). */
   timezone?: string;
   /**
@@ -20,7 +20,7 @@ export interface ScheduleOptions {
 }
 
 /**
- * One deterministic schedule tick produced by `ScheduleHandle`.
+ * One deterministic schedule tick produced by `TicksHandle` or `defineSchedule`.
  */
 export interface ScheduleTick {
   /** Intended execution time for this tick (pure cron math). */
@@ -34,9 +34,11 @@ export interface ScheduleTick {
 }
 
 /**
- * Handle returned by `ctx.schedule()` for cron-like recurring execution.
+ * Handle returned by `ctx.ticks()` for bounded recurring loops inside a
+ * workflow body. Each awaited tick appends to the workflow's replay history;
+ * for unbounded recurring runs, use `defineSchedule` (`ctx.schedules` / `client.schedules`).
  */
-export interface ScheduleHandle extends AsyncIterable<ScheduleTick> {
+export interface TicksHandle extends AsyncIterable<ScheduleTick> {
   /**
    * Suspend until the next scheduled tick.
    * Returns immediately if the next scheduled time is already in the past.
@@ -48,6 +50,12 @@ export interface ScheduleHandle extends AsyncIterable<ScheduleTick> {
   cancel(): void;
   [Symbol.asyncIterator](): AsyncIterableIterator<ScheduleTick>;
 }
+
+/** Alias preserved for external callers migrating from `ScheduleOptions`. */
+export type ScheduleOptions = TicksOptions;
+
+/** Alias preserved for external callers migrating from `ScheduleHandle`. */
+export type ScheduleHandle = TicksHandle;
 
 // =============================================================================
 // LOGGER

@@ -133,3 +133,34 @@ type _DefinitionStoresArgsSchema = Assert<
     ? true
     : false
 >;
+
+// =============================================================================
+// NON-JSON SCHEMA OUTPUTS REJECTED (#21b)
+// =============================================================================
+
+defineStep({
+  name: "bigintArgsRejected",
+  // @ts-expect-error bigint output is not JSON-serializable
+  args: z.object({ id: z.bigint() }),
+  result: z.void(),
+  async execute() {},
+});
+
+defineStep({
+  name: "mapResultRejected",
+  args: z.undefined(),
+  // @ts-expect-error Map output is not JSON-serializable
+  result: z.map(z.string(), z.string()),
+  async execute() {
+    return new Map();
+  },
+});
+
+defineWorkflow({
+  name: "setArgsWorkflowRejected",
+  // @ts-expect-error Set output is not JSON-serializable
+  args: z.set(z.string()),
+  metadata: z.undefined(),
+  result: z.void(),
+  async execute() {},
+});

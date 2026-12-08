@@ -1,49 +1,84 @@
+import type { AwaitableEntry } from "./entries";
 import type { ChannelHandle, ChannelReceiveCall } from "./io-accessors";
+import type { MatchEventForProperty } from "./scope-results";
 
 // =============================================================================
-// LISTEN — HANDLE TYPES
-// =============================================================================
-
-/**
- * Handle types that can be passed into `ctx.listen()` (all contexts).
- *
- * Listen is channel-only. Use `ctx.match` on the workflow body / scope body
- * for entry coordination over scope handles.
- */
- 
-export type ListenableHandle = ChannelHandle<any> | ChannelReceiveCall<any>;
- 
-
-// =============================================================================
-// LISTENER — for ctx.listen() (all contexts)
+// SELECT — UNIFIED CHANNEL & ENTRY MULTIPLEXING (`ctx.select`)
 // =============================================================================
 
 /**
- * Event type yielded by a `Listener<M>` on each iteration.
- * Each event is `{ key: K; message: T }` where T is the channel's message type.
+ * Channel handle shapes accepted as top-level properties in `ctx.select()`.
+ *
+ * - `ChannelReceiveCall<T>` (`channel.receive(...)`): one-shot; removed from
+ *   `remaining` once it fires, and dropped without consuming a message if
+ *   `select` exits early.
+ * - `ChannelHandle<T>` (`ctx.channels.X`): streaming; yields messages
+ *   indefinitely and never drops out of `remaining`.
  */
-export type ListenerEvent<M extends Record<string, ListenableHandle>> = {
-  [K in keyof M & string]: {
-    key: K;
-    message: M[K] extends ChannelHandle<infer T>
-      ? T
-      : M[K] extends ChannelReceiveCall<infer T>
-        ? T
-        : never;
-  };
-}[keyof M & string];
+export type SelectableChannel = ChannelHandle<any> | ChannelReceiveCall<any>;
+
+type InvalidSelectStructure = [
+  "ctx.select() expects a top-level object whose properties are channel handles, channel.receive() calls, dispatched entries, arrays/tuples of entries, or maps of entries (channels are top-level keys only)",
+];
+
+type SelectPropertyValidation<V> =
+  V extends SelectableChannel
+    ? []
+    : V extends AwaitableEntry<any>
+      ? []
+      : V extends readonly (infer Item)[]
+        ? Item extends SelectableChannel
+          ? InvalidSelectStructure
+          : Item extends AwaitableEntry<any>
+            ? []
+            : InvalidSelectStructure
+        : V extends ReadonlyMap<any, infer Item>
+          ? Item extends SelectableChannel
+            ? InvalidSelectStructure
+            : Item extends AwaitableEntry<any>
+              ? []
+              : InvalidSelectStructure
+          : InvalidSelectStructure;
+
+export type SelectInputValidation<E> = E extends (...args: any[]) => any
+  ? InvalidSelectStructure
+  : E extends SelectableChannel | AwaitableEntry<any> | readonly unknown[] | ReadonlyMap<any, any>
+    ? InvalidSelectStructure
+    : E extends object
+      ? {
+          [K in keyof E]: SelectPropertyValidation<E[K]>;
+        }[keyof E] extends []
+        ? []
+        : InvalidSelectStructure
+      : InvalidSelectStructure;
+
+export type SelectEventForProperty<TKey extends PropertyKey, TValue> =
+  TValue extends ChannelHandle<infer TMsg>
+    ? { key: TKey; message: TMsg }
+    : TValue extends ChannelReceiveCall<infer TMsg>
+      ? { key: TKey; message: TMsg }
+      : MatchEventForProperty<TKey, TValue>;
 
 /**
- * A listener — channel-only multiplexed iteration handle returned by `ctx.listen()`.
+ * Discriminated union of events yielded by `ctx.select(handles)`.
  *
- * Directly iterable via `for await (const { key, message } of listener) { ... }`.
- * `listener.remaining` tracks which one-shot receives are still pending
- * (raw `ChannelHandle` keys are never removed).
- *
- * @typeParam M - Record of `ListenableHandle` values.
+ * - Channel keys yield `{ key, message }`.
+ * - Entry keys yield `{ key, result }` (plus `index` for arrays/tuples, `mapKey` for maps).
  */
-export interface Listener<
-  M extends Record<string, ListenableHandle>,
-> extends AsyncIterable<ListenerEvent<M>> {
-  readonly remaining: ReadonlySet<keyof M & string>;
+export type SelectEvents<E> = E extends object
+  ? {
+      [K in keyof E & PropertyKey]: SelectEventForProperty<K, E[K]>;
+    }[keyof E & PropertyKey]
+  : never;
+
+/**
+ * Multiplexed async iterator returned by `ctx.select(handles)` across all
+ * workflow and compensation contexts.
+ *
+ * `remaining` tracks keys that have not yet exhausted (one-shot entries and
+ * `channel.receive()` calls drop out once yielded; raw `ChannelHandle` keys
+ * remain permanently).
+ */
+export interface Selector<E> extends AsyncIterable<SelectEvents<E>> {
+  readonly remaining: ReadonlySet<keyof E & string>;
 }

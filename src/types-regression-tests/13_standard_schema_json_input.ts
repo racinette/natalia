@@ -5,6 +5,8 @@ import type {
   JsonInput,
   JsonInputObject,
   JsonObjectSchemaConstraint,
+  JsonOutput,
+  JsonSchemaConstraint,
   StreamDefinitions,
 } from "../types";
 import type { SchemaInvocationInput } from "../types/context/entries";
@@ -18,9 +20,9 @@ import type { Assert, IsEqual } from "./type-assertions";
 // Standard Schema *Input* generic to `JsonInput` (channels, streams, attributes)
 // or to `JsonObjectSchemaConstraint` (workflow metadata). Those are asserted here.
 //
-// `JsonSchemaConstraint` is `StandardSchemaV1<unknown, unknown>` and does **not**
-// statically reject e.g. `bigint` in step args — libraries and runtime validation
-// own that story. This file does not claim coverage for those weaker slots.
+// `JsonSchemaConstraint` (`StandardSchemaV1<unknown, JsonOutput>`) statically
+// rejects non-JSON outputs (`bigint`, `Map`, `Set`, `symbol`, functions) while
+// permitting `Date` outputs (for `z.coerce.date()`).
 // =============================================================================
 
 // -----------------------------------------------------------------------------
@@ -169,7 +171,20 @@ const _zodRecordChannel: ChannelDefinitions = {
   row: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])),
 };
 
+const _coerceDateSchemaOk: JsonSchemaConstraint = z.object({ at: z.coerce.date() });
+type _DateInJsonOutput = Assert<Date extends JsonOutput ? true : false>;
+type _BigintNotJsonOutput = Assert<bigint extends JsonOutput ? false : true>;
+
+// @ts-expect-error bigint output violates JsonSchemaConstraint
+const _bigintSchemaBad: JsonSchemaConstraint = z.object({ id: z.bigint() });
+
+// @ts-expect-error Set output violates JsonSchemaConstraint
+const _setSchemaBad: JsonSchemaConstraint = z.set(z.string());
+
 void (
+  _coerceDateSchemaOk &&
+  _bigintSchemaBad &&
+  _setSchemaBad &&
   _channelOk &&
   _streamOk &&
   _attrOk &&

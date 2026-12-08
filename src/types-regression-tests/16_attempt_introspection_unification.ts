@@ -24,25 +24,23 @@ import type {
   OperatorAttemptsNamespaceExternal,
   QueueHandlerAttempt,
   QueueHandlerAttemptWhereTemplate,
-  QueueRetentionContext,
-  QueueTerminalStatus,
   RequestCompensationEscalateToManualOutcome,
   RequestCompensationHandlerContext,
   RequestCompensationInfo,
   RequestCompensationNamespaceExternal,
   RequestCompensationResultFromBlock,
   RequestCompensationRow,
+  RequestCompensationTerminalStatus,
   RequestCompensationUniqueHandleExternal,
   RequestHandlerAttempt,
   RequestHandlerAttemptWhereTemplate,
   RequestHandleExternal,
-  RequestRetentionContext,
   SkipOutcome,
   CompensationBlockNamespaceExternal,
   WorkflowClient,
   WorkflowHandleExternal,
 } from "../types";
-import type { DeadLetterId, DeadLetterReason, RequestId } from "../types/schema";
+import type { DeadLetterId, RequestId } from "../types/schema";
 import type {
   InferRequestCompensationDef,
   InferRequestCompensationErrors,
@@ -125,15 +123,11 @@ const chargeStep = defineStep({
         });
         void rows[0]?.attemptNumber;
       }
-      if (ctx.info.status === "timed_out") {
-        // @ts-expect-error timed-out forward outcomes do not expose result
+      if (ctx.info.status === "cancelled") {
+        // @ts-expect-error cancelled forward outcomes do not expose result
         void ctx.info.result;
         void ctx.info.reason;
         await ctx.info.attempts.count();
-      }
-      if (ctx.info.status === "terminated") {
-        // @ts-expect-error terminated forward outcomes do not expose result
-        void ctx.info.result;
         await ctx.info.attempts.get(1);
       }
     },
@@ -338,14 +332,14 @@ async function _exerciseOperatorAttemptsNamespace(): Promise<void> {
   // @ts-expect-error get is identity-only; prefetch via find fields
   void operatorAttempts.get(3, { type: true, message: true });
 
-  const _handlesByQuery = await operatorAttempts.find(session, ({ attemptNumber }) =>
+  const _handlesByQuery = await operatorAttempts.find(({ attemptNumber }) =>
     eq(attemptNumber, 2),
   );
   type _FindHandles = Assert<
     IsEqual<typeof _handlesByQuery, readonly AttemptHandle<Attempt>[]>
   >;
 
-  const _handlesWithRow = await operatorAttempts.find(session, {
+  const _handlesWithRow = await operatorAttempts.find({
     fields: { failedAt: true },
   });
   type _FindWithRow = Assert<
@@ -355,14 +349,14 @@ async function _exerciseOperatorAttemptsNamespace(): Promise<void> {
     >
   >;
 
-  const _handles = await operatorAttempts.find(session, {
+  const _handles = await operatorAttempts.find({
     limit: 5,
   });
   type _FindHandlesLimited = Assert<
     IsEqual<typeof _handles, readonly AttemptHandle<Attempt>[]>
   >;
 
-  const _handlesWithRow2 = await operatorAttempts.find(session, {
+  const _handlesWithRow2 = await operatorAttempts.find({
     fields: { type: true },
   });
   type _FindManyWithRow = Assert<
@@ -372,16 +366,16 @@ async function _exerciseOperatorAttemptsNamespace(): Promise<void> {
     >
   >;
 
-  for (const handle of await operatorAttempts.find(session)) {
+  for (const handle of await operatorAttempts.find()) {
     type _IterHandle = Assert<IsEqual<typeof handle, AttemptHandle<Attempt>>>;
-    const _row = await handle.fetchRow(session, { fields: { startedAt: true } });
+    const _row = await handle.fetchRow({ fields: { startedAt: true } });
     type _Fetch = Assert<
       IsEqual<typeof _row, Pick<Attempt, "startedAt"> | undefined>
     >;
     void (0 as unknown as _Fetch);
   }
 
-  const _total = await operatorAttempts.count(session);
+  const _total = await operatorAttempts.count();
   type _Count = Assert<IsEqual<typeof _total, number>>;
 
   type _EntityHandleAlias = Assert<
@@ -392,7 +386,7 @@ async function _exerciseOperatorAttemptsNamespace(): Promise<void> {
   type _SyncHandleId = Assert<IsEqual<(typeof syncHandle)["id"], number>>;
   void (0 as unknown as _SyncHandleId);
 
-  const _freshRow = await syncHandle.fetchRow(session, {
+  const _freshRow = await syncHandle.fetchRow({
     fields: { attemptNumber: true },
   });
   type _FetchRowMasked = Assert<
@@ -417,13 +411,12 @@ async function _exerciseHaltsNamespace(): Promise<void> {
   });
 
   const _found = await workflowHandle.halts.find(
-    session,
     ({ status, afterStepId }) =>
       and(eq(status, "pending"), eq(afterStepId, 10)),
   );
   type _FoundHalts = Assert<IsEqual<typeof _found, readonly HaltHandle[]>>;
 
-  const _foundWithRow = await workflowHandle.halts.find(session, {
+  const _foundWithRow = await workflowHandle.halts.find({
     fields: { errorType: true, workflowId: true },
   });
   type _FoundHaltRow = Assert<
@@ -433,18 +426,18 @@ async function _exerciseHaltsNamespace(): Promise<void> {
     >
   >;
 
-  const many = await workflowHandle.halts.find(session);
+  const many = await workflowHandle.halts.find();
   type _ManyHalts = Assert<IsEqual<typeof many, readonly HaltHandle[]>>;
 
   for (const haltHandle of many) {
     type _HaltId = Assert<IsEqual<(typeof haltHandle)["id"], number>>;
     void (0 as unknown as _HaltId);
 
-    const _row = await haltHandle.fetchRow(session);
+    const _row = await haltHandle.fetchRow();
     type _FullRow = Assert<IsEqual<typeof _row, HaltRecord | undefined>>;
     void (0 as unknown as _FullRow);
 
-    const _masked = await haltHandle.fetchRow(session, {
+    const _masked = await haltHandle.fetchRow({
       fields: { status: true, errorMessage: true },
     });
     type _MaskedRow = Assert<
@@ -457,7 +450,6 @@ async function _exerciseHaltsNamespace(): Promise<void> {
   }
 
   const _total = await workflowHandle.halts.count(
-    session,
     ({ status }) => eq(status, "resolved"),
   );
   type _HaltCount = Assert<IsEqual<typeof _total, number>>;
@@ -518,21 +510,21 @@ async function _exerciseForwardRequestHandles(): Promise<void> {
   void (0 as unknown as _ForwardAttemptsNs);
 
   await compHandle.attempts.find(
-    session,
     ({ code }) => eq(code, "ForwardFail"),
     { fields: { manual: true, message: true } },
   );
 
-  await compHandle.compensation.fetchRow(session, {
+  await compHandle.compensation.fetchRow({
     fields: { status: true, payload: true },
   });
-  const compSkip: SkipOutcome = await compHandle.compensation.skip(session, {
-    undone: true,
-  });
+  const compSkip: SkipOutcome<RequestCompensationTerminalStatus> =
+    await compHandle.compensation.skip({
+      undone: true,
+    });
   void compSkip;
 
   const compEscalation: RequestCompensationEscalateToManualOutcome =
-    await compHandle.compensation.escalateToManual(session, {
+    await compHandle.compensation.escalateToManual({
       code: "CompFail",
       message: "Needs operator",
     });
@@ -551,7 +543,6 @@ async function _exerciseForwardRequestHandles(): Promise<void> {
   void (0 as unknown as _CompAttemptsUseCompErrors);
 
   await compHandle.compensation.attempts.find(
-    session,
     ({ code }) => eq(code, "CompFail"),
   );
 
@@ -560,13 +551,13 @@ async function _exerciseForwardRequestHandles(): Promise<void> {
   type _PlainHandle = Assert<IsEqual<typeof plainHandle, _PlainRequestHandle>>;
   // @ts-expect-error non-compensable requests omit `.compensation`
   void plainHandle.compensation;
-  await plainHandle.attempts.count(session);
+  await plainHandle.attempts.count();
 
   const voidId = "req-3" as RequestId<"aiuVoidCompRequest">;
   const voidHandle = client.requests.aiuVoidCompRequest.get(voidId);
-  await voidHandle.compensation.skip(session);
+  await voidHandle.compensation.skip();
   // @ts-expect-error void compensation skip does not accept a result argument
-  await voidHandle.compensation.skip(session, { undone: true });
+  await voidHandle.compensation.skip({ undone: true });
 }
 void _exerciseForwardRequestHandles;
 
@@ -589,43 +580,22 @@ type _CompletedHasResponse = Assert<
     : false
 >;
 
-type _ForwardInfoTimedOut = Extract<
+type _ForwardInfoCancelled = Extract<
   RequestCompensationInfo<
     { ok: boolean },
     InferRequestErrors<typeof compensableRequest>
   >,
-  { status: "timed_out" }
+  { status: "cancelled" }
 >;
-type _TimedOutHasReason = Assert<
+type _CancelledHasReason = Assert<
   IsEqual<
-    _ForwardInfoTimedOut["reason"],
-    "attempts_exhausted" | "deadline"
+    _ForwardInfoCancelled["reason"],
+    "timeout" | "scope_exit" | "workflow_ended"
   >
 >;
-
-type _ForwardInfoTerminated = Extract<
-  RequestCompensationInfo<
-    { ok: boolean },
-    InferRequestErrors<typeof compensableRequest>
-  >,
-  { status: "terminated" }
->;
-type _TerminatedHasAttempts = Assert<
-  "attempts" extends keyof _ForwardInfoTerminated ? true : false
->;
-
-type _ForwardInfoTimedOutAttempts = Assert<
+type _ForwardInfoCancelledAttempts = Assert<
   IsEqual<
-    _ForwardInfoTimedOut["attempts"],
-    HandlerAttemptsReadNamespace<
-      RequestHandlerAttempt<InferRequestErrors<typeof compensableRequest>>
-    >
-  >
->;
-
-type _ForwardInfoTerminatedAttempts = Assert<
-  IsEqual<
-    _ForwardInfoTerminated["attempts"],
+    _ForwardInfoCancelled["attempts"],
     HandlerAttemptsReadNamespace<
       RequestHandlerAttempt<InferRequestErrors<typeof compensableRequest>>
     >
@@ -664,85 +634,25 @@ client.requests.aiuCompensableRequest.registerHandler(
 );
 
 // =============================================================================
-// RETENTION CONTEXTS — handler-runtime attempt namespaces on finalize.
+// HANDLER REGISTRATIONS (DECLARATIVE RETENTION ON DEFINITIONS, #24)
 // =============================================================================
-
-type _QueueRetention = Assert<
-  IsEqual<
-    QueueRetentionContext<
-      InferRequestErrors<typeof emailQueue>,
-      { userId: string }
-    >,
-    {
-      readonly status: QueueTerminalStatus;
-      readonly reason: DeadLetterReason | null;
-      readonly message: { userId: string };
-      readonly attempts: HandlerAttemptsReadNamespace<
-        QueueHandlerAttempt<InferRequestErrors<typeof emailQueue>>
-      >;
-    }
-  >
->;
-
-type _RequestRetention = Assert<
-  RequestRetentionContext<
-    InferRequestErrors<typeof compensableRequest>,
-    { id: string },
-    { ok: boolean }
-  > extends
-    | {
-        readonly status: "resolved";
-        readonly payload: { id: string };
-        readonly response: { ok: boolean };
-        readonly attempts: HandlerAttemptsReadNamespace<
-          RequestHandlerAttempt<
-            InferRequestErrors<typeof compensableRequest>
-          >
-        >;
-      }
-    | {
-        readonly status: "timedOut";
-        readonly payload: { id: string };
-        readonly attempts: HandlerAttemptsReadNamespace<
-          RequestHandlerAttempt<
-            InferRequestErrors<typeof compensableRequest>
-          >
-        >;
-      }
-    ? true
-    : false
->;
 
 client.queues.aiuEmailQueue.registerHandler(async (_ctx) => undefined, {
   retryPolicy: { maxAttempts: 2 },
-  retentionPolicy: async (ctx) => {
-    type _Ctx = Assert<typeof ctx extends QueueRetentionContext<
-      InferRequestErrors<typeof emailQueue>,
-      { userId: string }
-    > ? true : false>;
-    void (0 as unknown as _Ctx);
-    await ctx.attempts.get(1, { attemptNumber: true, type: true });
-    return null;
-  },
 });
 
-client.requests.aiuCompensableRequest.registerHandler(async (_ctx) => ({ ok: true }), {
-  retryPolicy: { maxAttempts: 1 },
-  retentionPolicy: async (ctx) => {
-    if (ctx.status === "resolved") {
-      void ctx.response.ok;
-    }
-    await ctx.attempts.find(({ attemptNumber }) => eq(attemptNumber, 1));
-    return 3600;
+client.requests.aiuCompensableRequest.registerHandler(
+  async (_ctx) => ({ ok: true }),
+  {
+    retryPolicy: { maxAttempts: 1 },
   },
-});
+);
 
 // =============================================================================
 // DEAD-LETTER HANDLE — operator attempt namespace.
 // =============================================================================
 
 async function _exerciseDeadLetterAttempts(): Promise<void> {
-   
   const deadLetterId = "dl-1" as DeadLetterId<"aiuEmailQueue">;
   const handle: DeadLetterHandleExternal<
     "aiuEmailQueue",
@@ -764,7 +674,6 @@ async function _exerciseDeadLetterAttempts(): Promise<void> {
   void handle.attempts.get(1, { code: true, deadLetter: true });
 
   await handle.attempts.find(
-    session,
     ({ deadLetter }) => eq(deadLetter, true),
   );
 }
@@ -807,7 +716,7 @@ void (0 as unknown as _CompBlockHandleId);
 void (0 as unknown as _CompBlockHandleHasId);
 
 async function _exerciseCompBlockHandleFetchRow(): Promise<void> {
-  const _row = await _compBlockHandle.fetchRow(session, {
+  const _row = await _compBlockHandle.fetchRow({
     fields: { status: true, payload: true },
   });
   type _Row = Assert<
@@ -842,37 +751,26 @@ type _StepCompInfoAttempts = Assert<
   >
 >;
 
-type _StepCompInfoTimedOut = Extract<
+type _StepCompInfoCancelled = Extract<
   CompensationInfo<{ chargeId: string }>,
-  { status: "timed_out" }
+  { status: "cancelled" }
 >;
-type _StepTimedOutAttempts = Assert<
+type _StepCancelledAttempts = Assert<
   IsEqual<
-    _StepCompInfoTimedOut["attempts"],
+    _StepCompInfoCancelled["attempts"],
     HandlerAttemptsReadNamespace<Attempt>
   >
 >;
-type _StepTimedOutReason = Assert<
+type _StepCancelledReason = Assert<
   IsEqual<
-    _StepCompInfoTimedOut["reason"],
-    "attempts_exhausted" | "deadline"
+    _StepCompInfoCancelled["reason"],
+    "timeout" | "attempts_exhausted" | "scope_exit" | "workflow_ended"
   >
 >;
-
-type _StepCompInfoTerminated = Extract<
-  CompensationInfo<{ chargeId: string }>,
-  { status: "terminated" }
+type _StepCancelledNoResult = Assert<
+  "result" extends keyof _StepCompInfoCancelled ? false : true
 >;
-type _StepTerminatedAttempts = Assert<
-  IsEqual<
-    _StepCompInfoTerminated["attempts"],
-    HandlerAttemptsReadNamespace<Attempt>
-  >
->;
-type _StepTerminatedNoResult = Assert<
-  "result" extends keyof _StepCompInfoTerminated ? false : true
->;
-void (0 as unknown as _StepTerminatedNoResult);
+void (0 as unknown as _StepCancelledNoResult);
 
 // =============================================================================
 // CLIENT-LEVEL COMPENSATION NAMESPACES — global L1 search keyed by definition name.
@@ -910,18 +808,17 @@ type _VoidCompNs = Assert<
 
 async function _exerciseClientCompensationNamespaces(): Promise<void> {
   const handles =
-    await client.compensations.requests.aiuCompensableRequest.find(session);
+    await client.compensations.requests.aiuCompensableRequest.find();
   const found = handles[0];
   if (found) {
     void found.id;
-    await found.fetchRow(session, { fields: { status: true } });
+    await found.fetchRow({ fields: { status: true } });
     await found.attempts.find(
-      session,
       ({ code }) => eq(code, "CompFail"),
     );
   }
 
-  const _blocks = await client.compensations.steps.aiuChargeStep.find(session, {
+  const _blocks = await client.compensations.steps.aiuChargeStep.find({
     limit: 10,
   });
   type _Blocks = Assert<

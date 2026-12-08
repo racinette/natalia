@@ -6,6 +6,7 @@ export * from "./types/definitions/steps";
 export * from "./types/definitions/handlers";
 export * from "./types/definitions/requests";
 export * from "./types/definitions/messaging";
+export * from "./types/definitions/schedules";
 export * from "./types/definitions/workflow-headers";
 export * from "./types/definitions/authoring-kind";
 export * from "./types/definitions/workflow-contract";
@@ -77,14 +78,18 @@ export type {
   StreamAccessor,
 } from "./types/context/io-accessors";
 export type {
-  ListenableHandle,
-  Listener,
-  ListenerEvent,
+  SelectableChannel,
+  SelectEventForProperty,
+  SelectEvents,
+  SelectInputValidation,
+  Selector,
 } from "./types/context/selection";
 export type {
   ScheduleHandle,
   ScheduleOptions,
   ScheduleTick,
+  TicksHandle,
+  TicksOptions,
   WorkflowLogger,
 } from "./types/context/schedule-logger";
 export type {
@@ -94,14 +99,18 @@ export type {
   AttachedChildWorkflowStartOptions,
   ChannelSendSurface,
   ChildStartOptions,
+  ChildStartOptionsWithDeadline,
   ChildWorkflowUnifiedAccessor,
-  CompensationChildWorkflowAccessor,
-  CompensationChildWorkflowStartOptions,
   ExternalWorkflowAccessor,
   ExternalWorkflowHandle,
   ExternalWorkflowStartOptions,
+  InBodyScheduleHandle,
   QueueAccessor,
   RequestAccessor,
   RequestCallOptions,
+  RequestPriorityCallOptions,
+  RequestTimeoutCallOptions,
+  ScheduleCreateOptions,
+  ScheduleInBodyAccessor,
   TopicAccessor,
 } from "./types/context/call-builders";

@@ -1,6 +1,6 @@
 import type { StandardSchemaV1 } from "../standard-schema";
 import type { JsonInput } from "../json-input";
-import type { RetryPolicyOptions } from "../definitions/policies";
+import type { RetryPolicyOptions, TimeBoundary } from "../definitions/policies";
 
 declare const nataliaEntryBrand: unique symbol;
 declare const nataliaEntryValue: unique symbol;
@@ -34,8 +34,7 @@ export interface StepTimeoutCallOptions extends StepCallOptions {
 }
 
 export type StepBoundary =
-  | number
-  | Date
+  | TimeBoundary
   | { maxAttempts: number; seconds?: number }
   | { seconds: number; maxAttempts?: number }
   | { deadline: Date; maxAttempts?: number };
@@ -50,21 +49,51 @@ type SerializedInputFromOutput<T> = T extends Date
       ? { [K in keyof T]: SerializedInputFromOutput<T[K]> }
       : Extract<T, JsonInput>;
 
+type NonJsonBuiltinObject =
+  | Date
+  | RegExp
+  | ReadonlyMap<unknown, unknown>
+  | ReadonlySet<unknown>
+  | WeakMap<WeakKey, unknown>
+  | WeakSet<WeakKey>
+  | Promise<unknown>
+  | ((...args: never[]) => unknown);
+
+type ConstrainWireInput<T> = [T] extends [undefined]
+  ? T
+  : [T] extends [void]
+    ? void
+    : T extends NonJsonBuiltinObject
+      ? never
+      : T extends JsonInput
+        ? T
+        : T extends (infer U)[]
+          ? ConstrainWireInput<U>[]
+          : T extends readonly (infer U)[]
+            ? readonly ConstrainWireInput<U>[]
+            : T extends object
+              ? { [K in keyof T]: ConstrainWireInput<T[K]> }
+              : Extract<T, JsonInput>;
+
 export type SchemaInvocationInput<TSchema extends StandardSchemaV1> =
   unknown extends StandardSchemaV1.InferInput<TSchema>
     ? SerializedInputFromOutput<StandardSchemaV1.InferOutput<TSchema>>
     : StandardSchemaV1.InferInput<TSchema> extends infer TInput
-      ? TInput extends object
-        ? {
-            [K in keyof TInput]: unknown extends TInput[K]
-              ? StandardSchemaV1.InferOutput<TSchema> extends infer TOutputMap
-                ? K extends keyof TOutputMap
-                  ? SerializedInputFromOutput<TOutputMap[K]>
-                  : JsonScalarInput
-                : never
-              : TInput[K];
-          }
-        : TInput
+      ? TInput extends NonJsonBuiltinObject
+        ? never
+        : TInput extends readonly unknown[]
+          ? ConstrainWireInput<TInput>
+          : TInput extends object
+            ? {
+                [K in keyof TInput]: unknown extends TInput[K]
+                  ? StandardSchemaV1.InferOutput<TSchema> extends infer TOutputMap
+                    ? K extends keyof TOutputMap
+                      ? SerializedInputFromOutput<TOutputMap[K]>
+                      : JsonScalarInput
+                    : never
+                  : ConstrainWireInput<TInput[K]>;
+              }
+            : ConstrainWireInput<TInput>
       : never;
 
 export interface StepAccessor<TArgsSchema extends StandardSchemaV1, TResult> {
@@ -84,7 +113,7 @@ export type TimeoutResult<T> =
   | { ok: false; status: "timeout" };
 
 export interface JoinOptions {
-  readonly timeout: StepBoundary;
+  readonly timeout: TimeBoundary;
 }
 
 export type JoinTimeoutResult = { ok: false; status: "join_timeout" };

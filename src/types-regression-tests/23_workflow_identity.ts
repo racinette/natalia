@@ -1,20 +1,23 @@
-// Acceptance tests — mandatory workflow identity block and start/get semantics.
-//
-// These assertions target the NEW identity model. They must fail typecheck until
-// the implementation lands in workflow-headers, helpers, engine, and call-builders.
+// Regression tests — workflow identity block, optional child-only workflows (#6),
+// callback type enforcement (#21a), and positional (args, opts) start/get semantics (#12, #19).
 
 import { z } from "zod";
 import { createTestWorkflowClient } from "./test-client";
-import { session } from "./test-session";
 import {
   explicitKeyIdentity,
   orderIdIdentity,
   orderRequestedAtIdentity,
   tenantOrderIdentity,
 } from "./test-identity";
-import { defineWorkflow, defineWorkflowHeader, defineStep } from "../workflow";
+import {
+  defineSchedule,
+  defineStep,
+  defineWorkflow,
+  defineWorkflowHeader,
+} from "../workflow";
 import type {
   HasDeriveIdentity,
+  HasWorkflowIdentity,
   InferWorkflowIdentityInput,
   InferWorkflowIdentityOutput,
 } from "../types/helpers";
@@ -23,15 +26,110 @@ import type { WorkflowClientAccessor } from "../types/engine";
 import type { Assert, IsEqual } from "./type-assertions";
 
 // =============================================================================
-// 1. Mandatory identity block on defineWorkflow / defineWorkflowHeader
+// 1. Optional identity for child-only workflows (#6) & callback typechecking (#21a)
 // =============================================================================
 
-type _DefineWorkflowRequiresIdentity = Assert<
-  Parameters<typeof defineWorkflow>[0] extends { identity: unknown } ? true : false
+const childOnlyHeader = defineWorkflowHeader({
+  name: "childOnlyHeader",
+  args: z.object({ step: z.number() }),
+  metadata: z.undefined(),
+  result: z.object({ done: z.boolean() }),
+});
+
+const childOnlyWorkflow = defineWorkflow({
+  name: "childOnlyWorkflow",
+  args: z.object({ step: z.number() }),
+  metadata: z.undefined(),
+  result: z.object({ done: z.boolean() }),
+  async execute(ctx) {
+    return { done: ctx.args.step > 0 };
+  },
+});
+
+type _ChildHeaderNoIdentity = Assert<
+  IsEqual<HasWorkflowIdentity<typeof childOnlyHeader>, false>
 >;
-type _DefineWorkflowHeaderRequiresIdentity = Assert<
-  Parameters<typeof defineWorkflowHeader>[0] extends { identity: unknown } ? true : false
+type _ChildWfNoIdentity = Assert<
+  IsEqual<HasWorkflowIdentity<typeof childOnlyWorkflow>, false>
 >;
+
+// Child-only workflows are accepted in `childWorkflows`.
+const _parentWithChildOnly = defineWorkflow({
+  name: "parentWithChildOnly",
+  args: z.undefined(),
+  metadata: z.undefined(),
+  result: z.void(),
+  identity: explicitKeyIdentity,
+  childWorkflows: {
+    byHeader: childOnlyHeader,
+    byDef: childOnlyWorkflow,
+  },
+  async execute(ctx) {
+    await ctx.childWorkflows.byHeader({ step: 1 }, { metadata: undefined });
+    await ctx.childWorkflows.byDef({ step: 2 }, { metadata: undefined });
+  },
+});
+void _parentWithChildOnly;
+
+// Child-only workflows are rejected at top-level client registration,
+// externalWorkflows, and defineSchedule!
+// @ts-expect-error child-only workflow (no identity) cannot be registered on client.workflows
+createTestWorkflowClient({ childOnly: childOnlyWorkflow });
+
+defineWorkflow({
+  name: "rejectChildOnlyInExternal",
+  args: z.undefined(),
+  metadata: z.undefined(),
+  result: z.void(),
+  identity: explicitKeyIdentity,
+  // @ts-expect-error child-only workflow (no identity) cannot be used in externalWorkflows
+  externalWorkflows: { childOnly: childOnlyHeader },
+  async execute() {},
+});
+
+defineSchedule({
+  name: "rejectChildOnlySchedule",
+  // @ts-expect-error child-only workflow (no identity) cannot be targeted by defineSchedule
+  workflow: childOnlyWorkflow,
+  params: z.undefined(),
+  metadata: z.undefined(),
+  identity: explicitKeyIdentity,
+  expression: "0 * * * *",
+  start: () => ({
+    args: { step: 1 },
+    metadata: undefined,
+    identity: { key: "k" },
+  }),
+});
+
+// Callback typechecking (#21a): deriveIdentity return & deriveIdempotencyKey param
+// must match TIdentitySchema on both defineWorkflow and defineWorkflowHeader!
+// @ts-expect-error deriveIdentity return must match identity.schema input ({ key: string })
+defineWorkflowHeader({
+  name: "badHeaderDeriveReturn",
+  args: z.object({ id: z.string() }),
+  metadata: z.undefined(),
+  result: z.void(),
+  identity: {
+    schema: z.object({ key: z.string() }),
+    deriveIdentity: ({ args }) => ({ wrongField: args.id }),
+    deriveIdempotencyKey: (id) => id.key,
+  },
+});
+
+defineWorkflow({
+  name: "badWfDeriveKeyParam",
+  args: z.object({ id: z.string() }),
+  metadata: z.undefined(),
+  result: z.void(),
+  identity: {
+    schema: z.object({ key: z.string() }),
+    deriveIdentity: ({ args }) => ({ key: args.id }),
+    // @ts-expect-error id is typed as { key: string }, not `any`
+    deriveIdempotencyKey: (id) => id.nonExistentProp,
+  },
+  async execute() {},
+});
 
 const derivedIdentityHeader = defineWorkflowHeader({
   name: "derivedIdentityHeader",
@@ -75,9 +173,12 @@ const _tenantDerivedWorkflow = defineWorkflow({
 });
 
 // =============================================================================
-// 2. HasDeriveIdentity discriminates on deriveIdentity presence
+// 2. HasDeriveIdentity & HasWorkflowIdentity discriminate cleanly
 // =============================================================================
 
+type _TopLevelHasIdentity = Assert<
+  IsEqual<HasWorkflowIdentity<typeof _explicitIdentityWorkflow>, true>
+>;
 type _ExplicitHasDerive = Assert<
   IsEqual<HasDeriveIdentity<typeof _explicitIdentityWorkflow>, false>
 >;
@@ -93,7 +194,10 @@ type _HeaderDerivedHasDerive = Assert<
 // =============================================================================
 
 type _ExplicitIdentityOutput = Assert<
-  IsEqual<InferWorkflowIdentityOutput<typeof _explicitIdentityWorkflow>, { key: string }>
+  IsEqual<
+    InferWorkflowIdentityOutput<typeof _explicitIdentityWorkflow>,
+    { key: string }
+  >
 >;
 type _DerivedIdentityInput = Assert<
   IsEqual<
@@ -109,71 +213,78 @@ type _TenantIdentityOutput = Assert<
 >;
 
 // =============================================================================
-// 4. Client start — conditional identity field; idempotencyKey forbidden
+// 4. Client start — positional (args, opts), conditional identity, { handle, created }
 // =============================================================================
 
-declare const explicitClient: WorkflowClientAccessor<typeof _explicitIdentityWorkflow>;
-declare const derivedClient: WorkflowClientAccessor<typeof _derivedIdentityWorkflow>;
-declare const tenantClient: WorkflowClientAccessor<typeof _tenantDerivedWorkflow>;
+declare const explicitClient: WorkflowClientAccessor<
+  typeof _explicitIdentityWorkflow
+>;
+declare const derivedClient: WorkflowClientAccessor<
+  typeof _derivedIdentityWorkflow
+>;
+declare const tenantClient: WorkflowClientAccessor<
+  typeof _tenantDerivedWorkflow
+>;
 
 async function clientStartAssertions(): Promise<void> {
-  // explicit identity at start when no deriveIdentity
-  await explicitClient.start(session, {
+  const _res = await explicitClient.start(undefined, {
     identity: { key: "run-1" },
-    args: undefined,
     metadata: undefined,
   });
+  type _Created = Assert<IsEqual<typeof _res.created, boolean>>;
 
   // @ts-expect-error identity required when workflow has no deriveIdentity
-  await explicitClient.start(session, {
-    args: undefined,
+  await explicitClient.start(undefined, {
     metadata: undefined,
   });
 
-  await explicitClient.start(session, {
+  await explicitClient.start(undefined, {
     identity: { key: "run-2" },
-    args: undefined,
     metadata: undefined,
     // @ts-expect-error idempotencyKey is not a start option under the identity model
     idempotencyKey: "legacy-key",
   });
 
-  await explicitClient.start(session, {
-    args: undefined,
+  await explicitClient.start(undefined, {
     metadata: undefined,
     // @ts-expect-error identity.key must be a string
     identity: { key: 123 },
   });
 
-  await explicitClient.start(session, {
-    args: undefined,
+  await explicitClient.start(undefined, {
     metadata: undefined,
     // @ts-expect-error identity must match the declared schema shape
     identity: { orderId: "wrong-field" },
   });
 
   // deriveIdentity present => args + metadata only
-  await derivedClient.start(session, {
-    args: { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
-    metadata: undefined,
-  });
+  await derivedClient.start(
+    { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
+    {
+      metadata: undefined,
+    },
+  );
 
-  await derivedClient.start(session, {
-    // @ts-expect-error identity must not be passed when deriveIdentity is declared
-    identity: { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
-    args: { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
-    metadata: undefined,
-  });
+  await derivedClient.start(
+    { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
+    {
+      // @ts-expect-error identity must not be passed when deriveIdentity is declared
+      identity: { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
+      metadata: undefined,
+    },
+  );
 
-  await tenantClient.start(session, {
-    args: { orderId: "o-2" },
-    metadata: { tenantId: "t-1" },
-  });
+  await tenantClient.start(
+    { orderId: "o-2" },
+    {
+      metadata: { tenantId: "t-1" },
+    },
+  );
 }
 void clientStartAssertions;
 
 // =============================================================================
-// 5. Client .get — identity object only (not string key, not raw args)
+// 5. Client .get & .execute
 // =============================================================================
 
 async function clientGetAssertions(): Promise<void> {
@@ -186,7 +297,6 @@ async function clientGetAssertions(): Promise<void> {
   // @ts-expect-error lookup is by identity schema, not idempotency key string
   derivedClient.get("order:o-1");
 
-  // malformed identity shapes — wrong field or wrong value type
   // @ts-expect-error get requires the declared identity schema shape
   explicitClient.get({ orderId: "x" });
   // @ts-expect-error identity.key must be a string
@@ -195,33 +305,34 @@ async function clientGetAssertions(): Promise<void> {
 void clientGetAssertions;
 
 async function clientExecuteAssertions(): Promise<void> {
-  await explicitClient.execute(session, {
+  await explicitClient.execute(undefined, {
     identity: { key: "run-exec-1" },
-    args: undefined,
     metadata: undefined,
   });
 
   // @ts-expect-error identity required when workflow has no deriveIdentity
-  await explicitClient.execute(session, {
-    args: undefined,
+  await explicitClient.execute(undefined, {
     metadata: undefined,
   });
 
-  await derivedClient.execute(session, {
-    args: { orderId: "o-exec", requestedAt: "2027-01-01T00:00:00.000Z" },
-    metadata: undefined,
-  });
+  await derivedClient.execute(
+    { orderId: "o-exec", requestedAt: "2027-01-01T00:00:00.000Z" },
+    {
+      metadata: undefined,
+    },
+  );
 
-  await derivedClient.execute(session, {
-    args: { orderId: "o-exec-2", requestedAt: "2027-01-01T00:00:00.000Z" },
-    metadata: undefined,
-    // @ts-expect-error identity must not be passed when deriveIdentity is declared
-    identity: { orderId: "o-exec-2", requestedAt: "2027-01-01T00:00:00.000Z" },
-  });
+  await derivedClient.execute(
+    { orderId: "o-exec-2", requestedAt: "2027-01-01T00:00:00.000Z" },
+    {
+      metadata: undefined,
+      // @ts-expect-error identity must not be passed when deriveIdentity is declared
+      identity: { orderId: "o-exec-2", requestedAt: "2027-01-01T00:00:00.000Z" },
+    },
+  );
 
-  await explicitClient.execute(session, {
+  await explicitClient.execute(undefined, {
     identity: { key: "run-exec-2" },
-    args: undefined,
     metadata: undefined,
     // @ts-expect-error idempotencyKey is not a start/execute option under the identity model
     idempotencyKey: "legacy-exec-key",
@@ -282,7 +393,9 @@ const externalParent = defineWorkflow({
 void externalParent;
 
 declare const extDerived: ExternalWorkflowAccessor<typeof derivedIdentityHeader>;
-declare const extExplicit: ExternalWorkflowAccessor<typeof explicitExternalChildHeader>;
+declare const extExplicit: ExternalWorkflowAccessor<
+  typeof explicitExternalChildHeader
+>;
 
 extDerived.get({ orderId: "o-ext" });
 extExplicit.get({ orderId: "o-ext-2" });
@@ -374,32 +487,40 @@ const identityClient = createTestWorkflowClient({
 });
 
 async function e2eClientStart(): Promise<void> {
-  await identityClient.workflows.withDerive.start(session, {
-    metadata: undefined,
-    args: { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
-  });
-
-  await identityClient.workflows.withDerive.start(session, {
-    metadata: undefined,
-    // @ts-expect-error idempotencyKey forbidden on client start
-    idempotencyKey: "explicit-root",
-    args: { orderId: "o-2", requestedAt: "2027-01-01T00:00:00.000Z" },
-  });
-
-  // @ts-expect-error identity required when no deriveIdentity
-  await identityClient.workflows.withoutDerive.start(session, {
-    metadata: undefined,
-    args: { orderId: "o-3", requestedAt: "2027-01-01T00:00:00.000Z" },
-  });
-
-  await identityClient.workflows.withoutDerive.start(session, {
-    metadata: undefined,
-    identity: {
-      orderId: "o-4",
-      requestedAt: "2027-01-01T00:00:00.000Z",
+  await identityClient.workflows.withDerive.start(
+    { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
+    {
+      metadata: undefined,
     },
-    args: { orderId: "o-4", requestedAt: "2027-01-01T00:00:00.000Z" },
-  });
+  );
+
+  await identityClient.workflows.withDerive.start(
+    { orderId: "o-2", requestedAt: "2027-01-01T00:00:00.000Z" },
+    {
+      metadata: undefined,
+      // @ts-expect-error idempotencyKey forbidden on client start
+      idempotencyKey: "explicit-root",
+    },
+  );
+
+  await identityClient.workflows.withoutDerive.start(
+    { orderId: "o-3", requestedAt: "2027-01-01T00:00:00.000Z" },
+    // @ts-expect-error identity required when no deriveIdentity
+    {
+      metadata: undefined,
+    },
+  );
+
+  await identityClient.workflows.withoutDerive.start(
+    { orderId: "o-4", requestedAt: "2027-01-01T00:00:00.000Z" },
+    {
+      metadata: undefined,
+      identity: {
+        orderId: "o-4",
+        requestedAt: "2027-01-01T00:00:00.000Z",
+      },
+    },
+  );
 }
 void e2eClientStart;
 
@@ -434,14 +555,14 @@ const _compUndoIdentityStep = defineStep({
     result: z.void(),
     externalWorkflows: { ext: _compUndoExtHeader },
     async undo(ctx) {
-      await ctx.externalWorkflows.ext.start(undefined, {
+      ctx.externalWorkflows.ext.start(undefined, {
         metadata: undefined,
         identity: { key: "comp-ext-1" },
       });
       ctx.externalWorkflows.ext.get({ key: "comp-ext-1" });
 
       // @ts-expect-error explicit external start requires identity when no deriveIdentity
-      await ctx.externalWorkflows.ext.start(undefined, { metadata: undefined });
+      ctx.externalWorkflows.ext.start(undefined, { metadata: undefined });
 
       // @ts-expect-error external get is by identity object, not string key
       ctx.externalWorkflows.ext.get("comp-ext-1");

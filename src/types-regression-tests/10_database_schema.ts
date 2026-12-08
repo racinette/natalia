@@ -91,7 +91,6 @@ type _WorkflowStatus = Assert<
     | "failed"
     | "terminated"
     | "halted"
-    | "skipped"
   >
 >;
 
@@ -114,7 +113,7 @@ type _CompensationBlockStatus = Assert<
 // Halt status unions — already published by step 09; included for symmetry
 // since the schema's `halt` table check constraint is the source of truth.
 type _WorkflowHaltStatus = Assert<
-  IsEqual<WorkflowHaltStatus, "pending" | "resolved">
+  IsEqual<WorkflowHaltStatus, "pending" | "resolved" | "abandoned">
 >;
 type _CompensationBlockHaltStatus = Assert<
   IsEqual<CompensationBlockHaltStatus, "pending" | "resolved" | "skipped">
@@ -149,7 +148,8 @@ const allStepTypes: readonly StepType[] = [
   "queue_enqueue",
   "topic_publish",
   "channel_send",
-  "start_detached",
+  "start_external",
+  "schedule_command",
 ];
 void allStepTypes;
 

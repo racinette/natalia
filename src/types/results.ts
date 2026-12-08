@@ -2,18 +2,18 @@ import type { ErrorDefinitions } from "./definitions/errors";
 import type { JsonInput } from "./json-input";
 import type { SchemaInvocationInput } from "./context/entries";
 import type { StandardSchemaV1 } from "./standard-schema";
-import type { OperatorSession } from "./session";
+import type {
+  CompensationBlockStatus,
+} from "./definitions/steps";
+import type {
+  RequestCompensationStatus,
+  WorkflowTerminalStatus,
+} from "./schema";
 
 // =============================================================================
 // ERROR TYPES
 // =============================================================================
 
-/**
- * Throwable business error created by `ctx.errors.X(...)`.
- *
- * The engine recognizes these only against the local definition's declared
- * error map and serializes them as `ErrorValue<TErrorDefinitions>`.
- */
 export class ExplicitError<
   TCode extends string = string,
   TDetails = unknown,
@@ -29,13 +29,6 @@ export class ExplicitError<
   }
 }
 
-/**
- * Serializable representation of a declared business error.
- *
- * Carries the `type: "ExplicitError"` discriminator so external callers can
- * distinguish declared business failures from arbitrary thrown values
- * captured as `Failure` records.
- */
 export type ErrorValue<TErrors> = {
   [K in keyof TErrors & string]: {
     readonly type: "ExplicitError";
@@ -49,39 +42,17 @@ export type ErrorValue<TErrors> = {
   };
 }[keyof TErrors & string];
 
-/**
- * Workflow failure surface visible to external callers.
- */
 export type FailureInfo<TWorkflowErrors> = ErrorValue<TWorkflowErrors>;
 
 // =============================================================================
 // COMPENSATION BLOCK INSTANCE ID
 // =============================================================================
 
-/**
- * Branded opaque public id for a compensation block instance.
- *
- * Compensation block instances are addressable through the parent workflow's
- * `compensations.<step>` query namespace (step 12). The `__step` phantom
- * prevents ids from different compensable steps being assignable to each
- * other at the type level.
- *
- * Internally a `CompensationId<TStep>` is the workflow id of the
- * compensation block instance (`workflow` table row, see `REFACTOR.MD` Part
- * 8). Externally that detail is not exposed.
- */
 export type CompensationId<TStep> = string & {
   readonly __brand: "CompensationId";
   readonly __step: TStep;
 };
 
-/**
- * Per-try outcome record for a retried operation.
- *
- * Error fields (`message`, `type`, `details`) are nullable — a try may end
- * without structured error info (for example a successful step `execute`
- * return, or a throw with no message).
- */
 export interface Failure {
   readonly startedAt: Date;
   readonly failedAt: Date;
@@ -90,17 +61,10 @@ export interface Failure {
   readonly details: JsonInput | undefined;
 }
 
-/**
- * A single execution attempt on a retried operation (1-indexed
- * `attemptNumber`).
- */
 export interface Attempt extends Failure {
   readonly attemptNumber: number;
 }
 
-/**
- * Throwable error for structured, JSON-serializable attempt failure details.
- */
 export class AttemptError extends Error {
   readonly type: string | null;
   readonly details: JsonInput | undefined;
@@ -121,27 +85,16 @@ export class AttemptError extends Error {
 // QUEUE HANDLER ERRORS
 // =============================================================================
 
-/**
- * Loose error fields captured when persisting a schema-backed details payload
- * fails, or when extracting an unhandled throw.
- */
 export type BaseError = {
   readonly message: string | null;
   readonly type: string | null;
   readonly details: JsonInput | undefined;
 };
 
-/**
- * Retry / dead-letter disposition passed to every queue error factory call.
- */
 export type QueueErrorDisposition = {
   readonly deadLetter: boolean;
 };
 
-/**
- * Factory map for `ctx.errors` inside queue handlers — mirrors workflow
- * `ErrorFactories`, with a required `{ deadLetter }` options bag on each call.
- */
 export type QueueErrorFactories<TErrors extends ErrorDefinitions> = {
   [K in keyof TErrors & string]: TErrors[K] extends true
     ? (
@@ -160,9 +113,6 @@ export type QueueErrorFactories<TErrors extends ErrorDefinitions> = {
       : never;
 };
 
-/**
- * Throwable error created by `ctx.errors.X(...)` in a queue handler.
- */
 export class QueueHandlerDeclaredError<
   TCode extends string = string,
   TDetails = unknown,
@@ -185,15 +135,6 @@ export class QueueHandlerDeclaredError<
   }
 }
 
-/**
- * Outcome of persisting a declared error's optional schema-backed `details`
- * payload on a queue handler attempt.
- *
- * `serialization_error` means the handler threw a declared error with
- * `details`, but validation/persistence failed — handler disposition
- * (`deadLetter`, `code`, `message`) is unchanged; only structured observability
- * degrades.
- */
 export type QueueHandlerAttemptDetails<TDetails> = [TDetails] extends [never]
   ? { readonly status: "unspecified" }
   :
@@ -209,12 +150,6 @@ export type QueueHandlerAttemptDetails<TDetails> = [TDetails] extends [never]
         }
       | { readonly ok: false; readonly status: "unspecified" };
 
-/**
- * Attempt record for a declared queue handler error (`code` is non-null).
- *
- * `message` is always a string when `code` is set — declared errors require a
- * message at the factory call site.
- */
 export type DeclaredQueueHandlerAttempt<
   TErrors extends ErrorDefinitions,
   TCode extends keyof TErrors & string,
@@ -232,9 +167,6 @@ export type DeclaredQueueHandlerAttempt<
       >;
 };
 
-/**
- * Attempt record for an unhandled queue handler throw (no declared `code`).
- */
 export type UnhandledQueueHandlerAttempt = {
   readonly attemptNumber: number;
   readonly deadLetter: boolean;
@@ -244,10 +176,6 @@ export type UnhandledQueueHandlerAttempt = {
   readonly details: { readonly status: "unspecified" };
 };
 
-/**
- * Per-try outcome record for a retried queue message handler (1-indexed
- * `attemptNumber`).
- */
 export type QueueHandlerAttempt<
   TErrors extends ErrorDefinitions = Record<string, never>,
 > =
@@ -261,15 +189,12 @@ export type QueueHandlerAttempt<
           >;
         }[keyof TErrors & string]);
 
-/** Predicate template for generic step/topic attempt rows. */
 export type AttemptWhereTemplate = Attempt;
 
-/** Predicate template for queue handler attempt rows. */
 export type QueueHandlerAttemptWhereTemplate<
   TErrors extends ErrorDefinitions = Record<string, never>,
 > = QueueHandlerAttempt<TErrors>;
 
-/** Predicate template for request handler attempt rows. */
 export type RequestHandlerAttemptWhereTemplate<
   TErrors extends ErrorDefinitions = Record<string, never>,
 > = RequestHandlerAttempt<TErrors>;
@@ -278,18 +203,10 @@ export type RequestHandlerAttemptWhereTemplate<
 // REQUEST HANDLER ERRORS
 // =============================================================================
 
-/**
- * Manual / retry disposition passed to every request error factory call.
- */
 export type RequestErrorDisposition = {
   readonly manual: boolean;
 };
 
-/**
- * Factory map for `ctx.errors` inside forward and compensation request
- * handlers — each call requires `{ manual }` to choose retry vs manual
- * escalation.
- */
 export type RequestErrorFactories<TErrors extends ErrorDefinitions> = {
   [K in keyof TErrors & string]: TErrors[K] extends true
     ? (
@@ -308,10 +225,6 @@ export type RequestErrorFactories<TErrors extends ErrorDefinitions> = {
       : never;
 };
 
-/**
- * Throwable error created by `ctx.errors.X(...)` in a request handler or
- * request compensation handler.
- */
 export class RequestHandlerDeclaredError<
   TCode extends string = string,
   TDetails = unknown,
@@ -334,15 +247,8 @@ export class RequestHandlerDeclaredError<
   }
 }
 
-/**
- * Outcome of persisting a declared error's optional schema-backed `details`
- * payload on a request handler attempt.
- */
 export type RequestHandlerAttemptDetails<TDetails> = QueueHandlerAttemptDetails<TDetails>;
 
-/**
- * Attempt record for a declared request handler error (`code` is non-null).
- */
 export type DeclaredRequestHandlerAttempt<
   TErrors extends ErrorDefinitions,
   TCode extends keyof TErrors & string,
@@ -360,9 +266,6 @@ export type DeclaredRequestHandlerAttempt<
       >;
 };
 
-/**
- * Attempt record for an unhandled request handler throw (no declared `code`).
- */
 export type UnhandledRequestHandlerAttempt = {
   readonly attemptNumber: number;
   readonly manual: boolean;
@@ -372,10 +275,6 @@ export type UnhandledRequestHandlerAttempt = {
   readonly details: { readonly status: "unspecified" };
 };
 
-/**
- * Per-try outcome record for a retried request handler (1-indexed
- * `attemptNumber`).
- */
 export type RequestHandlerAttempt<
   TErrors extends ErrorDefinitions = Record<string, never>,
 > =
@@ -389,16 +288,6 @@ export type RequestHandlerAttempt<
           >;
         }[keyof TErrors & string]);
 
-/**
- * Writable escalation record for {@link RequestHandleExternal.escalateToManual} —
- * mirrors {@link RequestHandlerAttempt} minus engine-owned `attemptNumber` and
- * `manual`, with schema-backed `details` as invocation input (not the
- * persisted `RequestHandlerAttemptDetails` union).
- */
-/**
- * Untyped external escalation — `message` only (optional `type`). Omit `code`;
- * the engine persists `code: null` on the attempt row.
- */
 export type RequestUntypedManualEscalationInput = {
   readonly message: string;
   readonly type?: string | null;
@@ -419,10 +308,6 @@ export type RequestDeclaredManualEscalationInput<
       };
 }[keyof TErrors & string];
 
-/**
- * When `code` is omitted, escalation is untyped (`message`, optional `type`).
- * When `code` is set, it must be a declared error with the matching shape.
- */
 export type RequestManualEscalationInput<
   TErrors extends ErrorDefinitions = Record<string, never>,
 > =
@@ -431,87 +316,100 @@ export type RequestManualEscalationInput<
       ? never
       : RequestDeclaredManualEscalationInput<TErrors>);
 
-/**
- * Signals that a topic consumer failure is permanent — the runtime should not
- * retry and should proceed to the exhaustion path (`onConsumeError`).
- */
-export class UnrecoverableError extends Error {
-  constructor(message?: string) {
+// =============================================================================
+// TOPIC CONSUMER ERRORS
+// =============================================================================
+
+export type TopicErrorAction = "skip" | "halt" | "retry";
+
+export type TopicErrorDisposition = {
+  readonly action: TopicErrorAction;
+};
+
+export type TopicErrorFactories<TErrors extends ErrorDefinitions> = {
+  [K in keyof TErrors & string]: TErrors[K] extends true
+    ? (
+        message: string,
+        options: TopicErrorDisposition,
+      ) => TopicHandlerDeclaredError<K, undefined>
+    : TErrors[K] extends StandardSchemaV1<unknown, unknown>
+      ? (
+          message: string,
+          details: SchemaInvocationInput<TErrors[K]>,
+          options: TopicErrorDisposition,
+        ) => TopicHandlerDeclaredError<
+          K,
+          StandardSchemaV1.InferOutput<TErrors[K]>
+        >
+      : never;
+};
+
+export class TopicHandlerDeclaredError<
+  TCode extends string = string,
+  TDetails = unknown,
+> extends Error {
+  readonly code: TCode;
+  readonly details: TDetails;
+  readonly action: TopicErrorAction;
+
+  constructor(
+    code: TCode,
+    message: string,
+    details: TDetails,
+    action: TopicErrorAction,
+  ) {
     super(message);
-    this.name = "UnrecoverableError";
+    this.name = "TopicHandlerDeclaredError";
+    this.code = code;
+    this.details = details;
+    this.action = action;
   }
 }
 
-/** Predicate template for halt rows on `workflow.halts`. */
 export type HaltWhereTemplate = HaltRecord;
 
-/**
- * Serializable error object for a failed workflow.
- * Workflows don't retry, so there's no `attempt` field.
- */
 export interface WorkflowExecutionError {
-  /** Error message */
   readonly message: string;
-  /** Error class name (e.g. "TypeError", "Error") */
   readonly type: string;
-  /** Epoch milliseconds when the error occurred */
   readonly timestamp: number;
-  /** Optional structured details */
   readonly details?: Record<string, unknown>;
 }
 
-/**
- * Reason for workflow termination (non-failure terminal path).
- */
 export type WorkflowTerminationReason =
   | "deadline_exceeded"
   | "terminated_by_signal"
   | "terminated_by_parent";
 
 // =============================================================================
-// HALT STATUS — OPERATOR VISIBILITY
+// HALT STATUS & RECORD
 // =============================================================================
 
 /**
- * Durable halt state for workflow execution halts.
- *
- * Workflow execution halts pause the workflow at the point of an unrecognised
- * throw. They are resolved automatically by patch + replay, or by `skip(...)`
- * on the workflow handle (which transitions the workflow to `'skipped'` and
- * records an operator-supplied result).
+ * Durable halt state for workflow execution halts:
+ * - `'pending'` — currently halted awaiting patch + replay or termination.
+ * - `'resolved'` — resumed past the faulting point via patch + replay.
+ * - `'abandoned'` — workflow was terminated (`sigterm` / `sigkill`) while halted.
  */
-export type WorkflowHaltStatus = "pending" | "resolved";
+export type WorkflowHaltStatus = "pending" | "resolved" | "abandoned";
 
 /**
- * Durable halt state for compensation block instance halts.
- *
- * Compensation block instances are isolated; if `undo` throws unrecognised,
- * the instance is halted. The operator can either patch + replay or
- * `skip(...)` the compensation block instance, which records the synthesised
- * result and abandons the running `undo`.
+ * Durable halt state for step compensation block halts:
+ * - `'pending'` — currently halted awaiting patch + replay or `skip(result)`.
+ * - `'resolved'` — resumed past the faulting point via patch + replay.
+ * - `'skipped'` — resolved manually by operator `skip(result)`.
  */
 export type CompensationBlockHaltStatus =
   | "pending"
   | "resolved"
   | "skipped";
 
-// =============================================================================
-// HALT RECORD — DURABLE ROW
-// =============================================================================
+export type HaltStatus = WorkflowHaltStatus | CompensationBlockHaltStatus;
 
-/**
- * Durable record of a halt — one row per occurrence in the unified `halt`
- * table (`REFACTOR.MD` Part 3). One table covers every workflow kind in the
- * system (execution workflows, base compensation workflows, and compensation
- * block instances). The differences between workflow kinds are at the
- * operator-action layer (which actions are available against which kinds),
- * not at the halt-table layer.
- */
 export interface HaltRecord {
   readonly id: number;
   readonly workflowId: string;
   readonly afterStepId: number | null;
-  readonly status: WorkflowHaltStatus | CompensationBlockHaltStatus;
+  readonly status: HaltStatus;
   readonly errorType: string | null;
   readonly errorMessage: string | null;
   readonly errorStacktrace: string | null;
@@ -521,101 +419,65 @@ export interface HaltRecord {
 }
 
 // =============================================================================
-// OPERATOR-ACTION VERBS — TYPE-LEVEL SIGNATURES
-//
-// `REFACTOR.MD` Part 3 defines three terminal-action verbs on operator-
-// addressable workflow rows: `sigkill()`, `sigterm()`, and `skip(result, opts?)`.
-//
-// Step 09 defines the verb signature types here. Step 12 plugs them onto the
-// concrete handles (`WorkflowHandleExternal`, `CompensationBlockUniqueHandleExternal`).
+// OPERATOR-ACTION OUTCOMES & VERBS
 // =============================================================================
 
-/**
- * Strategy for `skip(...)` on a workflow.
- *
- * - `"sigterm"` (default): cancel in-flight work via `AbortSignal`, then run
- *   the compensation stack before transitioning to `'skipped'`.
- * - `"sigkill"`: abandon in-flight work without raising any abort and without
- *   running compensation; transition immediately to `'skipped'`.
- */
-export type SkipStrategy = "sigterm" | "sigkill";
+export type SigkillOutcome =
+  | { readonly status: "terminated" }
+  | { readonly status: "already_terminal"; readonly current: WorkflowTerminalStatus }
+  | { readonly status: "not_found" };
 
-/**
- * Options for {@link WorkflowOperatorActions.skip} beyond the required session.
- */
-export interface SkipOptions {
-  readonly strategy?: SkipStrategy;
-}
-
-/** Outcome of a `sigkill()` invocation. Status is set on the workflow row. */
-export interface SigkillOutcome {
-  readonly status: "terminated";
-}
-
-/**
- * Outcome of a `sigterm()` invocation. The workflow runs the compensation
- * stack and transitions to `'completed'` or `'failed'` depending on the
- * compensation outcome.
- */
 export type SigtermOutcome =
-  | { readonly status: "completed" }
-  | { readonly status: "failed" };
+  | { readonly status: "terminated" }
+  | { readonly status: "already_terminal"; readonly current: WorkflowTerminalStatus }
+  | { readonly status: "not_found" };
 
-/** Outcome of a `skip(result, opts?)` invocation. Status is `'skipped'`. */
-export interface SkipOutcome {
-  readonly status: "skipped";
-}
+export type StepCompensationTerminalStatus = Extract<
+  CompensationBlockStatus,
+  "completed" | "skipped"
+>;
+
+export type RequestCompensationTerminalStatus = Extract<
+  RequestCompensationStatus,
+  "completed" | "skipped"
+>;
+
+export type SkipOutcome<
+  TTerminal extends string = StepCompensationTerminalStatus,
+> =
+  | { readonly status: "skipped" }
+  | { readonly status: "already_terminal"; readonly current: TTerminal }
+  | { readonly status: "not_found" };
 
 /**
- * Operator-action verbs available on globally-addressable workflows
- * (root execution workflows and independent roots started via
- * `externalWorkflows.<name>.start`).
+ * Operator-action verbs on globally addressable workflows.
  *
- * The `skip(...)` overload set is conditional on the workflow's result
- * schema: when `TResult` is `void`, `skip()` accepts zero data arguments
- * (just options); otherwise the operator-supplied result is required.
+ * Workflows do not expose `skip` (their body is stateful); halted workflows
+ * exit via patch + replay or `sigterm` / `sigkill`.
  */
-export interface WorkflowOperatorActions<TResult> {
-  sigkill<TRaw>(session: OperatorSession<TRaw>): Promise<SigkillOutcome>;
-  sigterm<TRaw>(session: OperatorSession<TRaw>): Promise<SigtermOutcome>;
-  skip<TRaw>(
-    session: OperatorSession<TRaw>,
-    ...args: [TResult] extends [void]
-      ? [opts?: SkipOptions]
-      : [result: TResult, opts?: SkipOptions]
-  ): Promise<SkipOutcome>;
+export interface WorkflowOperatorActions {
+  sigkill(): Promise<SigkillOutcome>;
+  sigterm(): Promise<SigtermOutcome>;
 }
 
 /**
- * Operator-action verbs available on compensation block instances.
+ * Operator-action verbs on isolated step compensation blocks.
  *
- * Compensation blocks expose only `skip(result)` — no `sigkill`, no
- * `sigterm`, no strategy choice. For compensation, `skip` IS abandonment
- * with an operator-supplied result. There is no graceful alternative
- * because compensation blocks have no compensation stack of their own
- * (Part 6 forbids recursive compensation).
+ * `skip` is valid on any non-terminal compensation block (halted or running),
+ * abandoning a running `undo` and recording the operator-supplied result.
  */
 export interface CompensationBlockOperatorActions<TResult> {
-  skip<TRaw>(
-    session: OperatorSession<TRaw>,
-    ...args: [TResult] extends [void]
-      ? []
-      : [result: TResult]
-  ): Promise<SkipOutcome>;
+  skip(
+    ...args: [TResult] extends [void] ? [] : [result: TResult]
+  ): Promise<SkipOutcome<StepCompensationTerminalStatus>>;
 }
 
 // =============================================================================
 // RESULT TYPES — TERMINAL WAIT
-//
-// Returned by `WorkflowHandleExternal.wait()` and
-// `WorkflowClientAccessor.execute()`. Discriminates the workflow's terminal
-// outcome — completed (with the typed result), failed (with the typed
-// declared business error), or terminated (with a runtime termination
-// reason).
 // =============================================================================
 
 export type WorkflowResult<T, TError = WorkflowExecutionError> =
-  | { ok: true; status: "complete"; data: T }
+  | { ok: true; status: "completed"; data: T }
   | { ok: false; status: "failed"; error: TError }
   | {
       ok: false;
@@ -623,110 +485,55 @@ export type WorkflowResult<T, TError = WorkflowExecutionError> =
       reason: WorkflowTerminationReason;
     };
 
+export type WorkflowWaitResult<T, TError = WorkflowExecutionError> =
+  | WorkflowResult<T, TError>
+  | { ok: false; status: "not_found" };
+
 // =============================================================================
-// RESULT TYPES — CHANNELS, STREAMS, EVENTS
+// RESULT TYPES — EXTERNAL CHANNELS, STREAMS, EVENTS, ATTRIBUTES
 // =============================================================================
 
-/**
- * Result of sending a message to a channel (engine level).
- */
 export type ChannelSendResult =
   | { ok: true; status: "sent" }
   | { ok: false; status: "not_found" };
 
-/**
- * Result of a blocking external stream read at a fixed offset.
- *
- * Waits until the record is committed. When the owning instance has reached a
- * terminal state and `offset` is at or beyond the append length, resolves
- * immediately with `{ status: "never" }` — no further records will appear.
- *
- * Pass {@link ExternalWaitOptions.signal} to stop waiting; an aborted signal
- * rejects with `AbortError` (native behaviour — no typed timeout outcome).
- */
 export type StreamReadResult<T> =
   | { ok: true; status: "read"; data: T; offset: number }
-  | { ok: false; status: "never" };
+  | { ok: false; status: "never" }
+  | { ok: false; status: "not_found" };
 
-/**
- * Result of a non-blocking external stream read at a fixed offset.
- *
- * `{ status: "not_found" }` means the record is not committed yet but the
- * instance is still running. `{ status: "never" }` means the instance is
- * terminal and the offset will never exist.
- */
 export type StreamReadNowaitResult<T> =
   | { ok: true; status: "read"; data: T; offset: number }
-  | { ok: false; status: "not_found" }
-  | { ok: false; status: "never" };
+  | { ok: false; status: "not_set" }
+  | { ok: false; status: "never" }
+  | { ok: false; status: "not_found" };
 
-/**
- * Result of waiting for an event.
- * "never" means the event will never be set — the workflow reached a terminal
- * state without setting it.
- */
 export type EventWaitResult =
   | { ok: true; status: "set" }
   | { ok: false; status: "never" }
-  | { ok: false; status: "timeout" };
+  | { ok: false; status: "not_found" };
 
-/**
- * Result of waiting for an event without timeout.
- * When no timeout is specified, timeout cannot occur.
- */
-export type EventWaitResultNoTimeout =
-  | { ok: true; status: "set" }
-  | { ok: false; status: "never" };
-
-/**
- * Result of checking if an event is set (non-blocking).
- */
 export type EventCheckResult =
   | { ok: true; status: "set" }
   | { ok: false; status: "not_set" }
   | { ok: false; status: "never" }
   | { ok: false; status: "not_found" };
 
-/**
- * Result of blocking attribute read (long-poll) on an external handle.
- */
 export type AttributeGetResult<T> =
   | { ok: true; status: "ok"; value: T; version: number }
-  | { ok: false; status: "never" };
+  | { ok: false; status: "never" }
+  | { ok: false; status: "not_found" };
 
-/**
- * Result of non-blocking attribute read on an external handle.
- */
 export type AttributeGetNowaitResult<T> =
   | { ok: true; status: "ok"; value: T; version: number }
   | { ok: false; status: "not_set" }
-  | { ok: false; status: "never" };
+  | { ok: false; status: "never" }
+  | { ok: false; status: "not_found" };
 
 // =============================================================================
 // EXTERNAL WAIT OPTIONS
 // =============================================================================
 
-/**
- * Options for engine-level (runtime) wait operations.
- *
- * Engine-level waits are runtime concerns — not recorded in the execution log.
- * Use `AbortSignal.timeout(ms)` for time-based waits, or wire up an
- * `AbortController` for cancellation driven by HTTP request lifecycle,
- * process shutdown, user action, etc.
- *
- * @example
- * ```typescript
- * // Time-based wait (5 seconds)
- * await handle.wait({ signal: AbortSignal.timeout(5_000) });
- *
- * // Cancellable wait
- * const controller = new AbortController();
- * await handle.wait({ signal: controller.signal });
- * // elsewhere: controller.abort();
- * ```
- *
- * If the signal aborts, wait operations reject with AbortError.
- */
 export interface ExternalWaitOptions {
   signal?: AbortSignal;
 }

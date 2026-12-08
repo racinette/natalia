@@ -1,7 +1,11 @@
 import type { StandardSchemaV1 } from "../standard-schema";
-import type { ChannelDefinitions } from "../definitions/primitives";
 import type {
   HasDeriveIdentity,
+  HasScheduleDeriveIdentity,
+  InferScheduleIdentityInput,
+  InferScheduleIdentityOutput,
+  InferScheduleMetadataInput,
+  InferScheduleParamsSchema,
   InferWorkflowChannels,
   InferWorkflowErrors,
   InferWorkflowIdentityInput,
@@ -9,41 +13,32 @@ import type {
   InferWorkflowMetadataInput,
   InferWorkflowResult,
 } from "../helpers";
+import type { ChannelDefinitions } from "../definitions/primitives";
 import type {
-  QueueEnqueueOptions,
-  QueueEnqueueOptionsWithRequiredTtl,
-  TopicDefinition,
-} from "../definitions/messaging";
-import type { DeadlineOptions, RequiredInvocationField, RetentionSetter } from "../definitions/policies";
-import type { AnyWorkflowReference } from "../definitions/workflow-headers";
-import type { ErrorValue, WorkflowResult } from "../results";
-import type { RequestEntry, SchemaInvocationInput, StepBoundary, TimeoutResult, WorkflowEntry } from "./entries";
-
-// =============================================================================
-// EXTERNAL WORKFLOW HANDLE
-//
-// A handle to a globally addressable independent workflow instance. Returned by
-// `ctx.externalWorkflows.<name>.get(...)` and `.start(...)`.
-// Send-only — no awaitable result, no lifecycle control.
-// =============================================================================
+  DeadlineOptions,
+  RequiredInvocationField,
+  TimeBoundary,
+} from "../definitions/policies";
+import type { AnyScheduleDefinition } from "../definitions/schedules";
+import type { TopicDefinition } from "../definitions/messaging";
+import type {
+  AnyWorkflowReference,
+  TopLevelWorkflowReference,
+} from "../definitions/workflow-headers";
+import type { ErrorValue } from "../results";
+import type {
+  RequestEntry,
+  SchemaInvocationInput,
+  TimeoutResult,
+  WorkflowEntry,
+} from "./entries";
 
 declare const nataliaAttachedChildWorkflowEntryBrand: unique symbol;
 
-/**
- * Channel-send surface on a handle to a running workflow.
- *
- * Exposed on **`ExternalWorkflowHandle`**, on **`AttachedChildWorkflowScopeHandle`**
- * inside `ctx.scope` bodies, and on operator introspection handles where the
- * type allows.
- *
- * The **direct** return value of `ctx.childWorkflows.<name>(...)` in the workflow
- * body is await-only (`AttachedChildWorkflowEntry`) — it intentionally does
- * **not** intersect this surface. Message a child from the parent body only via
- * a scope entry + `handles.*.channels.*.send` while the child runs.
- *
- * Send is a buffered operation — returns plain `void`; the message is visible
- * to the receiving workflow only after the caller's next batch commit.
- */
+// =============================================================================
+// SHARED CHANNEL SEND SURFACE
+// =============================================================================
+
 export interface ChannelSendSurface<
   TChannels extends ChannelDefinitions = Record<string, never>,
 > {
@@ -59,7 +54,6 @@ export interface ChannelSendSurface<
  *
  * Returned by `ctx.externalWorkflows.<name>.get(...)` and `.start(...)`.
  * Send-only: `channels.<name>.send(...)` plus the workflow's `idempotencyKey`.
- * No awaitable result; no lifecycle control.
  */
 export interface ExternalWorkflowHandle<
   TChannels extends ChannelDefinitions = Record<string, never>,
@@ -69,45 +63,39 @@ export interface ExternalWorkflowHandle<
 
 // =============================================================================
 // CHILD WORKFLOW ACCESSORS
-//
-// `ctx.childWorkflows.<name>(...)` returns an `AttachedChildWorkflowEntry`
-// (await-only). Scope bodies receive `AttachedChildWorkflowScopeHandle`
-// (join + channels). Independent roots are started or referenced through
-// `ctx.externalWorkflows.<name>.get/.start` → `ExternalWorkflowHandle`.
 // =============================================================================
 
 /**
- * Optional invocation extras for child workflow calls (metadata, seed, and an
- * optional execution deadline). Workflow args are the first call argument,
- * like `ctx.steps.X(args)`.
- *
- * `idempotencyKey` is omitted — child workflows are parent-scoped, not globally
- * keyed. To start an independent root, use `ctx.externalWorkflows.<name>.start`.
+ * Child start options without an execution deadline.
  */
 export type AttachedChildWorkflowStartOptions<W extends AnyWorkflowReference> =
   RequiredInvocationField<"metadata", InferWorkflowMetadataInput<W>> & {
     readonly seed?: string;
+    readonly delay?: TimeBoundary;
+    readonly deadline?: undefined;
   };
 
 /**
- * Start options for attached child workflow calls in the execute body.
+ * Child start options with an execution deadline (`deadline: TimeBoundary`).
+ */
+export type ChildStartOptionsWithDeadline<W extends AnyWorkflowReference> =
+  RequiredInvocationField<"metadata", InferWorkflowMetadataInput<W>> & {
+    readonly seed?: string;
+    readonly delay?: TimeBoundary;
+    readonly deadline: TimeBoundary;
+  };
+
+/**
+ * Combined start options for attached child workflow calls (body and compensation).
  */
 export type ChildStartOptions<W extends AnyWorkflowReference> =
   RequiredInvocationField<"metadata", InferWorkflowMetadataInput<W>> & {
     readonly seed?: string;
-    readonly retention?: number | RetentionSetter<"complete" | "failed" | "terminated">;
   } & DeadlineOptions;
 
 /**
- * Optional invocation extras for child workflow calls in compensation blocks.
- */
-export type CompensationChildWorkflowStartOptions<W extends AnyWorkflowReference> =
-  AttachedChildWorkflowStartOptions<W>;
-
-/**
  * Result type for an attached child workflow entry awaited inside the parent
- * body. Per REFACTOR.MD Part 5, attached child failure is structurally
- * possible and must be handled in ordinary code.
+ * body or compensation `undo`.
  */
 export type AttachedChildWorkflowResult<T, TError = unknown> =
   | { ok: true; result: T }
@@ -115,12 +103,7 @@ export type AttachedChildWorkflowResult<T, TError = unknown> =
 
 /**
  * The unstarted child workflow entry returned by
- * `ctx.childWorkflows.<name>(args, opts?)`.
- *
- * **Await-only** in the parent body: use `await entry` (or pass the entry into
- * `ctx.scope` / join it from there) for the success/failure (and optional
- * timeout) union. Channel send to the child while it runs belongs on
- * `AttachedChildWorkflowScopeHandle` inside `ctx.scope`, not on this type.
+ * `ctx.childWorkflows.<name>(args, opts)`.
  */
 export interface AttachedChildWorkflowEntry<
   W extends AnyWorkflowReference,
@@ -130,10 +113,7 @@ export interface AttachedChildWorkflowEntry<
 }
 
 /**
- * Handle for an attached child passed as a scope entry — the child is
- * intentionally running for the scope body. Observe completion with
- * `ctx.join(handle)` from the scope callback (not `await handle` on this
- * surface). `channels.*.send` is available for the scope duration.
+ * Handle for an attached child passed as a scope entry.
  */
 export type AttachedChildWorkflowScopeHandle<
   W extends AnyWorkflowReference,
@@ -150,22 +130,6 @@ type AttachedChildWorkflowAwaited<W extends AnyWorkflowReference> =
 type AttachedChildWorkflowTimedAwaited<W extends AnyWorkflowReference> =
   | AttachedChildWorkflowAwaited<W>
   | { ok: false; status: "timeout" };
-
-// =============================================================================
-// CHILD WORKFLOW ACCESSOR
-//
-// One accessor per declared child on `ctx.childWorkflows.<name>`. The call
-// returns an unstarted `AttachedChildWorkflowEntry` — parent-owned and
-// awaitable. No `retry` (workflows are not retried). The execution deadline
-// lives in call-time options; the join timeout lives on `ctx.join`.
-// =============================================================================
-
-/** Shared start options with an execution deadline made required. */
-type ChildStartOptionsWithDeadline<W extends AnyWorkflowReference> =
-  RequiredInvocationField<"metadata", InferWorkflowMetadataInput<W>> & {
-    readonly seed?: string;
-    readonly retention?: number | RetentionSetter<"complete" | "failed" | "terminated">;
-  } & ({ readonly deadlineSeconds: number } | { readonly deadlineUntil: Date | number });
 
 interface ChildWorkflowUnifiedAccessorFn<
   W extends AnyWorkflowReference,
@@ -188,46 +152,38 @@ interface ChildWorkflowUnifiedAccessorFn<
 }
 
 /**
- * The unified child workflow accessor on `ctx.childWorkflows.<name>`.
+ * Unified child workflow accessor on `ctx.childWorkflows.<name>` in both
+ * `WorkflowContext` and `CompensationContext`.
  */
 export type ChildWorkflowUnifiedAccessor<W extends AnyWorkflowReference> =
   ChildWorkflowUnifiedAccessorFn<W, W["args"]>;
-
-interface CompensationChildWorkflowAccessorFn<
-  W extends AnyWorkflowReference,
-  TArgsSchema extends StandardSchemaV1<unknown, unknown>,
-> {
-  (
-    args: SchemaInvocationInput<TArgsSchema>,
-    opts: CompensationChildWorkflowStartOptions<W>,
-  ): WorkflowEntry<WorkflowResult<InferWorkflowResult<W>>>;
-}
-
-/**
- * Callable child workflow accessor on `ctx.childWorkflows.<name>` in
- * `CompensationContext`. Returns a `WorkflowEntry` whose awaited value is a
- * full `WorkflowResult<T>` — compensation must handle all outcomes.
- */
-export type CompensationChildWorkflowAccessor<W extends AnyWorkflowReference> =
-  CompensationChildWorkflowAccessorFn<W, W["args"]>;
 
 // =============================================================================
 // REQUEST ACCESSOR
 // =============================================================================
 
 /**
- * Call options for a request. `priority` is optional (default 0); `timeout`
- * is required when an options bag is supplied. Without an options bag the
- * request waits indefinitely.
- *
- * Requests delegate resolution; the workflow does not own the resolution
- * implementation, so configuration of retries, deadlines, and
- * exhaustion-fallbacks lives on the handler registration — not here.
+ * Request call options without an observation timeout (`priority` only; higher = more urgent, default `0`).
  */
-export interface RequestCallOptions {
+export interface RequestPriorityCallOptions {
   readonly priority?: number;
-  readonly timeout: StepBoundary;
+  readonly timeout?: undefined;
 }
+
+/**
+ * Request call options with an observation timeout (`TimeBoundary`).
+ */
+export interface RequestTimeoutCallOptions {
+  readonly priority?: number;
+  readonly timeout: TimeBoundary;
+}
+
+/**
+ * Combined call options for `ctx.requests.<name>`.
+ */
+export type RequestCallOptions =
+  | RequestPriorityCallOptions
+  | RequestTimeoutCallOptions;
 
 export interface RequestAccessor<
   TPayloadSchema extends StandardSchemaV1,
@@ -236,7 +192,11 @@ export interface RequestAccessor<
   (payload: SchemaInvocationInput<TPayloadSchema>): RequestEntry<TResponse>;
   (
     payload: SchemaInvocationInput<TPayloadSchema>,
-    opts: RequestCallOptions,
+    opts: RequestPriorityCallOptions,
+  ): RequestEntry<TResponse>;
+  (
+    payload: SchemaInvocationInput<TPayloadSchema>,
+    opts: RequestTimeoutCallOptions,
   ): RequestEntry<TimeoutResult<TResponse>>;
 }
 
@@ -244,11 +204,11 @@ export interface RequestAccessor<
 // QUEUE ACCESSOR
 // =============================================================================
 
-/**
- * Workflow-side accessor for enqueueing to a declared queue.
- *
- * `enqueue` is a synchronous buffered operation — returns `void`, not awaitable.
- */
+import type {
+  QueueEnqueueOptions,
+  QueueEnqueueOptionsWithRequiredTtl,
+} from "../definitions/messaging";
+
 export interface QueueAccessor<
   TMessageSchema extends StandardSchemaV1,
   THasDefaultTtl extends boolean = false,
@@ -265,11 +225,6 @@ export interface QueueAccessor<
 // TOPIC ACCESSOR
 // =============================================================================
 
-/**
- * Workflow-side accessor for publishing to a declared topic.
- *
- * `publish` is a synchronous buffered operation — returns `void`, not awaitable.
- */
 export interface TopicAccessor<
   TRecordSchema extends StandardSchemaV1,
   TMetadataSchema extends StandardSchemaV1 | undefined = undefined,
@@ -282,59 +237,69 @@ export interface TopicAccessor<
   ): void;
 }
 
-/** Resolve the publish accessor for a {@link TopicDefinition}. */
-export type TopicAccessorForDefinition<T extends TopicDefinition> =
-  T extends TopicDefinition<any, infer TRecordSchema, infer TMetadataSchema>
-    ? TopicAccessor<TRecordSchema, TMetadataSchema>
-    : never;
+export type InferTopicPublishAccessor<T> = T extends TopicDefinition<
+  string,
+  infer TRecord,
+  infer TMeta
+>
+  ? TopicAccessor<TRecord, TMeta>
+  : never;
 
 // =============================================================================
 // EXTERNAL WORKFLOW ACCESSOR
 // =============================================================================
 
-/**
- * Start options for `externalWorkflows.<name>.start(...)` — metadata plus an
- * optional explicit `identity` when the target workflow omits `deriveIdentity`.
- */
-export type ExternalWorkflowStartOptions<W extends AnyWorkflowReference> =
+export type ExternalWorkflowStartOptions<W extends TopLevelWorkflowReference> =
   RequiredInvocationField<"metadata", InferWorkflowMetadataInput<W>> & {
     readonly seed?: string;
-    readonly retention?: number | RetentionSetter<"complete" | "failed" | "terminated">;
   } & DeadlineOptions &
     (HasDeriveIdentity<W> extends true
       ? { readonly identity?: never }
       : { readonly identity: InferWorkflowIdentityInput<W> });
 
 interface ExternalWorkflowAccessorFn<
-  W extends AnyWorkflowReference,
+  W extends TopLevelWorkflowReference,
   TArgsSchema extends StandardSchemaV1<unknown, unknown>,
 > {
-  /**
-   * Reference an existing independent workflow instance by decoded identity.
-   */
   get(
     identity: InferWorkflowIdentityOutput<W>,
   ): ExternalWorkflowHandle<InferWorkflowChannels<W>>;
 
-  /**
-   * Start a new independent (root) workflow instance. Buffered/synchronous;
-   * returns a send-only `ExternalWorkflowHandle`. The started workflow runs
-   * independently of this one's lifecycle.
-   */
   start(
     args: SchemaInvocationInput<TArgsSchema>,
     opts: ExternalWorkflowStartOptions<W>,
   ): ExternalWorkflowHandle<InferWorkflowChannels<W>>;
 }
 
-/**
- * External workflow accessor on `ctx.externalWorkflows.<name>`.
- *
- * Two operations over **independent (root) workflow instances**, both yielding
- * a send-only `ExternalWorkflowHandle`:
- * - `get(...)` — reference an existing instance.
- * - `start(...)` — create a new one.
- */
-export type ExternalWorkflowAccessor<W extends AnyWorkflowReference> =
+export type ExternalWorkflowAccessor<W extends TopLevelWorkflowReference> =
   ExternalWorkflowAccessorFn<W, W["args"]>;
 
+// =============================================================================
+// IN-BODY SCHEDULE ACCESSOR (`ctx.schedules.<slot>`)
+// =============================================================================
+
+/**
+ * Synchronous buffered handle to a detached schedule instance from inside a
+ * workflow or compensation body.
+ */
+export interface InBodyScheduleHandle {
+  readonly idempotencyKey: string;
+  pause(): void;
+  resume(): void;
+  delete(): void;
+}
+
+export type ScheduleCreateOptions<S extends AnyScheduleDefinition> =
+  RequiredInvocationField<"metadata", InferScheduleMetadataInput<S>> &
+    (HasScheduleDeriveIdentity<S> extends true
+      ? { readonly identity?: never }
+      : { readonly identity: InferScheduleIdentityInput<S> });
+
+export interface ScheduleInBodyAccessor<S extends AnyScheduleDefinition> {
+  create(
+    params: SchemaInvocationInput<InferScheduleParamsSchema<S>>,
+    opts: ScheduleCreateOptions<S>,
+  ): InBodyScheduleHandle;
+
+  get(identity: InferScheduleIdentityOutput<S>): InBodyScheduleHandle;
+}

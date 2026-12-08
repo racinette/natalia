@@ -23,19 +23,39 @@ export type JsonInputObject = {
 };
 
 /**
+ * Decoded output values permitted on persisted JSONB-backed schemas.
+ *
+ * Permits `Date` (which `JSON.stringify` encodes as an ISO string and coerced
+ * schemas such as `z.coerce.date()` decode back to `Date`) and `void` /
+ * `undefined` alongside JSON primitives, arrays, and plain objects. Rejects
+ * non-JSON types such as `bigint`, `Map`, `Set`, `symbol`, and functions.
+ */
+export type JsonOutput =
+  | void
+  | undefined
+  | string
+  | number
+  | boolean
+  | null
+  | Date
+  | readonly JsonOutput[]
+  | { readonly [key: string]: JsonOutput };
+
+/**
  * Generic persisted-schema constraint.
  *
- * Some schema libraries model coercion inputs as `unknown`; call sites narrow
- * writes separately to serializable values where the public API can infer them.
+ * `Input` remains `unknown` so coercion schemas (`z.coerce.date()`) satisfy the
+ * constraint; `Output` must be JSON-serializable (`JsonOutput`), and call sites
+ * narrow wire inputs to `JsonInput` via `SchemaInvocationInput`.
  */
 export type JsonSchemaConstraint = StandardSchemaV1<
   unknown,
-  unknown
+  JsonOutput
 >;
 
 /**
  * Object-only persisted-schema constraint: input must be a JSON-like object
- * (or void). Useful for metadata-like shapes.
+ * (or void/undefined). Useful for metadata and identity shapes.
  */
 export type JsonObjectSchemaConstraint = StandardSchemaV1<
   JsonInputObject | void | undefined,

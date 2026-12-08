@@ -1,4 +1,3 @@
-import type { OperatorSession } from "./session";
 import type { HaltRecord } from "./results";
 import type {
   SearchSort,
@@ -9,19 +8,18 @@ import type {
 // =============================================================================
 // INTROSPECTION TYPES — UNIFIED QUERY SURFACE
 //
-// Every operator-facing namespace in the public API shares the same shape
-// (`REFACTOR.MD` Part 5 §"Search and introspection — unified shape"):
+// Every operator-facing namespace in the public API shares the same shape:
 //
-//   - `.get(id)`              synchronous identity grounding; returns a handle
-//                             without I/O.
-//   - `find(session, query?, opts?)`   predicate-based query; resolves to
-//                             `Promise<readonly Handle[]>`. Omit the predicate
-//                             to query the full scoped set.
-//   - `count(session, query?, opts?)`  aggregate count over the same predicate.
+//   - `.get(id)`         synchronous identity grounding; returns a handle
+//                        without I/O.
+//   - `find(query?, opts?)`   predicate-based query; resolves to
+//                        `Promise<readonly Handle[]>`. Omit the predicate
+//                        to query the full scoped set.
+//   - `count(query?, opts?)`  aggregate count over the same predicate.
 //
-// Row materialization on a grounded handle uses {@link FetchableHandle.fetchRow},
-// which returns `TRow | undefined`. Query prefetch attaches `.row` on handles
-// returned from `find` when `{ fields }` is supplied.
+// Calls on `client.*` execute in an implicit one-shot transaction; calls on a
+// session-bound `s.*` (from `client.session` or `client.adoptSession`) execute
+// inside that session's transaction.
 // =============================================================================
 
 // =============================================================================
@@ -99,14 +97,10 @@ export type CountOptions = Record<string, never>;
  * Returns `undefined` when no row exists for this handle's grounded identity.
  */
 export interface FetchableHandle<TRow> {
-  fetchRow<TRaw, F extends FieldsMask<TRow>>(
-    session: OperatorSession<TRaw>,
+  fetchRow<F extends FieldsMask<TRow>>(
     opts: FetchRowOptions<TRow> & { readonly fields: F },
   ): Promise<Pick<TRow, ProjectedKeys<TRow, F>> | undefined>;
-  fetchRow<TRaw>(
-    session: OperatorSession<TRaw>,
-    opts?: FetchRowOptions<TRow>,
-  ): Promise<TRow | undefined>;
+  fetchRow(opts?: FetchRowOptions<TRow>): Promise<TRow | undefined>;
 }
 
 // =============================================================================
@@ -132,10 +126,8 @@ export type QueryPredicate<
  * @typeParam TWhereTemplate - The single row-shaped template driving
  *                             predicates and sorting.
  * @typeParam TRow           - The flat-row shape for `fetchRow` / prefetch.
- * @typeParam TId            - Branded id for `.get(id)`. Use `never` to
- *                             disable the identity-based path (e.g.
- *                             `client.workflows.X` uses dedicated
- *                             `idempotencyKey` / `args` overloads instead).
+ * @typeParam TId            - Grounding id / identity type for `.get(id)`.
+ *                             Use `never` when a subclass provides a custom `.get`.
  */
 export interface QueryableNamespace<
   THandle,
@@ -154,34 +146,22 @@ export interface QueryableNamespace<
    * Predicate-based lookup. Returns zero or more handles matching the query
    * within the namespace scope. Omit the predicate to query the full scoped set.
    */
-  find<TRaw>(
-    session: OperatorSession<TRaw>,
+  find(
     query: QueryPredicate<TWhereTemplate>,
     opts?: FindOptions<TWhereTemplate>,
   ): FindResult<THandle>;
-  find<TRaw, F extends FieldsMask<TRow>>(
-    session: OperatorSession<TRaw>,
+  find<F extends FieldsMask<TRow>>(
     query: QueryPredicate<TWhereTemplate>,
     opts: FindOptions<TWhereTemplate> & { readonly fields: F },
   ): FindResult<HandleWithRow<THandle, Pick<TRow, ProjectedKeys<TRow, F>>>>;
-  find<TRaw>(
-    session: OperatorSession<TRaw>,
-    opts?: FindOptions<TWhereTemplate>,
-  ): FindResult<THandle>;
-  find<TRaw, F extends FieldsMask<TRow>>(
-    session: OperatorSession<TRaw>,
+  find(opts?: FindOptions<TWhereTemplate>): FindResult<THandle>;
+  find<F extends FieldsMask<TRow>>(
     opts: FindOptions<TWhereTemplate> & { readonly fields: F },
   ): FindResult<HandleWithRow<THandle, Pick<TRow, ProjectedKeys<TRow, F>>>>;
 
   /** Aggregate count over the same predicate (or the full scoped set). */
-  count<TRaw>(
-    session: OperatorSession<TRaw>,
-    query: QueryPredicate<TWhereTemplate>,
-  ): Promise<number>;
-  count<TRaw>(
-    session: OperatorSession<TRaw>,
-    opts?: CountOptions,
-  ): Promise<number>;
+  count(query: QueryPredicate<TWhereTemplate>): Promise<number>;
+  count(opts?: CountOptions): Promise<number>;
 }
 
 // =============================================================================
@@ -189,8 +169,7 @@ export interface QueryableNamespace<
 // =============================================================================
 
 /**
- * Handle grounded by a numeric row key within a parent scope. Read-only
- * today (`fetchRow` only); reserved for future operator verbs.
+ * Handle grounded by a numeric row key within a parent scope.
  */
 export interface EntityHandle<TRow, TId = number> extends FetchableHandle<TRow> {
   readonly id: TId;
@@ -199,7 +178,7 @@ export interface EntityHandle<TRow, TId = number> extends FetchableHandle<TRow> 
 /** Operator-facing handle for a single attempt log row (parent-scoped). */
 export type AttemptHandle<TRow> = EntityHandle<TRow, number>;
 
-/** Operator-facing handle for a single halt row (workflow-scoped). */
+/** Operator-facing handle for a single halt row (workflow- or compensation-scoped). */
 export type HaltHandle = EntityHandle<HaltRecord, number>;
 
 /**
@@ -219,7 +198,7 @@ export type OperatorAttemptsNamespaceExternal<
 // and observations are immutable for the duration of the callback.
 // =============================================================================
 
-/** Option bag for handler-runtime attempt queries (no session). */
+/** Option bag for handler-runtime attempt queries. */
 export interface HandlerAttemptFindOptions<
   TWhereTemplate extends WhereTemplateRecord = WhereTemplateRecord,
 > {
@@ -229,7 +208,7 @@ export interface HandlerAttemptFindOptions<
 
 /**
  * Parent-scoped attempt namespace injected into handler callbacks
- * (`CompensationInfo.attempts`, `RequestRetentionContext.attempts`, …).
+ * (`CompensationInfo.attempts`, …).
  */
 export interface HandlerAttemptsReadNamespace<
   TRow extends WhereTemplateRecord,

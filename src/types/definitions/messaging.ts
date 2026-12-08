@@ -1,53 +1,39 @@
 import type { JsonSchemaConstraint } from "../json-input";
 import type { ErrorDefinitions } from "./errors";
-import type {
-  QueueHandlerRetryPolicy,
-  QueueRetentionPolicy,
-} from "./handlers";
-
-/**
- * Scheduled delivery options for workflow starts (not queue enqueue).
- *
- * `delaySeconds` and `scheduledAt` are mutually exclusive.
- */
-export type ScheduledDeliveryOptions =
-  | { readonly delaySeconds: number; readonly scheduledAt?: never }
-  | { readonly scheduledAt: Date; readonly delaySeconds?: never }
-  | { readonly delaySeconds?: undefined; readonly scheduledAt?: undefined };
+import type { QueueHandlerRetryPolicy } from "./handlers";
+import type { RetentionValue, TimeBoundary } from "./policies";
 
 /**
  * Workflow-side queue enqueue options (buffered; no operator session).
+ *
+ * `priority`: higher values are more urgent (default `0`).
  *
  * `delay`: omit or `0` = immediate; `number` = commit-relative seconds;
  * `Date` = absolute eligible time.
  *
  * `ttl`: omit = use the queue definition's `defaultTtl` (required on enqueue
  * when the definition has no default); `null` = never expires; `number` =
- * wall-clock seconds from commit; `Date` = absolute expiry.
+ * processing window in seconds measured from eligibility; `Date` = absolute expiry.
  */
 export type QueueEnqueueOptions = {
   readonly priority?: number;
-  readonly delay?: number | Date | 0;
-  readonly ttl?: number | Date | null;
+  readonly delay?: TimeBoundary;
+  readonly ttl?: TimeBoundary | null;
 };
 
 /**
  * Enqueue options when the queue definition does not declare `defaultTtl`.
  */
 export type QueueEnqueueOptionsWithRequiredTtl = QueueEnqueueOptions & {
-  readonly ttl: number | Date | null;
+  readonly ttl: TimeBoundary | null;
 };
 
 /**
  * Client-side queue handler registration options (runtime-owned IO).
  */
-export interface QueueHandlerRegistrationOptions<
-  TErrors extends ErrorDefinitions = Record<string, never>,
-  TMessage = unknown,
-> {
+export interface QueueHandlerRegistrationOptions {
   readonly retryPolicy: QueueHandlerRetryPolicy;
   readonly maxConcurrent?: number;
-  readonly retentionPolicy?: QueueRetentionPolicy<TErrors, TMessage>;
 }
 
 /**
@@ -59,7 +45,7 @@ export interface QueueDefinition<
   TName extends string = string,
   TMessageSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
   TErrors extends ErrorDefinitions = Record<string, never>,
-  TDefaultTtl extends number | Date | null | undefined = undefined,
+  TDefaultTtl extends TimeBoundary | null | undefined = undefined,
 > {
   readonly name: TName;
   /** Message schema for enqueued payloads and decoded handler messages. */
@@ -67,9 +53,13 @@ export interface QueueDefinition<
   /** Optional declared handler error codes (`true` or schema per code). */
   readonly errors?: TErrors;
   /** Default enqueue delay. Omit = `0` (immediate). */
-  readonly defaultDelay?: number | Date | 0;
+  readonly defaultDelay?: TimeBoundary;
   /** Default message TTL. Omit at definition time = enqueue must pass `ttl`. */
   readonly defaultTtl?: TDefaultTtl;
+  /** Archive retention in seconds for `processed` messages, or `null` to keep forever. */
+  readonly retention?: RetentionValue;
+  /** Retention in seconds for `dead_lettered` messages, or `null` to keep forever. */
+  readonly deadLetterRetention?: RetentionValue;
 }
 
 /**
@@ -81,14 +71,14 @@ export type QueueDefinitions = Record<
     string,
     JsonSchemaConstraint,
     ErrorDefinitions,
-    number | Date | null | undefined
+    TimeBoundary | null | undefined
   >
 >;
 
 /**
  * Topic definition — created via `defineTopic()`.
  *
- * Data-only: consumer registration will live on the client (not implemented yet).
+ * Data-only: consumers register on `client.topics.<definitionName>`.
  */
 export interface TopicDefinition<
   TName extends string = string,
@@ -100,7 +90,8 @@ export interface TopicDefinition<
   readonly record: TRecordSchema;
   /** Optional metadata schema attached to published records. */
   readonly metadata?: TMetadataSchema;
-  readonly retentionSeconds?: number;
+  /** Per-topic record retention in seconds from publish, or `null` to keep forever. */
+  readonly retention?: RetentionValue;
 }
 
 /**

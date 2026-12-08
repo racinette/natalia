@@ -11,7 +11,6 @@ import type {
   StepExecuteContext,
 } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
-import { session } from "./test-session";
 
 // =============================================================================
 // `Failure` BASE RECORD
@@ -89,7 +88,7 @@ void inspectHandlerAttempts;
 declare const operatorAttempts: OperatorAttemptsNamespaceExternal<Attempt>;
 
 async function inspectOperatorAttempts(): Promise<void> {
-  const _handles = await operatorAttempts.find(session, {
+  const _handles = await operatorAttempts.find({
     fields: { type: true },
   });
   type _HandleRow = Assert<
