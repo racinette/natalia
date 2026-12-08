@@ -171,6 +171,7 @@ interface RawPrimitiveMapsLike {
   readonly streams?: Record<string, unknown>;
   readonly events?: Record<string, unknown>;
   readonly attributes?: Record<string, unknown>;
+  readonly errors?: Record<string, unknown>;
 }
 
 function buildPrimitivePlaneStubs(
@@ -465,6 +466,10 @@ export abstract class AbstractWorkflowClient<
 
   protected abstract assertClientAvailable(): void;
 
+  protected getWorkflowWatchPollMs(): number {
+    return 150;
+  }
+
   // ===========================================================================
   // UNIFIED SURFACE BUILDER (`"unbound"` & `"session"`)
   // ===========================================================================
@@ -724,12 +729,24 @@ export abstract class AbstractWorkflowClient<
         });
       },
       sigkill: async () => {
-        assertAvailable();
-        throw new Error("Not implemented");
+        return runTx((backend, raw) =>
+          backend.signalWorkflowTerminate(
+            raw,
+            wfMeta.name,
+            grounding,
+            "sigkill",
+          ),
+        );
       },
       sigterm: async () => {
-        assertAvailable();
-        throw new Error("Not implemented");
+        return runTx((backend, raw) =>
+          backend.signalWorkflowTerminate(
+            raw,
+            wfMeta.name,
+            grounding,
+            "sigterm",
+          ),
+        );
       },
       extend: (contract: unknown) => {
         assertAvailable();
@@ -750,9 +767,147 @@ export abstract class AbstractWorkflowClient<
     };
 
     if (mode === "unbound") {
-      handle.wait = async (_options?: unknown) => {
+      handle.wait = async (options?: { readonly signal?: AbortSignal }) => {
         assertAvailable();
-        throw new Error("Not implemented");
+        const signal = options?.signal;
+        if (signal?.aborted) {
+          throw (
+            signal.reason ??
+            new DOMException("The operation was aborted.", "AbortError")
+          );
+        }
+
+        const backend = getStorageBackend(this.driver);
+
+        const checkOnce = async () => {
+          const snap = await runTx((b, raw) =>
+            b.fetchWorkflowWaitSnapshot(raw, wfMeta.name, grounding),
+          );
+          if (snap.state === "not_found") {
+            return { ok: false as const, status: "not_found" as const };
+          }
+          if (snap.state === "live") {
+            return null;
+          }
+          if (snap.status === "completed") {
+            const data =
+              wfMeta.resultSchema && snap.resultDefined
+                ? await validateStandardSchema(
+                    wfMeta.resultSchema,
+                    snap.result,
+                    `${wfMeta.name}.result`,
+                  )
+                : snap.result;
+            return {
+              ok: true as const,
+              status: "completed" as const,
+              data,
+            };
+          }
+          if (snap.status === "failed") {
+            const code = snap.error?.code ?? snap.error?.type ?? "UnknownError";
+            const errDef = rawWf?.errors?.[code];
+            const decodedDetails =
+              errDef &&
+              typeof errDef === "object" &&
+              "~standard" in errDef
+                ? await validateStandardSchema(
+                    errDef as StandardSchemaV1,
+                    snap.error?.details,
+                    `${wfMeta.name}.errors.${code}`,
+                  )
+                : snap.error?.details;
+            return {
+              ok: false as const,
+              status: "failed" as const,
+              error: {
+                type: "ExplicitError" as const,
+                code,
+                message: snap.error?.message ?? "",
+                details: decodedDetails,
+              },
+            };
+          }
+          return {
+            ok: false as const,
+            status: "terminated" as const,
+            reason: snap.terminationReason ?? "terminated_by_signal",
+          };
+        };
+
+        let wakeResolve: (() => void) | null = null;
+        const triggerWake = () => {
+          if (wakeResolve) {
+            const r = wakeResolve;
+            wakeResolve = null;
+            r();
+          }
+        };
+
+        const unlisten = await backend.subscribeWorkflowSettlement(
+          wfMeta.name,
+          (notifiedKey) => {
+            if (
+              !notifiedKey ||
+              notifiedKey === grounding.idempotencyKey
+            ) {
+              triggerWake();
+            }
+          },
+        );
+
+        try {
+          for (;;) {
+            assertAvailable();
+            if (signal?.aborted) {
+              throw (
+                signal.reason ??
+                new DOMException("The operation was aborted.", "AbortError")
+              );
+            }
+
+            const settled = await checkOnce();
+            if (settled !== null) {
+              return settled;
+            }
+
+            await new Promise<void>((resolve, reject) => {
+              const pollTimer = setTimeout(() => {
+                cleanup();
+                resolve();
+              }, this.getWorkflowWatchPollMs());
+
+              const onAbort = () => {
+                cleanup();
+                reject(
+                  signal?.reason ??
+                    new DOMException(
+                      "The operation was aborted.",
+                      "AbortError",
+                    ),
+                );
+              };
+
+              const cleanup = () => {
+                clearTimeout(pollTimer);
+                signal?.removeEventListener("abort", onAbort);
+                if (wakeResolve === onNotify) {
+                  wakeResolve = null;
+                }
+              };
+
+              const onNotify = () => {
+                cleanup();
+                resolve();
+              };
+
+              wakeResolve = onNotify;
+              signal?.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+        } finally {
+          await unlisten();
+        }
       };
     }
 
@@ -926,11 +1081,28 @@ export abstract class AbstractWorkflowClient<
 
     if (mode === "unbound") {
       accessor.execute = async (
-        _args: unknown,
-        _options: Record<string, unknown>,
+        args: unknown,
+        options: Record<string, unknown>,
       ) => {
         assertAvailable();
-        throw new Error("Not implemented");
+        const signal = options?.signal as AbortSignal | undefined;
+        if (signal?.aborted) {
+          throw (
+            signal.reason ??
+            new DOMException("The operation was aborted.", "AbortError")
+          );
+        }
+        const started = await (
+          accessor.start as (
+            a: unknown,
+            o: Record<string, unknown>,
+          ) => Promise<{
+            readonly handle: {
+              wait(opts?: { readonly signal?: AbortSignal }): Promise<unknown>;
+            };
+          }>
+        )(args, options);
+        return started.handle.wait({ signal });
       };
     }
 

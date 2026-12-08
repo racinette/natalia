@@ -12,10 +12,13 @@ import type {
   RetentionValue,
   ScheduleRow,
   SearchSortDirection,
+  SigkillOutcome,
   StorageDriver,
   TopicConsumerRow,
   WorkflowId,
   WorkflowRow,
+  WorkflowTerminalStatus,
+  WorkflowTerminationReason,
 } from "../types";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 
@@ -155,6 +158,113 @@ export interface ScheduleCreateRecordResult {
   readonly idempotencyKey: string;
   readonly created: boolean;
 }
+
+export interface WorkflowReplayEvent {
+  readonly seq: number;
+  readonly kind: string;
+  readonly slot: string | null;
+  readonly payload: unknown;
+  readonly createdAt: Date;
+}
+
+export interface ClaimedWorkflowSnapshot {
+  readonly id: WorkflowId;
+  readonly definitionName: string;
+  readonly idempotencyKey: string;
+  readonly leaseEpoch: number;
+  readonly lastSeq: number;
+  readonly seed: string | null;
+  readonly args: unknown;
+  readonly metadata: unknown;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly createdAt: Date;
+  readonly startedAt: Date;
+  readonly scheduledAt: Date | null;
+  readonly deadlineAt: Date | null;
+  readonly history: readonly WorkflowReplayEvent[];
+}
+
+export interface WorkflowNewEventInput {
+  readonly seq: number;
+  readonly kind: string;
+  readonly slot?: string | null;
+  readonly payload?: unknown;
+}
+
+export interface WorkflowBatchCommitInput {
+  readonly definitionName: string;
+  readonly workflowId: WorkflowId;
+  readonly expectedLeaseEpoch: number;
+  readonly newLastSeq: number;
+  readonly leaseOwner: string | null;
+  readonly leaseSeconds: number | null;
+  readonly wakeAt: Date | null;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly newEvents: readonly WorkflowNewEventInput[];
+}
+
+export interface WorkflowHaltInput {
+  readonly definitionName: string;
+  readonly workflowId: WorkflowId;
+  readonly expectedLeaseEpoch: number;
+  readonly lastSeq: number;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly errorType: string | null;
+  readonly errorMessage: string | null;
+  readonly errorStacktrace: string | null;
+  readonly errorDetails: unknown;
+}
+
+export interface WorkflowFinalizeInput {
+  readonly definitionName: string;
+  readonly workflowId: WorkflowId;
+  readonly idempotencyKey: string;
+  readonly expectedLeaseEpoch: number;
+  readonly status: WorkflowTerminalStatus;
+  readonly result?: unknown;
+  readonly resultDefined?: boolean;
+  readonly error?: {
+    readonly type: string | null;
+    readonly code?: string | null;
+    readonly message: string | null;
+    readonly details: unknown;
+  } | null;
+  readonly terminationReason?: WorkflowTerminationReason | null;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly newEvents: readonly WorkflowNewEventInput[];
+}
+
+export type WorkflowWaitSnapshot =
+  | { readonly state: "not_found" }
+  | {
+      readonly state: "live";
+      readonly id: WorkflowId;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly state: "terminal";
+      readonly id: WorkflowId;
+      readonly idempotencyKey: string;
+      readonly status: WorkflowTerminalStatus;
+      readonly result: unknown;
+      readonly resultDefined: boolean;
+      readonly error: {
+        readonly type: string | null;
+        readonly code?: string | null;
+        readonly message: string | null;
+        readonly details: unknown;
+      } | null;
+      readonly terminationReason: WorkflowTerminationReason | null;
+    };
 
 // =============================================================================
 // STORAGE BACKEND INTERFACE — implemented by Postgres, PGlite, or custom drivers
@@ -521,6 +631,46 @@ export interface StorageBackend<TRaw> {
     scheduleName: string,
     idempotencyKey: string,
   ): Promise<{ readonly status: "deleted" } | { readonly status: "already_terminal"; readonly current: "deleted" } | { readonly status: "not_found" }>;
+
+  // --- Workflow runtime execution, signals & watch notifications ---
+  subscribeEngineWakeup(
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  subscribeWorkflowSettlement(
+    definitionName: string,
+    callback: (idempotencyKey: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  requeueHaltedWorkflows(definitionName: string): Promise<number>;
+
+  expireOverdueWorkflows(definitionName: string): Promise<readonly string[]>;
+
+  claimEligibleWorkflows(
+    definitionName: string,
+    executorId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedWorkflowSnapshot[]>;
+
+  commitWorkflowBatch(input: WorkflowBatchCommitInput): Promise<boolean>;
+
+  haltWorkflow(input: WorkflowHaltInput): Promise<boolean>;
+
+  finalizeWorkflow(input: WorkflowFinalizeInput): Promise<boolean>;
+
+  signalWorkflowTerminate(
+    raw: TRaw,
+    definitionName: string,
+    target: { readonly id?: string; readonly idempotencyKey?: string },
+    signalKind: "sigkill" | "sigterm",
+  ): Promise<SigkillOutcome>;
+
+  fetchWorkflowWaitSnapshot(
+    raw: TRaw,
+    definitionName: string,
+    target: { readonly id?: string; readonly idempotencyKey?: string },
+  ): Promise<WorkflowWaitSnapshot>;
 
   close?(): Promise<void>;
 }

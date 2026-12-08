@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   ExternalWaitOptions,
   ScheduleDefinitions,
@@ -8,6 +9,7 @@ import type {
 import { EngineShutdownError } from "./internal/errors";
 import { ScopeRuntimeRegistry } from "./internal/scope-runtime-registry";
 import { tryGetStorageBackend } from "./internal/storage-backend";
+import { runClaimedWorkflow } from "./internal/workflow-runner";
 import { AbstractWorkflowClient } from "./client";
 
 // =============================================================================
@@ -67,6 +69,12 @@ export interface WorkflowEngineConfig<
   maxConcurrentExecutions?: number;
 
   /**
+   * Worker lease duration in seconds for active workflow runs.
+   * @default 30
+   */
+  leaseSeconds?: number;
+
+  /**
    * Custom logger.
    * @default console
    */
@@ -103,7 +111,7 @@ export interface WorkflowEngineConfig<
     channelPollIntervalMs?: number;
     /** Event polling interval in ms @default 5000 */
     eventPollIntervalMs?: number;
-    /** Workflow status polling interval in ms @default 1000 */
+    /** Workflow status / wakeup polling interval in ms @default 200 */
     workflowPollIntervalMs?: number;
   };
 }
@@ -130,9 +138,23 @@ export class WorkflowEngine<
     TSchedules,
     TTopics
   >;
+  private readonly resolvedExecutorId: string;
+  private readonly definitionsByName = new Map<
+    string,
+    TopLevelWorkflowDefinition
+  >();
+  private readonly activeRuns = new Map<
+    string,
+    { readonly promise: Promise<void>; readonly abort: AbortController }
+  >();
   private gcInterval: NodeJS.Timeout | null = null;
+  private pumpInterval: NodeJS.Timeout | null = null;
+  private unlistenWakeup: (() => Promise<void>) | null = null;
+  private pumpInProgress = false;
+  private pumpRequested = false;
   private isStarted = false;
   private isShutdown = false;
+
   /**
    * Named-scope runtime guard.
    * Consumed by the scope executor implementation to reject duplicate active
@@ -148,11 +170,17 @@ export class WorkflowEngine<
       topics: config.topics,
     });
     this.config = config;
+    this.resolvedExecutorId =
+      config.executorId ?? `executor-${randomUUID().slice(0, 8)}`;
+
+    for (const wfDef of Object.values(config.workflows)) {
+      this.definitionsByName.set(wfDef.name, wfDef);
+    }
   }
 
   /**
-   * Start the engine and idempotently provision storage schema for all
-   * registered workflows, requests, queues, topics, and schedules.
+   * Start the engine, provision storage schema, requeue halted workflows for
+   * replay, and begin claiming and executing eligible workflow runs.
    */
   async start(): Promise<void> {
     if (this.isShutdown) {
@@ -165,13 +193,39 @@ export class WorkflowEngine<
     const backend = tryGetStorageBackend(this.driver);
     if (backend) {
       await backend.ensureSchema(this.schemaCatalog);
+
+      for (const wfName of this.definitionsByName.keys()) {
+        await backend.requeueHaltedWorkflows(wfName);
+      }
+
+      this.unlistenWakeup = await backend.subscribeEngineWakeup((payload) => {
+        if (payload.startsWith("abort:")) {
+          const parts = payload.split(":");
+          const wfId = parts[parts.length - 1];
+          if (wfId) {
+            this.activeRuns.get(wfId)?.abort.abort();
+          }
+        }
+        this.schedulePump();
+      });
+
+      const pollMs = this.config.polling?.workflowPollIntervalMs ?? 200;
+      this.pumpInterval = setInterval(() => {
+        this.schedulePump();
+      }, pollMs);
+      this.pumpInterval.unref();
     }
 
-    if (this.config.gcIntervalSeconds && this.config.gcIntervalSeconds > 0) {
-      this.startGarbageCollection();
+    const gcSecs =
+      this.config.gcIntervalSeconds === undefined
+        ? 3600
+        : this.config.gcIntervalSeconds;
+    if (gcSecs && gcSecs > 0) {
+      this.startGarbageCollection(gcSecs);
     }
 
     this.isStarted = true;
+    this.schedulePump();
   }
 
   /**
@@ -189,7 +243,7 @@ export class WorkflowEngine<
   /**
    * Shutdown the engine gracefully.
    */
-  async shutdown(_options?: ExternalWaitOptions): Promise<void> {
+  async shutdown(options?: ExternalWaitOptions): Promise<void> {
     if (this.isShutdown) {
       return;
     }
@@ -199,13 +253,141 @@ export class WorkflowEngine<
       clearInterval(this.gcInterval);
       this.gcInterval = null;
     }
+
+    if (this.pumpInterval) {
+      clearInterval(this.pumpInterval);
+      this.pumpInterval = null;
+    }
+
+    if (this.unlistenWakeup) {
+      const unlisten = this.unlistenWakeup;
+      this.unlistenWakeup = null;
+      await unlisten();
+    }
+
+    for (const active of this.activeRuns.values()) {
+      active.abort.abort();
+    }
+
+    const activePromises = [...this.activeRuns.values()].map((r) => r.promise);
+    if (activePromises.length > 0) {
+      const drain = Promise.allSettled(activePromises);
+      if (options?.signal) {
+        const sig = options.signal;
+        await new Promise<void>((resolve) => {
+          if (sig.aborted) {
+            resolve();
+            return;
+          }
+          const onAbort = () => resolve();
+          sig.addEventListener("abort", onAbort, { once: true });
+          void drain.finally(() => {
+            sig.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      } else {
+        await drain;
+      }
+    }
   }
 
   /**
    * Get the executor ID for this engine instance.
    */
   get executorId(): string {
-    return this.config.executorId ?? "not-started";
+    return this.isStarted
+      ? this.resolvedExecutorId
+      : (this.config.executorId ?? "not-started");
+  }
+
+  protected override getWorkflowWatchPollMs(): number {
+    return this.config.polling?.workflowPollIntervalMs ?? 150;
+  }
+
+  private schedulePump(): void {
+    if (this.isShutdown || !this.isStarted) {
+      return;
+    }
+    if (this.pumpInProgress) {
+      this.pumpRequested = true;
+      return;
+    }
+    this.pumpInProgress = true;
+    void this.pumpLoop().finally(() => {
+      this.pumpInProgress = false;
+      if (this.pumpRequested && !this.isShutdown) {
+        this.pumpRequested = false;
+        this.schedulePump();
+      }
+    });
+  }
+
+  private async pumpLoop(): Promise<void> {
+    const backend = tryGetStorageBackend(this.driver);
+    if (!backend || this.isShutdown) {
+      return;
+    }
+
+    const maxConcurrent = this.config.maxConcurrentExecutions ?? 10;
+    const leaseSeconds = this.config.leaseSeconds ?? 30;
+
+    try {
+      for (const [wfName, wfDef] of this.definitionsByName.entries()) {
+        if (this.isShutdown) return;
+
+        const expiredIds = await backend.expireOverdueWorkflows(wfName);
+        for (const expId of expiredIds) {
+          this.activeRuns.get(expId)?.abort.abort();
+        }
+
+        const availableSlots = maxConcurrent - this.activeRuns.size;
+        if (availableSlots <= 0) {
+          break;
+        }
+
+        const claimed = await backend.claimEligibleWorkflows(
+          wfName,
+          this.resolvedExecutorId,
+          leaseSeconds,
+          availableSlots,
+        );
+
+        for (const snapshot of claimed) {
+          if (this.isShutdown) return;
+          const runAbort = new AbortController();
+          const runPromise = runClaimedWorkflow({
+            backend,
+            definition: wfDef,
+            snapshot,
+            executorId: this.resolvedExecutorId,
+            leaseSeconds,
+            defaultEvictAfterSeconds: this.config.defaultEvictAfterSeconds,
+            logger: this.config.logger,
+            abortSignal: runAbort.signal,
+          })
+            .catch((err) => {
+              this.config.logger?.error("Unhandled worker runner error", {
+                workflowId: snapshot.id,
+                error: err,
+              });
+            })
+            .finally(() => {
+              this.activeRuns.delete(snapshot.id);
+              this.schedulePump();
+            });
+
+          this.activeRuns.set(snapshot.id, {
+            promise: runPromise,
+            abort: runAbort,
+          });
+        }
+      }
+    } catch (err) {
+      if (!this.isShutdown) {
+        this.config.logger?.error("WorkflowEngine pump failed", { error: err });
+      }
+    }
   }
 
   private assertNotShutdown(): void {
@@ -218,8 +400,8 @@ export class WorkflowEngine<
     this.assertNotShutdown();
   }
 
-  private startGarbageCollection(): void {
-    const intervalMs = this.config.gcIntervalSeconds! * 1000;
+  private startGarbageCollection(intervalSeconds: number): void {
+    const intervalMs = intervalSeconds * 1000;
 
     this.gcInterval = setInterval(async () => {
       try {

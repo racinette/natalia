@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   Attempt,
   CompensationBlockRow,
@@ -24,24 +24,34 @@ import type {
   ScheduleRow,
   ScheduleStatus,
   SessionCapabilities,
+  SigkillOutcome,
   TopicConsumerRow,
   TopicConsumerStatus,
   WorkflowErrorEnvelope,
   WorkflowId,
   WorkflowRow,
   WorkflowStatus,
+  WorkflowTerminalStatus,
+  WorkflowTerminationReason,
 } from "../../types";
 import { SessionClosedError } from "../../internal/errors";
 import {
   STORAGE_BACKEND_SYMBOL,
   type BackendQuerySpec,
   type BackendStorageDriver,
+  type ClaimedWorkflowSnapshot,
   type ScheduleCreateRecordInput,
   type ScheduleCreateRecordResult,
   type StorageBackend,
   type StorageSchemaCatalog,
+  type WorkflowBatchCommitInput,
+  type WorkflowFinalizeInput,
+  type WorkflowHaltInput,
+  type WorkflowNewEventInput,
+  type WorkflowReplayEvent,
   type WorkflowStartRecordInput,
   type WorkflowStartRecordResult,
+  type WorkflowWaitSnapshot,
 } from "../../internal/storage-backend";
 import {
   queueTableNames,
@@ -509,10 +519,24 @@ const SCHED_ARCHIVE_STATUSES = new Set(["deleted"]);
 export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   private readonly transport: SqlTransport<TRaw>;
   private readonly schemaName: string;
+  private readonly engineChannel: string;
 
   constructor(transport: SqlTransport<TRaw>, schemaName: string) {
     this.transport = transport;
     this.schemaName = schemaName;
+    const schemaHash = createHash("sha256")
+      .update(schemaName)
+      .digest("hex")
+      .slice(0, 8);
+    this.engineChannel = `nt_eng_${schemaHash}`;
+  }
+
+  private wfSettlementChannel(definitionName: string): string {
+    const schemaHash = createHash("sha256")
+      .update(this.schemaName)
+      .digest("hex")
+      .slice(0, 6);
+    return `nt_${schemaHash}_${workflowTableNames(definitionName).base}`;
   }
 
   private q(tableName: string): string {
@@ -681,7 +705,14 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       );
     }
     if (needsField(fields, "error")) {
-      full.error = (rawRow.error as WorkflowErrorEnvelope | null) ?? null;
+      const rawErr = rawRow.error as Record<string, unknown> | null;
+      full.error = rawErr
+        ? {
+            type: (rawErr.type as string | null) ?? null,
+            message: (rawErr.message as string | null) ?? null,
+            details: rawErr.details as WorkflowErrorEnvelope["details"],
+          }
+        : null;
     }
     if (needsField(fields, "attached")) {
       full.attached = Boolean(rawRow.attached);
@@ -775,6 +806,11 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
         input.deadlineAt ? input.deadlineAt.toISOString() : null,
       ],
     );
+
+    await exec.query("SELECT pg_notify($1::text, $2::text)", [
+      this.engineChannel,
+      `start:${input.definitionName}:${id}`,
+    ]);
 
     return {
       id,
@@ -2748,6 +2784,691 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       return { status: "already_terminal", current: "deleted" };
     }
     return { status: "not_found" };
+  }
+
+  // ---------------------------------------------------------------------------
+  // WORKFLOW RUNTIME EXECUTION, SIGNALS & WATCH NOTIFICATIONS
+  // ---------------------------------------------------------------------------
+
+  async subscribeEngineWakeup(
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(this.engineChannel, callback);
+  }
+
+  async subscribeWorkflowSettlement(
+    definitionName: string,
+    callback: (idempotencyKey: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(
+      this.wfSettlementChannel(definitionName),
+      callback,
+    );
+  }
+
+  async requeueHaltedWorkflows(definitionName: string): Promise<number> {
+    const t = workflowTableNames(definitionName);
+    const res = await this.transport.query(
+      `UPDATE ${this.q(t.live)}
+       SET status = 'running',
+           wake_at = NOW(),
+           lease_owner = NULL,
+           lease_expires_at = NULL
+       WHERE status = 'halted'
+       RETURNING id`,
+    );
+    return res.rowCount;
+  }
+
+  private async moveLiveWorkflowChildrenToArchive(
+    tx: SqlExecutor,
+    definitionName: string,
+    workflowId: string,
+    finishedAtIso: string,
+    haltDisposition: "resolved" | "abandoned",
+  ): Promise<void> {
+    const t = workflowTableNames(definitionName);
+
+    await tx.query(
+      `UPDATE ${this.q(t.haltsLive)}
+       SET status = $2, updated_at = $3::timestamptz
+       WHERE workflow_id = $1 AND comp_id IS NULL AND status = 'pending'`,
+      [workflowId, haltDisposition, finishedAtIso],
+    );
+
+    await tx.query(
+      `WITH moved_events AS (
+         DELETE FROM ${this.q(t.eventsLive)}
+         WHERE workflow_id = $1
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.eventsArchive)} (
+         finished_at, workflow_id, seq, kind, slot, payload, created_at
+       )
+       SELECT $2::timestamptz, workflow_id, seq, kind, slot, payload, created_at
+       FROM moved_events`,
+      [workflowId, finishedAtIso],
+    );
+
+    await tx.query(
+      `WITH moved_halts AS (
+         DELETE FROM ${this.q(t.haltsLive)}
+         WHERE workflow_id = $1
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.haltsArchive)} (
+         finished_at, id, workflow_id, comp_id, after_step_id, status,
+         error_type, error_message, error_stacktrace, error_details,
+         created_at, updated_at
+       )
+       SELECT
+         $2::timestamptz, id, workflow_id, comp_id, after_step_id, status,
+         error_type, error_message, error_stacktrace, error_details,
+         created_at, updated_at
+       FROM moved_halts`,
+      [workflowId, finishedAtIso],
+    );
+
+    await tx.query(
+      `WITH moved_links AS (
+         DELETE FROM ${this.q(t.linksLive)}
+         WHERE workflow_id = $1
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.linksArchive)} (
+         finished_at, workflow_id, slot, target_definition_name,
+         target_idempotency_key, target_workflow_id, created_at
+       )
+       SELECT
+         $2::timestamptz, workflow_id, slot, target_definition_name,
+         target_idempotency_key, target_workflow_id, created_at
+       FROM moved_links`,
+      [workflowId, finishedAtIso],
+    );
+
+    await tx.query(
+      `WITH moved_comps AS (
+         DELETE FROM ${this.q(t.compLive)}
+         WHERE workflow_id = $1
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.compArchive)} (
+         finished_at, id, workflow_id, step_name, status, args, result,
+         result_defined, info, attributes, events, patches, created_at,
+         started_at, completed_at, halted_at, skipped_at
+       )
+       SELECT
+         $2::timestamptz, id, workflow_id, step_name, status, args, result,
+         result_defined, info, attributes, events, patches, created_at,
+         started_at, completed_at, halted_at, skipped_at
+       FROM moved_comps`,
+      [workflowId, finishedAtIso],
+    );
+
+    await tx.query(
+      `DELETE FROM ${this.q(t.channelsLive)} WHERE target_id = $1`,
+      [workflowId],
+    );
+  }
+
+  private async insertWorkflowEvents(
+    tx: SqlExecutor,
+    eventsLiveTable: string,
+    workflowId: string,
+    newEvents: readonly WorkflowNewEventInput[],
+  ): Promise<void> {
+    if (newEvents.length === 0) return;
+    const params: unknown[] = [workflowId];
+    const valueTuples: string[] = [];
+    for (const ev of newEvents) {
+      params.push(
+        ev.seq,
+        ev.kind,
+        ev.slot ?? null,
+        encodeJsonbParam(ev.payload),
+      );
+      const base = params.length - 3;
+      valueTuples.push(
+        `($1, $${base}::int, $${base + 1}::text, $${base + 2}::text, $${base + 3}::jsonb)`,
+      );
+    }
+    await tx.query(
+      `INSERT INTO ${this.q(eventsLiveTable)} (workflow_id, seq, kind, slot, payload)
+       VALUES ${valueTuples.join(", ")}`,
+      params,
+    );
+  }
+
+  async expireOverdueWorkflows(
+    definitionName: string,
+  ): Promise<readonly string[]> {
+    const t = workflowTableNames(definitionName);
+    const settlementChannel = this.wfSettlementChannel(definitionName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const finishedAtIso = new Date().toISOString();
+      const overdue = await tx.query<{
+        id: string;
+        idempotency_key: string;
+      }>(
+        `WITH expired AS (
+           DELETE FROM ${this.q(t.live)}
+           WHERE deadline_at IS NOT NULL
+             AND deadline_at <= NOW()
+             AND status IN ('pending', 'running')
+           RETURNING *
+         )
+         INSERT INTO ${this.q(t.archive)} (
+           finished_at, id, idempotency_key, status, result, result_defined,
+           error, termination_reason, seed, args, metadata, attributes, events,
+           patches, created_at, started_at, terminated_at, scheduled_at, deadline_at
+         )
+         SELECT
+           $1::timestamptz, id, idempotency_key, 'terminated', NULL, FALSE,
+           NULL, 'deadline_exceeded', seed, args, metadata, attributes, events,
+           patches, created_at, started_at, $1::timestamptz, scheduled_at, deadline_at
+         FROM expired
+         RETURNING id, idempotency_key`,
+        [finishedAtIso],
+      );
+
+      const expiredIds: string[] = [];
+      for (const row of overdue.rows) {
+        expiredIds.push(row.id);
+        await this.moveLiveWorkflowChildrenToArchive(
+          tx,
+          definitionName,
+          row.id,
+          finishedAtIso,
+          "abandoned",
+        );
+        await tx.query("SELECT pg_notify($1::text, $2::text)", [
+          settlementChannel,
+          row.idempotency_key,
+        ]);
+      }
+      return expiredIds;
+    });
+  }
+
+  async claimEligibleWorkflows(
+    definitionName: string,
+    executorId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedWorkflowSnapshot[]> {
+    if (limit <= 0) return [];
+    const t = workflowTableNames(definitionName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const claimed = await tx.query<Record<string, unknown>>(
+        `WITH candidates AS (
+           SELECT id
+           FROM ${this.q(t.live)}
+           WHERE status IN ('pending', 'running')
+             AND (wake_at IS NULL OR wake_at <= NOW())
+             AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+             AND (deadline_at IS NULL OR deadline_at > NOW())
+           ORDER BY COALESCE(wake_at, created_at) ASC, created_at ASC
+           LIMIT $3::int
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE ${this.q(t.live)} AS w
+         SET status = 'running',
+             lease_owner = $1::text,
+             lease_epoch = w.lease_epoch + 1,
+             lease_expires_at = NOW() + make_interval(secs => $2::double precision),
+             started_at = COALESCE(w.started_at, NOW())
+         FROM candidates
+         WHERE w.id = candidates.id
+         RETURNING
+           w.id,
+           w.idempotency_key,
+           w.lease_epoch,
+           w.last_seq,
+           w.seed,
+           w.args,
+           (w.args IS NULL) AS args_is_null,
+           w.metadata,
+           (w.metadata IS NULL) AS metadata_is_null,
+           w.attributes,
+           w.events,
+           w.patches,
+           w.created_at,
+           w.started_at,
+           w.scheduled_at,
+           w.deadline_at`,
+        [executorId, leaseSeconds, limit],
+      );
+
+      const snapshots: ClaimedWorkflowSnapshot[] = [];
+      for (const row of claimed.rows) {
+        const wfId = row.id as WorkflowId;
+        const evRes = await tx.query<Record<string, unknown>>(
+          `SELECT seq, kind, slot, payload, (payload IS NULL) AS payload_is_null, created_at
+           FROM ${this.q(t.eventsLive)}
+           WHERE workflow_id = $1
+           ORDER BY seq ASC`,
+          [wfId],
+        );
+
+        const history: WorkflowReplayEvent[] = evRes.rows.map((ev) => ({
+          seq: Number(ev.seq),
+          kind: ev.kind as string,
+          slot: (ev.slot as string | null) ?? null,
+          payload: decodeJsonbValue(
+            ev.payload,
+            Boolean(ev.payload_is_null),
+          ),
+          createdAt: toDate(ev.created_at),
+        }));
+
+        snapshots.push({
+          id: wfId,
+          definitionName,
+          idempotencyKey: row.idempotency_key as string,
+          leaseEpoch: Number(row.lease_epoch),
+          lastSeq: Number(row.last_seq),
+          seed: (row.seed as string | null) ?? null,
+          args: decodeJsonbValue(row.args, Boolean(row.args_is_null)),
+          metadata: decodeJsonbValue(
+            row.metadata,
+            Boolean(row.metadata_is_null),
+          ),
+          attributes:
+            (row.attributes as Record<string, unknown> | null) ?? {},
+          events: (row.events as Record<string, boolean> | null) ?? {},
+          patches: (row.patches as Record<string, boolean> | null) ?? {},
+          createdAt: toDate(row.created_at),
+          startedAt: toDate(row.started_at),
+          scheduledAt: toDateOrNull(row.scheduled_at),
+          deadlineAt: toDateOrNull(row.deadline_at),
+          history,
+        });
+      }
+
+      return snapshots;
+    });
+  }
+
+  async commitWorkflowBatch(input: WorkflowBatchCommitInput): Promise<boolean> {
+    const t = workflowTableNames(input.definitionName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const leaseExpiresIso =
+        input.leaseOwner !== null && input.leaseSeconds !== null
+          ? new Date(Date.now() + input.leaseSeconds * 1000).toISOString()
+          : null;
+
+      const updated = await tx.query<{ id: string }>(
+        `UPDATE ${this.q(t.live)}
+         SET last_seq = $3::int,
+             lease_owner = $4::text,
+             lease_expires_at = $5::timestamptz,
+             wake_at = $6::timestamptz,
+             attributes = $7::jsonb,
+             events = $8::jsonb,
+             patches = $9::jsonb
+         WHERE id = $1 AND lease_epoch = $2::bigint
+         RETURNING id`,
+        [
+          input.workflowId,
+          input.expectedLeaseEpoch,
+          input.newLastSeq,
+          input.leaseOwner,
+          leaseExpiresIso,
+          input.wakeAt ? input.wakeAt.toISOString() : null,
+          JSON.stringify(input.attributes),
+          JSON.stringify(input.events),
+          JSON.stringify(input.patches),
+        ],
+      );
+
+      if (updated.rowCount === 0) {
+        return false;
+      }
+
+      await this.insertWorkflowEvents(
+        tx,
+        t.eventsLive,
+        input.workflowId,
+        input.newEvents,
+      );
+
+      await tx.query(
+        `UPDATE ${this.q(t.haltsLive)}
+         SET status = 'resolved', updated_at = NOW()
+         WHERE workflow_id = $1
+           AND comp_id IS NULL
+           AND status = 'pending'
+           AND (after_step_id IS NULL OR after_step_id < $2::int)`,
+        [input.workflowId, input.newLastSeq],
+      );
+
+      return true;
+    });
+  }
+
+  async haltWorkflow(input: WorkflowHaltInput): Promise<boolean> {
+    const t = workflowTableNames(input.definitionName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const updated = await tx.query<{ id: string }>(
+        `UPDATE ${this.q(t.live)}
+         SET status = 'halted',
+             last_seq = $3::int,
+             lease_owner = NULL,
+             lease_expires_at = NULL,
+             wake_at = NULL,
+             attributes = $4::jsonb,
+             events = $5::jsonb,
+             patches = $6::jsonb
+         WHERE id = $1 AND lease_epoch = $2::bigint
+         RETURNING id`,
+        [
+          input.workflowId,
+          input.expectedLeaseEpoch,
+          input.lastSeq,
+          JSON.stringify(input.attributes),
+          JSON.stringify(input.events),
+          JSON.stringify(input.patches),
+        ],
+      );
+
+      if (updated.rowCount === 0) {
+        return false;
+      }
+
+      await this.insertWorkflowEvents(
+        tx,
+        t.eventsLive,
+        input.workflowId,
+        input.newEvents,
+      );
+
+      const nextHalt = await tx.query<{ next_id: number }>(
+        `SELECT COALESCE(MAX(id), 0)::int + 1 AS next_id
+         FROM ${this.q(t.haltsLive)}
+         WHERE workflow_id = $1`,
+        [input.workflowId],
+      );
+      const haltId = Number(nextHalt.rows[0]?.next_id ?? 1);
+
+      await tx.query(
+        `INSERT INTO ${this.q(t.haltsLive)} (
+           id, workflow_id, comp_id, after_step_id, status,
+           error_type, error_message, error_stacktrace, error_details
+         ) VALUES (
+           $1::int, $2, NULL, $3::int, 'pending',
+           $4, $5, $6, $7::jsonb
+         )`,
+        [
+          haltId,
+          input.workflowId,
+          input.lastSeq,
+          input.errorType,
+          input.errorMessage,
+          input.errorStacktrace,
+          encodeJsonbParam(input.errorDetails),
+        ],
+      );
+
+      return true;
+    });
+  }
+
+  async finalizeWorkflow(input: WorkflowFinalizeInput): Promise<boolean> {
+    const t = workflowTableNames(input.definitionName);
+    const settlementChannel = this.wfSettlementChannel(input.definitionName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const finishedAtIso = new Date().toISOString();
+      const completedAt =
+        input.status === "completed" ? finishedAtIso : null;
+      const failedAt = input.status === "failed" ? finishedAtIso : null;
+      const terminatedAt =
+        input.status === "terminated" ? finishedAtIso : null;
+
+      await this.insertWorkflowEvents(
+        tx,
+        t.eventsLive,
+        input.workflowId,
+        input.newEvents,
+      );
+
+      const moved = await tx.query<{ id: string; idempotency_key: string }>(
+        `WITH deleted_wf AS (
+           DELETE FROM ${this.q(t.live)}
+           WHERE id = $1 AND lease_epoch = $2::bigint
+           RETURNING *
+         )
+         INSERT INTO ${this.q(t.archive)} (
+           finished_at, id, idempotency_key, status, result, result_defined,
+           error, termination_reason, seed, args, metadata, attributes, events,
+           patches, created_at, started_at, completed_at, failed_at,
+           terminated_at, scheduled_at, deadline_at
+         )
+         SELECT
+           $3::timestamptz,
+           id,
+           idempotency_key,
+           $4::text,
+           $5::jsonb,
+           $6::boolean,
+           $7::jsonb,
+           $8::text,
+           seed,
+           args,
+           metadata,
+           $9::jsonb,
+           $10::jsonb,
+           $11::jsonb,
+           created_at,
+           started_at,
+           $12::timestamptz,
+           $13::timestamptz,
+           $14::timestamptz,
+           scheduled_at,
+           deadline_at
+         FROM deleted_wf
+         RETURNING id, idempotency_key`,
+        [
+          input.workflowId,
+          input.expectedLeaseEpoch,
+          finishedAtIso,
+          input.status,
+          encodeJsonbParam(input.result),
+          Boolean(input.resultDefined),
+          input.error ? JSON.stringify(input.error) : null,
+          input.terminationReason ?? null,
+          JSON.stringify(input.attributes),
+          JSON.stringify(input.events),
+          JSON.stringify(input.patches),
+          completedAt,
+          failedAt,
+          terminatedAt,
+        ],
+      );
+
+      if (moved.rowCount === 0) {
+        return false;
+      }
+
+      await this.moveLiveWorkflowChildrenToArchive(
+        tx,
+        input.definitionName,
+        input.workflowId,
+        finishedAtIso,
+        input.status === "terminated" ? "abandoned" : "resolved",
+      );
+
+      await tx.query("SELECT pg_notify($1::text, $2::text)", [
+        settlementChannel,
+        input.idempotencyKey,
+      ]);
+
+      return true;
+    });
+  }
+
+  async signalWorkflowTerminate(
+    raw: TRaw,
+    definitionName: string,
+    target: { readonly id?: string; readonly idempotencyKey?: string },
+    _signalKind: "sigkill" | "sigterm",
+  ): Promise<SigkillOutcome> {
+    const exec = this.execFor(raw);
+    const t = workflowTableNames(definitionName);
+    const settlementChannel = this.wfSettlementChannel(definitionName);
+    const finishedAtIso = new Date().toISOString();
+
+    const whereClause = target.id
+      ? { sql: "id = $1", param: target.id }
+      : { sql: "idempotency_key = $1", param: target.idempotencyKey ?? "" };
+
+    const moved = await exec.query<{ id: string; idempotency_key: string }>(
+      `WITH deleted_wf AS (
+         DELETE FROM ${this.q(t.live)}
+         WHERE ${whereClause.sql}
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.archive)} (
+         finished_at, id, idempotency_key, status, result, result_defined,
+         error, termination_reason, seed, args, metadata, attributes, events,
+         patches, created_at, started_at, completed_at, failed_at,
+         terminated_at, scheduled_at, deadline_at
+       )
+       SELECT
+         $2::timestamptz,
+         id,
+         idempotency_key,
+         'terminated',
+         NULL,
+         FALSE,
+         NULL,
+         'terminated_by_signal',
+         seed,
+         args,
+         metadata,
+         attributes,
+         events,
+         patches,
+         created_at,
+         started_at,
+         NULL,
+         NULL,
+         $2::timestamptz,
+         scheduled_at,
+         deadline_at
+       FROM deleted_wf
+       RETURNING id, idempotency_key`,
+      [whereClause.param, finishedAtIso],
+    );
+
+    if (moved.rows[0]) {
+      const wfId = moved.rows[0].id;
+      const idemKey = moved.rows[0].idempotency_key;
+      await this.moveLiveWorkflowChildrenToArchive(
+        exec,
+        definitionName,
+        wfId,
+        finishedAtIso,
+        "abandoned",
+      );
+      await exec.query("SELECT pg_notify($1::text, $2::text)", [
+        settlementChannel,
+        idemKey,
+      ]);
+      await exec.query("SELECT pg_notify($1::text, $2::text)", [
+        this.engineChannel,
+        `abort:${definitionName}:${wfId}`,
+      ]);
+      return { status: "terminated" };
+    }
+
+    const archived = await exec.query<{ status: string }>(
+      `SELECT status
+       FROM ${this.q(t.archive)}
+       WHERE ${whereClause.sql}
+       ORDER BY finished_at DESC
+       LIMIT 1`,
+      [whereClause.param],
+    );
+    if (archived.rows[0]) {
+      return {
+        status: "already_terminal",
+        current: archived.rows[0].status as WorkflowTerminalStatus,
+      };
+    }
+
+    return { status: "not_found" };
+  }
+
+  async fetchWorkflowWaitSnapshot(
+    raw: TRaw,
+    definitionName: string,
+    target: { readonly id?: string; readonly idempotencyKey?: string },
+  ): Promise<WorkflowWaitSnapshot> {
+    const exec = this.execFor(raw);
+    const t = workflowTableNames(definitionName);
+    const whereClause = target.id
+      ? { sql: "id = $1", param: target.id }
+      : { sql: "idempotency_key = $1", param: target.idempotencyKey ?? "" };
+
+    const live = await exec.query<{ id: string; idempotency_key: string }>(
+      `SELECT id, idempotency_key FROM ${this.q(t.live)} WHERE ${whereClause.sql} LIMIT 1`,
+      [whereClause.param],
+    );
+    if (live.rows[0]) {
+      return {
+        state: "live",
+        id: live.rows[0].id as WorkflowId,
+        idempotencyKey: live.rows[0].idempotency_key,
+      };
+    }
+
+    const arch = await exec.query<Record<string, unknown>>(
+      `SELECT
+         id,
+         idempotency_key,
+         status,
+         result,
+         (result IS NULL) AS result_is_null,
+         result_defined,
+         error,
+         termination_reason
+       FROM ${this.q(t.archive)}
+       WHERE ${whereClause.sql}
+       ORDER BY finished_at DESC
+       LIMIT 1`,
+      [whereClause.param],
+    );
+    if (arch.rows[0]) {
+      const r = arch.rows[0];
+      return {
+        state: "terminal",
+        id: r.id as WorkflowId,
+        idempotencyKey: r.idempotency_key as string,
+        status: r.status as WorkflowTerminalStatus,
+        result: decodeSettledResult(
+          r.result,
+          Boolean(r.result_is_null),
+          Boolean(r.result_defined),
+        ),
+        resultDefined: Boolean(r.result_defined),
+        error:
+          (r.error as {
+            readonly type: string | null;
+            readonly code?: string | null;
+            readonly message: string | null;
+            readonly details: unknown;
+          } | null) ?? null,
+        terminationReason:
+          (r.termination_reason as WorkflowTerminationReason | null) ?? null,
+      };
+    }
+
+    return { state: "not_found" };
   }
 }
 
