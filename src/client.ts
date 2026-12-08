@@ -1,43 +1,264 @@
 import type {
   AnyScheduleDefinition,
+  AnyWorkflowHeader,
+  AttachedChildWorkflowExternalHandle,
+  AttachedChildWorkflowId,
+  AttachedChildWorkflowNamespaceExternal,
+  Attempt,
+  AttemptHandle,
   BoundOperatorSession,
+  ClientMode,
   CompensationBlockNamespaceExternal,
+  CompensationBlockRow,
+  CompensationBlockUniqueHandleExternal,
+  CompensationId,
   DeadLetterHandleExternal,
+  DeadLetterId,
   DeadLetterNamespaceExternal,
+  DeadLetterRow,
+  FetchRowOptions,
+  FindOptions,
+  HaltHandle,
+  HaltRecord,
+  HaltsNamespaceExternal,
   InferSessionRaw,
+  OperatorAttemptsNamespaceExternal,
+  Predicate,
+  QueryPredicate,
+  QueueHandlerAttempt,
   QueueNamespaceExternal,
+  RequestCompensationInstanceId,
   RequestCompensationNamespaceExternal,
+  RequestCompensationRow,
+  RequestCompensationUniqueHandleExternal,
+  RequestHandlerAttempt,
+  RequestHandleExternal,
+  RequestId,
   RequestNamespaceExternal,
+  RequestRow,
   ScheduleClientAccessor,
   ScheduleDefinitions,
+  ScheduleHandleExternal,
+  ScheduleId,
+  ScheduleRow,
   StorageDriver,
+  TimeBoundary,
   TopicConsumerHandleExternal,
+  TopicConsumerRow,
   TopicConsumersNamespaceExternal,
   TopicDefinitions,
   TopicNamespaceExternal,
   TopLevelWorkflowHeader,
+  WhereTemplateRecord,
   WorkflowClient,
   WorkflowClientAccessor,
   WorkflowClientOptions,
+  WorkflowClientSurface,
+  WorkflowHandleExternal,
+  WorkflowId,
+  WorkflowRow,
 } from "./types";
+import type { StandardSchemaV1 } from "./types/standard-schema";
+import { createWhereScopeProxy } from "./types/search-query";
+import { SessionClosedError } from "./internal/errors";
+import { buildStorageSchemaCatalog } from "./internal/schema-catalog";
+import {
+  validateStandardSchema,
+  validateStandardSchemaSync,
+} from "./internal/standard-schema";
+import {
+  getStorageBackend,
+  type BackendQuerySpec,
+  type RegisteredChildWorkflowMeta,
+  type RegisteredWorkflowMeta,
+  type StorageBackend,
+  type StorageSchemaCatalog,
+} from "./internal/storage-backend";
 
-interface CompensableItemLike {
-  readonly name?: string;
-  readonly compensation?: {
-    readonly requests?: Record<string, { readonly name?: string; readonly compensation?: unknown }>;
-    readonly queues?: Record<string, { readonly name?: string }>;
-    readonly topics?: Record<string, { readonly name?: string }>;
-    readonly schedules?: Record<string, { readonly name?: string }>;
+// =============================================================================
+// INTERNAL HELPERS
+// =============================================================================
+
+type TxRunner<TRaw> = <R>(
+  fn: (backend: StorageBackend<TRaw>, raw: TRaw) => Promise<R>,
+) => Promise<R>;
+
+function resolveTimeBoundaryFromAnchor(
+  boundary: TimeBoundary | undefined,
+  anchorMs: number,
+): Date | null {
+  if (boundary === undefined) return null;
+  if (boundary instanceof Date) return boundary;
+  return new Date(anchorMs + boundary * 1000);
+}
+
+function parseFindArguments<TWhere extends WhereTemplateRecord>(
+  arg0?: QueryPredicate<TWhere> | (FindOptions<TWhere> & { readonly fields?: Readonly<Record<string, true | undefined>> }),
+  arg1?: FindOptions<TWhere> & { readonly fields?: Readonly<Record<string, true | undefined>> },
+): {
+  readonly querySpec: BackendQuerySpec;
+  readonly hasFieldsPrefetch: boolean;
+} {
+  let where: Predicate | true | undefined;
+  let opts:
+    | (FindOptions<TWhere> & {
+        readonly fields?: Readonly<Record<string, true | undefined>>;
+      })
+    | undefined;
+
+  if (typeof arg0 === "function") {
+    const scope = createWhereScopeProxy("");
+    where = (arg0 as (s: unknown) => Predicate | true)(scope);
+    opts = arg1;
+  } else {
+    where = undefined;
+    opts = arg0;
+  }
+
+  const hasFieldsPrefetch = Boolean(opts && opts.fields !== undefined);
+  return {
+    querySpec: {
+      where,
+      sort: opts?.sort,
+      limit: opts?.limit,
+      fields: opts?.fields,
+    },
+    hasFieldsPrefetch,
   };
 }
 
-interface WorkflowLike {
-  readonly requests?: Record<string, { readonly name?: string; readonly compensation?: unknown }>;
-  readonly steps?: Record<string, CompensableItemLike>;
-  readonly queues?: Record<string, { readonly name?: string }>;
-  readonly topics?: Record<string, { readonly name?: string }>;
-  readonly schedules?: Record<string, { readonly name?: string }>;
+function parseCountArgument<TWhere extends WhereTemplateRecord>(
+  arg0?: QueryPredicate<TWhere> | Record<string, never>,
+): Predicate | true | undefined {
+  if (typeof arg0 === "function") {
+    const scope = createWhereScopeProxy("");
+    return (arg0 as (s: unknown) => Predicate | true)(scope);
+  }
+  return undefined;
 }
+
+function attachPrefetchedRow<THandle extends object>(
+  handle: THandle,
+  hasFieldsPrefetch: boolean,
+  row: unknown,
+): THandle {
+  if (hasFieldsPrefetch) {
+    Object.defineProperty(handle, "row", {
+      value: Object.freeze({ ...(row as Record<string, unknown>) }),
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+  }
+  return handle;
+}
+
+async function decodeFieldIfPresent(
+  target: Record<string, unknown>,
+  key: string,
+  schema: StandardSchemaV1 | undefined,
+  context: string,
+  skipWhenNull = false,
+): Promise<void> {
+  if (!(key in target) || !schema) return;
+  const val = target[key];
+  if (skipWhenNull && val === null) return;
+  target[key] = await validateStandardSchema(schema, val, context);
+}
+
+interface RawPrimitiveMapsLike {
+  readonly channels?: Record<string, unknown>;
+  readonly streams?: Record<string, unknown>;
+  readonly events?: Record<string, unknown>;
+  readonly attributes?: Record<string, unknown>;
+}
+
+function buildPrimitivePlaneStubs(
+  decl: RawPrimitiveMapsLike | undefined,
+  mode: ClientMode,
+  assertAvailable: () => void,
+): {
+  readonly channels: Record<string, unknown>;
+  readonly streams: Record<string, unknown>;
+  readonly events: Record<string, unknown>;
+  readonly attributes: Record<string, unknown>;
+} {
+  const channels: Record<string, unknown> = {};
+  const streams: Record<string, unknown> = {};
+  const events: Record<string, unknown> = {};
+  const attributes: Record<string, unknown> = {};
+
+  if (decl?.channels) {
+    for (const chName of Object.keys(decl.channels)) {
+      channels[chName] = {
+        send: async (_data: unknown) => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        },
+      };
+    }
+  }
+
+  if (decl?.streams) {
+    for (const stName of Object.keys(decl.streams)) {
+      const reader: Record<string, unknown> = {
+        readNowait: async (_offset: number) => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        },
+      };
+      if (mode === "unbound") {
+        reader.read = async (_offset: number, _opts?: unknown) => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        };
+      }
+      streams[stName] = reader;
+    }
+  }
+
+  if (decl?.events) {
+    for (const evName of Object.keys(decl.events)) {
+      const accessor: Record<string, unknown> = {
+        isSet: async () => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        },
+      };
+      if (mode === "unbound") {
+        accessor.wait = async (_opts?: unknown) => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        };
+      }
+      events[evName] = accessor;
+    }
+  }
+
+  if (decl?.attributes) {
+    for (const attrName of Object.keys(decl.attributes)) {
+      const accessor: Record<string, unknown> = {
+        getNowait: async () => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        },
+      };
+      if (mode === "unbound") {
+        accessor.get = async (_opts?: unknown) => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        };
+      }
+      attributes[attrName] = accessor;
+    }
+  }
+
+  return { channels, streams, events, attributes };
+}
+
+// =============================================================================
+// ABSTRACT WORKFLOW CLIENT
+// =============================================================================
 
 /**
  * Generic client surface shared by concrete clients and the executable engine.
@@ -50,6 +271,8 @@ export abstract class AbstractWorkflowClient<
 > implements WorkflowClient<TWfs, TDriver, TSchedules, TTopics>
 {
   public readonly driver: TDriver;
+  protected readonly schemaCatalog: StorageSchemaCatalog;
+  private readonly rawWorkflowDefs: Readonly<Record<string, unknown>>;
 
   public readonly workflows: {
     [K in keyof TWfs]: WorkflowClientAccessor<TWfs[K]>;
@@ -91,192 +314,33 @@ export abstract class AbstractWorkflowClient<
     options?: WorkflowClientOptions<TSchedules, TTopics>,
   ) {
     this.driver = driver;
-    const workflowAccessors: Record<
-      string,
-      WorkflowClientAccessor<TopLevelWorkflowHeader>
-    > = {};
-    const requestAccessors: Record<string, RequestNamespaceExternal> = {};
-    const queueAccessors: Record<string, QueueNamespaceExternal> = {};
-    const topicAccessors: Record<string, TopicNamespaceExternal> = {};
-    const scheduleAccessors: Record<
-      string,
-      ScheduleClientAccessor<AnyScheduleDefinition>
-    > = {};
-    const compensationStepAccessors: Record<
-      string,
-      CompensationBlockNamespaceExternal<unknown>
-    > = {};
-    const compensationRequestAccessors: Record<
-      string,
-      RequestCompensationNamespaceExternal
-    > = {};
+    this.rawWorkflowDefs = workflows;
+    this.schemaCatalog = buildStorageSchemaCatalog(workflows, options);
 
-    const registerRequest = (request: {
-      readonly name?: string;
-      readonly compensation?: unknown;
-    }) => {
-      if (request.name && !requestAccessors[request.name]) {
-        requestAccessors[request.name] = this.createRequestAccessor();
-      }
-      if (
-        request.name &&
-        request.compensation !== undefined &&
-        !compensationRequestAccessors[request.name]
-      ) {
-        compensationRequestAccessors[request.name] =
-          this.createRequestCompensationNamespace();
-      }
+    const unboundRunner: TxRunner<InferSessionRaw<TDriver>> = async (fn) => {
+      this.assertClientAvailable();
+      const backend = getStorageBackend(this.driver) as StorageBackend<
+        InferSessionRaw<TDriver>
+      >;
+      return this.driver.session(async (opSession) =>
+        fn(backend, opSession.raw as InferSessionRaw<TDriver>),
+      );
     };
 
-    const registerQueue = (queue: { readonly name?: string }) => {
-      if (queue.name && !queueAccessors[queue.name]) {
-        queueAccessors[queue.name] = this.createQueueAccessor();
-      }
-    };
+    const surface = this.buildSurface("unbound", unboundRunner, () =>
+      this.assertClientAvailable(),
+    );
 
-    const registerTopic = (topic: { readonly name?: string }) => {
-      if (topic.name && !topicAccessors[topic.name]) {
-        topicAccessors[topic.name] = this.createTopicAccessor();
-      }
-    };
-
-    const registerSchedule = (schedule: { readonly name?: string }) => {
-      if (schedule.name && !scheduleAccessors[schedule.name]) {
-        scheduleAccessors[schedule.name] = this.createScheduleAccessor();
-      }
-    };
-
-    for (const [name, wfValue] of Object.entries(workflows)) {
-      workflowAccessors[name] = {
-        start: async (_args: unknown, _options: unknown) => {
-          this.assertClientAvailable();
-          throw new Error("Not implemented");
-        },
-        execute: async (_args: unknown, _options: unknown) => {
-          this.assertClientAvailable();
-          throw new Error("Not implemented");
-        },
-        get: (_identity: unknown) => {
-          this.assertClientAvailable();
-          throw new Error("Not implemented");
-        },
-        find: ((_queryOrOpts?: unknown, _opts?: unknown) => {
-          this.assertClientAvailable();
-          throw new Error("Not implemented");
-        }) as WorkflowClientAccessor<TopLevelWorkflowHeader>["find"],
-        count: async (_queryOrOpts?: unknown) => {
-          this.assertClientAvailable();
-          throw new Error("Not implemented");
-        },
-      } as WorkflowClientAccessor<TopLevelWorkflowHeader>;
-
-      const wf = wfValue as unknown as WorkflowLike;
-
-      if (wf.requests) {
-        for (const request of Object.values(wf.requests)) {
-          registerRequest(request);
-        }
-      }
-
-      if (wf.steps) {
-        for (const step of Object.values(wf.steps)) {
-          if (
-            step.name &&
-            step.compensation !== undefined &&
-            !compensationStepAccessors[step.name]
-          ) {
-            compensationStepAccessors[step.name] =
-              this.createCompensationBlockNamespace();
-          }
-          if (step.compensation?.requests) {
-            for (const req of Object.values(step.compensation.requests)) {
-              registerRequest(req);
-            }
-          }
-          if (step.compensation?.queues) {
-            for (const q of Object.values(step.compensation.queues)) {
-              registerQueue(q);
-            }
-          }
-          if (step.compensation?.topics) {
-            for (const t of Object.values(step.compensation.topics)) {
-              registerTopic(t);
-            }
-          }
-          if (step.compensation?.schedules) {
-            for (const s of Object.values(step.compensation.schedules)) {
-              registerSchedule(s);
-            }
-          }
-        }
-      }
-
-      if (wf.queues) {
-        for (const queue of Object.values(wf.queues)) {
-          registerQueue(queue);
-        }
-      }
-
-      if (wf.topics) {
-        for (const topic of Object.values(wf.topics)) {
-          registerTopic(topic);
-        }
-      }
-
-      if (wf.schedules) {
-        for (const schedule of Object.values(wf.schedules)) {
-          registerSchedule(schedule);
-        }
-      }
-    }
-
-    if (options?.topics) {
-      for (const topic of Object.values(options.topics)) {
-        registerTopic(topic);
-      }
-    }
-
-    if (options?.schedules) {
-      for (const schedule of Object.values(options.schedules)) {
-        registerSchedule(schedule);
-      }
-    }
-
-    this.workflows = workflowAccessors as unknown as {
-      [K in keyof TWfs]: WorkflowClientAccessor<TWfs[K]>;
-    };
-    this.requests = requestAccessors as WorkflowClient<
-      TWfs,
-      TDriver,
-      TSchedules,
-      TTopics
-    >["requests"];
-    this.queues = queueAccessors as WorkflowClient<
-      TWfs,
-      TDriver,
-      TSchedules,
-      TTopics
-    >["queues"];
-    this.topics = topicAccessors as WorkflowClient<
-      TWfs,
-      TDriver,
-      TSchedules,
-      TTopics
-    >["topics"];
-    this.schedules = scheduleAccessors as WorkflowClient<
-      TWfs,
-      TDriver,
-      TSchedules,
-      TTopics
-    >["schedules"];
-    this.compensations = {
-      steps: compensationStepAccessors,
-      requests: compensationRequestAccessors,
-    } as WorkflowClient<TWfs, TDriver, TSchedules, TTopics>["compensations"];
+    this.workflows = surface.workflows;
+    this.requests = surface.requests;
+    this.queues = surface.queues;
+    this.topics = surface.topics;
+    this.schedules = surface.schedules;
+    this.compensations = surface.compensations;
   }
 
-  session<R>(
-    _fn: (
+  async session<R>(
+    fn: (
       session: BoundOperatorSession<
         InferSessionRaw<TDriver>,
         "engine",
@@ -287,11 +351,78 @@ export abstract class AbstractWorkflowClient<
     ) => Promise<R>,
   ): Promise<R> {
     this.assertClientAvailable();
-    throw new Error("Not implemented");
+    return this.driver.session(async (opSession) => {
+      let closed = false;
+      const assertSessionOpen = () => {
+        this.assertClientAvailable();
+        if (closed) {
+          throw new SessionClosedError();
+        }
+      };
+
+      const txRunner: TxRunner<InferSessionRaw<TDriver>> = async (work) => {
+        assertSessionOpen();
+        const backend = getStorageBackend(this.driver) as StorageBackend<
+          InferSessionRaw<TDriver>
+        >;
+        return work(backend, opSession.raw as InferSessionRaw<TDriver>);
+      };
+
+      const boundSurface = this.buildSurface(
+        "session",
+        txRunner,
+        assertSessionOpen,
+      );
+
+      const boundSession = Object.create(null) as Record<string, unknown>;
+      Object.defineProperties(boundSession, {
+        capabilities: {
+          get: () => {
+            assertSessionOpen();
+            return opSession.capabilities;
+          },
+          enumerable: true,
+        },
+        origin: {
+          get: () => {
+            assertSessionOpen();
+            return opSession.origin;
+          },
+          enumerable: true,
+        },
+        raw: {
+          get: () => {
+            assertSessionOpen();
+            return opSession.raw;
+          },
+          enumerable: true,
+        },
+        workflows: { value: boundSurface.workflows, enumerable: true },
+        requests: { value: boundSurface.requests, enumerable: true },
+        queues: { value: boundSurface.queues, enumerable: true },
+        topics: { value: boundSurface.topics, enumerable: true },
+        schedules: { value: boundSurface.schedules, enumerable: true },
+        compensations: { value: boundSurface.compensations, enumerable: true },
+      });
+
+      try {
+        return await fn(
+          boundSession as unknown as BoundOperatorSession<
+            InferSessionRaw<TDriver>,
+            "engine",
+            TWfs,
+            TSchedules,
+            TTopics
+          >,
+        );
+      } finally {
+        closed = true;
+      }
+    });
   }
 
   adoptSession(
-    _raw: InferSessionRaw<TDriver>,
+    raw: InferSessionRaw<TDriver>,
   ): BoundOperatorSession<
     InferSessionRaw<TDriver>,
     "adopted",
@@ -300,179 +431,1798 @@ export abstract class AbstractWorkflowClient<
     TTopics
   > {
     this.assertClientAvailable();
-    throw new Error("Not implemented");
+    const opSession = this.driver.adoptSession(raw);
+    const assertOpen = () => this.assertClientAvailable();
+
+    const txRunner: TxRunner<InferSessionRaw<TDriver>> = async (work) => {
+      assertOpen();
+      const backend = getStorageBackend(this.driver) as StorageBackend<
+        InferSessionRaw<TDriver>
+      >;
+      return work(backend, opSession.raw as InferSessionRaw<TDriver>);
+    };
+
+    const boundSurface = this.buildSurface("session", txRunner, assertOpen);
+
+    return {
+      capabilities: opSession.capabilities,
+      origin: "adopted",
+      raw: opSession.raw as InferSessionRaw<TDriver>,
+      workflows: boundSurface.workflows,
+      requests: boundSurface.requests,
+      queues: boundSurface.queues,
+      topics: boundSurface.topics,
+      schedules: boundSurface.schedules,
+      compensations: boundSurface.compensations,
+    } as BoundOperatorSession<
+      InferSessionRaw<TDriver>,
+      "adopted",
+      TWfs,
+      TSchedules,
+      TTopics
+    >;
   }
 
   protected abstract assertClientAvailable(): void;
 
-  protected createRequestAccessor(): RequestNamespaceExternal {
+  // ===========================================================================
+  // UNIFIED SURFACE BUILDER (`"unbound"` & `"session"`)
+  // ===========================================================================
+
+  private buildSurface<TMode extends ClientMode>(
+    mode: TMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): WorkflowClientSurface<TWfs, TSchedules, TTopics, TMode> {
+    const workflowAccessors: Record<string, unknown> = {};
+    const requestAccessors: Record<string, unknown> = {};
+    const queueAccessors: Record<string, unknown> = {};
+    const topicAccessors: Record<string, unknown> = {};
+    const scheduleAccessors: Record<string, unknown> = {};
+    const compStepAccessors: Record<string, unknown> = {};
+    const compReqAccessors: Record<string, unknown> = {};
+
+    for (const [slot, wfMeta] of this.schemaCatalog.workflowsBySlot.entries()) {
+      const rawWf = this.rawWorkflowDefs[slot] as
+        | RawPrimitiveMapsLike
+        | undefined;
+      workflowAccessors[slot] = this.buildWorkflowAccessor(
+        wfMeta,
+        rawWf,
+        mode,
+        runTx,
+        assertAvailable,
+      );
+    }
+
+    for (const reqMeta of this.schemaCatalog.requestsByName.values()) {
+      requestAccessors[reqMeta.name] = this.buildRequestNamespace(
+        reqMeta.name,
+        mode,
+        runTx,
+        assertAvailable,
+      );
+      if (reqMeta.isCompensable) {
+        compReqAccessors[reqMeta.name] = this.buildRequestCompNamespace(
+          reqMeta.name,
+          undefined,
+          runTx,
+          assertAvailable,
+        );
+      }
+    }
+
+    for (const stepMeta of this.schemaCatalog.stepsByName.values()) {
+      if (stepMeta.isCompensable) {
+        compStepAccessors[stepMeta.name] = this.buildStepCompNamespace(
+          stepMeta.name,
+          [...stepMeta.workflowNames],
+          undefined,
+          mode,
+          runTx,
+          assertAvailable,
+        );
+      }
+    }
+
+    for (const queueMeta of this.schemaCatalog.queuesByName.values()) {
+      queueAccessors[queueMeta.name] = this.buildQueueNamespace(
+        queueMeta.name,
+        mode,
+        runTx,
+        assertAvailable,
+      );
+    }
+
+    for (const topicMeta of this.schemaCatalog.topicsByName.values()) {
+      topicAccessors[topicMeta.name] = this.buildTopicNamespace(
+        topicMeta.name,
+        mode,
+        runTx,
+        assertAvailable,
+      );
+    }
+
+    for (const schedMeta of this.schemaCatalog.schedulesByName.values()) {
+      scheduleAccessors[schedMeta.name] = this.buildScheduleAccessor(
+        schedMeta.name,
+        runTx,
+        assertAvailable,
+      );
+    }
+
     return {
-      get: (_id: unknown) => {
-        this.assertClientAvailable();
+      workflows: workflowAccessors,
+      requests: requestAccessors,
+      queues: queueAccessors,
+      topics: topicAccessors,
+      schedules: scheduleAccessors,
+      compensations: {
+        steps: compStepAccessors,
+        requests: compReqAccessors,
+      },
+    } as WorkflowClientSurface<TWfs, TSchedules, TTopics, TMode>;
+  }
+
+  // ---------------------------------------------------------------------------
+  // WORKFLOW ACCESSOR & WORKFLOW HANDLE
+  // ---------------------------------------------------------------------------
+
+  private async decodeWorkflowRow(
+    wfMeta: {
+      readonly name: string;
+      readonly argsSchema?: StandardSchemaV1;
+      readonly metadataSchema?: StandardSchemaV1;
+      readonly resultSchema?: StandardSchemaV1;
+    },
+    row: Partial<WorkflowRow>,
+  ): Promise<Partial<WorkflowRow>> {
+    const copy: Record<string, unknown> = { ...row };
+    await decodeFieldIfPresent(
+      copy,
+      "args",
+      wfMeta.argsSchema,
+      `${wfMeta.name}.args`,
+    );
+    await decodeFieldIfPresent(
+      copy,
+      "metadata",
+      wfMeta.metadataSchema,
+      `${wfMeta.name}.metadata`,
+    );
+    await decodeFieldIfPresent(
+      copy,
+      "result",
+      wfMeta.resultSchema,
+      `${wfMeta.name}.result`,
+      true,
+    );
+    return copy as Partial<WorkflowRow>;
+  }
+
+  private buildWorkflowHandle<TMode extends ClientMode>(
+    wfMeta: RegisteredWorkflowMeta,
+    rawWf: RawPrimitiveMapsLike | undefined,
+    grounding: {
+      readonly id?: WorkflowId;
+      readonly idempotencyKey: string;
+    },
+    mode: TMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): WorkflowHandleExternal<AnyWorkflowHeader, TMode> {
+    const primitives = buildPrimitivePlaneStubs(rawWf, mode, assertAvailable);
+
+    const childWorkflows: Record<string, unknown> = {};
+    for (const [childSlot, childMeta] of Object.entries(wfMeta.childSlots)) {
+      childWorkflows[childSlot] = this.buildAttachedChildNamespace(
+        wfMeta.name,
+        {
+          workflowId: grounding.id,
+          idempotencyKey: grounding.idempotencyKey,
+          parentIsComp: false,
+        },
+        childMeta,
+        mode,
+        runTx,
+        assertAvailable,
+      );
+    }
+
+    const externalWorkflows: Record<string, unknown> = {};
+    for (const [extSlot, targetWfName] of Object.entries(
+      wfMeta.externalSlots,
+    )) {
+      const targetMeta = this.schemaCatalog.workflowsByName.get(targetWfName);
+      if (targetMeta) {
+        externalWorkflows[extSlot] = this.buildExternalLineageNamespace(
+          wfMeta.name,
+          grounding,
+          extSlot,
+          targetMeta,
+          mode,
+          runTx,
+          assertAvailable,
+        );
+      }
+    }
+
+    const compSteps: Record<string, unknown> = {};
+    for (const [stepSlot, stepName] of Object.entries(
+      wfMeta.compensableStepSlots,
+    )) {
+      compSteps[stepSlot] = this.buildStepCompNamespace(
+        stepName,
+        [wfMeta.name],
+        {
+          workflowId: grounding.id,
+          idempotencyKey: grounding.idempotencyKey,
+        },
+        mode,
+        runTx,
+        assertAvailable,
+      );
+    }
+
+    const compRequests: Record<string, unknown> = {};
+    for (const [reqSlot, reqName] of Object.entries(
+      wfMeta.compensableRequestSlots,
+    )) {
+      compRequests[reqSlot] = this.buildRequestCompNamespace(
+        reqName,
+        {
+          workflowDefinitionName: wfMeta.name,
+          workflowId: grounding.id,
+          idempotencyKey: grounding.idempotencyKey,
+        },
+        runTx,
+        assertAvailable,
+      );
+    }
+
+    const halts = this.buildHaltsNamespace(
+      wfMeta.name,
+      {
+        workflowId: grounding.id,
+        idempotencyKey: grounding.idempotencyKey,
+      },
+      runTx,
+      assertAvailable,
+    );
+
+    const handle: Record<string, unknown> = {
+      id: (grounding.id ?? ("" as WorkflowId)) as WorkflowId,
+      idempotencyKey: grounding.idempotencyKey,
+      attributes: primitives.attributes,
+      streams: primitives.streams,
+      events: primitives.events,
+      channels: primitives.channels,
+      halts,
+      childWorkflows,
+      externalWorkflows,
+      compensations: {
+        steps: compSteps,
+        requests: compRequests,
+      },
+      fetchRow: async (opts?: FetchRowOptions<WorkflowRow>) => {
+        return runTx(async (backend, raw) => {
+          const row = grounding.id
+            ? await backend.fetchWorkflowRowById(
+                raw,
+                wfMeta.name,
+                grounding.id,
+                opts?.fields,
+              )
+            : await backend.fetchWorkflowRowByKey(
+                raw,
+                wfMeta.name,
+                grounding.idempotencyKey,
+                opts?.fields,
+              );
+          if (!row) return undefined;
+          return this.decodeWorkflowRow(wfMeta, row);
+        });
+      },
+      sigkill: async () => {
+        assertAvailable();
         throw new Error("Not implemented");
       },
-      find: ((_queryOrOpts?: unknown, _opts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      }) as RequestNamespaceExternal["find"],
-      count: async (_queryOrOpts?: unknown) => {
-        this.assertClientAvailable();
+      sigterm: async () => {
+        assertAvailable();
         throw new Error("Not implemented");
       },
-      registerHandler: () => {
-        this.assertClientAvailable();
+      extend: (contract: unknown) => {
+        assertAvailable();
+        const extCatalog = buildStorageSchemaCatalog({
+          [wfMeta.slot]: contract,
+        });
+        const extMeta =
+          extCatalog.workflowsByName.get(wfMeta.name) ?? wfMeta;
+        return this.buildWorkflowHandle(
+          extMeta,
+          contract as RawPrimitiveMapsLike,
+          grounding,
+          mode,
+          runTx,
+          assertAvailable,
+        );
+      },
+    };
+
+    if (mode === "unbound") {
+      handle.wait = async (_options?: unknown) => {
+        assertAvailable();
+        throw new Error("Not implemented");
+      };
+    }
+
+    return handle as unknown as WorkflowHandleExternal<AnyWorkflowHeader, TMode>;
+  }
+
+  private buildWorkflowAccessor<TMode extends ClientMode>(
+    wfMeta: RegisteredWorkflowMeta,
+    rawWf: RawPrimitiveMapsLike | undefined,
+    mode: TMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): WorkflowClientAccessor<TopLevelWorkflowHeader, TMode> {
+    const deriveStartInput = async (
+      args: unknown,
+      options: Record<string, unknown> | undefined,
+    ) => {
+      const decodedArgs = wfMeta.argsSchema
+        ? await validateStandardSchema(
+            wfMeta.argsSchema,
+            args,
+            `${wfMeta.name}.args`,
+          )
+        : args;
+
+      const rawMeta = options ? options.metadata : undefined;
+      const decodedMetadata = wfMeta.metadataSchema
+        ? await validateStandardSchema(
+            wfMeta.metadataSchema,
+            rawMeta,
+            `${wfMeta.name}.metadata`,
+          )
+        : rawMeta;
+
+      const candidateIdentity = wfMeta.deriveIdentity
+        ? wfMeta.deriveIdentity({
+            args: decodedArgs,
+            metadata: decodedMetadata,
+          })
+        : options?.identity;
+
+      const decodedIdentity = wfMeta.identitySchema
+        ? await validateStandardSchema(
+            wfMeta.identitySchema,
+            candidateIdentity,
+            `${wfMeta.name}.identity`,
+          )
+        : candidateIdentity;
+
+      if (!wfMeta.deriveIdempotencyKey) {
+        throw new Error(
+          `Top-level workflow "${wfMeta.name}" is missing identity.deriveIdempotencyKey`,
+        );
+      }
+      const idempotencyKey = wfMeta.deriveIdempotencyKey(decodedIdentity);
+      const nowMs = Date.now();
+      const scheduledAt = resolveTimeBoundaryFromAnchor(
+        options?.delay as TimeBoundary | undefined,
+        nowMs,
+      );
+      const eligibilityAnchor = scheduledAt ? scheduledAt.getTime() : nowMs;
+      const deadlineAt = resolveTimeBoundaryFromAnchor(
+        options?.deadline as TimeBoundary | undefined,
+        eligibilityAnchor,
+      );
+      const seed =
+        typeof options?.seed === "string" ? options.seed : null;
+
+      return {
+        definitionName: wfMeta.name,
+        idempotencyKey,
+        args: decodedArgs,
+        metadata: decodedMetadata,
+        scheduledAt,
+        deadlineAt,
+        seed,
+      };
+    };
+
+    const accessor: Record<string, unknown> = {
+      start: async (
+        args: unknown,
+        options: Record<string, unknown>,
+      ) => {
+        assertAvailable();
+        const startInput = await deriveStartInput(args, options);
+        return runTx(async (backend, raw) => {
+          const started = await backend.startWorkflow(raw, startInput);
+          const handle = this.buildWorkflowHandle(
+            wfMeta,
+            rawWf,
+            {
+              id: started.id,
+              idempotencyKey: started.idempotencyKey,
+            },
+            mode,
+            runTx,
+            assertAvailable,
+          );
+          return {
+            handle,
+            created: started.created,
+          };
+        });
+      },
+
+      get: (identity: unknown) => {
+        assertAvailable();
+        const decodedIdentity = wfMeta.identitySchema
+          ? validateStandardSchemaSync(
+              wfMeta.identitySchema,
+              identity,
+              `${wfMeta.name}.identity`,
+            )
+          : identity;
+        if (!wfMeta.deriveIdempotencyKey) {
+          throw new Error(
+            `Top-level workflow "${wfMeta.name}" is missing identity.deriveIdempotencyKey`,
+          );
+        }
+        const idempotencyKey = wfMeta.deriveIdempotencyKey(decodedIdentity);
+        return this.buildWorkflowHandle(
+          wfMeta,
+          rawWf,
+          { idempotencyKey },
+          mode,
+          runTx,
+          assertAvailable,
+        );
+      },
+
+      find: async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findWorkflows(
+            raw,
+            wfMeta.name,
+            querySpec,
+          );
+          const out = [];
+          for (const item of items) {
+            const handle = this.buildWorkflowHandle(
+              wfMeta,
+              rawWf,
+              { id: item.id, idempotencyKey: item.idempotencyKey },
+              mode,
+              runTx,
+              assertAvailable,
+            );
+            const decodedRow = hasFieldsPrefetch
+              ? await this.decodeWorkflowRow(wfMeta, item.row)
+              : undefined;
+            out.push(
+              attachPrefetchedRow(handle, hasFieldsPrefetch, decodedRow),
+            );
+          }
+          return out;
+        });
+      },
+
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countWorkflows(raw, wfMeta.name, where),
+        );
+      },
+    };
+
+    if (mode === "unbound") {
+      accessor.execute = async (
+        _args: unknown,
+        _options: Record<string, unknown>,
+      ) => {
+        assertAvailable();
+        throw new Error("Not implemented");
+      };
+    }
+
+    return accessor as unknown as WorkflowClientAccessor<
+      TopLevelWorkflowHeader,
+      TMode
+    >;
+  }
+
+  // ---------------------------------------------------------------------------
+  // ATTACHED CHILD WORKFLOW NAMESPACE & EXTERNAL LINEAGE NAMESPACE
+  // ---------------------------------------------------------------------------
+
+  private buildAttachedChildHandle<TMode extends ClientMode>(
+    parentDefinitionName: string,
+    resolveParentId: (
+      backend: StorageBackend<InferSessionRaw<TDriver>>,
+      raw: InferSessionRaw<TDriver>,
+    ) => Promise<string | null>,
+    parentIsComp: boolean,
+    childMeta: RegisteredChildWorkflowMeta,
+    rawChild: RawPrimitiveMapsLike | undefined,
+    childId: string,
+    mode: TMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): AttachedChildWorkflowExternalHandle<AnyWorkflowHeader, TMode> {
+    const primitives = buildPrimitivePlaneStubs(
+      rawChild,
+      mode,
+      assertAvailable,
+    );
+    const handle: Record<string, unknown> = {
+      id: childId as AttachedChildWorkflowId<AnyWorkflowHeader>,
+      attributes: primitives.attributes,
+      streams: primitives.streams,
+      events: primitives.events,
+      channels: primitives.channels,
+      fetchRow: async (opts?: FetchRowOptions<WorkflowRow>) => {
+        return runTx(async (backend, raw) => {
+          const parentId = await resolveParentId(backend, raw);
+          if (!parentId) return undefined;
+          const row = await backend.fetchChildWorkflowRow(
+            raw,
+            parentDefinitionName,
+            parentId,
+            parentIsComp,
+            childMeta.slot,
+            childId,
+            opts?.fields,
+          );
+          if (!row) return undefined;
+          return this.decodeWorkflowRow(childMeta, row);
+        });
+      },
+      extend: (contract: unknown) => {
+        assertAvailable();
+        const c = contract as {
+          readonly name?: string;
+          readonly args?: StandardSchemaV1;
+          readonly metadata?: StandardSchemaV1;
+          readonly result?: StandardSchemaV1;
+        } & RawPrimitiveMapsLike;
+        const extMeta: RegisteredChildWorkflowMeta = {
+          slot: childMeta.slot,
+          name: c.name ?? childMeta.name,
+          argsSchema: c.args ?? childMeta.argsSchema,
+          metadataSchema: c.metadata ?? childMeta.metadataSchema,
+          resultSchema: c.result ?? childMeta.resultSchema,
+        };
+        return this.buildAttachedChildHandle(
+          parentDefinitionName,
+          resolveParentId,
+          parentIsComp,
+          extMeta,
+          c,
+          childId,
+          mode,
+          runTx,
+          assertAvailable,
+        );
+      },
+    };
+    return handle as unknown as AttachedChildWorkflowExternalHandle<
+      AnyWorkflowHeader,
+      TMode
+    >;
+  }
+
+  private buildAttachedChildNamespace<TMode extends ClientMode>(
+    parentDefinitionName: string,
+    parentRef: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+      readonly compId?: string;
+      readonly parentIsComp: boolean;
+    },
+    childMeta: RegisteredChildWorkflowMeta,
+    mode: TMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): AttachedChildWorkflowNamespaceExternal<AnyWorkflowHeader, TMode> {
+    const resolveParentId = async (
+      backend: StorageBackend<InferSessionRaw<TDriver>>,
+      raw: InferSessionRaw<TDriver>,
+    ): Promise<string | null> => {
+      if (parentRef.parentIsComp) {
+        return parentRef.compId ?? null;
+      }
+      if (parentRef.workflowId) return parentRef.workflowId;
+      if (!parentRef.idempotencyKey) return null;
+      const wfRow = await backend.fetchWorkflowRowByKey(
+        raw,
+        parentDefinitionName,
+        parentRef.idempotencyKey,
+        { id: true },
+      );
+      return wfRow?.id ?? null;
+    };
+
+    return {
+      get: (childId: AttachedChildWorkflowId<AnyWorkflowHeader>) => {
+        assertAvailable();
+        return this.buildAttachedChildHandle(
+          parentDefinitionName,
+          resolveParentId,
+          parentRef.parentIsComp,
+          childMeta,
+          undefined,
+          childId,
+          mode,
+          runTx,
+          assertAvailable,
+        );
+      },
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const parentId = await resolveParentId(backend, raw);
+          if (!parentId) return [];
+          const items = await backend.findChildWorkflows(
+            raw,
+            parentDefinitionName,
+            parentId,
+            parentRef.parentIsComp,
+            childMeta.slot,
+            querySpec,
+          );
+          const out = [];
+          for (const item of items) {
+            const handle = this.buildAttachedChildHandle(
+              parentDefinitionName,
+              resolveParentId,
+              parentRef.parentIsComp,
+              childMeta,
+              undefined,
+              item.id,
+              mode,
+              runTx,
+              assertAvailable,
+            );
+            const decodedRow = hasFieldsPrefetch
+              ? await this.decodeWorkflowRow(childMeta, item.row)
+              : undefined;
+            out.push(
+              attachPrefetchedRow(handle, hasFieldsPrefetch, decodedRow),
+            );
+          }
+          return out;
+        });
+      }) as unknown as AttachedChildWorkflowNamespaceExternal<
+        AnyWorkflowHeader,
+        TMode
+      >["find"],
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx(async (backend, raw) => {
+          const parentId = await resolveParentId(backend, raw);
+          if (!parentId) return 0;
+          return backend.countChildWorkflows(
+            raw,
+            parentDefinitionName,
+            parentId,
+            parentRef.parentIsComp,
+            childMeta.slot,
+            where,
+          );
+        });
+      },
+    };
+  }
+
+  private buildExternalLineageNamespace<TMode extends ClientMode>(
+    callerDefinitionName: string,
+    callerGrounding: {
+      readonly id?: WorkflowId;
+      readonly idempotencyKey: string;
+    },
+    slot: string,
+    targetMeta: RegisteredWorkflowMeta,
+    mode: TMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ) {
+    return {
+      get: (identity: unknown) => {
+        assertAvailable();
+        const decodedIdentity = targetMeta.identitySchema
+          ? validateStandardSchemaSync(
+              targetMeta.identitySchema,
+              identity,
+              `${targetMeta.name}.identity`,
+            )
+          : identity;
+        if (!targetMeta.deriveIdempotencyKey) {
+          throw new Error(
+            `External workflow "${targetMeta.name}" is missing identity.deriveIdempotencyKey`,
+          );
+        }
+        const idempotencyKey = targetMeta.deriveIdempotencyKey(decodedIdentity);
+        return this.buildWorkflowHandle(
+          targetMeta,
+          undefined,
+          { idempotencyKey },
+          mode,
+          runTx,
+          assertAvailable,
+        );
+      },
+      find: async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findExternalLineageWorkflows(
+            raw,
+            callerDefinitionName,
+            callerGrounding,
+            slot,
+            targetMeta.name,
+            querySpec,
+          );
+          const out = [];
+          for (const item of items) {
+            const handle = this.buildWorkflowHandle(
+              targetMeta,
+              undefined,
+              { id: item.id, idempotencyKey: item.idempotencyKey },
+              mode,
+              runTx,
+              assertAvailable,
+            );
+            const decodedRow = hasFieldsPrefetch
+              ? await this.decodeWorkflowRow(targetMeta, item.row)
+              : undefined;
+            out.push(
+              attachPrefetchedRow(handle, hasFieldsPrefetch, decodedRow),
+            );
+          }
+          return out;
+        });
+      },
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countExternalLineageWorkflows(
+            raw,
+            callerDefinitionName,
+            callerGrounding,
+            slot,
+            targetMeta.name,
+            where,
+          ),
+        );
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // HALTS NAMESPACE
+  // ---------------------------------------------------------------------------
+
+  private buildHaltsNamespace(
+    workflowDefinitionName: string,
+    owner: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+      readonly compId?: string;
+    },
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): HaltsNamespaceExternal {
+    const makeHandle = (haltId: number): HaltHandle => ({
+      id: haltId,
+      fetchRow: (async (opts?: FetchRowOptions<HaltRecord>) => {
+        return runTx((backend, raw) =>
+          backend.fetchHaltRow(
+            raw,
+            workflowDefinitionName,
+            owner,
+            haltId,
+            opts?.fields,
+          ),
+        );
+      }) as HaltHandle["fetchRow"],
+    });
+
+    return {
+      get: (id: number) => {
+        assertAvailable();
+        return makeHandle(id);
+      },
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findHalts(
+            raw,
+            workflowDefinitionName,
+            owner,
+            querySpec,
+          );
+          return items.map((item) =>
+            attachPrefetchedRow(
+              makeHandle(item.id),
+              hasFieldsPrefetch,
+              item.row,
+            ),
+          );
+        });
+      }) as unknown as HaltsNamespaceExternal["find"],
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countHalts(raw, workflowDefinitionName, owner, where),
+        );
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // STEP COMPENSATION NAMESPACE & HANDLE
+  // ---------------------------------------------------------------------------
+
+  private buildStepCompNamespace<TMode extends ClientMode>(
+    stepName: string,
+    workflowDefinitionNames: readonly string[],
+    parentFilter:
+      | { readonly workflowId?: string; readonly idempotencyKey?: string }
+      | undefined,
+    mode: TMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): CompensationBlockNamespaceExternal<unknown, unknown, unknown, TMode> {
+    const stepMeta = this.schemaCatalog.stepsByName.get(stepName);
+
+    const decodeCompRow = async (
+      row: Partial<CompensationBlockRow<unknown>>,
+    ): Promise<Partial<CompensationBlockRow<unknown>>> => {
+      const copy: Record<string, unknown> = { ...row };
+      await decodeFieldIfPresent(
+        copy,
+        "args",
+        stepMeta?.argsSchema,
+        `${stepName}.args`,
+      );
+      await decodeFieldIfPresent(
+        copy,
+        "result",
+        stepMeta?.compensationResultSchema,
+        `${stepName}.compensation.result`,
+        true,
+      );
+      return copy as Partial<CompensationBlockRow<unknown>>;
+    };
+
+    const makeHandle = (
+      compId: string,
+      knownWfDefName?: string,
+    ): CompensationBlockUniqueHandleExternal<
+      unknown,
+      unknown,
+      unknown,
+      TMode
+    > => {
+      const wfDefForSub = knownWfDefName ?? workflowDefinitionNames[0] ?? "";
+      const primitives = buildPrimitivePlaneStubs(
+        undefined,
+        mode,
+        assertAvailable,
+      );
+      return {
+        id: compId as CompensationId<unknown>,
+        attributes: primitives.attributes as never,
+        events: primitives.events as never,
+        channels: primitives.channels as never,
+        streams: primitives.streams as never,
+        childWorkflows: {} as never,
+        halts: this.buildHaltsNamespace(
+          wfDefForSub,
+          { compId },
+          runTx,
+          assertAvailable,
+        ),
+        fetchRow: (async (
+          opts?: FetchRowOptions<CompensationBlockRow<unknown>>,
+        ) => {
+          return runTx(async (backend, raw) => {
+            const found = await backend.fetchStepCompensationRow(
+              raw,
+              knownWfDefName ? [knownWfDefName] : workflowDefinitionNames,
+              stepName,
+              compId,
+              parentFilter,
+              opts?.fields,
+            );
+            if (!found) return undefined;
+            return decodeCompRow(found.row);
+          });
+        }) as CompensationBlockUniqueHandleExternal<
+          unknown,
+          unknown,
+          unknown,
+          TMode
+        >["fetchRow"],
+        skip: async (..._args: unknown[]) => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        },
+      };
+    };
+
+    return {
+      get: (id: CompensationId<unknown>) => {
+        assertAvailable();
+        return makeHandle(id);
+      },
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findStepCompensations(
+            raw,
+            workflowDefinitionNames,
+            stepName,
+            querySpec,
+            parentFilter,
+          );
+          const out = [];
+          for (const item of items) {
+            const handle = makeHandle(item.id, item.workflowDefinitionName);
+            const decoded = hasFieldsPrefetch
+              ? await decodeCompRow(item.row)
+              : undefined;
+            out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
+          }
+          return out;
+        });
+      }) as unknown as CompensationBlockNamespaceExternal<
+        unknown,
+        unknown,
+        unknown,
+        TMode
+      >["find"],
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countStepCompensations(
+            raw,
+            workflowDefinitionNames,
+            stepName,
+            where,
+            parentFilter,
+          ),
+        );
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // REQUESTS, REQUEST COMPENSATIONS & ATTEMPTS
+  // ---------------------------------------------------------------------------
+
+  private buildRequestAttemptsNamespace(
+    requestName: string,
+    owner: {
+      readonly requestId?: string;
+      readonly compId?: string;
+      readonly compByRequestId?: string;
+    },
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): OperatorAttemptsNamespaceExternal<RequestHandlerAttempt> {
+    const makeAttemptHandle = (
+      attemptNumber: number,
+    ): AttemptHandle<RequestHandlerAttempt> => ({
+      id: attemptNumber,
+      fetchRow: (async (opts?: FetchRowOptions<RequestHandlerAttempt>) => {
+        return runTx((backend, raw) =>
+          backend.fetchRequestAttemptRow(
+            raw,
+            requestName,
+            owner,
+            attemptNumber,
+            opts?.fields,
+          ),
+        );
+      }) as AttemptHandle<RequestHandlerAttempt>["fetchRow"],
+    });
+
+    return {
+      get: (id: number) => {
+        assertAvailable();
+        return makeAttemptHandle(id);
+      },
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findRequestAttempts(
+            raw,
+            requestName,
+            owner,
+            querySpec,
+          );
+          return items.map((item) =>
+            attachPrefetchedRow(
+              makeAttemptHandle(item.id),
+              hasFieldsPrefetch,
+              item.row,
+            ),
+          );
+        });
+      }) as unknown as OperatorAttemptsNamespaceExternal<RequestHandlerAttempt>["find"],
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countRequestAttempts(raw, requestName, owner, where),
+        );
+      },
+    };
+  }
+
+  private buildRequestCompHandle(
+    requestName: string,
+    lookup: { readonly compId?: string; readonly requestId?: string },
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): RequestCompensationUniqueHandleExternal {
+    const reqMeta = this.schemaCatalog.requestsByName.get(requestName);
+    const decodeRow = async (
+      row: Partial<RequestCompensationRow>,
+    ): Promise<Partial<RequestCompensationRow>> => {
+      const copy: Record<string, unknown> = { ...row };
+      await decodeFieldIfPresent(
+        copy,
+        "payload",
+        reqMeta?.payloadSchema,
+        `${requestName}.payload`,
+      );
+      await decodeFieldIfPresent(
+        copy,
+        "result",
+        reqMeta?.compensationResultSchema,
+        `${requestName}.compensation.result`,
+        true,
+      );
+      return copy as Partial<RequestCompensationRow>;
+    };
+
+    const attemptsOwner = lookup.compId
+      ? { compId: lookup.compId }
+      : { compByRequestId: lookup.requestId };
+
+    return {
+      id: (lookup.compId ?? "") as RequestCompensationInstanceId,
+      attempts: this.buildRequestAttemptsNamespace(
+        requestName,
+        attemptsOwner,
+        runTx,
+        assertAvailable,
+      ),
+      fetchRow: (async (opts?: FetchRowOptions<RequestCompensationRow>) => {
+        return runTx(async (backend, raw) => {
+          const found = await backend.fetchRequestCompensationRow(
+            raw,
+            requestName,
+            lookup,
+            opts?.fields,
+          );
+          if (!found) return undefined;
+          return decodeRow(found.row);
+        });
+      }) as RequestCompensationUniqueHandleExternal["fetchRow"],
+      skip: async (..._args: unknown[]) => {
+        assertAvailable();
+        throw new Error("Not implemented");
+      },
+      escalateToManual: async (_escalation: unknown) => {
+        assertAvailable();
         throw new Error("Not implemented");
       },
     };
   }
 
-  protected createRequestCompensationNamespace(): RequestCompensationNamespaceExternal {
+  private buildRequestCompNamespace(
+    requestName: string,
+    parentFilter:
+      | {
+          readonly workflowDefinitionName: string;
+          readonly workflowId?: string;
+          readonly idempotencyKey?: string;
+        }
+      | undefined,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): RequestCompensationNamespaceExternal {
+    const reqMeta = this.schemaCatalog.requestsByName.get(requestName);
+
+    const decodeRow = async (
+      row: Partial<RequestCompensationRow>,
+    ): Promise<Partial<RequestCompensationRow>> => {
+      const copy: Record<string, unknown> = { ...row };
+      await decodeFieldIfPresent(
+        copy,
+        "payload",
+        reqMeta?.payloadSchema,
+        `${requestName}.payload`,
+      );
+      await decodeFieldIfPresent(
+        copy,
+        "result",
+        reqMeta?.compensationResultSchema,
+        `${requestName}.compensation.result`,
+        true,
+      );
+      return copy as Partial<RequestCompensationRow>;
+    };
+
     return {
-      get: (_id: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
+      get: (id: RequestCompensationInstanceId) => {
+        assertAvailable();
+        return this.buildRequestCompHandle(
+          requestName,
+          { compId: id },
+          runTx,
+          assertAvailable,
+        );
       },
-      find: ((_queryOrOpts?: unknown, _opts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      }) as RequestCompensationNamespaceExternal["find"],
-      count: async (_queryOrOpts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findRequestCompensations(
+            raw,
+            requestName,
+            querySpec,
+            parentFilter,
+          );
+          const out = [];
+          for (const item of items) {
+            const handle = this.buildRequestCompHandle(
+              requestName,
+              { compId: item.id },
+              runTx,
+              assertAvailable,
+            );
+            const decoded = hasFieldsPrefetch
+              ? await decodeRow(item.row)
+              : undefined;
+            out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
+          }
+          return out;
+        });
+      }) as unknown as RequestCompensationNamespaceExternal["find"],
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countRequestCompensations(
+            raw,
+            requestName,
+            where,
+            parentFilter,
+          ),
+        );
       },
     };
   }
 
-  protected createCompensationBlockNamespace(): CompensationBlockNamespaceExternal<unknown> {
-    return {
-      get: (_id: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
+  private buildRequestNamespace(
+    requestName: string,
+    mode: ClientMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): RequestNamespaceExternal {
+    const reqMeta = this.schemaCatalog.requestsByName.get(requestName);
+
+    const decodeRow = async (
+      row: Partial<RequestRow>,
+    ): Promise<Partial<RequestRow>> => {
+      const copy: Record<string, unknown> = { ...row };
+      await decodeFieldIfPresent(
+        copy,
+        "payload",
+        reqMeta?.payloadSchema,
+        `${requestName}.payload`,
+      );
+      await decodeFieldIfPresent(
+        copy,
+        "response",
+        reqMeta?.responseSchema,
+        `${requestName}.response`,
+        true,
+      );
+      return copy as Partial<RequestRow>;
+    };
+
+    const makeHandle = (requestId: string): RequestHandleExternal => {
+      const handle: Record<string, unknown> = {
+        id: requestId as RequestId,
+        attempts: this.buildRequestAttemptsNamespace(
+          requestName,
+          { requestId },
+          runTx,
+          assertAvailable,
+        ),
+        fetchRow: async (opts?: FetchRowOptions<RequestRow>) => {
+          return runTx(async (backend, raw) => {
+            const found = await backend.fetchRequestRow(
+              raw,
+              requestName,
+              requestId,
+              opts?.fields,
+            );
+            if (!found) return undefined;
+            return decodeRow(found);
+          });
+        },
+        resolve: async (_response: unknown) => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        },
+        escalateToManual: async (_escalation: unknown) => {
+          assertAvailable();
+          throw new Error("Not implemented");
+        },
+      };
+
+      if (reqMeta?.isCompensable) {
+        handle.compensation = this.buildRequestCompHandle(
+          requestName,
+          { requestId },
+          runTx,
+          assertAvailable,
+        );
+      }
+
+      return handle as unknown as RequestHandleExternal;
+    };
+
+    const ns: Record<string, unknown> = {
+      get: (id: RequestId) => {
+        assertAvailable();
+        return makeHandle(id);
       },
-      find: ((_queryOrOpts?: unknown, _opts?: unknown) => {
-        this.assertClientAvailable();
+      find: async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findRequests(
+            raw,
+            requestName,
+            querySpec,
+          );
+          const out = [];
+          for (const item of items) {
+            const handle = makeHandle(item.id);
+            const decoded = hasFieldsPrefetch
+              ? await decodeRow(item.row)
+              : undefined;
+            out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
+          }
+          return out;
+        });
+      },
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countRequests(raw, requestName, where),
+        );
+      },
+    };
+
+    if (mode === "unbound") {
+      ns.registerHandler = () => {
+        assertAvailable();
         throw new Error("Not implemented");
-      }) as CompensationBlockNamespaceExternal<unknown>["find"],
-      count: async (_queryOrOpts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
+      };
+    }
+
+    return ns as unknown as RequestNamespaceExternal;
+  }
+
+  // ---------------------------------------------------------------------------
+  // QUEUES & DEAD LETTERS
+  // ---------------------------------------------------------------------------
+
+  private buildQueueAttemptsNamespace(
+    queueName: string,
+    messageId: string,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): OperatorAttemptsNamespaceExternal<QueueHandlerAttempt> {
+    const makeAttemptHandle = (
+      attemptNumber: number,
+    ): AttemptHandle<QueueHandlerAttempt> => ({
+      id: attemptNumber,
+      fetchRow: (async (opts?: FetchRowOptions<QueueHandlerAttempt>) => {
+        return runTx((backend, raw) =>
+          backend.fetchQueueAttemptRow(
+            raw,
+            queueName,
+            messageId,
+            attemptNumber,
+            opts?.fields,
+          ),
+        );
+      }) as AttemptHandle<QueueHandlerAttempt>["fetchRow"],
+    });
+
+    return {
+      get: (id: number) => {
+        assertAvailable();
+        return makeAttemptHandle(id);
+      },
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findQueueAttempts(
+            raw,
+            queueName,
+            messageId,
+            querySpec,
+          );
+          return items.map((item) =>
+            attachPrefetchedRow(
+              makeAttemptHandle(item.id),
+              hasFieldsPrefetch,
+              item.row,
+            ),
+          );
+        });
+      }) as unknown as OperatorAttemptsNamespaceExternal<QueueHandlerAttempt>["find"],
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countQueueAttempts(raw, queueName, messageId, where),
+        );
       },
     };
   }
 
-  protected createQueueAccessor(): QueueNamespaceExternal {
-    return {
-      registerHandler: () => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-      deadLetters: this.createDeadLetterNamespace(),
+  private buildQueueNamespace(
+    queueName: string,
+    mode: ClientMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): QueueNamespaceExternal {
+    const queueMeta = this.schemaCatalog.queuesByName.get(queueName);
+
+    const decodeDeadLetter = async (
+      row: Partial<DeadLetterRow>,
+    ): Promise<Partial<DeadLetterRow>> => {
+      const copy: Record<string, unknown> = { ...row };
+      await decodeFieldIfPresent(
+        copy,
+        "payload",
+        queueMeta?.messageSchema,
+        `${queueName}.message`,
+      );
+      return copy as Partial<DeadLetterRow>;
     };
-  }
 
-  protected createTopicAccessor(): TopicNamespaceExternal {
-    return {
-      registerConsumer: () => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-      registerBatchConsumer: () => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-      consumers: this.createTopicConsumersNamespace(),
-    };
-  }
-
-  protected createTopicConsumersNamespace(): TopicConsumersNamespaceExternal {
-    return {
-      get: (_name: string): TopicConsumerHandleExternal => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-      find: ((_queryOrOpts?: unknown, _opts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      }) as TopicConsumersNamespaceExternal["find"],
-      count: async (_queryOrOpts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-    };
-  }
-
-  protected createScheduleAccessor(): ScheduleClientAccessor<AnyScheduleDefinition> {
-    return {
-      create: async (_params: unknown, _options: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-      get: (_identity: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-      find: ((_queryOrOpts?: unknown, _opts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      }) as ScheduleClientAccessor<AnyScheduleDefinition>["find"],
-      count: async (_queryOrOpts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-    } as ScheduleClientAccessor<AnyScheduleDefinition>;
-  }
-
-  protected createDeadLetterNamespace(): DeadLetterNamespaceExternal {
-    return {
-      get: (_id: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-      find: ((_queryOrOpts?: unknown, _opts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      }) as DeadLetterNamespaceExternal["find"],
-      count: async (_queryOrOpts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-    };
-  }
-
-  protected createOperatorAttemptsNamespace(): DeadLetterHandleExternal["attempts"] {
-    return {
-      get: (_id: number) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-      find: ((_queryOrOpts?: unknown, _opts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      }) as DeadLetterHandleExternal["attempts"]["find"],
-      count: async (_queryOrOpts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
-    };
-  }
-
-  protected createDeadLetterHandle(): DeadLetterHandleExternal {
-    return {
-      id: "" as DeadLetterHandleExternal["id"],
-      fetchRow: async (_opts?: unknown) => {
-        this.assertClientAvailable();
-        throw new Error("Not implemented");
-      },
+    const makeDeadLetterHandle = (id: string): DeadLetterHandleExternal => ({
+      id: id as DeadLetterId,
+      attempts: this.buildQueueAttemptsNamespace(
+        queueName,
+        id,
+        runTx,
+        assertAvailable,
+      ),
+      fetchRow: (async (opts?: FetchRowOptions<DeadLetterRow>) => {
+        return runTx(async (backend, raw) => {
+          const row = await backend.fetchDeadLetterRow(
+            raw,
+            queueName,
+            id,
+            opts?.fields,
+          );
+          if (!row) return undefined;
+          return decodeDeadLetter(row);
+        });
+      }) as DeadLetterHandleExternal["fetchRow"],
       retry: async (_opts?: unknown) => {
-        this.assertClientAvailable();
+        assertAvailable();
         throw new Error("Not implemented");
       },
       purge: async () => {
-        this.assertClientAvailable();
+        assertAvailable();
         throw new Error("Not implemented");
       },
-      attempts: this.createOperatorAttemptsNamespace(),
-    } as DeadLetterHandleExternal;
+    });
+
+    const deadLetters: DeadLetterNamespaceExternal = {
+      get: (id: DeadLetterId) => {
+        assertAvailable();
+        return makeDeadLetterHandle(id);
+      },
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findDeadLetters(
+            raw,
+            queueName,
+            querySpec,
+          );
+          const out = [];
+          for (const item of items) {
+            const handle = makeDeadLetterHandle(item.id);
+            const decoded = hasFieldsPrefetch
+              ? await decodeDeadLetter(item.row)
+              : undefined;
+            out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
+          }
+          return out;
+        });
+      }) as unknown as DeadLetterNamespaceExternal["find"],
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countDeadLetters(raw, queueName, where),
+        );
+      },
+    };
+
+    const ns: Record<string, unknown> = { deadLetters };
+    if (mode === "unbound") {
+      ns.registerHandler = () => {
+        assertAvailable();
+        throw new Error("Not implemented");
+      };
+    }
+    return ns as unknown as QueueNamespaceExternal;
+  }
+
+  // ---------------------------------------------------------------------------
+  // TOPICS & TOPIC CONSUMERS
+  // ---------------------------------------------------------------------------
+
+  private buildTopicAttemptsNamespace(
+    topicName: string,
+    consumerName: string,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): OperatorAttemptsNamespaceExternal<Attempt> {
+    const makeHandle = (attemptNumber: number): AttemptHandle<Attempt> => ({
+      id: attemptNumber,
+      fetchRow: (async (opts?: FetchRowOptions<Attempt>) => {
+        return runTx((backend, raw) =>
+          backend.fetchTopicAttemptRow(
+            raw,
+            topicName,
+            consumerName,
+            attemptNumber,
+            opts?.fields,
+          ),
+        );
+      }) as AttemptHandle<Attempt>["fetchRow"],
+    });
+
+    return {
+      get: (id: number) => {
+        assertAvailable();
+        return makeHandle(id);
+      },
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findTopicAttempts(
+            raw,
+            topicName,
+            consumerName,
+            querySpec,
+          );
+          return items.map((item) =>
+            attachPrefetchedRow(
+              makeHandle(item.id),
+              hasFieldsPrefetch,
+              item.row,
+            ),
+          );
+        });
+      }) as unknown as OperatorAttemptsNamespaceExternal<Attempt>["find"],
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countTopicAttempts(raw, topicName, consumerName, where),
+        );
+      },
+    };
+  }
+
+  private buildTopicNamespace(
+    topicName: string,
+    mode: ClientMode,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): TopicNamespaceExternal {
+    const makeConsumerHandle = (name: string): TopicConsumerHandleExternal => ({
+      name,
+      attempts: this.buildTopicAttemptsNamespace(
+        topicName,
+        name,
+        runTx,
+        assertAvailable,
+      ),
+      fetchRow: (async (opts?: FetchRowOptions<TopicConsumerRow>) => {
+        return runTx((backend, raw) =>
+          backend.fetchTopicConsumerRow(raw, topicName, name, opts?.fields),
+        );
+      }) as TopicConsumerHandleExternal["fetchRow"],
+      skip: async () => {
+        assertAvailable();
+        throw new Error("Not implemented");
+      },
+      delete: async () => {
+        assertAvailable();
+        throw new Error("Not implemented");
+      },
+    });
+
+    const consumers: TopicConsumersNamespaceExternal = {
+      get: (name: string) => {
+        assertAvailable();
+        return makeConsumerHandle(name);
+      },
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findTopicConsumers(
+            raw,
+            topicName,
+            querySpec,
+          );
+          return items.map((item) =>
+            attachPrefetchedRow(
+              makeConsumerHandle(item.name),
+              hasFieldsPrefetch,
+              item.row,
+            ),
+          );
+        });
+      }) as unknown as TopicConsumersNamespaceExternal["find"],
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countTopicConsumers(raw, topicName, where),
+        );
+      },
+    };
+
+    const ns: Record<string, unknown> = { consumers };
+    if (mode === "unbound") {
+      ns.registerConsumer = () => {
+        assertAvailable();
+        throw new Error("Not implemented");
+      };
+      ns.registerBatchConsumer = () => {
+        assertAvailable();
+        throw new Error("Not implemented");
+      };
+    }
+
+    return ns as unknown as TopicNamespaceExternal;
+  }
+
+  // ---------------------------------------------------------------------------
+  // SCHEDULES
+  // ---------------------------------------------------------------------------
+
+  private buildScheduleAccessor(
+    scheduleName: string,
+    runTx: TxRunner<InferSessionRaw<TDriver>>,
+    assertAvailable: () => void,
+  ): ScheduleClientAccessor<AnyScheduleDefinition> {
+    const schedMeta = this.schemaCatalog.schedulesByName.get(scheduleName);
+
+    const decodeRow = async (
+      row: Partial<ScheduleRow>,
+    ): Promise<Partial<ScheduleRow>> => {
+      const copy: Record<string, unknown> = { ...row };
+      await decodeFieldIfPresent(
+        copy,
+        "params",
+        schedMeta?.paramsSchema,
+        `${scheduleName}.params`,
+      );
+      await decodeFieldIfPresent(
+        copy,
+        "metadata",
+        schedMeta?.metadataSchema,
+        `${scheduleName}.metadata`,
+      );
+      return copy as Partial<ScheduleRow>;
+    };
+
+    const makeHandle = (
+      idempotencyKey: string,
+      knownId?: string,
+    ): ScheduleHandleExternal<AnyScheduleDefinition> => ({
+      id: (knownId ?? "") as ScheduleId,
+      idempotencyKey,
+      fetchRow: (async (opts?: FetchRowOptions<ScheduleRow>) => {
+        return runTx(async (backend, raw) => {
+          const row = await backend.fetchScheduleRowByKey(
+            raw,
+            scheduleName,
+            idempotencyKey,
+            opts?.fields,
+          );
+          if (!row) return undefined;
+          return decodeRow(row);
+        });
+      }) as ScheduleHandleExternal<AnyScheduleDefinition>["fetchRow"],
+      pause: () =>
+        runTx((backend, raw) =>
+          backend.pauseSchedule(raw, scheduleName, idempotencyKey),
+        ),
+      resume: () =>
+        runTx((backend, raw) =>
+          backend.resumeSchedule(raw, scheduleName, idempotencyKey),
+        ),
+      delete: () =>
+        runTx((backend, raw) =>
+          backend.deleteSchedule(raw, scheduleName, idempotencyKey),
+        ),
+    });
+
+    return {
+      create: async (
+        params: unknown,
+        options: Record<string, unknown>,
+      ) => {
+        assertAvailable();
+        const decodedParams = schedMeta?.paramsSchema
+          ? await validateStandardSchema(
+              schedMeta.paramsSchema,
+              params,
+              `${scheduleName}.params`,
+            )
+          : params;
+        const decodedMetadata = schedMeta?.metadataSchema
+          ? await validateStandardSchema(
+              schedMeta.metadataSchema,
+              options?.metadata,
+              `${scheduleName}.metadata`,
+            )
+          : options?.metadata;
+
+        const candidateIdentity = schedMeta?.deriveIdentity
+          ? schedMeta.deriveIdentity({
+              params: decodedParams,
+              metadata: decodedMetadata,
+            })
+          : options?.identity;
+
+        const decodedIdentity = schedMeta?.identitySchema
+          ? await validateStandardSchema(
+              schedMeta.identitySchema,
+              candidateIdentity,
+              `${scheduleName}.identity`,
+            )
+          : candidateIdentity;
+
+        if (!schedMeta?.deriveIdempotencyKey) {
+          throw new Error(
+            `Schedule "${scheduleName}" is missing identity.deriveIdempotencyKey`,
+          );
+        }
+        const idempotencyKey = schedMeta.deriveIdempotencyKey(decodedIdentity);
+        const exprSource = schedMeta.expression;
+        const expression =
+          typeof exprSource === "function"
+            ? exprSource({ params: decodedParams, metadata: decodedMetadata })
+            : (exprSource ?? "* * * * *");
+        const tzSource = schedMeta.timezone;
+        const timezone =
+          typeof tzSource === "function"
+            ? tzSource({ params: decodedParams, metadata: decodedMetadata })
+            : (tzSource ?? "UTC");
+
+        return runTx(async (backend, raw) => {
+          const created = await backend.createSchedule(raw, {
+            scheduleName,
+            idempotencyKey,
+            params: decodedParams,
+            metadata: decodedMetadata,
+            expression,
+            timezone,
+            nextTickAt: null,
+          });
+          return {
+            handle: makeHandle(created.idempotencyKey, created.id),
+            created: created.created,
+          };
+        });
+      },
+
+      get: (identity: unknown) => {
+        assertAvailable();
+        const decodedIdentity = schedMeta?.identitySchema
+          ? validateStandardSchemaSync(
+              schedMeta.identitySchema,
+              identity,
+              `${scheduleName}.identity`,
+            )
+          : identity;
+        if (!schedMeta?.deriveIdempotencyKey) {
+          throw new Error(
+            `Schedule "${scheduleName}" is missing identity.deriveIdempotencyKey`,
+          );
+        }
+        const idempotencyKey = schedMeta.deriveIdempotencyKey(decodedIdentity);
+        return makeHandle(idempotencyKey);
+      },
+
+      find: (async (arg0?: unknown, arg1?: unknown) => {
+        const { querySpec, hasFieldsPrefetch } = parseFindArguments(
+          arg0 as never,
+          arg1 as never,
+        );
+        return runTx(async (backend, raw) => {
+          const items = await backend.findSchedules(
+            raw,
+            scheduleName,
+            querySpec,
+          );
+          const out = [];
+          for (const item of items) {
+            const handle = makeHandle(item.idempotencyKey, item.id);
+            const decoded = hasFieldsPrefetch
+              ? await decodeRow(item.row)
+              : undefined;
+            out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
+          }
+          return out;
+        });
+      }) as unknown as ScheduleClientAccessor<AnyScheduleDefinition>["find"],
+
+      count: async (arg0?: unknown) => {
+        const where = parseCountArgument(arg0 as never);
+        return runTx((backend, raw) =>
+          backend.countSchedules(raw, scheduleName, where),
+        );
+      },
+    } as ScheduleClientAccessor<AnyScheduleDefinition>;
   }
 }
 
@@ -506,4 +2256,21 @@ export function createWorkflowClient<
   options?: WorkflowClientOptions<TSchedules, TTopics>,
 ): WorkflowClient<TWfs, TDriver, TSchedules, TTopics> {
   return new StaticWorkflowClient(workflows, driver, options);
+}
+
+/**
+ * Provision storage tables for a `createWorkflowClient` setup without starting
+ * an executable `WorkflowEngine`.
+ */
+export async function ensureClientSchema<
+  TSchedules extends ScheduleDefinitions = Record<string, never>,
+  TTopics extends TopicDefinitions = Record<string, never>,
+>(
+  workflows: Record<string, TopLevelWorkflowHeader>,
+  driver: StorageDriver<unknown>,
+  options?: WorkflowClientOptions<TSchedules, TTopics>,
+): Promise<void> {
+  const catalog = buildStorageSchemaCatalog(workflows, options);
+  const backend = getStorageBackend(driver);
+  await backend.ensureSchema(catalog);
 }

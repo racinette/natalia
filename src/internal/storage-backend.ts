@@ -1,0 +1,562 @@
+import type {
+  Attempt,
+  CompensationBlockRow,
+  DeadLetterRow,
+  HaltRecord,
+  OperatorSession,
+  Predicate,
+  QueueHandlerAttempt,
+  RequestCompensationRow,
+  RequestHandlerAttempt,
+  RequestRow,
+  RetentionValue,
+  ScheduleRow,
+  SearchSortDirection,
+  StorageDriver,
+  TopicConsumerRow,
+  WorkflowId,
+  WorkflowRow,
+} from "../types";
+import type { StandardSchemaV1 } from "../types/standard-schema";
+
+// =============================================================================
+// SCHEMA CATALOG — extracted from registered workflows, schedules, and topics
+// =============================================================================
+
+export interface RegisteredStepMeta {
+  readonly name: string;
+  readonly workflowNames: ReadonlySet<string>;
+  readonly argsSchema?: StandardSchemaV1;
+  readonly compensationResultSchema?: StandardSchemaV1;
+  readonly isCompensable: boolean;
+}
+
+export interface RegisteredRequestMeta {
+  readonly name: string;
+  readonly payloadSchema?: StandardSchemaV1;
+  readonly responseSchema?: StandardSchemaV1;
+  readonly compensationResultSchema?: StandardSchemaV1;
+  readonly isCompensable: boolean;
+  readonly retention?: RetentionValue;
+}
+
+export interface RegisteredQueueMeta {
+  readonly name: string;
+  readonly messageSchema?: StandardSchemaV1;
+  readonly defaultTtl?: number | Date;
+  readonly retention?: RetentionValue;
+  readonly deadLetterRetention?: RetentionValue;
+}
+
+export interface RegisteredTopicMeta {
+  readonly name: string;
+  readonly recordSchema?: StandardSchemaV1;
+  readonly metadataSchema?: StandardSchemaV1;
+  readonly retention?: RetentionValue;
+}
+
+export interface RegisteredScheduleMeta {
+  readonly name: string;
+  readonly workflowName: string;
+  readonly paramsSchema?: StandardSchemaV1;
+  readonly metadataSchema?: StandardSchemaV1;
+  readonly identitySchema?: StandardSchemaV1;
+  readonly deriveIdentity?: (input: {
+    readonly params: unknown;
+    readonly metadata: unknown;
+  }) => unknown;
+  readonly deriveIdempotencyKey?: (identity: unknown) => string;
+  readonly expression?: string | ((input: { readonly params: unknown; readonly metadata: unknown }) => string);
+  readonly timezone?: string | ((input: { readonly params: unknown; readonly metadata: unknown }) => string);
+  readonly retention?: RetentionValue;
+}
+
+export interface RegisteredWorkflowMeta {
+  readonly slot: string;
+  readonly name: string;
+  readonly argsSchema?: StandardSchemaV1;
+  readonly metadataSchema?: StandardSchemaV1;
+  readonly resultSchema?: StandardSchemaV1;
+  readonly identitySchema?: StandardSchemaV1;
+  readonly deriveIdentity?: (input: {
+    readonly args: unknown;
+    readonly metadata: unknown;
+  }) => unknown;
+  readonly deriveIdempotencyKey?: (identity: unknown) => string;
+  readonly retention?: RetentionValue;
+  readonly childSlots: Readonly<Record<string, RegisteredChildWorkflowMeta>>;
+  readonly externalSlots: Readonly<Record<string, string>>;
+  readonly compensableStepSlots: Readonly<Record<string, string>>;
+  readonly compensableRequestSlots: Readonly<Record<string, string>>;
+}
+
+export interface RegisteredChildWorkflowMeta {
+  readonly slot: string;
+  readonly name: string;
+  readonly argsSchema?: StandardSchemaV1;
+  readonly metadataSchema?: StandardSchemaV1;
+  readonly resultSchema?: StandardSchemaV1;
+}
+
+export interface StorageSchemaCatalog {
+  readonly workflowsByName: ReadonlyMap<string, RegisteredWorkflowMeta>;
+  readonly workflowsBySlot: ReadonlyMap<string, RegisteredWorkflowMeta>;
+  readonly stepsByName: ReadonlyMap<string, RegisteredStepMeta>;
+  readonly requestsByName: ReadonlyMap<string, RegisteredRequestMeta>;
+  readonly queuesByName: ReadonlyMap<string, RegisteredQueueMeta>;
+  readonly topicsByName: ReadonlyMap<string, RegisteredTopicMeta>;
+  readonly schedulesByName: ReadonlyMap<string, RegisteredScheduleMeta>;
+}
+
+// =============================================================================
+// GENERIC BACKEND QUERY & COMMAND PARAMETERS
+// =============================================================================
+
+export interface BackendSortSpec {
+  readonly path: string;
+  readonly direction: SearchSortDirection;
+}
+
+export interface BackendQuerySpec {
+  readonly where?: Predicate | true;
+  readonly sort?: readonly BackendSortSpec[];
+  readonly limit?: number;
+  readonly fields?: Readonly<Record<string, true | undefined>>;
+}
+
+export interface WorkflowStartRecordInput {
+  readonly definitionName: string;
+  readonly idempotencyKey: string;
+  readonly args: unknown;
+  readonly metadata: unknown;
+  readonly scheduledAt: Date | null;
+  readonly deadlineAt: Date | null;
+  readonly seed: string | null;
+}
+
+export interface WorkflowStartRecordResult {
+  readonly id: WorkflowId;
+  readonly idempotencyKey: string;
+  readonly created: boolean;
+}
+
+export interface ScheduleCreateRecordInput {
+  readonly scheduleName: string;
+  readonly idempotencyKey: string;
+  readonly params: unknown;
+  readonly metadata: unknown;
+  readonly expression: string;
+  readonly timezone: string;
+  readonly nextTickAt: Date | null;
+}
+
+export interface ScheduleCreateRecordResult {
+  readonly id: string;
+  readonly idempotencyKey: string;
+  readonly created: boolean;
+}
+
+// =============================================================================
+// STORAGE BACKEND INTERFACE — implemented by Postgres, PGlite, or custom drivers
+// =============================================================================
+
+export const STORAGE_BACKEND_SYMBOL: unique symbol = Symbol.for(
+  "natalia.storageBackend",
+);
+
+/**
+ * Backend operations required by `WorkflowClient` and `WorkflowEngine`.
+ *
+ * Custom storage drivers implement `BackendStorageDriver<TRaw>`, keeping the
+ * engine and client completely independent of any specific database client.
+ */
+export interface StorageBackend<TRaw> {
+  /** Idempotently provision tables, indexes, and optional retention policies for `catalog`. */
+  ensureSchema(catalog: StorageSchemaCatalog, raw?: TRaw): Promise<void>;
+
+  /** Sweep expired archive / topic / dead-letter rows according to `catalog` retentions. */
+  runGarbageCollection(
+    catalog: StorageSchemaCatalog,
+    batchSize?: number,
+  ): Promise<number>;
+
+  // --- Workflows (root) ---
+  startWorkflow(
+    raw: TRaw,
+    input: WorkflowStartRecordInput,
+  ): Promise<WorkflowStartRecordResult>;
+
+  fetchWorkflowRowByKey(
+    raw: TRaw,
+    definitionName: string,
+    idempotencyKey: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<WorkflowRow> | undefined>;
+
+  fetchWorkflowRowById(
+    raw: TRaw,
+    definitionName: string,
+    workflowId: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<WorkflowRow> | undefined>;
+
+  findWorkflows(
+    raw: TRaw,
+    definitionName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: WorkflowId; readonly idempotencyKey: string; readonly row: Partial<WorkflowRow> }[]>;
+
+  countWorkflows(
+    raw: TRaw,
+    definitionName: string,
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  // --- Attached child workflows ---
+  fetchChildWorkflowRow(
+    raw: TRaw,
+    parentDefinitionName: string,
+    parentId: string,
+    parentIsComp: boolean,
+    childSlot: string,
+    childId: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<WorkflowRow> | undefined>;
+
+  findChildWorkflows(
+    raw: TRaw,
+    parentDefinitionName: string,
+    parentId: string,
+    parentIsComp: boolean,
+    childSlot: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: string; readonly row: Partial<WorkflowRow> }[]>;
+
+  countChildWorkflows(
+    raw: TRaw,
+    parentDefinitionName: string,
+    parentId: string,
+    parentIsComp: boolean,
+    childSlot: string,
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  // --- External workflow lineage (`callerHandle.externalWorkflows.<slot>`) ---
+  findExternalLineageWorkflows(
+    raw: TRaw,
+    callerDefinitionName: string,
+    callerWorkflowKey: { readonly id?: string; readonly idempotencyKey?: string },
+    slot: string,
+    targetDefinitionName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: WorkflowId; readonly idempotencyKey: string; readonly row: Partial<WorkflowRow> }[]>;
+
+  countExternalLineageWorkflows(
+    raw: TRaw,
+    callerDefinitionName: string,
+    callerWorkflowKey: { readonly id?: string; readonly idempotencyKey?: string },
+    slot: string,
+    targetDefinitionName: string,
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  // --- Halts (`wfHandle.halts` / `compHandle.halts`) ---
+  fetchHaltRow(
+    raw: TRaw,
+    workflowDefinitionName: string,
+    owner: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+      readonly compId?: string;
+    },
+    haltId: number,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<HaltRecord> | undefined>;
+
+  findHalts(
+    raw: TRaw,
+    workflowDefinitionName: string,
+    owner: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+      readonly compId?: string;
+    },
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: number; readonly row: Partial<HaltRecord> }[]>;
+
+  countHalts(
+    raw: TRaw,
+    workflowDefinitionName: string,
+    owner: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+      readonly compId?: string;
+    },
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  // --- Step compensation blocks (`client.compensations.steps.<step>` & `wfHandle.compensations.steps.<slot>`) ---
+  fetchStepCompensationRow(
+    raw: TRaw,
+    workflowDefinitionNames: readonly string[],
+    stepName: string,
+    compId: string,
+    parentFilter?: { readonly workflowId?: string; readonly idempotencyKey?: string },
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<{ readonly workflowDefinitionName: string; readonly row: Partial<CompensationBlockRow<unknown>> } | undefined>;
+
+  findStepCompensations(
+    raw: TRaw,
+    workflowDefinitionNames: readonly string[],
+    stepName: string,
+    query: BackendQuerySpec,
+    parentFilter?: { readonly workflowId?: string; readonly idempotencyKey?: string },
+  ): Promise<readonly { readonly id: string; readonly workflowDefinitionName: string; readonly row: Partial<CompensationBlockRow<unknown>> }[]>;
+
+  countStepCompensations(
+    raw: TRaw,
+    workflowDefinitionNames: readonly string[],
+    stepName: string,
+    where?: Predicate | true,
+    parentFilter?: { readonly workflowId?: string; readonly idempotencyKey?: string },
+  ): Promise<number>;
+
+  // --- Requests (`client.requests.<req>`) ---
+  fetchRequestRow(
+    raw: TRaw,
+    requestName: string,
+    requestId: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<RequestRow> | undefined>;
+
+  findRequests(
+    raw: TRaw,
+    requestName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: string; readonly row: Partial<RequestRow> }[]>;
+
+  countRequests(
+    raw: TRaw,
+    requestName: string,
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  // --- Request compensations (`client.compensations.requests.<req>`, `wfHandle.compensations.requests.<slot>`, `reqHandle.compensation`) ---
+  fetchRequestCompensationRow(
+    raw: TRaw,
+    requestName: string,
+    lookup: { readonly compId?: string; readonly requestId?: string },
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<{ readonly id: string; readonly row: Partial<RequestCompensationRow> } | undefined>;
+
+  findRequestCompensations(
+    raw: TRaw,
+    requestName: string,
+    query: BackendQuerySpec,
+    parentFilter?: {
+      readonly workflowDefinitionName: string;
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+    },
+  ): Promise<readonly { readonly id: string; readonly row: Partial<RequestCompensationRow> }[]>;
+
+  countRequestCompensations(
+    raw: TRaw,
+    requestName: string,
+    where?: Predicate | true,
+    parentFilter?: {
+      readonly workflowDefinitionName: string;
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+    },
+  ): Promise<number>;
+
+  // --- Request & Request-Compensation Attempts ---
+  fetchRequestAttemptRow(
+    raw: TRaw,
+    requestName: string,
+    owner: { readonly requestId?: string; readonly compId?: string; readonly compByRequestId?: string },
+    attemptNumber: number,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<RequestHandlerAttempt> | undefined>;
+
+  findRequestAttempts(
+    raw: TRaw,
+    requestName: string,
+    owner: { readonly requestId?: string; readonly compId?: string; readonly compByRequestId?: string },
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: number; readonly row: Partial<RequestHandlerAttempt> }[]>;
+
+  countRequestAttempts(
+    raw: TRaw,
+    requestName: string,
+    owner: { readonly requestId?: string; readonly compId?: string; readonly compByRequestId?: string },
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  // --- Queue Dead Letters & Queue Attempts ---
+  fetchDeadLetterRow(
+    raw: TRaw,
+    queueName: string,
+    deadLetterId: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<DeadLetterRow> | undefined>;
+
+  findDeadLetters(
+    raw: TRaw,
+    queueName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: string; readonly row: Partial<DeadLetterRow> }[]>;
+
+  countDeadLetters(
+    raw: TRaw,
+    queueName: string,
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  fetchQueueAttemptRow(
+    raw: TRaw,
+    queueName: string,
+    messageId: string,
+    attemptNumber: number,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<QueueHandlerAttempt> | undefined>;
+
+  findQueueAttempts(
+    raw: TRaw,
+    queueName: string,
+    messageId: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: number; readonly row: Partial<QueueHandlerAttempt> }[]>;
+
+  countQueueAttempts(
+    raw: TRaw,
+    queueName: string,
+    messageId: string,
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  // --- Topic Consumers & Topic Consumer Attempts ---
+  fetchTopicConsumerRow(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<TopicConsumerRow> | undefined>;
+
+  findTopicConsumers(
+    raw: TRaw,
+    topicName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly name: string; readonly row: Partial<TopicConsumerRow> }[]>;
+
+  countTopicConsumers(
+    raw: TRaw,
+    topicName: string,
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  fetchTopicAttemptRow(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+    attemptNumber: number,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<Attempt> | undefined>;
+
+  findTopicAttempts(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: number; readonly row: Partial<Attempt> }[]>;
+
+  countTopicAttempts(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  // --- Schedules ---
+  createSchedule(
+    raw: TRaw,
+    input: ScheduleCreateRecordInput,
+  ): Promise<ScheduleCreateRecordResult>;
+
+  fetchScheduleRowByKey(
+    raw: TRaw,
+    scheduleName: string,
+    idempotencyKey: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<ScheduleRow> | undefined>;
+
+  findSchedules(
+    raw: TRaw,
+    scheduleName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: string; readonly idempotencyKey: string; readonly row: Partial<ScheduleRow> }[]>;
+
+  countSchedules(
+    raw: TRaw,
+    scheduleName: string,
+    where?: Predicate | true,
+  ): Promise<number>;
+
+  pauseSchedule(
+    raw: TRaw,
+    scheduleName: string,
+    idempotencyKey: string,
+  ): Promise<{ readonly status: "paused" } | { readonly status: "already_terminal"; readonly current: "deleted" } | { readonly status: "not_found" }>;
+
+  resumeSchedule(
+    raw: TRaw,
+    scheduleName: string,
+    idempotencyKey: string,
+    nextTickAt?: Date | null,
+  ): Promise<{ readonly status: "active" } | { readonly status: "already_terminal"; readonly current: "deleted" } | { readonly status: "not_found" }>;
+
+  deleteSchedule(
+    raw: TRaw,
+    scheduleName: string,
+    idempotencyKey: string,
+  ): Promise<{ readonly status: "deleted" } | { readonly status: "already_terminal"; readonly current: "deleted" } | { readonly status: "not_found" }>;
+
+  close?(): Promise<void>;
+}
+
+/**
+ * Full runtime driver interface combining public operator sessions with a
+ * concrete storage backend implementation.
+ */
+export interface BackendStorageDriver<TRaw> extends StorageDriver<TRaw> {
+  readonly [STORAGE_BACKEND_SYMBOL]: StorageBackend<TRaw>;
+  ensureSchema(catalog: StorageSchemaCatalog, session?: OperatorSession<TRaw>): Promise<void>;
+  close(): Promise<void>;
+}
+
+export function getStorageBackend<TRaw>(
+  driver: StorageDriver<TRaw>,
+): StorageBackend<TRaw> {
+  const candidate = (
+    driver as StorageDriver<TRaw> & {
+      readonly [STORAGE_BACKEND_SYMBOL]?: StorageBackend<TRaw>;
+    }
+  )[STORAGE_BACKEND_SYMBOL];
+  if (!candidate) {
+    throw new Error(
+      "StorageDriver does not attach a runtime StorageBackend (use createPostgresDriver, createPgliteDriver, or implement BackendStorageDriver)",
+    );
+  }
+  return candidate;
+}
+
+export function tryGetStorageBackend<TRaw>(
+  driver: StorageDriver<TRaw>,
+): StorageBackend<TRaw> | undefined {
+  return (
+    driver as StorageDriver<TRaw> & {
+      readonly [STORAGE_BACKEND_SYMBOL]?: StorageBackend<TRaw>;
+    }
+  )[STORAGE_BACKEND_SYMBOL];
+}

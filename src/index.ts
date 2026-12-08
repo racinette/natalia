@@ -27,7 +27,32 @@ export {
 export { WorkflowEngine, type WorkflowEngineConfig } from "./engine";
 
 // Public API - Client
-export { createWorkflowClient } from "./client";
+export { createWorkflowClient, ensureClientSchema } from "./client";
 
-// Public API - Engine errors
+// Public API - Storage drivers & backend protocol
+export {
+  createPostgresDriver,
+  type PostgresDriverConfig,
+  type PostgresStorageDriver,
+} from "./drivers/postgres";
+export {
+  createPgliteDriver,
+  type PgliteDatabaseLike,
+  type PgliteDriverConfig,
+  type PgliteQueryResultLike,
+  type PgliteStorageDriver,
+  type PgliteTransactionLike,
+} from "./drivers/pglite";
+export {
+  STORAGE_BACKEND_SYMBOL,
+  type BackendQuerySpec,
+  type BackendSortSpec,
+  type BackendStorageDriver,
+  type StorageBackend,
+  type StorageSchemaCatalog,
+} from "./internal/storage-backend";
+export { buildStorageSchemaCatalog } from "./internal/schema-catalog";
+
+// Public API - Errors
 export { EngineShutdownError, SessionClosedError } from "./internal/errors";
+export { SchemaValidationError } from "./internal/standard-schema";

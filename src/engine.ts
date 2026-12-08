@@ -1,4 +1,3 @@
-import type { Pool } from "pg";
 import type {
   ExternalWaitOptions,
   ScheduleDefinitions,
@@ -8,6 +7,7 @@ import type {
 } from "./types";
 import { EngineShutdownError } from "./internal/errors";
 import { ScopeRuntimeRegistry } from "./internal/scope-runtime-registry";
+import { tryGetStorageBackend } from "./internal/storage-backend";
 import { AbstractWorkflowClient } from "./client";
 
 // =============================================================================
@@ -16,17 +16,22 @@ import { AbstractWorkflowClient } from "./client";
 
 /**
  * Configuration for the WorkflowEngine.
+ *
+ * Completely backend-agnostic: database connection pooling, schema naming, and
+ * dialect details live inside `driver` (for example `createPostgresDriver` or
+ * `createPgliteDriver`).
  */
 export interface WorkflowEngineConfig<
   TWfs extends Record<string, TopLevelWorkflowDefinition> = Record<
     string,
     never
   >,
+  TDriver extends StorageDriver<unknown> = StorageDriver<unknown>,
   TSchedules extends ScheduleDefinitions = Record<string, never>,
   TTopics extends TopicDefinitions = Record<string, never>,
 > {
-  /** Postgres connection pool */
-  pool: Pool;
+  /** Concrete storage driver (`createPostgresDriver`, `createPgliteDriver`, or custom). */
+  driver: TDriver;
 
   /**
    * Registered top-level workflows (each must declare an `identity` block).
@@ -48,12 +53,6 @@ export interface WorkflowEngineConfig<
    * `workflows[*].topics`.
    */
   topics?: TTopics;
-
-  /**
-   * Schema name for workflow tables.
-   * @default 'workflows'
-   */
-  schemaName?: string;
 
   /**
    * Unique identifier for this executor instance.
@@ -115,39 +114,6 @@ export interface WorkflowEngineConfig<
 
 /**
  * WorkflowEngine — the main entry point for workflow execution and operations.
- *
- * @example
- * ```typescript
- * import { WorkflowEngine } from "./engine";
- * import { Pool } from "pg";
- * import { orderWorkflow } from "./workflows";
- *
- * const pool = new Pool({ connectionString: process.env.DATABASE_URL });
- * const engine = new WorkflowEngine({
- *   pool,
- *   driver,
- *   workflows: { order: orderWorkflow },
- * });
- *
- * await engine.start();
- *
- * const result = await engine.workflows.order.execute(
- *   { orderId: "order-123", customerId: "cust-456" },
- *   { metadata: undefined },
- * );
- *
- * const { handle, created } = await engine.workflows.order.start(
- *   { orderId: "order-456", customerId: "cust-789" },
- *   { metadata: undefined },
- * );
- * await handle.channels.payment.send({ amount: 100, txnId: "abc" });
- * const terminal = await handle.wait({ signal: AbortSignal.timeout(300_000) });
- *
- * await handle.sigterm();
- * await handle.sigkill();
- *
- * await engine.shutdown();
- * ```
  */
 export class WorkflowEngine<
   TWfs extends Record<string, TopLevelWorkflowDefinition> = Record<
@@ -158,7 +124,12 @@ export class WorkflowEngine<
   TSchedules extends ScheduleDefinitions = Record<string, never>,
   TTopics extends TopicDefinitions = Record<string, never>,
 > extends AbstractWorkflowClient<TWfs, TDriver, TSchedules, TTopics> {
-  private readonly config: WorkflowEngineConfig<TWfs, TSchedules, TTopics>;
+  private readonly config: WorkflowEngineConfig<
+    TWfs,
+    TDriver,
+    TSchedules,
+    TTopics
+  >;
   private gcInterval: NodeJS.Timeout | null = null;
   private isStarted = false;
   private isShutdown = false;
@@ -167,12 +138,10 @@ export class WorkflowEngine<
    * Consumed by the scope executor implementation to reject duplicate active
    * child scope names under the same parent path.
    */
-  private readonly scopeRuntimeRegistry = new ScopeRuntimeRegistry();
+  protected readonly scopeRuntimeRegistry = new ScopeRuntimeRegistry();
 
   constructor(
-    config: WorkflowEngineConfig<TWfs, TSchedules, TTopics> & {
-      driver: TDriver;
-    },
+    config: WorkflowEngineConfig<TWfs, TDriver, TSchedules, TTopics>,
   ) {
     super(config.workflows, config.driver, {
       schedules: config.schedules,
@@ -182,7 +151,8 @@ export class WorkflowEngine<
   }
 
   /**
-   * Start the engine.
+   * Start the engine and idempotently provision storage schema for all
+   * registered workflows, requests, queues, topics, and schedules.
    */
   async start(): Promise<void> {
     if (this.isShutdown) {
@@ -190,6 +160,11 @@ export class WorkflowEngine<
     }
     if (this.isStarted) {
       return;
+    }
+
+    const backend = tryGetStorageBackend(this.driver);
+    if (backend) {
+      await backend.ensureSchema(this.schemaCatalog);
     }
 
     if (this.config.gcIntervalSeconds && this.config.gcIntervalSeconds > 0) {
@@ -202,9 +177,13 @@ export class WorkflowEngine<
   /**
    * Manually trigger archive retention sweep.
    */
-  async runGarbageCollection(_batchSize = 100): Promise<number> {
+  async runGarbageCollection(batchSize = 1000): Promise<number> {
     this.assertNotShutdown();
-    throw new Error("Not implemented");
+    const backend = tryGetStorageBackend(this.driver);
+    if (!backend) {
+      return 0;
+    }
+    return backend.runGarbageCollection(this.schemaCatalog, batchSize);
   }
 
   /**

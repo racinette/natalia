@@ -12,10 +12,19 @@
     "./search": {
       "types": "./dist/search.d.ts",
       "default": "./dist/search.js"
+    },
+    "./postgres": {
+      "types": "./dist/drivers/postgres.d.ts",
+      "default": "./dist/drivers/postgres.js"
+    },
+    "./pglite": {
+      "types": "./dist/drivers/pglite.d.ts",
+      "default": "./dist/drivers/pglite.js"
     }
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node --import tsx --test \"test/**/*.test.ts\"",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit"
   },
@@ -24,6 +33,7 @@
   "license": "ISC",
   "packageManager": "pnpm@10.12.4",
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "@eslint/js": "10.0.1",
     "@types/node": "^25.0.10",
     "@types/pg": "^8.16.0",

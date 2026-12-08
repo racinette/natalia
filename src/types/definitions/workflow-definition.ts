@@ -27,24 +27,24 @@ import type {
  */
 export type AnyWorkflowDefinition = WorkflowDefinition<
   string,
-  ChannelDefinitions,
-  StreamDefinitions,
-  EventDefinitions,
-  AttributeDefinitions,
-  StepDefinitions,
-  RequestDefinitions,
-  QueueDefinitions,
-  TopicDefinitions,
-  WorkflowDefinitions,
-  TopLevelWorkflowDefinitions,
-  JsonSchemaConstraint,
-  JsonSchemaConstraint,
-  JsonObjectSchemaConstraint,
-  WorkflowErrorDefinitions,
-  PatchDefinitions,
-  RngDefinitions,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
   AnyWorkflowIdentity | undefined,
-  ScheduleDefinitions
+  any
 >;
 
 /**
@@ -52,24 +52,24 @@ export type AnyWorkflowDefinition = WorkflowDefinition<
  */
 export type TopLevelWorkflowDefinition = WorkflowDefinition<
   string,
-  ChannelDefinitions,
-  StreamDefinitions,
-  EventDefinitions,
-  AttributeDefinitions,
-  StepDefinitions,
-  RequestDefinitions,
-  QueueDefinitions,
-  TopicDefinitions,
-  WorkflowDefinitions,
-  TopLevelWorkflowDefinitions,
-  JsonSchemaConstraint,
-  JsonSchemaConstraint,
-  JsonObjectSchemaConstraint,
-  WorkflowErrorDefinitions,
-  PatchDefinitions,
-  RngDefinitions,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
   AnyWorkflowIdentity,
-  ScheduleDefinitions
+  any
 >;
 
 // =============================================================================

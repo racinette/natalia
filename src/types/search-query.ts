@@ -12,7 +12,9 @@ export type WhereTemplateRecord = object;
 // Field references and scope projection
 // -----------------------------------------------------------------------------
 
-declare const __predicateBrand: unique symbol;
+const __predicateBrand: unique symbol = Symbol.for(
+  "natalia.predicateBrand",
+) as never;
 declare const __fieldRefBrand: unique symbol;
 declare const __arrayRefBrand: unique symbol;
 
@@ -145,77 +147,91 @@ export const or = (...predicates: readonly Predicate[]): Predicate =>
 export const not = (predicate: Predicate): Predicate =>
   wrapNode({ kind: "not", node: asNode(predicate) });
 
+const __rawPathSymbol: unique symbol = Symbol.for(
+  "natalia.whereScopePath",
+) as never;
+
+const readRefPath = (ref: { readonly path: string }): string => {
+  const viaSymbol = (
+    ref as { readonly [__rawPathSymbol]?: string; readonly path: string }
+  )[__rawPathSymbol];
+  return typeof viaSymbol === "string" ? viaSymbol : ref.path;
+};
+
 export const eq = <TField extends FieldRef<unknown>>(
   field: TField,
   value: FieldValue<TField>,
 ): Predicate =>
-  wrapNode({ kind: "eq", path: field.path, value });
+  wrapNode({ kind: "eq", path: readRefPath(field), value });
 
 export const ne = <TField extends FieldRef<unknown>>(
   field: TField,
   value: FieldValue<TField>,
 ): Predicate =>
-  wrapNode({ kind: "ne", path: field.path, value });
+  wrapNode({ kind: "ne", path: readRefPath(field), value });
 
 export const in_ = <TField extends FieldRef<unknown>>(
   field: TField,
   values: readonly FieldValue<TField>[],
 ): Predicate =>
-  wrapNode({ kind: "in", path: field.path, value: values });
+  wrapNode({ kind: "in", path: readRefPath(field), value: values });
 
 export const notIn = <TField extends FieldRef<unknown>>(
   field: TField,
   values: readonly FieldValue<TField>[],
 ): Predicate =>
-  wrapNode({ kind: "notIn", path: field.path, value: values });
+  wrapNode({ kind: "notIn", path: readRefPath(field), value: values });
 
 export const gt = <TField extends FieldRef<unknown>>(
   field: TField,
   value: HomogeneousComparable<FieldValue<TField>>,
 ): Predicate =>
-  wrapNode({ kind: "gt", path: field.path, value });
+  wrapNode({ kind: "gt", path: readRefPath(field), value });
 
 export const gte = <TField extends FieldRef<unknown>>(
   field: TField,
   value: HomogeneousComparable<FieldValue<TField>>,
 ): Predicate =>
-  wrapNode({ kind: "gte", path: field.path, value });
+  wrapNode({ kind: "gte", path: readRefPath(field), value });
 
 export const lt = <TField extends FieldRef<unknown>>(
   field: TField,
   value: HomogeneousComparable<FieldValue<TField>>,
 ): Predicate =>
-  wrapNode({ kind: "lt", path: field.path, value });
+  wrapNode({ kind: "lt", path: readRefPath(field), value });
 
 export const lte = <TField extends FieldRef<unknown>>(
   field: TField,
   value: HomogeneousComparable<FieldValue<TField>>,
 ): Predicate =>
-  wrapNode({ kind: "lte", path: field.path, value });
+  wrapNode({ kind: "lte", path: readRefPath(field), value });
 
 export const isNull = <TField extends FieldRef<unknown>>(
   field: TField & (null extends FieldValue<TField> ? unknown : never),
-): Predicate => wrapNode({ kind: "eq", path: field.path, value: null });
+): Predicate => wrapNode({ kind: "eq", path: readRefPath(field), value: null });
 
 export const isMissing = <TField extends FieldRef<unknown>>(
   field: TField & (undefined extends FieldValue<TField> ? unknown : never),
-): Predicate => wrapNode({ kind: "eq", path: field.path, value: undefined });
+): Predicate =>
+  wrapNode({ kind: "eq", path: readRefPath(field), value: undefined });
 
 export const isNullish = <TField extends FieldRef<unknown>>(
   field: TField &
     (null extends FieldValue<TField> ? unknown : never) &
     (undefined extends FieldValue<TField> ? unknown : never),
-): Predicate =>
-  or(
-    wrapNode({ kind: "eq", path: field.path, value: null }),
-    wrapNode({ kind: "eq", path: field.path, value: undefined }),
+): Predicate => {
+  const path = readRefPath(field);
+  return or(
+    wrapNode({ kind: "eq", path, value: null }),
+    wrapNode({ kind: "eq", path, value: undefined }),
   );
+};
 
 export const contains = <TArray extends ArrayRef<unknown>>(
   arrayField: TArray,
   value: ArrayElement<TArray>,
 ): Predicate =>
-  wrapNode({ kind: "contains", path: arrayField.path, value });
+  wrapNode({ kind: "contains", path: readRefPath(arrayField), value });
 
 export const some = <TArray extends ArrayRef<unknown>>(
   arrayField: TArray,
@@ -224,7 +240,7 @@ export const some = <TArray extends ArrayRef<unknown>>(
   const itemScope = createWhereScopeProxy("") as WhereScope<ArrayElement<TArray>>;
   return wrapNode({
     kind: "some",
-    path: arrayField.path,
+    path: readRefPath(arrayField),
     node: asNode(predicate(itemScope)),
   });
 };
@@ -236,7 +252,7 @@ export const every = <TArray extends ArrayRef<unknown>>(
   const itemScope = createWhereScopeProxy("") as WhereScope<ArrayElement<TArray>>;
   return wrapNode({
     kind: "every",
-    path: arrayField.path,
+    path: readRefPath(arrayField),
     node: asNode(predicate(itemScope)),
   });
 };
@@ -306,14 +322,14 @@ export interface SearchQuery<TTemplate extends WhereTemplateRecord> {
 export const asc = (
   field: FieldRef<unknown>,
 ): { readonly path: string; readonly direction: "asc" } => ({
-  path: field.path,
+  path: readRefPath(field),
   direction: "asc",
 });
 
 export const desc = (
   field: FieldRef<unknown>,
 ): { readonly path: string; readonly direction: "desc" } => ({
-  path: field.path,
+  path: readRefPath(field),
   direction: "desc",
 });
 
@@ -326,29 +342,14 @@ export const createWhereScopeProxy = (basePath = ""): unknown =>
     {},
     {
       get(_target, prop) {
+        if (prop === __rawPathSymbol) {
+          return basePath;
+        }
         if (typeof prop !== "string") {
           return undefined;
         }
-        const path = basePath.length === 0 ? prop : `${basePath}.${prop}`;
-        return new Proxy(
-          {
-            __kind: "field",
-            path,
-          } as const,
-          {
-            get(innerTarget, innerProp) {
-              if (innerProp === "__kind" || innerProp === "path") {
-                return innerTarget[innerProp];
-              }
-              if (typeof innerProp !== "string") {
-                return undefined;
-              }
-              return (createWhereScopeProxy(path) as Record<string, unknown>)[
-                innerProp
-              ];
-            },
-          },
-        );
+        const nextPath = basePath.length === 0 ? prop : `${basePath}.${prop}`;
+        return createWhereScopeProxy(nextPath);
       },
     },
   );

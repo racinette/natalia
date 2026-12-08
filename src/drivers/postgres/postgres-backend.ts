@@ -1,0 +1,2826 @@
+import { randomUUID } from "node:crypto";
+import type {
+  Attempt,
+  CompensationBlockRow,
+  CompensationBlockStatus,
+  CompensationId,
+  DeadLetterId,
+  DeadLetterReason,
+  DeadLetterRow,
+  HaltRecord,
+  HaltStatus,
+  OperatorSession,
+  Predicate,
+  QueueHandlerAttempt,
+  RequestCancellationReason,
+  RequestCompensationInstanceId,
+  RequestCompensationRow,
+  RequestCompensationStatus,
+  RequestHandlerAttempt,
+  RequestId,
+  RequestRow,
+  RequestStatus,
+  ScheduleId,
+  ScheduleRow,
+  ScheduleStatus,
+  SessionCapabilities,
+  TopicConsumerRow,
+  TopicConsumerStatus,
+  WorkflowErrorEnvelope,
+  WorkflowId,
+  WorkflowRow,
+  WorkflowStatus,
+} from "../../types";
+import { SessionClosedError } from "../../internal/errors";
+import {
+  STORAGE_BACKEND_SYMBOL,
+  type BackendQuerySpec,
+  type BackendStorageDriver,
+  type ScheduleCreateRecordInput,
+  type ScheduleCreateRecordResult,
+  type StorageBackend,
+  type StorageSchemaCatalog,
+  type WorkflowStartRecordInput,
+  type WorkflowStartRecordResult,
+} from "../../internal/storage-backend";
+import {
+  queueTableNames,
+  quotePgIdentifier,
+  requestTableNames,
+  scheduleTableNames,
+  topicTableNames,
+  workflowTableNames,
+} from "../../internal/table-names";
+import {
+  ensurePostgresCatalogSchema,
+  sweepPostgresExpiredRows,
+} from "./ddl";
+import {
+  SqlParamCollector,
+  compilePredicateToSql,
+  compileSortToSql,
+  selectLiveArchiveBranch,
+  type TableColumnMap,
+} from "./search-compiler";
+import type { SqlExecutor, SqlTransport } from "./sql-transport";
+
+// =============================================================================
+// VALUE ENCODING / DECODING HELPERS
+// =============================================================================
+
+function encodeJsonbParam(value: unknown): string | null {
+  if (value === undefined) {
+    return null;
+  }
+  return JSON.stringify(value);
+}
+
+function decodeJsonbValue(rawVal: unknown, isSqlNull: boolean): unknown {
+  if (isSqlNull) {
+    return undefined;
+  }
+  return rawVal;
+}
+
+function decodeSettledResult(
+  rawVal: unknown,
+  isSqlNull: boolean,
+  isDefined: boolean,
+): unknown {
+  if (!isDefined) {
+    return null;
+  }
+  if (isSqlNull) {
+    return undefined;
+  }
+  return rawVal;
+}
+
+function toDate(value: unknown): Date {
+  if (value instanceof Date) return value;
+  if (typeof value === "string" || typeof value === "number") {
+    return new Date(value);
+  }
+  throw new Error(`Expected timestamp value, got ${String(value)}`);
+}
+
+function toDateOrNull(value: unknown): Date | null {
+  if (value === null || value === undefined) return null;
+  return toDate(value);
+}
+
+function pickProjected<TRow extends object>(
+  fullRow: TRow,
+  fields?: Readonly<Record<string, true | undefined>>,
+): Partial<TRow> {
+  if (!fields) {
+    return fullRow;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, enabled] of Object.entries(fields)) {
+    if (enabled === true && k in fullRow) {
+      out[k] = (fullRow as Record<string, unknown>)[k];
+    }
+  }
+  return out as Partial<TRow>;
+}
+
+function needsField(
+  fields: Readonly<Record<string, true | undefined>> | undefined,
+  key: string,
+): boolean {
+  return !fields || fields[key] === true;
+}
+
+// =============================================================================
+// COLUMN MAPS FOR `natalia/search` SQL COMPILATION
+// =============================================================================
+
+const WORKFLOW_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", sqlExpr: "r.id", scalarType: "text" },
+  definitionName: {
+    kind: "scalar",
+    sqlExpr: "r.definition_name",
+    scalarType: "text",
+  },
+  idempotencyKey: {
+    kind: "scalar",
+    sqlExpr: "r.idempotency_key",
+    scalarType: "text",
+  },
+  status: { kind: "scalar", sqlExpr: "r.status", scalarType: "text" },
+  args: { kind: "jsonb", sqlExpr: "r.args" },
+  result: { kind: "jsonb", sqlExpr: "r.result" },
+  metadata: { kind: "jsonb", sqlExpr: "r.metadata" },
+  error: { kind: "jsonb", sqlExpr: "r.error" },
+  attached: { kind: "scalar", sqlExpr: "r.attached", scalarType: "boolean" },
+  isCompensation: {
+    kind: "scalar",
+    sqlExpr: "r.is_compensation",
+    scalarType: "boolean",
+  },
+  compensationStepName: {
+    kind: "scalar",
+    sqlExpr: "r.compensation_step_name",
+    scalarType: "text",
+  },
+  createdAt: {
+    kind: "scalar",
+    sqlExpr: "r.created_at",
+    scalarType: "timestamptz",
+  },
+  startedAt: {
+    kind: "scalar",
+    sqlExpr: "r.started_at",
+    scalarType: "timestamptz",
+  },
+  completedAt: {
+    kind: "scalar",
+    sqlExpr: "r.completed_at",
+    scalarType: "timestamptz",
+  },
+  failedAt: {
+    kind: "scalar",
+    sqlExpr: "r.failed_at",
+    scalarType: "timestamptz",
+  },
+  terminatedAt: {
+    kind: "scalar",
+    sqlExpr: "r.terminated_at",
+    scalarType: "timestamptz",
+  },
+  scheduledAt: {
+    kind: "scalar",
+    sqlExpr: "r.scheduled_at",
+    scalarType: "timestamptz",
+  },
+  deadlineAt: {
+    kind: "scalar",
+    sqlExpr: "r.deadline_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const COMP_BLOCK_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", sqlExpr: "r.id", scalarType: "text" },
+  definitionName: {
+    kind: "scalar",
+    sqlExpr: "r.step_name",
+    scalarType: "text",
+  },
+  status: { kind: "scalar", sqlExpr: "r.status", scalarType: "text" },
+  args: { kind: "jsonb", sqlExpr: "r.args" },
+  result: { kind: "jsonb", sqlExpr: "r.result" },
+  info: { kind: "jsonb", sqlExpr: "r.info" },
+  createdAt: {
+    kind: "scalar",
+    sqlExpr: "r.created_at",
+    scalarType: "timestamptz",
+  },
+  startedAt: {
+    kind: "scalar",
+    sqlExpr: "r.started_at",
+    scalarType: "timestamptz",
+  },
+  completedAt: {
+    kind: "scalar",
+    sqlExpr: "r.completed_at",
+    scalarType: "timestamptz",
+  },
+  haltedAt: {
+    kind: "scalar",
+    sqlExpr: "r.halted_at",
+    scalarType: "timestamptz",
+  },
+  skippedAt: {
+    kind: "scalar",
+    sqlExpr: "r.skipped_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const HALT_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", sqlExpr: "r.id", scalarType: "int" },
+  workflowId: { kind: "scalar", sqlExpr: "r.workflow_id", scalarType: "text" },
+  afterStepId: {
+    kind: "scalar",
+    sqlExpr: "r.after_step_id",
+    scalarType: "int",
+  },
+  status: { kind: "scalar", sqlExpr: "r.status", scalarType: "text" },
+  errorType: { kind: "scalar", sqlExpr: "r.error_type", scalarType: "text" },
+  errorMessage: {
+    kind: "scalar",
+    sqlExpr: "r.error_message",
+    scalarType: "text",
+  },
+  errorStacktrace: {
+    kind: "scalar",
+    sqlExpr: "r.error_stacktrace",
+    scalarType: "text",
+  },
+  errorDetails: { kind: "jsonb", sqlExpr: "r.error_details" },
+  createdAt: {
+    kind: "scalar",
+    sqlExpr: "r.created_at",
+    scalarType: "timestamptz",
+  },
+  updatedAt: {
+    kind: "scalar",
+    sqlExpr: "r.updated_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const REQUEST_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", sqlExpr: "r.id", scalarType: "text" },
+  requestName: {
+    kind: "scalar",
+    sqlExpr: "r.request_name",
+    scalarType: "text",
+  },
+  status: { kind: "scalar", sqlExpr: "r.status", scalarType: "text" },
+  priority: { kind: "scalar", sqlExpr: "r.priority", scalarType: "int" },
+  payload: { kind: "jsonb", sqlExpr: "r.payload" },
+  response: { kind: "jsonb", sqlExpr: "r.response" },
+  cancelledReason: {
+    kind: "scalar",
+    sqlExpr: "r.cancelled_reason",
+    scalarType: "text",
+  },
+  createdAt: {
+    kind: "scalar",
+    sqlExpr: "r.created_at",
+    scalarType: "timestamptz",
+  },
+  claimedAt: {
+    kind: "scalar",
+    sqlExpr: "r.claimed_at",
+    scalarType: "timestamptz",
+  },
+  resolvedAt: {
+    kind: "scalar",
+    sqlExpr: "r.resolved_at",
+    scalarType: "timestamptz",
+  },
+  manualAt: {
+    kind: "scalar",
+    sqlExpr: "r.manual_at",
+    scalarType: "timestamptz",
+  },
+  cancelledAt: {
+    kind: "scalar",
+    sqlExpr: "r.cancelled_at",
+    scalarType: "timestamptz",
+  },
+  deadlineAt: {
+    kind: "scalar",
+    sqlExpr: "r.deadline_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const REQUEST_COMP_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", sqlExpr: "r.id", scalarType: "text" },
+  requestName: {
+    kind: "scalar",
+    sqlExpr: "r.request_name",
+    scalarType: "text",
+  },
+  status: { kind: "scalar", sqlExpr: "r.status", scalarType: "text" },
+  payload: { kind: "jsonb", sqlExpr: "r.payload" },
+  result: { kind: "jsonb", sqlExpr: "r.result" },
+  createdAt: {
+    kind: "scalar",
+    sqlExpr: "r.created_at",
+    scalarType: "timestamptz",
+  },
+  startedAt: {
+    kind: "scalar",
+    sqlExpr: "r.started_at",
+    scalarType: "timestamptz",
+  },
+  completedAt: {
+    kind: "scalar",
+    sqlExpr: "r.completed_at",
+    scalarType: "timestamptz",
+  },
+  manualAt: {
+    kind: "scalar",
+    sqlExpr: "r.manual_at",
+    scalarType: "timestamptz",
+  },
+  skippedAt: {
+    kind: "scalar",
+    sqlExpr: "r.skipped_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const REQUEST_ATTEMPT_COLUMNS: TableColumnMap = {
+  attemptNumber: {
+    kind: "scalar",
+    sqlExpr: "r.attempt_number",
+    scalarType: "int",
+  },
+  manual: { kind: "scalar", sqlExpr: "r.manual", scalarType: "boolean" },
+  code: { kind: "scalar", sqlExpr: "r.code", scalarType: "text" },
+  message: { kind: "scalar", sqlExpr: "r.message", scalarType: "text" },
+  type: { kind: "scalar", sqlExpr: "r.error_type", scalarType: "text" },
+  details: { kind: "jsonb", sqlExpr: "r.details" },
+};
+
+const DEAD_LETTER_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", sqlExpr: "r.id", scalarType: "text" },
+  queueName: { kind: "scalar", sqlExpr: "r.queue_name", scalarType: "text" },
+  payload: { kind: "jsonb", sqlExpr: "r.payload" },
+  reason: { kind: "scalar", sqlExpr: "r.reason", scalarType: "text" },
+  priority: { kind: "scalar", sqlExpr: "r.priority", scalarType: "int" },
+  attemptCount: {
+    kind: "scalar",
+    sqlExpr: "r.attempt_count",
+    scalarType: "int",
+  },
+  deadLetteredAt: {
+    kind: "scalar",
+    sqlExpr: "r.dead_lettered_at",
+    scalarType: "timestamptz",
+  },
+  createdAt: {
+    kind: "scalar",
+    sqlExpr: "r.created_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const QUEUE_ATTEMPT_COLUMNS: TableColumnMap = {
+  attemptNumber: {
+    kind: "scalar",
+    sqlExpr: "r.attempt_number",
+    scalarType: "int",
+  },
+  deadLetter: {
+    kind: "scalar",
+    sqlExpr: "r.dead_letter",
+    scalarType: "boolean",
+  },
+  code: { kind: "scalar", sqlExpr: "r.code", scalarType: "text" },
+  message: { kind: "scalar", sqlExpr: "r.message", scalarType: "text" },
+  type: { kind: "scalar", sqlExpr: "r.error_type", scalarType: "text" },
+  details: { kind: "jsonb", sqlExpr: "r.details" },
+};
+
+const TOPIC_CONSUMER_COLUMNS: TableColumnMap = {
+  topicName: { kind: "scalar", sqlExpr: "r.topic_name", scalarType: "text" },
+  name: { kind: "scalar", sqlExpr: "r.name", scalarType: "text" },
+  status: { kind: "scalar", sqlExpr: "r.status", scalarType: "text" },
+  lastId: { kind: "scalar", sqlExpr: "r.last_id", scalarType: "bigint" },
+  lastError: { kind: "jsonb", sqlExpr: "r.last_error" },
+  updatedAt: {
+    kind: "scalar",
+    sqlExpr: "r.updated_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const TOPIC_ATTEMPT_COLUMNS: TableColumnMap = {
+  attemptNumber: {
+    kind: "scalar",
+    sqlExpr: "r.attempt_number",
+    scalarType: "int",
+  },
+  startedAt: {
+    kind: "scalar",
+    sqlExpr: "r.started_at",
+    scalarType: "timestamptz",
+  },
+  failedAt: {
+    kind: "scalar",
+    sqlExpr: "r.failed_at",
+    scalarType: "timestamptz",
+  },
+  message: { kind: "scalar", sqlExpr: "r.error_message", scalarType: "text" },
+  type: { kind: "scalar", sqlExpr: "r.error_type", scalarType: "text" },
+  details: { kind: "jsonb", sqlExpr: "r.error_details" },
+};
+
+const SCHEDULE_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", sqlExpr: "r.id", scalarType: "text" },
+  scheduleName: {
+    kind: "scalar",
+    sqlExpr: "r.schedule_name",
+    scalarType: "text",
+  },
+  idempotencyKey: {
+    kind: "scalar",
+    sqlExpr: "r.idempotency_key",
+    scalarType: "text",
+  },
+  status: { kind: "scalar", sqlExpr: "r.status", scalarType: "text" },
+  params: { kind: "jsonb", sqlExpr: "r.params" },
+  metadata: { kind: "jsonb", sqlExpr: "r.metadata" },
+  expression: { kind: "scalar", sqlExpr: "r.expression", scalarType: "text" },
+  timezone: { kind: "scalar", sqlExpr: "r.timezone", scalarType: "text" },
+  lastTickAt: {
+    kind: "scalar",
+    sqlExpr: "r.last_tick_at",
+    scalarType: "timestamptz",
+  },
+  nextTickAt: {
+    kind: "scalar",
+    sqlExpr: "r.next_tick_at",
+    scalarType: "timestamptz",
+  },
+  createdAt: {
+    kind: "scalar",
+    sqlExpr: "r.created_at",
+    scalarType: "timestamptz",
+  },
+  deletedAt: {
+    kind: "scalar",
+    sqlExpr: "r.deleted_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const WORKFLOW_LIVE_STATUSES = new Set(["pending", "running", "halted"]);
+const WORKFLOW_ARCHIVE_STATUSES = new Set([
+  "completed",
+  "failed",
+  "terminated",
+]);
+
+const COMP_LIVE_STATUSES = new Set(["pending", "running", "halted"]);
+const COMP_ARCHIVE_STATUSES = new Set(["completed", "skipped"]);
+
+const REQ_LIVE_STATUSES = new Set(["pending", "claimed", "manual"]);
+const REQ_ARCHIVE_STATUSES = new Set(["resolved", "cancelled"]);
+
+const REQ_COMP_LIVE_STATUSES = new Set(["pending", "running", "manual"]);
+const REQ_COMP_ARCHIVE_STATUSES = new Set(["completed", "skipped"]);
+
+const SCHED_LIVE_STATUSES = new Set(["active", "paused"]);
+const SCHED_ARCHIVE_STATUSES = new Set(["deleted"]);
+
+// =============================================================================
+// POSTGRES STORAGE BACKEND IMPLEMENTATION
+// =============================================================================
+
+export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
+  private readonly transport: SqlTransport<TRaw>;
+  private readonly schemaName: string;
+
+  constructor(transport: SqlTransport<TRaw>, schemaName: string) {
+    this.transport = transport;
+    this.schemaName = schemaName;
+  }
+
+  private q(tableName: string): string {
+    return `${quotePgIdentifier(this.schemaName)}.${quotePgIdentifier(tableName)}`;
+  }
+
+  private execFor(raw?: TRaw): SqlExecutor {
+    return raw !== undefined
+      ? this.transport.executorFromRaw(raw)
+      : this.transport;
+  }
+
+  async ensureSchema(catalog: StorageSchemaCatalog, raw?: TRaw): Promise<void> {
+    await ensurePostgresCatalogSchema(
+      this.execFor(raw),
+      this.schemaName,
+      catalog,
+    );
+  }
+
+  async runGarbageCollection(
+    catalog: StorageSchemaCatalog,
+    batchSize = 1000,
+  ): Promise<number> {
+    return sweepPostgresExpiredRows(
+      this.transport,
+      this.schemaName,
+      catalog,
+      batchSize,
+    );
+  }
+
+  async close(): Promise<void> {
+    await this.transport.close();
+  }
+
+  // ---------------------------------------------------------------------------
+  // ROOT WORKFLOWS
+  // ---------------------------------------------------------------------------
+
+  private buildRootWorkflowUnionSql(
+    definitionName: string,
+    branch: "live_only" | "archive_only" | "both",
+    params: SqlParamCollector,
+  ): string {
+    const t = workflowTableNames(definitionName);
+    const defParam = params.add(definitionName);
+
+    const liveBranch = `
+      SELECT
+        id,
+        ${defParam}::text AS definition_name,
+        idempotency_key,
+        status,
+        args,
+        (args IS NULL) AS args_is_null,
+        NULL::jsonb AS result,
+        TRUE AS result_is_null,
+        FALSE AS result_defined,
+        metadata,
+        (metadata IS NULL) AS metadata_is_null,
+        NULL::jsonb AS error,
+        FALSE AS attached,
+        FALSE AS is_compensation,
+        NULL::text AS compensation_step_name,
+        created_at,
+        started_at,
+        NULL::timestamptz AS completed_at,
+        NULL::timestamptz AS failed_at,
+        NULL::timestamptz AS terminated_at,
+        scheduled_at,
+        deadline_at
+      FROM ${this.q(t.live)}
+    `;
+
+    const archiveBranch = `
+      SELECT
+        id,
+        ${defParam}::text AS definition_name,
+        idempotency_key,
+        status,
+        args,
+        (args IS NULL) AS args_is_null,
+        result,
+        (result IS NULL) AS result_is_null,
+        result_defined,
+        metadata,
+        (metadata IS NULL) AS metadata_is_null,
+        error,
+        FALSE AS attached,
+        FALSE AS is_compensation,
+        NULL::text AS compensation_step_name,
+        created_at,
+        started_at,
+        completed_at,
+        failed_at,
+        terminated_at,
+        scheduled_at,
+        deadline_at
+      FROM ${this.q(t.archive)}
+    `;
+
+    if (branch === "live_only") return liveBranch;
+    if (branch === "archive_only") return archiveBranch;
+    return `${liveBranch} UNION ALL ${archiveBranch}`;
+  }
+
+  private buildWorkflowOuterSelectCols(
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): string {
+    const cols: string[] = ["r.id", "r.idempotency_key"];
+    if (needsField(fields, "definitionName")) cols.push("r.definition_name");
+    if (needsField(fields, "status")) cols.push("r.status");
+    if (needsField(fields, "args")) cols.push("r.args", "r.args_is_null");
+    if (needsField(fields, "result")) {
+      cols.push("r.result", "r.result_is_null", "r.result_defined");
+    }
+    if (needsField(fields, "metadata")) {
+      cols.push("r.metadata", "r.metadata_is_null");
+    }
+    if (needsField(fields, "error")) cols.push("r.error");
+    if (needsField(fields, "attached")) cols.push("r.attached");
+    if (needsField(fields, "isCompensation")) cols.push("r.is_compensation");
+    if (needsField(fields, "compensationStepName")) {
+      cols.push("r.compensation_step_name");
+    }
+    if (needsField(fields, "createdAt")) cols.push("r.created_at");
+    if (needsField(fields, "startedAt")) cols.push("r.started_at");
+    if (needsField(fields, "completedAt")) cols.push("r.completed_at");
+    if (needsField(fields, "failedAt")) cols.push("r.failed_at");
+    if (needsField(fields, "terminatedAt")) cols.push("r.terminated_at");
+    if (needsField(fields, "scheduledAt")) cols.push("r.scheduled_at");
+    if (needsField(fields, "deadlineAt")) cols.push("r.deadline_at");
+    return cols.join(", ");
+  }
+
+  private mapWorkflowRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<WorkflowRow> {
+    const full: Record<string, unknown> = {};
+    if (needsField(fields, "id")) full.id = rawRow.id as WorkflowId;
+    if (needsField(fields, "definitionName")) {
+      full.definitionName = rawRow.definition_name as string;
+    }
+    if (needsField(fields, "idempotencyKey")) {
+      full.idempotencyKey = (rawRow.idempotency_key as string | null) ?? null;
+    }
+    if (needsField(fields, "status")) {
+      full.status = rawRow.status as WorkflowStatus;
+    }
+    if (needsField(fields, "args")) {
+      full.args = decodeJsonbValue(rawRow.args, Boolean(rawRow.args_is_null));
+    }
+    if (needsField(fields, "result")) {
+      full.result = decodeSettledResult(
+        rawRow.result,
+        Boolean(rawRow.result_is_null),
+        Boolean(rawRow.result_defined),
+      );
+    }
+    if (needsField(fields, "metadata")) {
+      full.metadata = decodeJsonbValue(
+        rawRow.metadata,
+        Boolean(rawRow.metadata_is_null),
+      );
+    }
+    if (needsField(fields, "error")) {
+      full.error = (rawRow.error as WorkflowErrorEnvelope | null) ?? null;
+    }
+    if (needsField(fields, "attached")) {
+      full.attached = Boolean(rawRow.attached);
+    }
+    if (needsField(fields, "isCompensation")) {
+      full.isCompensation = Boolean(rawRow.is_compensation);
+    }
+    if (needsField(fields, "compensationStepName")) {
+      full.compensationStepName =
+        (rawRow.compensation_step_name as string | null) ?? null;
+    }
+    if (needsField(fields, "createdAt")) {
+      full.createdAt = toDate(rawRow.created_at);
+    }
+    if (needsField(fields, "startedAt")) {
+      full.startedAt = toDateOrNull(rawRow.started_at);
+    }
+    if (needsField(fields, "completedAt")) {
+      full.completedAt = toDateOrNull(rawRow.completed_at);
+    }
+    if (needsField(fields, "failedAt")) {
+      full.failedAt = toDateOrNull(rawRow.failed_at);
+    }
+    if (needsField(fields, "terminatedAt")) {
+      full.terminatedAt = toDateOrNull(rawRow.terminated_at);
+    }
+    if (needsField(fields, "scheduledAt")) {
+      full.scheduledAt = toDateOrNull(rawRow.scheduled_at);
+    }
+    if (needsField(fields, "deadlineAt")) {
+      full.deadlineAt = toDateOrNull(rawRow.deadline_at);
+    }
+    return pickProjected(full as unknown as WorkflowRow, fields);
+  }
+
+  async startWorkflow(
+    raw: TRaw,
+    input: WorkflowStartRecordInput,
+  ): Promise<WorkflowStartRecordResult> {
+    const exec = this.execFor(raw);
+    const t = workflowTableNames(input.definitionName);
+
+    await exec.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+      [`wf:${input.definitionName}:${input.idempotencyKey}`],
+    );
+
+    const existingLive = await exec.query<{ id: string }>(
+      `SELECT id FROM ${this.q(t.live)} WHERE idempotency_key = $1 LIMIT 1`,
+      [input.idempotencyKey],
+    );
+    if (existingLive.rows[0]) {
+      return {
+        id: existingLive.rows[0].id as WorkflowId,
+        idempotencyKey: input.idempotencyKey,
+        created: false,
+      };
+    }
+
+    const existingArchive = await exec.query<{ id: string }>(
+      `SELECT id FROM ${this.q(t.archive)} WHERE idempotency_key = $1 ORDER BY finished_at DESC LIMIT 1`,
+      [input.idempotencyKey],
+    );
+    if (existingArchive.rows[0]) {
+      return {
+        id: existingArchive.rows[0].id as WorkflowId,
+        idempotencyKey: input.idempotencyKey,
+        created: false,
+      };
+    }
+
+    const id = randomUUID() as WorkflowId;
+    const initialStatus: WorkflowStatus = "pending";
+    const wakeAt = input.scheduledAt ?? new Date();
+
+    await exec.query(
+      `INSERT INTO ${this.q(t.live)} (
+        id, idempotency_key, status, wake_at, seed, args, metadata, scheduled_at, deadline_at
+      ) VALUES (
+        $1, $2, $3, $4::timestamptz, $5, $6::jsonb, $7::jsonb, $8::timestamptz, $9::timestamptz
+      )`,
+      [
+        id,
+        input.idempotencyKey,
+        initialStatus,
+        wakeAt.toISOString(),
+        input.seed,
+        encodeJsonbParam(input.args),
+        encodeJsonbParam(input.metadata),
+        input.scheduledAt ? input.scheduledAt.toISOString() : null,
+        input.deadlineAt ? input.deadlineAt.toISOString() : null,
+      ],
+    );
+
+    return {
+      id,
+      idempotencyKey: input.idempotencyKey,
+      created: true,
+    };
+  }
+
+  async fetchWorkflowRowByKey(
+    raw: TRaw,
+    definitionName: string,
+    idempotencyKey: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<WorkflowRow> | undefined> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildRootWorkflowUnionSql(
+      definitionName,
+      "both",
+      params,
+    );
+    const keyP = params.add(idempotencyKey);
+    const selectCols = this.buildWorkflowOuterSelectCols(fields);
+
+    const res = await exec.query(
+      `SELECT ${selectCols}
+       FROM (${unionSql}) AS r
+       WHERE r.idempotency_key = ${keyP}
+       ORDER BY r.created_at DESC
+       LIMIT 1`,
+      params.params,
+    );
+    if (!res.rows[0]) return undefined;
+    return this.mapWorkflowRow(res.rows[0], fields);
+  }
+
+  async fetchWorkflowRowById(
+    raw: TRaw,
+    definitionName: string,
+    workflowId: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<WorkflowRow> | undefined> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildRootWorkflowUnionSql(
+      definitionName,
+      "both",
+      params,
+    );
+    const idP = params.add(workflowId);
+    const selectCols = this.buildWorkflowOuterSelectCols(fields);
+
+    const res = await exec.query(
+      `SELECT ${selectCols}
+       FROM (${unionSql}) AS r
+       WHERE r.id = ${idP}
+       LIMIT 1`,
+      params.params,
+    );
+    if (!res.rows[0]) return undefined;
+    return this.mapWorkflowRow(res.rows[0], fields);
+  }
+
+  async findWorkflows(
+    raw: TRaw,
+    definitionName: string,
+    query: BackendQuerySpec,
+  ): Promise<
+    readonly {
+      readonly id: WorkflowId;
+      readonly idempotencyKey: string;
+      readonly row: Partial<WorkflowRow>;
+    }[]
+  > {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      query.where,
+      WORKFLOW_LIVE_STATUSES,
+      WORKFLOW_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildRootWorkflowUnionSql(
+      definitionName,
+      branch,
+      params,
+    );
+    const whereSql = compilePredicateToSql(
+      query.where,
+      WORKFLOW_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      WORKFLOW_COLUMNS,
+      params,
+      "r.created_at DESC, r.id ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+    const selectCols = query.fields
+      ? this.buildWorkflowOuterSelectCols(query.fields)
+      : "r.id, r.idempotency_key";
+
+    const res = await exec.query(
+      `SELECT ${selectCols}
+       FROM (${unionSql}) AS r
+       WHERE ${whereSql}
+       ${orderSql}
+       ${limitSql}`,
+      params.params,
+    );
+
+    return res.rows.map((r) => ({
+      id: r.id as WorkflowId,
+      idempotencyKey: r.idempotency_key as string,
+      row: query.fields ? this.mapWorkflowRow(r, query.fields) : {},
+    }));
+  }
+
+  async countWorkflows(
+    raw: TRaw,
+    definitionName: string,
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      where,
+      WORKFLOW_LIVE_STATUSES,
+      WORKFLOW_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildRootWorkflowUnionSql(
+      definitionName,
+      branch,
+      params,
+    );
+    const whereSql = compilePredicateToSql(where, WORKFLOW_COLUMNS, params);
+
+    const res = await exec.query<{ cnt: string | number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${unionSql}) AS r WHERE ${whereSql}`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // ATTACHED CHILD WORKFLOWS
+  // ---------------------------------------------------------------------------
+
+  private async resolveWorkflowId(
+    exec: SqlExecutor,
+    definitionName: string,
+    ref: { readonly workflowId?: string; readonly idempotencyKey?: string },
+  ): Promise<string | null> {
+    if (ref.workflowId) return ref.workflowId;
+    if (!ref.idempotencyKey) return null;
+    const t = workflowTableNames(definitionName);
+    const live = await exec.query<{ id: string }>(
+      `SELECT id FROM ${this.q(t.live)} WHERE idempotency_key = $1 LIMIT 1`,
+      [ref.idempotencyKey],
+    );
+    if (live.rows[0]) return live.rows[0].id;
+    const arch = await exec.query<{ id: string }>(
+      `SELECT id FROM ${this.q(t.archive)} WHERE idempotency_key = $1 ORDER BY finished_at DESC LIMIT 1`,
+      [ref.idempotencyKey],
+    );
+    return arch.rows[0]?.id ?? null;
+  }
+
+  private buildChildWorkflowUnionSql(
+    parentDefinitionName: string,
+    branch: "live_only" | "archive_only" | "both",
+  ): string {
+    const t = workflowTableNames(parentDefinitionName);
+    const selectList = `
+      id,
+      parent_id,
+      parent_is_comp,
+      child_slot,
+      definition_name,
+      NULL::text AS idempotency_key,
+      status,
+      args,
+      (args IS NULL) AS args_is_null,
+      result,
+      (result IS NULL) AS result_is_null,
+      result_defined,
+      metadata,
+      (metadata IS NULL) AS metadata_is_null,
+      error,
+      TRUE AS attached,
+      FALSE AS is_compensation,
+      NULL::text AS compensation_step_name,
+      created_at,
+      started_at,
+      completed_at,
+      failed_at,
+      terminated_at,
+      scheduled_at,
+      deadline_at
+    `;
+    const liveSql = `SELECT ${selectList} FROM ${this.q(t.childrenLive)}`;
+    const archiveSql = `SELECT ${selectList} FROM ${this.q(t.childrenArchive)}`;
+    if (branch === "live_only") return liveSql;
+    if (branch === "archive_only") return archiveSql;
+    return `${liveSql} UNION ALL ${archiveSql}`;
+  }
+
+  async fetchChildWorkflowRow(
+    raw: TRaw,
+    parentDefinitionName: string,
+    parentId: string,
+    parentIsComp: boolean,
+    childSlot: string,
+    childId: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<WorkflowRow> | undefined> {
+    const exec = this.execFor(raw);
+    const unionSql = this.buildChildWorkflowUnionSql(
+      parentDefinitionName,
+      "both",
+    );
+    const selectCols = this.buildWorkflowOuterSelectCols(fields);
+    const res = await exec.query(
+      `SELECT ${selectCols}
+       FROM (${unionSql}) AS r
+       WHERE r.parent_id = $1 AND r.parent_is_comp = $2 AND r.child_slot = $3 AND r.id = $4
+       LIMIT 1`,
+      [parentId, parentIsComp, childSlot, childId],
+    );
+    if (!res.rows[0]) return undefined;
+    return this.mapWorkflowRow(res.rows[0], fields);
+  }
+
+  async findChildWorkflows(
+    raw: TRaw,
+    parentDefinitionName: string,
+    parentId: string,
+    parentIsComp: boolean,
+    childSlot: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: string; readonly row: Partial<WorkflowRow> }[]> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      query.where,
+      WORKFLOW_LIVE_STATUSES,
+      WORKFLOW_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildChildWorkflowUnionSql(
+      parentDefinitionName,
+      branch,
+    );
+    const pParent = params.add(parentId);
+    const pIsComp = params.add(parentIsComp);
+    const pSlot = params.add(childSlot);
+    const predSql = compilePredicateToSql(
+      query.where,
+      WORKFLOW_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      WORKFLOW_COLUMNS,
+      params,
+      "r.created_at ASC, r.id ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+    const selectCols = query.fields
+      ? this.buildWorkflowOuterSelectCols(query.fields)
+      : "r.id, r.idempotency_key";
+
+    const res = await exec.query(
+      `SELECT ${selectCols}
+       FROM (${unionSql}) AS r
+       WHERE r.parent_id = ${pParent}
+         AND r.parent_is_comp = ${pIsComp}::boolean
+         AND r.child_slot = ${pSlot}
+         AND (${predSql})
+       ${orderSql}
+       ${limitSql}`,
+      params.params,
+    );
+
+    return res.rows.map((r) => ({
+      id: r.id as string,
+      row: query.fields ? this.mapWorkflowRow(r, query.fields) : {},
+    }));
+  }
+
+  async countChildWorkflows(
+    raw: TRaw,
+    parentDefinitionName: string,
+    parentId: string,
+    parentIsComp: boolean,
+    childSlot: string,
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      where,
+      WORKFLOW_LIVE_STATUSES,
+      WORKFLOW_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildChildWorkflowUnionSql(
+      parentDefinitionName,
+      branch,
+    );
+    const pParent = params.add(parentId);
+    const pIsComp = params.add(parentIsComp);
+    const pSlot = params.add(childSlot);
+    const predSql = compilePredicateToSql(where, WORKFLOW_COLUMNS, params);
+
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt
+       FROM (${unionSql}) AS r
+       WHERE r.parent_id = ${pParent}
+         AND r.parent_is_comp = ${pIsComp}::boolean
+         AND r.child_slot = ${pSlot}
+         AND (${predSql})`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // EXTERNAL WORKFLOW LINEAGE
+  // ---------------------------------------------------------------------------
+
+  async findExternalLineageWorkflows(
+    raw: TRaw,
+    callerDefinitionName: string,
+    callerWorkflowKey: {
+      readonly id?: string;
+      readonly idempotencyKey?: string;
+    },
+    slot: string,
+    targetDefinitionName: string,
+    query: BackendQuerySpec,
+  ): Promise<
+    readonly {
+      readonly id: WorkflowId;
+      readonly idempotencyKey: string;
+      readonly row: Partial<WorkflowRow>;
+    }[]
+  > {
+    const exec = this.execFor(raw);
+    const callerId = await this.resolveWorkflowId(exec, callerDefinitionName, {
+      workflowId: callerWorkflowKey.id,
+      idempotencyKey: callerWorkflowKey.idempotencyKey,
+    });
+    if (!callerId) return [];
+
+    const callerTables = workflowTableNames(callerDefinitionName);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      query.where,
+      WORKFLOW_LIVE_STATUSES,
+      WORKFLOW_ARCHIVE_STATUSES,
+    );
+    const targetUnion = this.buildRootWorkflowUnionSql(
+      targetDefinitionName,
+      branch,
+      params,
+    );
+    const pCallerId = params.add(callerId);
+    const pSlot = params.add(slot);
+    const predSql = compilePredicateToSql(
+      query.where,
+      WORKFLOW_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      WORKFLOW_COLUMNS,
+      params,
+      "r.created_at DESC, r.id ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+    const selectCols = query.fields
+      ? this.buildWorkflowOuterSelectCols(query.fields)
+      : "r.id, r.idempotency_key";
+
+    const linksUnion = `
+      SELECT DISTINCT target_workflow_id FROM (
+        SELECT target_workflow_id FROM ${this.q(callerTables.linksLive)} WHERE workflow_id = ${pCallerId} AND slot = ${pSlot}
+        UNION ALL
+        SELECT target_workflow_id FROM ${this.q(callerTables.linksArchive)} WHERE workflow_id = ${pCallerId} AND slot = ${pSlot}
+      ) AS lnk
+    `;
+
+    const res = await exec.query(
+      `SELECT ${selectCols}
+       FROM (${targetUnion}) AS r
+       INNER JOIN (${linksUnion}) AS l ON l.target_workflow_id = r.id
+       WHERE ${predSql}
+       ${orderSql}
+       ${limitSql}`,
+      params.params,
+    );
+
+    return res.rows.map((r) => ({
+      id: r.id as WorkflowId,
+      idempotencyKey: r.idempotency_key as string,
+      row: query.fields ? this.mapWorkflowRow(r, query.fields) : {},
+    }));
+  }
+
+  async countExternalLineageWorkflows(
+    raw: TRaw,
+    callerDefinitionName: string,
+    callerWorkflowKey: {
+      readonly id?: string;
+      readonly idempotencyKey?: string;
+    },
+    slot: string,
+    targetDefinitionName: string,
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const callerId = await this.resolveWorkflowId(exec, callerDefinitionName, {
+      workflowId: callerWorkflowKey.id,
+      idempotencyKey: callerWorkflowKey.idempotencyKey,
+    });
+    if (!callerId) return 0;
+
+    const callerTables = workflowTableNames(callerDefinitionName);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      where,
+      WORKFLOW_LIVE_STATUSES,
+      WORKFLOW_ARCHIVE_STATUSES,
+    );
+    const targetUnion = this.buildRootWorkflowUnionSql(
+      targetDefinitionName,
+      branch,
+      params,
+    );
+    const pCallerId = params.add(callerId);
+    const pSlot = params.add(slot);
+    const predSql = compilePredicateToSql(where, WORKFLOW_COLUMNS, params);
+
+    const linksUnion = `
+      SELECT DISTINCT target_workflow_id FROM (
+        SELECT target_workflow_id FROM ${this.q(callerTables.linksLive)} WHERE workflow_id = ${pCallerId} AND slot = ${pSlot}
+        UNION ALL
+        SELECT target_workflow_id FROM ${this.q(callerTables.linksArchive)} WHERE workflow_id = ${pCallerId} AND slot = ${pSlot}
+      ) AS lnk
+    `;
+
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt
+       FROM (${targetUnion}) AS r
+       INNER JOIN (${linksUnion}) AS l ON l.target_workflow_id = r.id
+       WHERE ${predSql}`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // HALTS
+  // ---------------------------------------------------------------------------
+
+  private mapHaltRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<HaltRecord> {
+    const full: HaltRecord = {
+      id: Number(rawRow.id),
+      workflowId: rawRow.workflow_id as string,
+      afterStepId:
+        rawRow.after_step_id === null || rawRow.after_step_id === undefined
+          ? null
+          : Number(rawRow.after_step_id),
+      status: rawRow.status as HaltStatus,
+      errorType: (rawRow.error_type as string | null) ?? null,
+      errorMessage: (rawRow.error_message as string | null) ?? null,
+      errorStacktrace: (rawRow.error_stacktrace as string | null) ?? null,
+      errorDetails: decodeJsonbValue(
+        rawRow.error_details,
+        Boolean(rawRow.details_is_null),
+      ) as HaltRecord["errorDetails"],
+      createdAt: toDate(rawRow.created_at),
+      updatedAt: toDate(rawRow.updated_at),
+    };
+    return pickProjected(full, fields);
+  }
+
+  private buildHaltUnionSql(workflowDefinitionName: string): string {
+    const t = workflowTableNames(workflowDefinitionName);
+    const cols = `id, workflow_id, comp_id, after_step_id, status, error_type, error_message, error_stacktrace, error_details, (error_details IS NULL) AS details_is_null, created_at, updated_at`;
+    return `SELECT ${cols} FROM ${this.q(t.haltsLive)} UNION ALL SELECT ${cols} FROM ${this.q(t.haltsArchive)}`;
+  }
+
+  async fetchHaltRow(
+    raw: TRaw,
+    workflowDefinitionName: string,
+    owner: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+      readonly compId?: string;
+    },
+    haltId: number,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<HaltRecord> | undefined> {
+    const exec = this.execFor(raw);
+    const unionSql = this.buildHaltUnionSql(workflowDefinitionName);
+    if (owner.compId) {
+      const res = await exec.query(
+        `SELECT * FROM (${unionSql}) AS r WHERE r.comp_id = $1 AND r.id = $2::int LIMIT 1`,
+        [owner.compId, haltId],
+      );
+      return res.rows[0] ? this.mapHaltRow(res.rows[0], fields) : undefined;
+    }
+    const wfId = await this.resolveWorkflowId(exec, workflowDefinitionName, owner);
+    if (!wfId) return undefined;
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE r.workflow_id = $1 AND r.comp_id IS NULL AND r.id = $2::int LIMIT 1`,
+      [wfId, haltId],
+    );
+    return res.rows[0] ? this.mapHaltRow(res.rows[0], fields) : undefined;
+  }
+
+  async findHalts(
+    raw: TRaw,
+    workflowDefinitionName: string,
+    owner: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+      readonly compId?: string;
+    },
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: number; readonly row: Partial<HaltRecord> }[]> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildHaltUnionSql(workflowDefinitionName);
+
+    let ownerClause: string;
+    if (owner.compId) {
+      ownerClause = `r.comp_id = ${params.add(owner.compId)}`;
+    } else {
+      const wfId = await this.resolveWorkflowId(
+        exec,
+        workflowDefinitionName,
+        owner,
+      );
+      if (!wfId) return [];
+      ownerClause = `r.workflow_id = ${params.add(wfId)} AND r.comp_id IS NULL`;
+    }
+
+    const predSql = compilePredicateToSql(query.where, HALT_COLUMNS, params);
+    const orderSql = compileSortToSql(
+      query.sort,
+      HALT_COLUMNS,
+      params,
+      "r.id ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r
+       WHERE ${ownerClause} AND (${predSql})
+       ${orderSql}
+       ${limitSql}`,
+      params.params,
+    );
+    return res.rows.map((r) => ({
+      id: Number(r.id),
+      row: query.fields ? this.mapHaltRow(r, query.fields) : {},
+    }));
+  }
+
+  async countHalts(
+    raw: TRaw,
+    workflowDefinitionName: string,
+    owner: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+      readonly compId?: string;
+    },
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildHaltUnionSql(workflowDefinitionName);
+
+    let ownerClause: string;
+    if (owner.compId) {
+      ownerClause = `r.comp_id = ${params.add(owner.compId)}`;
+    } else {
+      const wfId = await this.resolveWorkflowId(
+        exec,
+        workflowDefinitionName,
+        owner,
+      );
+      if (!wfId) return 0;
+      ownerClause = `r.workflow_id = ${params.add(wfId)} AND r.comp_id IS NULL`;
+    }
+
+    const predSql = compilePredicateToSql(where, HALT_COLUMNS, params);
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${unionSql}) AS r WHERE ${ownerClause} AND (${predSql})`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // STEP COMPENSATION BLOCKS
+  // ---------------------------------------------------------------------------
+
+  private buildStepCompUnionSql(
+    workflowDefinitionNames: readonly string[],
+    branch: "live_only" | "archive_only" | "both",
+    params: SqlParamCollector,
+  ): string {
+    const branches: string[] = [];
+    for (const wfName of workflowDefinitionNames) {
+      const t = workflowTableNames(wfName);
+      const pWf = params.add(wfName);
+      const cols = `id, ${pWf}::text AS wf_def_name, workflow_id, step_name, status, args, (args IS NULL) AS args_is_null, result, (result IS NULL) AS result_is_null, result_defined, info, created_at, started_at, completed_at, halted_at, skipped_at`;
+      if (branch !== "archive_only") {
+        branches.push(`SELECT ${cols} FROM ${this.q(t.compLive)}`);
+      }
+      if (branch !== "live_only") {
+        branches.push(`SELECT ${cols} FROM ${this.q(t.compArchive)}`);
+      }
+    }
+    return branches.join(" UNION ALL ");
+  }
+
+  private mapCompBlockRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<CompensationBlockRow<unknown>> {
+    const full: CompensationBlockRow<unknown> = {
+      id: rawRow.id as CompensationId<unknown>,
+      definitionName: rawRow.step_name as string,
+      status: rawRow.status as CompensationBlockStatus,
+      args: decodeJsonbValue(rawRow.args, Boolean(rawRow.args_is_null)),
+      result: decodeSettledResult(
+        rawRow.result,
+        Boolean(rawRow.result_is_null),
+        Boolean(rawRow.result_defined),
+      ),
+      info:
+        (rawRow.info as CompensationBlockRow<unknown>["info"] | null) ?? null,
+      createdAt: toDate(rawRow.created_at),
+      startedAt: toDateOrNull(rawRow.started_at),
+      completedAt: toDateOrNull(rawRow.completed_at),
+      haltedAt: toDateOrNull(rawRow.halted_at),
+      skippedAt: toDateOrNull(rawRow.skipped_at),
+    };
+    return pickProjected(full, fields);
+  }
+
+  async fetchStepCompensationRow(
+    raw: TRaw,
+    workflowDefinitionNames: readonly string[],
+    stepName: string,
+    compId: string,
+    parentFilter?: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+    },
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<
+    | {
+        readonly workflowDefinitionName: string;
+        readonly row: Partial<CompensationBlockRow<unknown>>;
+      }
+    | undefined
+  > {
+    if (workflowDefinitionNames.length === 0) return undefined;
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildStepCompUnionSql(
+      workflowDefinitionNames,
+      "both",
+      params,
+    );
+    const pStep = params.add(stepName);
+    const pId = params.add(compId);
+
+    let wfClause = "";
+    if (parentFilter && workflowDefinitionNames.length === 1) {
+      const wfId = await this.resolveWorkflowId(
+        exec,
+        workflowDefinitionNames[0]!,
+        parentFilter,
+      );
+      if (!wfId) return undefined;
+      wfClause = `AND r.workflow_id = ${params.add(wfId)}`;
+    }
+
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE r.step_name = ${pStep} AND r.id = ${pId} ${wfClause} LIMIT 1`,
+      params.params,
+    );
+    if (!res.rows[0]) return undefined;
+    return {
+      workflowDefinitionName: res.rows[0].wf_def_name as string,
+      row: this.mapCompBlockRow(res.rows[0], fields),
+    };
+  }
+
+  async findStepCompensations(
+    raw: TRaw,
+    workflowDefinitionNames: readonly string[],
+    stepName: string,
+    query: BackendQuerySpec,
+    parentFilter?: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+    },
+  ): Promise<
+    readonly {
+      readonly id: string;
+      readonly workflowDefinitionName: string;
+      readonly row: Partial<CompensationBlockRow<unknown>>;
+    }[]
+  > {
+    if (workflowDefinitionNames.length === 0) return [];
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      query.where,
+      COMP_LIVE_STATUSES,
+      COMP_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildStepCompUnionSql(
+      workflowDefinitionNames,
+      branch,
+      params,
+    );
+    const pStep = params.add(stepName);
+
+    let wfClause = "";
+    if (parentFilter && workflowDefinitionNames.length === 1) {
+      const wfId = await this.resolveWorkflowId(
+        exec,
+        workflowDefinitionNames[0]!,
+        parentFilter,
+      );
+      if (!wfId) return [];
+      wfClause = `AND r.workflow_id = ${params.add(wfId)}`;
+    }
+
+    const predSql = compilePredicateToSql(
+      query.where,
+      COMP_BLOCK_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      COMP_BLOCK_COLUMNS,
+      params,
+      "r.created_at DESC, r.id ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r
+       WHERE r.step_name = ${pStep} ${wfClause} AND (${predSql})
+       ${orderSql}
+       ${limitSql}`,
+      params.params,
+    );
+
+    return res.rows.map((r) => ({
+      id: r.id as string,
+      workflowDefinitionName: r.wf_def_name as string,
+      row: query.fields ? this.mapCompBlockRow(r, query.fields) : {},
+    }));
+  }
+
+  async countStepCompensations(
+    raw: TRaw,
+    workflowDefinitionNames: readonly string[],
+    stepName: string,
+    where?: Predicate | true,
+    parentFilter?: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+    },
+  ): Promise<number> {
+    if (workflowDefinitionNames.length === 0) return 0;
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      where,
+      COMP_LIVE_STATUSES,
+      COMP_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildStepCompUnionSql(
+      workflowDefinitionNames,
+      branch,
+      params,
+    );
+    const pStep = params.add(stepName);
+
+    let wfClause = "";
+    if (parentFilter && workflowDefinitionNames.length === 1) {
+      const wfId = await this.resolveWorkflowId(
+        exec,
+        workflowDefinitionNames[0]!,
+        parentFilter,
+      );
+      if (!wfId) return 0;
+      wfClause = `AND r.workflow_id = ${params.add(wfId)}`;
+    }
+
+    const predSql = compilePredicateToSql(where, COMP_BLOCK_COLUMNS, params);
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${unionSql}) AS r WHERE r.step_name = ${pStep} ${wfClause} AND (${predSql})`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // REQUESTS & REQUEST COMPENSATIONS & ATTEMPTS
+  // ---------------------------------------------------------------------------
+
+  private buildRequestUnionSql(
+    requestName: string,
+    branch: "live_only" | "archive_only" | "both",
+    params: SqlParamCollector,
+  ): string {
+    const t = requestTableNames(requestName);
+    const pReq = params.add(requestName);
+    const cols = `id, ${pReq}::text AS request_name, workflow_id, workflow_definition, status, priority, payload, (payload IS NULL) AS payload_is_null, response, (response IS NULL) AS response_is_null, response_defined, cancelled_reason, created_at, claimed_at, resolved_at, manual_at, cancelled_at, deadline_at`;
+    const liveSql = `SELECT ${cols} FROM ${this.q(t.live)}`;
+    const archSql = `SELECT ${cols} FROM ${this.q(t.archive)}`;
+    if (branch === "live_only") return liveSql;
+    if (branch === "archive_only") return archSql;
+    return `${liveSql} UNION ALL ${archSql}`;
+  }
+
+  private mapRequestRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<RequestRow> {
+    const full: RequestRow = {
+      id: rawRow.id as RequestId,
+      requestName: rawRow.request_name as string,
+      status: rawRow.status as RequestStatus,
+      priority: Number(rawRow.priority),
+      payload: decodeJsonbValue(
+        rawRow.payload,
+        Boolean(rawRow.payload_is_null),
+      ),
+      response: decodeSettledResult(
+        rawRow.response,
+        Boolean(rawRow.response_is_null),
+        Boolean(rawRow.response_defined),
+      ),
+      cancelledReason:
+        (rawRow.cancelled_reason as RequestCancellationReason | null) ?? null,
+      createdAt: toDate(rawRow.created_at),
+      claimedAt: toDateOrNull(rawRow.claimed_at),
+      resolvedAt: toDateOrNull(rawRow.resolved_at),
+      manualAt: toDateOrNull(rawRow.manual_at),
+      cancelledAt: toDateOrNull(rawRow.cancelled_at),
+      deadlineAt: toDateOrNull(rawRow.deadline_at),
+    };
+    return pickProjected(full, fields);
+  }
+
+  async fetchRequestRow(
+    raw: TRaw,
+    requestName: string,
+    requestId: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<RequestRow> | undefined> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildRequestUnionSql(requestName, "both", params);
+    const pId = params.add(requestId);
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE r.id = ${pId} LIMIT 1`,
+      params.params,
+    );
+    return res.rows[0] ? this.mapRequestRow(res.rows[0], fields) : undefined;
+  }
+
+  async findRequests(
+    raw: TRaw,
+    requestName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: string; readonly row: Partial<RequestRow> }[]> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      query.where,
+      REQ_LIVE_STATUSES,
+      REQ_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildRequestUnionSql(requestName, branch, params);
+    const predSql = compilePredicateToSql(query.where, REQUEST_COLUMNS, params);
+    const orderSql = compileSortToSql(
+      query.sort,
+      REQUEST_COLUMNS,
+      params,
+      "r.priority DESC, r.created_at ASC, r.id ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE ${predSql} ${orderSql} ${limitSql}`,
+      params.params,
+    );
+    return res.rows.map((r) => ({
+      id: r.id as string,
+      row: query.fields ? this.mapRequestRow(r, query.fields) : {},
+    }));
+  }
+
+  async countRequests(
+    raw: TRaw,
+    requestName: string,
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      where,
+      REQ_LIVE_STATUSES,
+      REQ_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildRequestUnionSql(requestName, branch, params);
+    const predSql = compilePredicateToSql(where, REQUEST_COLUMNS, params);
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${unionSql}) AS r WHERE ${predSql}`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  private buildRequestCompUnionSql(
+    requestName: string,
+    branch: "live_only" | "archive_only" | "both",
+    params: SqlParamCollector,
+  ): string {
+    const t = requestTableNames(requestName);
+    const pReq = params.add(requestName);
+    const cols = `id, request_id, ${pReq}::text AS request_name, workflow_id, workflow_definition, status, payload, (payload IS NULL) AS payload_is_null, result, (result IS NULL) AS result_is_null, result_defined, created_at, started_at, completed_at, manual_at, skipped_at`;
+    const liveSql = `SELECT ${cols} FROM ${this.q(t.compLive)}`;
+    const archSql = `SELECT ${cols} FROM ${this.q(t.compArchive)}`;
+    if (branch === "live_only") return liveSql;
+    if (branch === "archive_only") return archSql;
+    return `${liveSql} UNION ALL ${archSql}`;
+  }
+
+  private mapRequestCompRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<RequestCompensationRow> {
+    const full: RequestCompensationRow = {
+      id: rawRow.id as RequestCompensationInstanceId,
+      requestName: rawRow.request_name as string,
+      status: rawRow.status as RequestCompensationStatus,
+      payload: decodeJsonbValue(
+        rawRow.payload,
+        Boolean(rawRow.payload_is_null),
+      ),
+      result: decodeSettledResult(
+        rawRow.result,
+        Boolean(rawRow.result_is_null),
+        Boolean(rawRow.result_defined),
+      ),
+      createdAt: toDate(rawRow.created_at),
+      startedAt: toDateOrNull(rawRow.started_at),
+      completedAt: toDateOrNull(rawRow.completed_at),
+      manualAt: toDateOrNull(rawRow.manual_at),
+      skippedAt: toDateOrNull(rawRow.skipped_at),
+    };
+    return pickProjected(full, fields);
+  }
+
+  async fetchRequestCompensationRow(
+    raw: TRaw,
+    requestName: string,
+    lookup: { readonly compId?: string; readonly requestId?: string },
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<
+    { readonly id: string; readonly row: Partial<RequestCompensationRow> } | undefined
+  > {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildRequestCompUnionSql(requestName, "both", params);
+    const clause = lookup.compId
+      ? `r.id = ${params.add(lookup.compId)}`
+      : `r.request_id = ${params.add(lookup.requestId ?? "")}`;
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE ${clause} LIMIT 1`,
+      params.params,
+    );
+    if (!res.rows[0]) return undefined;
+    return {
+      id: res.rows[0].id as string,
+      row: this.mapRequestCompRow(res.rows[0], fields),
+    };
+  }
+
+  async findRequestCompensations(
+    raw: TRaw,
+    requestName: string,
+    query: BackendQuerySpec,
+    parentFilter?: {
+      readonly workflowDefinitionName: string;
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+    },
+  ): Promise<
+    readonly { readonly id: string; readonly row: Partial<RequestCompensationRow> }[]
+  > {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      query.where,
+      REQ_COMP_LIVE_STATUSES,
+      REQ_COMP_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildRequestCompUnionSql(requestName, branch, params);
+
+    let wfClause = "";
+    if (parentFilter) {
+      const wfId = await this.resolveWorkflowId(
+        exec,
+        parentFilter.workflowDefinitionName,
+        parentFilter,
+      );
+      if (!wfId) return [];
+      wfClause = `r.workflow_id = ${params.add(wfId)} AND `;
+    }
+
+    const predSql = compilePredicateToSql(
+      query.where,
+      REQUEST_COMP_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      REQUEST_COMP_COLUMNS,
+      params,
+      "r.created_at DESC, r.id ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE ${wfClause}(${predSql}) ${orderSql} ${limitSql}`,
+      params.params,
+    );
+    return res.rows.map((r) => ({
+      id: r.id as string,
+      row: query.fields ? this.mapRequestCompRow(r, query.fields) : {},
+    }));
+  }
+
+  async countRequestCompensations(
+    raw: TRaw,
+    requestName: string,
+    where?: Predicate | true,
+    parentFilter?: {
+      readonly workflowDefinitionName: string;
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+    },
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      where,
+      REQ_COMP_LIVE_STATUSES,
+      REQ_COMP_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildRequestCompUnionSql(requestName, branch, params);
+
+    let wfClause = "";
+    if (parentFilter) {
+      const wfId = await this.resolveWorkflowId(
+        exec,
+        parentFilter.workflowDefinitionName,
+        parentFilter,
+      );
+      if (!wfId) return 0;
+      wfClause = `r.workflow_id = ${params.add(wfId)} AND `;
+    }
+
+    const predSql = compilePredicateToSql(where, REQUEST_COMP_COLUMNS, params);
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${unionSql}) AS r WHERE ${wfClause}(${predSql})`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  private mapRequestAttemptRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<RequestHandlerAttempt> {
+    const code = (rawRow.code as string | null) ?? null;
+    const full =
+      code === null
+        ? {
+            attemptNumber: Number(rawRow.attempt_number),
+            manual: Boolean(rawRow.manual),
+            code: null,
+            message: (rawRow.message as string | null) ?? null,
+            type: (rawRow.error_type as string | null) ?? null,
+            details: { status: "unspecified" as const },
+          }
+        : {
+            attemptNumber: Number(rawRow.attempt_number),
+            manual: Boolean(rawRow.manual),
+            code,
+            message: (rawRow.message as string) ?? "",
+            details: decodeJsonbValue(
+              rawRow.details,
+              Boolean(rawRow.details_is_null),
+            ),
+          };
+    return pickProjected(full as RequestHandlerAttempt, fields);
+  }
+
+  private buildRequestAttemptsUnionSql(
+    requestName: string,
+    owner: {
+      readonly requestId?: string;
+      readonly compId?: string;
+      readonly compByRequestId?: string;
+    },
+    params: SqlParamCollector,
+  ): { readonly unionSql: string; readonly ownerWhere: string } {
+    const t = requestTableNames(requestName);
+    if (owner.requestId !== undefined) {
+      const cols = `request_id, attempt_number, manual, code, message, error_type, details, (details IS NULL) AS details_is_null`;
+      const pReq = params.add(owner.requestId);
+      return {
+        unionSql: `SELECT ${cols} FROM ${this.q(t.attemptsLive)} UNION ALL SELECT ${cols} FROM ${this.q(t.attemptsArchive)}`,
+        ownerWhere: `r.request_id = ${pReq}`,
+      };
+    }
+    const cols = `comp_id, request_id, attempt_number, manual, code, message, error_type, details, (details IS NULL) AS details_is_null`;
+    const unionSql = `SELECT ${cols} FROM ${this.q(t.compAttemptsLive)} UNION ALL SELECT ${cols} FROM ${this.q(t.compAttemptsArchive)}`;
+    if (owner.compId !== undefined) {
+      return {
+        unionSql,
+        ownerWhere: `r.comp_id = ${params.add(owner.compId)}`,
+      };
+    }
+    return {
+      unionSql,
+      ownerWhere: `r.request_id = ${params.add(owner.compByRequestId ?? "")}`,
+    };
+  }
+
+  async fetchRequestAttemptRow(
+    raw: TRaw,
+    requestName: string,
+    owner: {
+      readonly requestId?: string;
+      readonly compId?: string;
+      readonly compByRequestId?: string;
+    },
+    attemptNumber: number,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<RequestHandlerAttempt> | undefined> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const { unionSql, ownerWhere } = this.buildRequestAttemptsUnionSql(
+      requestName,
+      owner,
+      params,
+    );
+    const pNum = params.add(attemptNumber);
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE ${ownerWhere} AND r.attempt_number = ${pNum}::int LIMIT 1`,
+      params.params,
+    );
+    return res.rows[0]
+      ? this.mapRequestAttemptRow(res.rows[0], fields)
+      : undefined;
+  }
+
+  async findRequestAttempts(
+    raw: TRaw,
+    requestName: string,
+    owner: {
+      readonly requestId?: string;
+      readonly compId?: string;
+      readonly compByRequestId?: string;
+    },
+    query: BackendQuerySpec,
+  ): Promise<
+    readonly { readonly id: number; readonly row: Partial<RequestHandlerAttempt> }[]
+  > {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const { unionSql, ownerWhere } = this.buildRequestAttemptsUnionSql(
+      requestName,
+      owner,
+      params,
+    );
+    const predSql = compilePredicateToSql(
+      query.where,
+      REQUEST_ATTEMPT_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      REQUEST_ATTEMPT_COLUMNS,
+      params,
+      "r.attempt_number ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE ${ownerWhere} AND (${predSql}) ${orderSql} ${limitSql}`,
+      params.params,
+    );
+    return res.rows.map((r) => ({
+      id: Number(r.attempt_number),
+      row: query.fields ? this.mapRequestAttemptRow(r, query.fields) : {},
+    }));
+  }
+
+  async countRequestAttempts(
+    raw: TRaw,
+    requestName: string,
+    owner: {
+      readonly requestId?: string;
+      readonly compId?: string;
+      readonly compByRequestId?: string;
+    },
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const { unionSql, ownerWhere } = this.buildRequestAttemptsUnionSql(
+      requestName,
+      owner,
+      params,
+    );
+    const predSql = compilePredicateToSql(
+      where,
+      REQUEST_ATTEMPT_COLUMNS,
+      params,
+    );
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${unionSql}) AS r WHERE ${ownerWhere} AND (${predSql})`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // QUEUE DEAD LETTERS & QUEUE ATTEMPTS
+  // ---------------------------------------------------------------------------
+
+  private mapDeadLetterRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<DeadLetterRow> {
+    const full: DeadLetterRow = {
+      id: rawRow.id as DeadLetterId,
+      queueName: rawRow.queue_name as string,
+      payload: decodeJsonbValue(
+        rawRow.payload,
+        Boolean(rawRow.payload_is_null),
+      ),
+      reason: rawRow.reason as DeadLetterReason,
+      priority: Number(rawRow.priority),
+      attemptCount: Number(rawRow.attempt_count),
+      deadLetteredAt: toDate(rawRow.dead_lettered_at),
+      createdAt: toDate(rawRow.created_at),
+    };
+    return pickProjected(full, fields);
+  }
+
+  async fetchDeadLetterRow(
+    raw: TRaw,
+    queueName: string,
+    deadLetterId: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<DeadLetterRow> | undefined> {
+    const exec = this.execFor(raw);
+    const t = queueTableNames(queueName);
+    const res = await exec.query(
+      `SELECT id, $1::text AS queue_name, payload, (payload IS NULL) AS payload_is_null, reason, priority, attempt_count, dead_lettered_at, created_at
+       FROM ${this.q(t.deadLetters)}
+       WHERE id = $2
+       LIMIT 1`,
+      [queueName, deadLetterId],
+    );
+    return res.rows[0] ? this.mapDeadLetterRow(res.rows[0], fields) : undefined;
+  }
+
+  async findDeadLetters(
+    raw: TRaw,
+    queueName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: string; readonly row: Partial<DeadLetterRow> }[]> {
+    const exec = this.execFor(raw);
+    const t = queueTableNames(queueName);
+    const params = new SqlParamCollector();
+    const pQueue = params.add(queueName);
+    const baseSql = `SELECT id, ${pQueue}::text AS queue_name, payload, (payload IS NULL) AS payload_is_null, reason, priority, attempt_count, dead_lettered_at, created_at FROM ${this.q(t.deadLetters)}`;
+    const predSql = compilePredicateToSql(
+      query.where,
+      DEAD_LETTER_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      DEAD_LETTER_COLUMNS,
+      params,
+      "r.dead_lettered_at DESC, r.id ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+
+    const res = await exec.query(
+      `SELECT * FROM (${baseSql}) AS r WHERE ${predSql} ${orderSql} ${limitSql}`,
+      params.params,
+    );
+    return res.rows.map((r) => ({
+      id: r.id as string,
+      row: query.fields ? this.mapDeadLetterRow(r, query.fields) : {},
+    }));
+  }
+
+  async countDeadLetters(
+    raw: TRaw,
+    queueName: string,
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const t = queueTableNames(queueName);
+    const params = new SqlParamCollector();
+    const pQueue = params.add(queueName);
+    const baseSql = `SELECT id, ${pQueue}::text AS queue_name, payload, reason, priority, attempt_count, dead_lettered_at, created_at FROM ${this.q(t.deadLetters)}`;
+    const predSql = compilePredicateToSql(where, DEAD_LETTER_COLUMNS, params);
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${baseSql}) AS r WHERE ${predSql}`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  private mapQueueAttemptRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<QueueHandlerAttempt> {
+    const code = (rawRow.code as string | null) ?? null;
+    const full =
+      code === null
+        ? {
+            attemptNumber: Number(rawRow.attempt_number),
+            deadLetter: Boolean(rawRow.dead_letter),
+            code: null,
+            message: (rawRow.message as string | null) ?? null,
+            type: (rawRow.error_type as string | null) ?? null,
+            details: { status: "unspecified" as const },
+          }
+        : {
+            attemptNumber: Number(rawRow.attempt_number),
+            deadLetter: Boolean(rawRow.dead_letter),
+            code,
+            message: (rawRow.message as string) ?? "",
+            details: decodeJsonbValue(
+              rawRow.details,
+              Boolean(rawRow.details_is_null),
+            ),
+          };
+    return pickProjected(full as QueueHandlerAttempt, fields);
+  }
+
+  private buildQueueAttemptsUnionSql(queueName: string): string {
+    const t = queueTableNames(queueName);
+    const cols = `message_id, attempt_number, dead_letter, code, message, error_type, details, (details IS NULL) AS details_is_null`;
+    return `SELECT ${cols} FROM ${this.q(t.attemptsLive)} UNION ALL SELECT ${cols} FROM ${this.q(t.attemptsArchive)}`;
+  }
+
+  async fetchQueueAttemptRow(
+    raw: TRaw,
+    queueName: string,
+    messageId: string,
+    attemptNumber: number,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<QueueHandlerAttempt> | undefined> {
+    const exec = this.execFor(raw);
+    const unionSql = this.buildQueueAttemptsUnionSql(queueName);
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE r.message_id = $1 AND r.attempt_number = $2::int LIMIT 1`,
+      [messageId, attemptNumber],
+    );
+    return res.rows[0]
+      ? this.mapQueueAttemptRow(res.rows[0], fields)
+      : undefined;
+  }
+
+  async findQueueAttempts(
+    raw: TRaw,
+    queueName: string,
+    messageId: string,
+    query: BackendQuerySpec,
+  ): Promise<
+    readonly { readonly id: number; readonly row: Partial<QueueHandlerAttempt> }[]
+  > {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildQueueAttemptsUnionSql(queueName);
+    const pMsg = params.add(messageId);
+    const predSql = compilePredicateToSql(
+      query.where,
+      QUEUE_ATTEMPT_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      QUEUE_ATTEMPT_COLUMNS,
+      params,
+      "r.attempt_number ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE r.message_id = ${pMsg} AND (${predSql}) ${orderSql} ${limitSql}`,
+      params.params,
+    );
+    return res.rows.map((r) => ({
+      id: Number(r.attempt_number),
+      row: query.fields ? this.mapQueueAttemptRow(r, query.fields) : {},
+    }));
+  }
+
+  async countQueueAttempts(
+    raw: TRaw,
+    queueName: string,
+    messageId: string,
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildQueueAttemptsUnionSql(queueName);
+    const pMsg = params.add(messageId);
+    const predSql = compilePredicateToSql(where, QUEUE_ATTEMPT_COLUMNS, params);
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${unionSql}) AS r WHERE r.message_id = ${pMsg} AND (${predSql})`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // TOPIC CONSUMERS & TOPIC ATTEMPTS
+  // ---------------------------------------------------------------------------
+
+  private mapTopicConsumerRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<TopicConsumerRow> {
+    const full: TopicConsumerRow = {
+      topicName: rawRow.topic_name as string,
+      name: rawRow.name as string,
+      status: rawRow.status as TopicConsumerStatus,
+      lastId: Number(rawRow.last_id ?? 0),
+      lastError: (rawRow.last_error as WorkflowErrorEnvelope | null) ?? null,
+      updatedAt: toDate(rawRow.updated_at),
+    };
+    return pickProjected(full, fields);
+  }
+
+  async fetchTopicConsumerRow(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<TopicConsumerRow> | undefined> {
+    const exec = this.execFor(raw);
+    const t = topicTableNames(topicName);
+    const res = await exec.query(
+      `SELECT $1::text AS topic_name, name, status, last_id, last_error, updated_at
+       FROM ${this.q(t.consumers)}
+       WHERE name = $2
+       LIMIT 1`,
+      [topicName, consumerName],
+    );
+    return res.rows[0]
+      ? this.mapTopicConsumerRow(res.rows[0], fields)
+      : undefined;
+  }
+
+  async findTopicConsumers(
+    raw: TRaw,
+    topicName: string,
+    query: BackendQuerySpec,
+  ): Promise<
+    readonly { readonly name: string; readonly row: Partial<TopicConsumerRow> }[]
+  > {
+    const exec = this.execFor(raw);
+    const t = topicTableNames(topicName);
+    const params = new SqlParamCollector();
+    const pTopic = params.add(topicName);
+    const baseSql = `SELECT ${pTopic}::text AS topic_name, name, status, last_id, last_error, updated_at FROM ${this.q(t.consumers)}`;
+    const predSql = compilePredicateToSql(
+      query.where,
+      TOPIC_CONSUMER_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      TOPIC_CONSUMER_COLUMNS,
+      params,
+      "r.name ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+    const res = await exec.query(
+      `SELECT * FROM (${baseSql}) AS r WHERE ${predSql} ${orderSql} ${limitSql}`,
+      params.params,
+    );
+    return res.rows.map((r) => ({
+      name: r.name as string,
+      row: query.fields ? this.mapTopicConsumerRow(r, query.fields) : {},
+    }));
+  }
+
+  async countTopicConsumers(
+    raw: TRaw,
+    topicName: string,
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const t = topicTableNames(topicName);
+    const params = new SqlParamCollector();
+    const pTopic = params.add(topicName);
+    const baseSql = `SELECT ${pTopic}::text AS topic_name, name, status, last_id, last_error, updated_at FROM ${this.q(t.consumers)}`;
+    const predSql = compilePredicateToSql(
+      where,
+      TOPIC_CONSUMER_COLUMNS,
+      params,
+    );
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${baseSql}) AS r WHERE ${predSql}`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  private mapTopicAttemptRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<Attempt> {
+    const full: Attempt = {
+      attemptNumber: Number(rawRow.attempt_number),
+      startedAt: toDate(rawRow.started_at),
+      failedAt: toDate(rawRow.failed_at),
+      message: (rawRow.error_message as string | null) ?? null,
+      type: (rawRow.error_type as string | null) ?? null,
+      details: decodeJsonbValue(
+        rawRow.error_details,
+        Boolean(rawRow.details_is_null),
+      ) as Attempt["details"],
+    };
+    return pickProjected(full, fields);
+  }
+
+  async fetchTopicAttemptRow(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+    attemptNumber: number,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<Attempt> | undefined> {
+    const exec = this.execFor(raw);
+    const t = topicTableNames(topicName);
+    const res = await exec.query(
+      `SELECT attempt_number, started_at, failed_at, error_message, error_type, error_details, (error_details IS NULL) AS details_is_null
+       FROM ${this.q(t.attempts)}
+       WHERE consumer_name = $1 AND attempt_number = $2::int
+       ORDER BY id DESC
+       LIMIT 1`,
+      [consumerName, attemptNumber],
+    );
+    return res.rows[0]
+      ? this.mapTopicAttemptRow(res.rows[0], fields)
+      : undefined;
+  }
+
+  async findTopicAttempts(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+    query: BackendQuerySpec,
+  ): Promise<readonly { readonly id: number; readonly row: Partial<Attempt> }[]> {
+    const exec = this.execFor(raw);
+    const t = topicTableNames(topicName);
+    const params = new SqlParamCollector();
+    const pName = params.add(consumerName);
+    const baseSql = `SELECT attempt_number, started_at, failed_at, error_message, error_type, error_details, (error_details IS NULL) AS details_is_null FROM ${this.q(t.attempts)} WHERE consumer_name = ${pName}`;
+    const predSql = compilePredicateToSql(
+      query.where,
+      TOPIC_ATTEMPT_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      TOPIC_ATTEMPT_COLUMNS,
+      params,
+      "r.attempt_number ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+    const res = await exec.query(
+      `SELECT * FROM (${baseSql}) AS r WHERE ${predSql} ${orderSql} ${limitSql}`,
+      params.params,
+    );
+    return res.rows.map((r) => ({
+      id: Number(r.attempt_number),
+      row: query.fields ? this.mapTopicAttemptRow(r, query.fields) : {},
+    }));
+  }
+
+  async countTopicAttempts(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const t = topicTableNames(topicName);
+    const params = new SqlParamCollector();
+    const pName = params.add(consumerName);
+    const baseSql = `SELECT attempt_number, started_at, failed_at, error_message, error_type, error_details FROM ${this.q(t.attempts)} WHERE consumer_name = ${pName}`;
+    const predSql = compilePredicateToSql(
+      where,
+      TOPIC_ATTEMPT_COLUMNS,
+      params,
+    );
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${baseSql}) AS r WHERE ${predSql}`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // SCHEDULES
+  // ---------------------------------------------------------------------------
+
+  private buildScheduleUnionSql(
+    scheduleName: string,
+    branch: "live_only" | "archive_only" | "both",
+    params: SqlParamCollector,
+  ): string {
+    const t = scheduleTableNames(scheduleName);
+    const pSched = params.add(scheduleName);
+    const liveCols = `id, ${pSched}::text AS schedule_name, idempotency_key, status, params, (params IS NULL) AS params_is_null, metadata, (metadata IS NULL) AS metadata_is_null, expression, timezone, last_tick_at, next_tick_at, created_at, NULL::timestamptz AS deleted_at`;
+    const archCols = `id, ${pSched}::text AS schedule_name, idempotency_key, status, params, (params IS NULL) AS params_is_null, metadata, (metadata IS NULL) AS metadata_is_null, expression, timezone, last_tick_at, next_tick_at, created_at, deleted_at`;
+    const liveSql = `SELECT ${liveCols} FROM ${this.q(t.live)}`;
+    const archSql = `SELECT ${archCols} FROM ${this.q(t.archive)}`;
+    if (branch === "live_only") return liveSql;
+    if (branch === "archive_only") return archSql;
+    return `${liveSql} UNION ALL ${archSql}`;
+  }
+
+  private mapScheduleRow(
+    rawRow: Record<string, unknown>,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Partial<ScheduleRow> {
+    const full: ScheduleRow = {
+      id: rawRow.id as ScheduleId,
+      scheduleName: rawRow.schedule_name as string,
+      idempotencyKey: rawRow.idempotency_key as string,
+      status: rawRow.status as ScheduleStatus,
+      params: decodeJsonbValue(rawRow.params, Boolean(rawRow.params_is_null)),
+      metadata: decodeJsonbValue(
+        rawRow.metadata,
+        Boolean(rawRow.metadata_is_null),
+      ),
+      expression: rawRow.expression as string,
+      timezone: rawRow.timezone as string,
+      lastTickAt: toDateOrNull(rawRow.last_tick_at),
+      nextTickAt: toDateOrNull(rawRow.next_tick_at),
+      createdAt: toDate(rawRow.created_at),
+      deletedAt: toDateOrNull(rawRow.deleted_at),
+    };
+    return pickProjected(full, fields);
+  }
+
+  async createSchedule(
+    raw: TRaw,
+    input: ScheduleCreateRecordInput,
+  ): Promise<ScheduleCreateRecordResult> {
+    const exec = this.execFor(raw);
+    const t = scheduleTableNames(input.scheduleName);
+
+    await exec.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+      [`sched:${input.scheduleName}:${input.idempotencyKey}`],
+    );
+
+    const existingLive = await exec.query<{ id: string }>(
+      `SELECT id FROM ${this.q(t.live)} WHERE idempotency_key = $1 LIMIT 1`,
+      [input.idempotencyKey],
+    );
+    if (existingLive.rows[0]) {
+      return {
+        id: existingLive.rows[0].id,
+        idempotencyKey: input.idempotencyKey,
+        created: false,
+      };
+    }
+
+    const existingArch = await exec.query<{ id: string }>(
+      `SELECT id FROM ${this.q(t.archive)} WHERE idempotency_key = $1 ORDER BY finished_at DESC LIMIT 1`,
+      [input.idempotencyKey],
+    );
+    if (existingArch.rows[0]) {
+      return {
+        id: existingArch.rows[0].id,
+        idempotencyKey: input.idempotencyKey,
+        created: false,
+      };
+    }
+
+    const id = randomUUID();
+    await exec.query(
+      `INSERT INTO ${this.q(t.live)} (
+        id, idempotency_key, status, params, metadata, expression, timezone, next_tick_at
+      ) VALUES (
+        $1, $2, 'active', $3::jsonb, $4::jsonb, $5, $6, $7::timestamptz
+      )`,
+      [
+        id,
+        input.idempotencyKey,
+        encodeJsonbParam(input.params),
+        encodeJsonbParam(input.metadata),
+        input.expression,
+        input.timezone,
+        input.nextTickAt ? input.nextTickAt.toISOString() : null,
+      ],
+    );
+
+    return {
+      id,
+      idempotencyKey: input.idempotencyKey,
+      created: true,
+    };
+  }
+
+  async fetchScheduleRowByKey(
+    raw: TRaw,
+    scheduleName: string,
+    idempotencyKey: string,
+    fields?: Readonly<Record<string, true | undefined>>,
+  ): Promise<Partial<ScheduleRow> | undefined> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const unionSql = this.buildScheduleUnionSql(scheduleName, "both", params);
+    const pKey = params.add(idempotencyKey);
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE r.idempotency_key = ${pKey} ORDER BY r.created_at DESC LIMIT 1`,
+      params.params,
+    );
+    return res.rows[0] ? this.mapScheduleRow(res.rows[0], fields) : undefined;
+  }
+
+  async findSchedules(
+    raw: TRaw,
+    scheduleName: string,
+    query: BackendQuerySpec,
+  ): Promise<
+    readonly {
+      readonly id: string;
+      readonly idempotencyKey: string;
+      readonly row: Partial<ScheduleRow>;
+    }[]
+  > {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      query.where,
+      SCHED_LIVE_STATUSES,
+      SCHED_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildScheduleUnionSql(scheduleName, branch, params);
+    const predSql = compilePredicateToSql(
+      query.where,
+      SCHEDULE_COLUMNS,
+      params,
+    );
+    const orderSql = compileSortToSql(
+      query.sort,
+      SCHEDULE_COLUMNS,
+      params,
+      "r.created_at DESC, r.id ASC",
+    );
+    const limitSql =
+      typeof query.limit === "number"
+        ? `LIMIT ${params.add(query.limit)}::int`
+        : "";
+    const res = await exec.query(
+      `SELECT * FROM (${unionSql}) AS r WHERE ${predSql} ${orderSql} ${limitSql}`,
+      params.params,
+    );
+    return res.rows.map((r) => ({
+      id: r.id as string,
+      idempotencyKey: r.idempotency_key as string,
+      row: query.fields ? this.mapScheduleRow(r, query.fields) : {},
+    }));
+  }
+
+  async countSchedules(
+    raw: TRaw,
+    scheduleName: string,
+    where?: Predicate | true,
+  ): Promise<number> {
+    const exec = this.execFor(raw);
+    const params = new SqlParamCollector();
+    const branch = selectLiveArchiveBranch(
+      where,
+      SCHED_LIVE_STATUSES,
+      SCHED_ARCHIVE_STATUSES,
+    );
+    const unionSql = this.buildScheduleUnionSql(scheduleName, branch, params);
+    const predSql = compilePredicateToSql(where, SCHEDULE_COLUMNS, params);
+    const res = await exec.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM (${unionSql}) AS r WHERE ${predSql}`,
+      params.params,
+    );
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+
+  async pauseSchedule(
+    raw: TRaw,
+    scheduleName: string,
+    idempotencyKey: string,
+  ): Promise<
+    | { readonly status: "paused" }
+    | { readonly status: "already_terminal"; readonly current: "deleted" }
+    | { readonly status: "not_found" }
+  > {
+    const exec = this.execFor(raw);
+    const t = scheduleTableNames(scheduleName);
+    const updated = await exec.query(
+      `UPDATE ${this.q(t.live)} SET status = 'paused' WHERE idempotency_key = $1 RETURNING id`,
+      [idempotencyKey],
+    );
+    if (updated.rowCount > 0) {
+      return { status: "paused" };
+    }
+    const archived = await exec.query(
+      `SELECT 1 FROM ${this.q(t.archive)} WHERE idempotency_key = $1 LIMIT 1`,
+      [idempotencyKey],
+    );
+    if (archived.rowCount > 0) {
+      return { status: "already_terminal", current: "deleted" };
+    }
+    return { status: "not_found" };
+  }
+
+  async resumeSchedule(
+    raw: TRaw,
+    scheduleName: string,
+    idempotencyKey: string,
+    nextTickAt?: Date | null,
+  ): Promise<
+    | { readonly status: "active" }
+    | { readonly status: "already_terminal"; readonly current: "deleted" }
+    | { readonly status: "not_found" }
+  > {
+    const exec = this.execFor(raw);
+    const t = scheduleTableNames(scheduleName);
+    const updated =
+      nextTickAt !== undefined
+        ? await exec.query(
+            `UPDATE ${this.q(t.live)} SET status = 'active', next_tick_at = $2::timestamptz WHERE idempotency_key = $1 RETURNING id`,
+            [idempotencyKey, nextTickAt ? nextTickAt.toISOString() : null],
+          )
+        : await exec.query(
+            `UPDATE ${this.q(t.live)} SET status = 'active' WHERE idempotency_key = $1 RETURNING id`,
+            [idempotencyKey],
+          );
+    if (updated.rowCount > 0) {
+      return { status: "active" };
+    }
+    const archived = await exec.query(
+      `SELECT 1 FROM ${this.q(t.archive)} WHERE idempotency_key = $1 LIMIT 1`,
+      [idempotencyKey],
+    );
+    if (archived.rowCount > 0) {
+      return { status: "already_terminal", current: "deleted" };
+    }
+    return { status: "not_found" };
+  }
+
+  async deleteSchedule(
+    raw: TRaw,
+    scheduleName: string,
+    idempotencyKey: string,
+  ): Promise<
+    | { readonly status: "deleted" }
+    | { readonly status: "already_terminal"; readonly current: "deleted" }
+    | { readonly status: "not_found" }
+  > {
+    const exec = this.execFor(raw);
+    const t = scheduleTableNames(scheduleName);
+    const moved = await exec.query(
+      `WITH deleted AS (
+         DELETE FROM ${this.q(t.live)}
+         WHERE idempotency_key = $1
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.archive)} (
+         finished_at, id, idempotency_key, status, params, metadata,
+         expression, timezone, tick_index, last_tick_at, next_tick_at,
+         created_at, deleted_at
+       )
+       SELECT
+         NOW(), id, idempotency_key, 'deleted', params, metadata,
+         expression, timezone, tick_index, last_tick_at, NULL,
+         created_at, NOW()
+       FROM deleted
+       RETURNING id`,
+      [idempotencyKey],
+    );
+    if (moved.rowCount > 0) {
+      return { status: "deleted" };
+    }
+    const archived = await exec.query(
+      `SELECT 1 FROM ${this.q(t.archive)} WHERE idempotency_key = $1 LIMIT 1`,
+      [idempotencyKey],
+    );
+    if (archived.rowCount > 0) {
+      return { status: "already_terminal", current: "deleted" };
+    }
+    return { status: "not_found" };
+  }
+}
+
+// =============================================================================
+// DRIVER WRAPPER OVER `SqlTransport<TRaw>`
+// =============================================================================
+
+const POSTGRES_CAPABILITIES: SessionCapabilities = {
+  atomic: true,
+  isolated: true,
+};
+
+function createGuardedOperatorSession<TRaw, TOrigin extends "engine" | "adopted">(
+  raw: TRaw,
+  origin: TOrigin,
+  isClosed: () => boolean,
+): OperatorSession<TRaw, TOrigin> {
+  return {
+    capabilities: POSTGRES_CAPABILITIES,
+    origin,
+    get raw(): TRaw {
+      if (isClosed()) {
+        throw new SessionClosedError();
+      }
+      return raw;
+    },
+  };
+}
+
+export function createSqlStorageDriver<TRaw>(
+  transport: SqlTransport<TRaw>,
+  schemaName = "workflows",
+): BackendStorageDriver<TRaw> {
+  const backend = new PostgresStorageBackend(transport, schemaName);
+
+  return {
+    [STORAGE_BACKEND_SYMBOL]: backend,
+
+    async session<R>(
+      fn: (session: OperatorSession<TRaw, "engine">) => Promise<R>,
+    ): Promise<R> {
+      return transport.transaction(async (raw) => {
+        let closed = false;
+        const opSession = createGuardedOperatorSession(
+          raw,
+          "engine",
+          () => closed,
+        );
+        try {
+          return await fn(opSession);
+        } finally {
+          closed = true;
+        }
+      });
+    },
+
+    adoptSession(raw: TRaw): OperatorSession<TRaw, "adopted"> {
+      return {
+        capabilities: POSTGRES_CAPABILITIES,
+        origin: "adopted",
+        raw,
+      };
+    },
+
+    async ensureSchema(
+      catalog: StorageSchemaCatalog,
+      session?: OperatorSession<TRaw>,
+    ): Promise<void> {
+      await backend.ensureSchema(catalog, session?.raw);
+    },
+
+    async close(): Promise<void> {
+      await backend.close();
+    },
+  };
+}
