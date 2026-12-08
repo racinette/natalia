@@ -1,117 +1,143 @@
 # Topics
 
-## What it is
-
-A **topic** is a **global, ordered, append-only log** with a name and a typed record schema (plus optional typed metadata). Workflows **publish** records into it; **named, independent consumers**—registered on the client—each track their own read offset and process records in order. One published record can be delivered to many consumers, and many different workflows can publish to the same topic. It is pub/sub fan-out: the producer does not know or care who is listening.
+A **topic** is a global, ordered, append-only event log with a typed `record` schema and optional `metadata` schema. Workflows and step compensation blocks publish records into topics as part of their durable batch commit; named external consumers registered on `client.topics.<definitionName>` independently track their own durable cursors and process records in order with **at-least-once** delivery.
 
 ```typescript
-const auditTopic = defineTopic({
-  name: "auditEvents",
-  record: z.object({ type: z.string(), payload: z.unknown() }),
-  metadata: z.object({ tenantId: z.string(), type: z.string() }),
-  retentionSeconds: 86_400 * 7,
+import { z } from "zod";
+import { defineTopic, defineWorkflow } from "natalia";
+import { and, eq } from "natalia/search";
+
+const orderEvents = defineTopic({
+  name: "orderEvents",
+  record: z.object({
+    orderId: z.string(),
+    kind: z.enum(["confirmed", "shipped"]),
+  }),
+  metadata: z.object({ tenantId: z.string(), region: z.string() }),
+  retention: 86400 * 14,
 });
 ```
 
-A workflow that declares the topic **publishes** with `ctx.topics.<name>.publish(...)`. Consumption happens entirely **outside** the workflow, on the client: each consumer has a name, a handler, and its own durable cursor over the topic’s history.
+## Publishing from workflows
 
-## Why it exists
-
-Topics solve **cross-instance, many-to-many event distribution** where the producer is decoupled from the consumers and each consumer wants its own independent cursor over the full ordered history—audit trails, analytics and warehouse ingestion, fan-out to several downstream subscribers that must each see every record.
-
-That is a different shape from the neighboring primitives, and the distinction is the whole point:
-
-- **vs. channels (point-to-point, per-instance):** a channel `send` reaches exactly **one** instance—the one your handle identifies—and is received *inside* that workflow. A topic is global and fans **out** to many external consumers, none of which is the publishing workflow.
-- **vs. queues (competing consumers, exactly-once):** a queue message is processed **once**, by **one** worker; consumers compete. A topic fans **out**: every matching consumer independently sees every record. Queues dead-letter a poisoned message; topics signal permanent failure differently (below).
-- **vs. streams (instance-scoped log):** a stream is also an ordered append-only log, but its partition is a **single workflow instance**, and it is read by handle. A topic is **global** per topic name and read by **named external consumers**, each with its own offset.
-
-## What it is NOT
-
-- **Not** point-to-point or per-instance—that is a **channel**.
-- **Not** exactly-once competing consumption—that is a **queue**. Every matching consumer receives every record.
-- **Not** instance-scoped—that is a **stream**. The log is global per topic name.
-- **Not** consumable from inside a workflow. Workflows **publish only, never consume**; consumption lives on the client.
-- **Not** request/response: `publish` returns no reply and is not awaited.
-
-## Examples
-
-**Defining a topic**
+Declare topics on `defineWorkflow` (or `header.extend` / `defineStep.compensation`) and call synchronous buffered `ctx.topics.<slot>.publish(...)`:
 
 ```typescript
-const auditTopic = defineTopic({
-  name: "auditEvents",
-  record: z.object({ type: z.string(), payload: z.unknown() }),
-  metadata: z.object({ tenantId: z.string(), type: z.string() }),
-  retentionSeconds: 86_400 * 7,
-});
-```
-
-**Publishing from a workflow**
-
-`publish` is a synchronous **buffered** operation—it returns `void` and is not awaited. The record commits with the workflow’s next durable batch, and replays reproduce it deterministically.
-
-```typescript
-const wf = defineWorkflow({
+const checkout = defineWorkflow({
   name: "checkout",
-  args: z.object({ orderId: z.string(), tenantId: z.string() }),
-  metadata: z.object({ tenantId: z.string() }),
-  topics: { audit: auditTopic },
+  args: z.object({ orderId: z.string(), tenantId: z.string(), region: z.string() }),
+  metadata: z.undefined(),
   result: z.object({ ok: z.boolean() }),
+  identity: {
+    schema: z.object({ orderId: z.string() }),
+    deriveIdentity: ({ args }) => ({ orderId: args.orderId }),
+    deriveIdempotencyKey: (id) => `checkout:${id.orderId}`,
+  },
+  topics: { events: orderEvents },
   async execute(ctx) {
-    ctx.topics.audit.publish(
-      { type: "booking.confirmed", payload: { orderId: ctx.args.orderId } },
-      { metadata: { tenantId: ctx.args.tenantId, type: "booking.confirmed" } },
+    ctx.topics.events.publish(
+      { orderId: ctx.args.orderId, kind: "confirmed" },
+      { metadata: { tenantId: ctx.args.tenantId, region: ctx.args.region } },
     );
     return { ok: true };
   },
 });
 ```
 
-**Registering a single-record consumer on the client**
+When a topic omits `metadata`, `publish(record)` takes a single argument.
 
-Each named consumer keeps its own offset. Delivery is **at-least-once**; a handler signals a permanent, non-retryable failure by throwing `UnrecoverableError`.
+## Consuming on the client
+
+Topics declared on registered workflows (or passed via `{ topics }` to `createWorkflowClient` / `WorkflowEngineConfig`) appear under `client.topics.<definitionName>`.
+
+### Single-record consumers (`registerConsumer`)
 
 ```typescript
-const unregister = client.registerTopicConsumer(
-  auditTopic,
-  "analytics",
-  async (record, { signal }) => {
-    await ingestToWarehouse(record, { signal });
+const unsub = client.topics.orderEvents.registerConsumer(
+  "billing-projection",
+  async (ctx) => {
+    if (!ctx.record.orderId) {
+      throw ctx.errors.MalformedOrder(
+        "Missing orderId",
+        { offsetId: ctx.id },
+        { action: "skip" },
+      );
+    }
+    await upsertBillingProjection(ctx.record, ctx.metadata, { signal: ctx.signal });
   },
   {
-    filter: (q) =>
-      q.and(q.metadata.tenantId.eq("acme"), q.payload.type.eq("booking.confirmed")),
-    retryPolicy: { intervalSeconds: 1, backoffRate: 2, maxAttempts: 5 },
-    onConsumeError: {
-      // attemptsExhausted defaults to "halt" (don't silently drop);
-      // offsetExpired defaults to "skip" (records are already gone).
-      callback: async (event) => (event.type === "attemptsExhausted" ? "skip" : "halt"),
+    errors: {
+      MalformedOrder: z.object({ offsetId: z.number() }),
+      LedgerFrozen: true,
     },
+    filter: ({ record, metadata }) =>
+      and(eq(record.kind, "confirmed"), eq(metadata.region, "eu")),
+    retryPolicy: { maxAttempts: 5, intervalSeconds: 2, backoffRate: 2 },
+    onAttemptsExhausted: "halt",
+    onOffsetExpired: "skip",
   },
 );
 ```
 
-**Registering a batch consumer**
+- `filter` uses the `natalia/search` predicate DSL over `{ record, metadata }` and compiles directly to SQL in PostgreSQL; non-matching records advance the consumer's cursor without invoking the handler.
+- Each consumer declares its own `errors` map. Throwing `ctx.errors.X(..., { action })` selects `"retry"` (record attempt and retry per `retryPolicy`), `"skip"` (advance cursor past this record/batch), or `"halt"` (transition consumer to `status: "halted"` for operator inspection).
+
+### Batch consumers (`registerBatchConsumer`)
+
+Batch consumers flush whenever the in-memory buffer reaches `batch.maxRecords` **or** the oldest buffered record has waited `batch.intervalSeconds`:
 
 ```typescript
-client.registerBatchTopicConsumer(
-  auditTopic,
-  "warehouseSync",
-  async (records, { signal }) => {
-    // records is a non-empty, ordered batch
-    await bulkInsert(records, { signal });
+const unsubWarehouse = client.topics.orderEvents.registerBatchConsumer(
+  "warehouse-ingest",
+  async (ctx) => {
+    // ctx.records: readonly { id, record, metadata }[]
+    await bulkInsertWarehouse(ctx.records, { signal: ctx.signal });
   },
   {
-    batch: { maxRecords: 500, intervalSeconds: 10 },
-    neverExpire: true, // retention won't purge records this consumer hasn't read
+    batch: { maxRecords: 500, intervalSeconds: 5 },
+    retryPolicy: { maxAttempts: null, intervalSeconds: 5 },
   },
 );
 ```
 
-## Notes
+## Ordering and retention
 
-- **Independent offsets.** Each named consumer has its own cursor; one consumer falling behind or halting does not affect the others.
-- **Ordering.** Records are delivered to a consumer in commit order; a consumer never advances past a record that has not yet committed.
-- **Filters skip, they don’t buffer.** A non-matching record advances the consumer’s offset without invoking the handler.
-- **`neverExpire` is per-consumer.** It prevents retention from purging records a specific consumer has not yet read—at the cost of unbounded growth if that consumer stays offline. It also makes an expired-offset error impossible by construction.
-- **Permanent failure.** Throw `UnrecoverableError` from a handler to stop retrying immediately and route to the `onConsumeError` path. (`UnrecoverableError` is for topic consumers; queues dead-letter instead.)
+- **Stable per-topic order:** PostgreSQL publishers append lock-free with `pg_current_xact_id()` (`xid8`), and consumers read rows below the active transaction watermark (`xid < pg_snapshot_xmin(pg_current_snapshot())`) ordered by `(xid, id) ASC`. Every consumer sees the exact same deterministic sequence without cross-publisher lock contention. Note that a long-running transaction anywhere in the PostgreSQL database holds back `pg_snapshot_xmin` and delays topic visibility until that transaction finishes.
+- **Per-topic `retention`:** `retention?: number | null` on `defineTopic` controls how many seconds published records remain before chunk drop or sweep (`null` retains records indefinitely). Retention is independent of consumers; if an offline consumer falls behind expired records, `onOffsetExpired` controls whether it advances automatically (`"skip"`, the default) or parks at `status: "offset_expired"` (`"halt"`).
+
+See [topics-postgresql.md](../implementation-details/topics-postgresql.md) for the full PostgreSQL schema, `xid8` watermark queries, and buffer cursor invariants.
+
+## Operator consumer management
+
+Inspect and recover consumer cursors via `client.topics.<definitionName>.consumers` (or `s.topics.<definitionName>.consumers` inside a session):
+
+```typescript
+const halted = await client.topics.orderEvents.consumers.find(({ status }) =>
+  eq(status, "halted"),
+);
+
+for (const consumer of halted) {
+  const attempts = await consumer.attempts.find({ limit: 5 });
+  await consumer.skip();   // advance past the faulting record/gap and resume 'active'
+}
+
+// Remove a retired consumer's durable cursor row:
+await client.topics.orderEvents.consumers.get("legacy-sync").delete();
+```
+
+## Reference
+
+### Consumer statuses
+
+| Status | Meaning |
+| --- | --- |
+| `active` | Eligible to fetch and process records. |
+| `halted` | Paused after `action: "halt"` or `onAttemptsExhausted: "halt"` (`lastError` populated). |
+| `offset_expired` | Paused because records after the consumer's cursor expired while `onOffsetExpired: "halt"`. |
+
+### Disposition options
+
+| Option | Default | Effect when triggered |
+| --- | --- | --- |
+| `onAttemptsExhausted` | `"halt"` | `"halt"` parks consumer at `status: "halted"`; `"skip"` advances cursor past the record/batch. |
+| `onOffsetExpired` | `"skip"` | `"skip"` fast-forwards cursor to the earliest retained record; `"halt"` parks at `status: "offset_expired"`. |

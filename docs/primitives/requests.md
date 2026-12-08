@@ -1,12 +1,15 @@
 # Requests
 
-A request is a typed, durable call from a workflow to the outside world. The workflow posts a payload and waits until a typed response is recorded. Handler code runs on the client — not inside `execute` — and replay reproduces the same response once it exists.
+A **request** is a typed, durable call from a workflow to an external handler or resolver. The workflow dispatches a payload and suspends until a typed response is recorded (or a call-time `timeout` elapses). Handlers run on the client outside durable replay.
 
 ## Quick start
 
 Define the request:
 
 ```typescript
+import { z } from "zod";
+import { defineRequest, defineWorkflow } from "natalia";
+
 const humanReview = defineRequest({
   name: "humanReview",
   payload: z.object({
@@ -21,29 +24,35 @@ const humanReview = defineRequest({
     NeedsSeniorReviewer: true,
     RulesEngineUnavailable: z.object({ ruleId: z.string() }),
   },
+  retention: 86400 * 30,
 });
 ```
 
 Declare it on a workflow and await it from `execute`:
 
 ```typescript
-const onboarding = defineWorkflow({
-  name: "onboarding",
-  args: z.undefined(),
+const reviewDocument = defineWorkflow({
+  name: "review-document",
+  args: z.object({ documentId: z.string(), summary: z.string() }),
   metadata: z.undefined(),
-  requests: { humanReview },
   result: z.object({ approved: z.boolean() }),
+  identity: {
+    schema: z.object({ documentId: z.string() }),
+    deriveIdentity: ({ args }) => ({ documentId: args.documentId }),
+    deriveIdempotencyKey: (id) => `review:${id.documentId}`,
+  },
+  requests: { humanReview },
   async execute(ctx) {
     const { decision } = await ctx.requests.humanReview({
-      documentId: "doc-1",
-      summary: "New vendor application",
+      documentId: ctx.args.documentId,
+      summary: ctx.args.summary,
     });
     return { approved: decision === "approve" };
   },
 });
 ```
 
-Register a handler on the client (keyed by the definition's `name`, not the workflow-local slot):
+Register a forward handler on `client.requests.<definitionName>`:
 
 ```typescript
 const unregister = client.requests.humanReview.registerHandler(
@@ -67,147 +76,76 @@ const unregister = client.requests.humanReview.registerHandler(
 );
 ```
 
-`return` supplies the response and resolves the invocation. `throw ctx.errors.X(..., { manual: true })` parks it for external resolution. `throw ctx.errors.X(..., { manual: false })` records a failed attempt and retries per `retryPolicy`.
-
 ## Calling from workflows
 
-Workflows reference a request in `requests: { slot: myRequest }` and call `ctx.requests.<slot>(payload)` or `ctx.requests.<slot>(payload, opts)`.
+`ctx.requests.<slot>` supports three call forms:
 
-Without options, the await resolves to the response type directly:
-
-```typescript
-const { decision, note } = await ctx.requests.humanReview({
-  documentId: "doc-2",
-  summary: "High-risk change",
-});
-```
-
-With options, pass `priority` and `timeout` together. The await returns a result union — branch on `ok`:
+1. **`ctx.requests.<slot>(payload)`** — default priority (`0`), no workflow timeout; resolves directly to `TResponse`.
+2. **`ctx.requests.<slot>(payload, { priority })`** — custom priority (**higher values are more urgent**, default `0`, claimed in `priority DESC, created_at ASC, id ASC` order), no workflow timeout; resolves directly to `TResponse`.
+3. **`ctx.requests.<slot>(payload, { priority?, timeout })`** — `timeout` is a `TimeBoundary` (`number` seconds or `Date`); resolves to `{ ok: true, result: TResponse } | { ok: false, status: "timeout" }`.
 
 ```typescript
-const review = await ctx.requests.humanReview(
-  { documentId: "doc-2", summary: "High-risk change" },
-  { priority: 1, timeout: 3600 },
+// Urgent priority without a timeout:
+const urgent = await ctx.requests.humanReview(
+  { documentId: "doc-2", summary: "Expedited vendor review" },
+  { priority: 10 },
 );
 
-if (!review.ok) {
-  throw ctx.errors.ReviewTimedOut("Reviewer did not respond in time", {
-    documentId: "doc-2",
-  });
+// Urgent priority with a 1-hour observation timeout:
+const bounded = await ctx.requests.humanReview(
+  { documentId: "doc-3", summary: "Time-boxed review" },
+  { priority: 5, timeout: 3600 },
+);
+if (!bounded.ok) {
+  // bounded.status === "timeout"
 }
-
-const { decision, note } = review.result;
 ```
 
-`timeout` is a number (seconds) or a `Date`. It bounds how long this workflow invocation waits for a response. Retry policy, attempt limits, and manual escalation belong on handler registration.
+When a call-time `timeout` elapses (or an enclosing `ctx.scope` exits without consuming the request), the request transitions to `status: "cancelled"` (`cancelledReason: "timeout" | "scope_exit"`), any in-flight handler attempt is aborted, and archive retention (`retention` on `defineRequest`) applies.
 
-The workflow slot (`humanReview` above) is only for `ctx.requests`. The client namespace uses `defineRequest`'s `name` field.
+## Handling and manual resolution
 
-## Handling requests
+Forward handlers receive `{ payload, signal, errors }`:
 
-Handlers register with `client.requests.<definitionName>.registerHandler(handler, options)`. The handler receives a single `ctx` with `payload`, `signal`, and `errors`. Payloads that fail schema decode never reach the handler.
+- `return response` resolves the request (`status: "resolved"`). Business rejections belong in `return` (for example `{ decision: "reject", note: "Policy violation" }`).
+- `throw ctx.errors.X(..., { manual: true })` parks the invocation at `status: "manual"` with structured escalation metadata.
+- `throw ctx.errors.X(..., { manual: false })` or an unhandled throw records a failed attempt and retries per `retryPolicy`. When `maxAttempts` is exhausted, the request moves to `status: "manual"`.
 
-Declare an optional `errors` map on `defineRequest` for typed throw helpers:
-
-```typescript
-// errors: { NeedsSeniorReviewer: true }
-throw ctx.errors.NeedsSeniorReviewer("Escalate to senior reviewer", { manual: true });
-
-// errors: { RulesEngineUnavailable: schema }
-throw ctx.errors.RulesEngineUnavailable(
-  "Rules engine timed out",
-  { ruleId: "R-42" },
-  { manual: false },
-);
-```
-
-Every forward-handler `ctx.errors` call requires `{ manual }`. `manual: true` moves the invocation to `status: manual` with persisted `code`, `message`, and optional `details` for operators. The request stays open until something calls `resolve`, or the workflow observes a call-time `timeout`. `manual: false` records a failed attempt and retries.
-
-Business outcomes belong in `return response` — including rejection. A declined approval is still a resolved request:
+Manual requests can be queried and resolved on `client.requests.<definitionName>` (or `s.requests.<definitionName>` inside a session):
 
 ```typescript
-return { decision: "reject", note: "Policy violation" };
-```
-
-When handler retries are exhausted, the engine moves the invocation to `manual` with persisted attempt history. Use `throw ctx.errors.X(..., { manual: true })` during the handler when external resolution is needed early, or query `status: "manual"` and resolve through request handles.
-
-Optional `retentionPolicy` runs once when an invocation reaches a terminal state (`resolved` or `timedOut`). Return seconds to keep the row, or `null` to keep it indefinitely. The callback receives a single `ctx` with terminal status, decoded `payload`, response when resolved, and a parent-scoped `attempts` read namespace (`find`, `count`, …). `manual` is not terminal — retention runs when the invocation later resolves or the workflow call times out.
-
-```typescript
-client.requests.humanReview.registerHandler(handler, {
-  retryPolicy: { maxAttempts: 3, timeoutSeconds: 60 },
-  retentionPolicy: async (ctx) => {
-    if (ctx.status === "resolved") return 86400;
-    return 86400 * 7;
-  },
-});
-```
-
-See [error-model.md](../error-model.md) for how request handler errors relate to workflow errors.
-
-## Manual resolution
-
-Manual requests are queryable on the client. An external actor resolves or escalates through the request handle inside `client.session`. Both `resolve` and `escalateToManual` abort an in-flight handler attempt.
-
-```typescript
-await client.session(async (session) => {
-  const waiting = await client.requests.humanReview.find(
-    session,
-    ({ status, payload }) =>
-      and(eq(status, "manual"), eq(payload.documentId, "doc-1")),
-    { fields: { id: true, payload: true }, limit: 10 },
+await client.session(async (s) => {
+  const waiting = await s.requests.humanReview.find(
+    ({ status }) => eq(status, "manual"),
+    { fields: { id: true, payload: true }, sort: [{ path: "priority", direction: "desc" }], limit: 10 },
   );
 
-  for (const request of waiting) {
-    await request.resolve(session, {
+  for (const req of waiting) {
+    await req.resolve({
       decision: "approve",
-      note: "Approved by operator",
+      note: "Approved by senior reviewer",
     });
   }
-
-  const handle = client.requests.humanReview.get(requestId);
-
-  await handle.escalateToManual(session, {
-    message: "Ops took over — vendor API degraded",
-    type: "AdminConsole",
-  });
-
-  await handle.escalateToManual(session, {
-    code: "NeedsSeniorReviewer",
-    message: "Escalated from admin console",
-  });
-
-  await handle.escalateToManual(session, {
-    code: "RulesEngineUnavailable",
-    message: "Rules engine down",
-    details: { ruleId: "R-42" },
-  });
 });
 ```
 
-`resolve` records the typed response and unblocks the workflow. `escalateToManual` moves the invocation to `manual` without a response — the workflow keeps waiting until `resolve` or its own call-time `timeout`.
+`resolve(response)` and `escalateToManual(input)` both abort any in-flight handler attempt and return `{ status: "resolved" | "manual" }`, `{ status: "already_terminal", current: "resolved" | "cancelled" }`, or `{ status: "not_found" }`. See [Resolving requests asynchronously](../resolving-requests-asynchronously.md) for atomic resolution patterns with `adoptSession`.
 
-Escalation input mirrors handler attempt records: omit `code` for untyped escalation (`message`, optional `type`); set `code` for declared errors with schema-backed `details` as invocation input (not the persisted `serialized` / `serialization_error` union — the engine validates and persists that).
+## Write-ahead attempts and request compensation
 
-When the workflow passed `{ timeout }` at the call site and the deadline elapses before resolution, it observes `{ ok: false, status: "timeout" }`. That is separate from manual escalation — only the caller's timeout produces that observation.
+Before invoking a forward request handler, the worker durably records the **attempt start** (write-ahead). A compensable request (`compensation: { result, errors? }` on `defineRequest`) is eligible for compensation whenever **at least one forward attempt start was recorded** or the request reached `resolved`:
 
-See [Resolving Requests Asynchronously](../resolving-requests-asynchronously.md) for commit boundaries and idempotent external resolution.
+- Unclean entry settlement (call-site `timeout` or unconsumed `ctx.scope` exit) triggers **immediate eager** compensation.
+- Workflow failure (`throw ctx.errors.X(...)` or `sigterm()`) triggers **LIFO unwind** of remaining eligible requests.
 
-## Request compensation
-
-When a workflow fails and enters compensation, the engine schedules a compensation block for each forward request invocation on a **compensable** definition. The compensation handler receives a single `ctx` with `ctx.payload` and `ctx.forward`. It runs on the client under its own retry policy — the same split as forward handlers.
-
-Request compensation mirrors [step compensation](./steps.md): declare on the definition, register a handler on the client, inspect forward outcome via `ctx.forward`, and report the undo outcome through `return` or manual escalation through `throw`.
-
-### Declaring a compensable request
-
-Add **`compensation: { result, errors? }`** to `defineRequest`. Use **`z.void()`** for **`result`** when the handler returns nothing structured:
+### Declaring and registering request compensation
 
 ```typescript
 const reserveFlightTicket = defineRequest({
   name: "reserveFlightTicket",
   payload: z.object({ customerId: z.string(), flightDate: z.string() }),
   response: z.object({ reservationId: z.string(), ticketId: z.string() }),
+  retention: 86400 * 30,
   compensation: {
     result: z.object({ released: z.boolean() }),
     errors: {
@@ -215,248 +153,73 @@ const reserveFlightTicket = defineRequest({
     },
   },
 });
-```
 
-- **`compensation.result`** — required schema for the reported undo outcome (same pattern as step `compensation.result`; use `z.void()` when empty).
-- **`compensation.errors`** — optional error map for the **compensation handler only**. Separate from forward `errors` on the same request.
-
-Inline `undo` on `defineRequest` is rejected. There is no separate compensation registration API.
-
-### Registering forward and compensation handlers
-
-Forward and compensation handlers register together on `client.requests.<definitionName>.registerHandler`. When `compensation.handler` is set, `compensation.retryPolicy` is required:
-
-```typescript
 client.requests.reserveFlightTicket.registerHandler(
-  async (ctx) => {
-    const reservation = await reserveTicket(ctx.payload, { signal: ctx.signal });
-    return reservation;
-  },
+  async (ctx) => reserveTicket(ctx.payload, { signal: ctx.signal }),
   {
     retryPolicy: { timeoutSeconds: 30, maxAttempts: 3 },
-    maxConcurrent: 5,
-    retentionPolicy: async (ctx) => (ctx.status === "resolved" ? 86400 : null),
     compensation: {
       handler: async (ctx) => {
-        let reservation =
+        const reservation =
           ctx.forward.status === "completed"
             ? ctx.forward.response
-            : await lookForReservedTicket(ctx.payload, ctx.signal);
+            : await lookForReservedTicket(ctx.payload, { signal: ctx.signal });
 
         if (!reservation) {
           return { released: false };
         }
 
-        await releaseReservation(reservation.reservationId, { signal: ctx.signal });
+        try {
+          await releaseReservation(reservation.reservationId, { signal: ctx.signal });
+        } catch {
+          throw ctx.errors.ReleaseBlocked("Provider unavailable during release", {
+            manual: false,
+          });
+        }
+
         return { released: true };
       },
-      retryPolicy: { timeoutSeconds: 30, maxAttempts: 3 },
-      maxConcurrent: 2,
+      retryPolicy: { timeoutSeconds: 30, maxAttempts: 5 },
     },
   },
 );
 ```
 
-`retentionPolicy` is declared once on forward registration and applies to both forward and compensation rows for that request definition.
+On `ctx.forward`:
 
-Non-compensable requests reject a `compensation` block at registration time.
+- `status === "completed"` exposes `response` and `attempts`.
+- `status === "cancelled"` exposes `reason` (`"timeout" | "scope_exit" | "workflow_ended"`) and `attempts`. Always reconcile against external state when `status === "cancelled"` before concluding no remote mutation occurred.
 
-### Forward outcome and reconciliation
+### Operator actions on request compensations
 
-The compensation handler receives a single `ctx` argument. `ctx.payload` is the original request payload; `ctx.forward` summarizes how the forward invocation settled from the engine's point of view.
-
-Forward settlement describes what the engine observed, not what happened remotely. When forward completed, use `ctx.forward.response` directly. When forward timed out or terminated, **do not** treat that as "nothing to undo" — reconcile with external or domain state (lookup APIs, idempotency keys) before returning an explicit no-op outcome.
-
-```typescript
-compensation: {
-  handler: async (ctx) => {
-    let reservation =
-      ctx.forward.status === "completed"
-        ? ctx.forward.response
-        : await lookForReservedTicket(ctx.payload, ctx.signal);
-
-    if (!reservation) {
-      return { released: false };
-    }
-
-    try {
-      await releaseReservation(reservation.reservationId, { signal: ctx.signal });
-    } catch {
-      throw ctx.errors.ReleaseBlocked("Release transiently failed", { manual: false });
-    }
-
-    return { released: true };
-  },
-  retryPolicy: { timeoutSeconds: 30 },
-},
-```
-
-When forward did not complete cleanly, inspect `ctx.forward.attempts.find(...)` for reachability hints — then reconcile. Attempt history does not replace external reconciliation.
-
-`ctx.forward.status === "completed"` exposes `ctx.forward.response`. `"timed_out"` exposes `reason` (`"attempts_exhausted" | "deadline"`) and `attempts`. `"terminated"` exposes `attempts` only — neither timed-out nor terminated variants expose `response`.
-
-### Compensation handler outcomes
-
-Compensation `ctx.errors` factories mirror forward handlers: `(message, { manual })` or `(message, details, { manual })`. `manual: false` records a failed attempt and retries per `compensation.retryPolicy`. `manual: true` moves the compensation block to `manual`. When compensation retries are exhausted, the block moves to `manual` with persisted attempt history.
-
-
-| Action                                              | Outcome                                                                                              |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `return result`                                     | Compensation block completes with the typed **`compensation.result`**. |
-| `throw ctx.errors.X(..., { manual: false })`        | Failed attempt; retry per `compensation.retryPolicy`.                                                |
-| `throw ctx.errors.X(..., { manual: true })`         | Moves compensation block to `manual`.                                                                |
-| Unhandled throw                                     | Failed attempt; retry per `compensation.retryPolicy`.                                                |
-| Compensation retry budget exhausted                 | Moves compensation block to `manual`.                                                                |
-
-
-Business outcomes belong in `return`, not in the error map.
-
-### Operator actions on compensation blocks
-
-Query compensation block instances at three levels:
-
-- **Global (client):** `client.compensations.requests.<definitionName>` — keyed by `defineRequest.name`, aggregated across all workflows on the client
-- **Workflow bulk:** `workflowHandle.compensations.requests.<workflowSlot>` — keyed by the workflow-local request slot
-- **Instance link:** `requestHandle.compensation` — synchronous ref from a forward request handle
-
-Global and workflow-scoped namespaces share the same `QueryableNamespace` shape (`get` / `find` / `count`). Example workflow-scoped query:
+Inspect and act on request compensation instances via `client.compensations.requests.<definitionName>`, `workflowHandle.compensations.requests.<slot>`, or `requestHandle.compensation`:
 
 ```typescript
-await client.session(async (session) => {
-  const [block] = await workflowHandle.compensations.requests.reserveFlightTicket.find(
-    session,
-    ({ payload }) => eq(payload.customerId, "cust-1"),
-    { limit: 1 },
-  );
+const req = client.requests.reserveFlightTicket.get(requestId);
+await req.compensation.fetchRow({ fields: { status: true } });
 
-  if (block) {
-    await block.skip(session, { released: true });
-    await block.escalateToManual(session, {
-      code: "ReleaseBlocked",
-      message: "Operator must release manually",
-    });
-  }
-});
+// Non-void compensation.result passes the result object; z.void() passes no arguments (`skip()`)
+await req.compensation.skip({ released: true });
 ```
-
-- `skip(session, result)` — record the compensation outcome without running the handler again. **`result`** must match the declared **`compensation.result`** schema (pass `undefined` when **`result`** is `z.void()`).
-- `escalateToManual(session, …)` — park the block for external completion using the compensation `errors` map shape (same escalation input rules as forward `escalateToManual`).
-
-Both operator actions abort an in-flight compensation handler attempt.
-
-From a forward request handle (client or workflow-scoped), compensable definitions also expose a synchronous `.compensation` ref — the same handle type as the workflow namespace above:
-
-```typescript
-await client.session(async (session) => {
-  const request = client.requests.reserveFlightTicket.get(requestId);
-  await request.compensation.fetchRow(session, {
-    fields: { status: true, payload: true },
-  });
-  await request.compensation.skip(session, { released: true });
-  await request.compensation.attempts.find(session, {
-    fields: { code: true, message: true },
-  });
-});
-```
-
-Row existence is lazy: `fetchRow` returns `undefined` until the engine registers the compensation instance.
-
-## Example: waitlist via manual mode
-
-When inventory is not immediately available, the handler parks the request and an event listener resolves it later:
-
-```typescript
-const reserveFlightTicket = defineRequest({
-  name: "reserveFlightTicket",
-  payload: z.object({ customerId: z.string(), flightDate: z.string() }),
-  response: z.object({ reservationId: z.string(), ticketId: z.string() }),
-  errors: { NeedsInventory: true },
-});
-
-client.requests.reserveFlightTicket.registerHandler(
-  async (ctx) => {
-    const reservation = await tryReserveTicket(ctx.payload, { signal: ctx.signal });
-    if (reservation) {
-      return reservation;
-    }
-    throw ctx.errors.NeedsInventory("No ticket available yet", { manual: true });
-  },
-  { retryPolicy: { timeoutSeconds: 30, maxAttempts: 1 } },
-);
-
-async function onTicketReturned(event: TicketReturnedEvent) {
-  await client.session(async (session) => {
-    const [request] = await client.requests.reserveFlightTicket.find(
-      session,
-      ({ status, payload }) =>
-        and(
-          eq(status, "manual"),
-          eq(payload.flightDate, event.date),
-        ),
-      { fields: { id: true, payload: true }, limit: 1, sort: [{ path: "priority", direction: "desc" }] },
-    );
-    if (!request) return;
-
-    const reservation = await reserveTicketForCustomer({
-      ticketId: event.ticketId,
-      customerId: request.row.payload.customerId,
-      idempotencyKey: request.id,
-    });
-    await request.resolve(session, reservation);
-  });
-}
-```
-
-If no ticket arrives before the workflow's call-time `timeout`, the workflow observes `{ ok: false, status: "timeout" }` and can take domain action (for example enqueue a notification via [queues](./queues.md)).
 
 ## Reference
 
-### Invocation lifecycle
+### Forward request statuses
 
+| Status | Terminal | Meaning |
+| --- | --- | --- |
+| `pending` | no | Recorded; waiting for handler claim or external `resolve`. |
+| `claimed` | no | Forward handler attempt in flight. |
+| `manual` | no | Parked for external resolution (`manual: true`, retry exhaustion, or `escalateToManual`). |
+| `resolved` | yes | Typed response recorded; moved to archive storage and retained per `retention`. |
+| `cancelled` | yes | Cancelled (`cancelledReason: "timeout" \| "scope_exit" \| "workflow_ended"`); in-flight handler aborted; moved to archive storage. |
 
-| Status     | Meaning                                                                                                               |
-| ---------- | --------------------------------------------------------------------------------------------------------------------- |
-| `pending`  | Recorded; waiting for a handler claim.                                                                                |
-| `claimed`  | Handler running under `retryPolicy`.                                                                                  |
-| `manual`   | Parked for external resolution (handler `manual: true`, retry exhaustion, compensation `manual: true` throw, or `escalateToManual`). |
-| `resolved` | Response recorded; workflow can proceed.                                                                              |
-| `timedOut` | Workflow call-time `timeout` elapsed before resolution.                                                               |
+### Request compensation statuses
 
-
-`manual` is not terminal. The invocation stays open until `resolve` or the workflow's call-time timeout observation.
-
-After a terminal transition, `retentionPolicy` (if registered) sets `retention_deadline_at` for eventual row deletion.
-
-### Handler outcomes
-
-
-| Action                                       | Outcome                                                |
-| -------------------------------------------- | ------------------------------------------------------ |
-| `return response`                            | Resolved with typed response.                          |
-| `throw ctx.errors.X(..., { manual: true })`  | Moves to `manual` with structured escalation metadata. |
-| `throw ctx.errors.X(..., { manual: false })` | Failed attempt; retry per policy.                      |
-| Unhandled throw                              | Failed attempt with `code: null`; retry per policy.    |
-| Retry budget exhausted                       | Moves to `manual` with persisted attempt history.      |
-
-
-When `errors` is omitted from `defineRequest`, `ctx.errors` has no factories.
-
-### Attempt records
-
-Failed handler tries are persisted. Successful resolution does not create attempt rows.
-
-Declared errors persist `code` and `message`. Schema-backed codes include a `details` slot with `serialized`, `serialization_error`, or `unspecified` status — same shape as [queue handler attempts](./queues.md#attempt-records).
-
-### Request compensation lifecycle
-
-
-| Status      | Meaning                                                                                  |
-| ----------- | ---------------------------------------------------------------------------------------- |
-| `pending`   | Compensation block recorded; waiting for handler claim.                                  |
-| `running`   | Compensation handler running under `compensation.retryPolicy`.                           |
-| `manual`    | Parked for external completion (handler throw, retry exhaustion, or `escalateToManual`). |
-| `completed` | Typed compensation result recorded per **`compensation.result`**.             |
-| `skipped`   | Operator recorded completion via `skip` without a handler run.                           |
-
-
-Compensable request definitions cannot be listed as compensation dependencies on a step's `compensation.requests` block — each compensable request owns its own compensation lifecycle. See [steps](./steps.md) for step-side compensation.
+| Status | Terminal | Meaning |
+| --- | --- | --- |
+| `pending` | no | Compensation scheduled; waiting for handler claim. |
+| `running` | no | Compensation handler running under `compensation.retryPolicy`. |
+| `manual` | no | Parked for operator action (`manual: true`, retry exhaustion, or `escalateToManual`). |
+| `completed` | yes | Handler returned typed `compensation.result`. |
+| `skipped` | yes | Operator completed via `skip(result)` (or `skip()` for `z.void()`). |

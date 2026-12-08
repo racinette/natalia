@@ -1,5 +1,8 @@
 # New Primitives — Refactored Implementation Plan
 
+> [!NOTE]
+> **Historical design artifact.** Where this draft conflicts with [`src/types/`](./src/types), [`docs/`](./docs/README.md), [`docs/implementation-details/api-decisions.md`](./docs/implementation-details/api-decisions.md), [`docs/implementation-details/storage-postgresql.md`](./docs/implementation-details/storage-postgresql.md), or [`docs/implementation-details/topics-postgresql.md`](./docs/implementation-details/topics-postgresql.md), the `src/types/` surface and `docs/` specifications supersede this document.
+
 > **This document is the semantic merge of `BUFFER.MD` into `NEW_PRIMITIVES.MD`.** It keeps the stable primitive work from `NEW_PRIMITIVES.MD` and replaces the superseded closure, compensation, error, and builder-chain designs with the newer isolation-first public API.
 
 ## Overview
@@ -1341,7 +1344,7 @@ Compensation can depend on non-compensable steps and requests; queues, topics, a
 
 ## Part 7: Scopes and Structured-Concurrency Consumption
 
-> **Extracted → [docs/scopes.md](docs/scopes.md)** (canonical). This section now lives in its own document; the design there is authoritative.
+> **Extracted → [docs/primitives/scopes.md](docs/primitives/scopes.md)** (canonical). This section now lives in its own document; the design there is authoritative.
 
 
 ---

@@ -1,84 +1,64 @@
 # Events
 
-## What it is
-
-An **event** is a per-instance, named, **write-once flag** declared on a workflow. It carries **no payload**—the only information it ever holds is *fired* or *not fired (yet)*. Inside the body, code raises it exactly once with `ctx.events.<name>.set()`. From **outside** the actor, anyone holding a **handle** to that instance **observes** it: block until it fires with `events.<name>.wait({ signal? })`, or take a snapshot with `events.<name>.isSet(session)` inside `client.session`.
-
-Among the per-instance primitives, events are the **outbound, write-once** signal. Channels are inbound mailboxes; streams are append-only logs; attributes are a mutable current value. An event is the simplest of the family: a one-way latch the instance flips to announce that a single milestone has been reached. You declare them as a set of names with no schema:
+An **event** is a named, valueless, write-once milestone latch declared on a workflow (or step compensation block) via `events: { <name>: true }`. Inside the body, `ctx.events.<name>.set()` buffers the latch flip idempotently; outside, callers holding a handle wait for the milestone or check it non-blockingly.
 
 ```typescript
-events: { orderReady: true, paid: true }
-```
+import { z } from "zod";
+import { defineWorkflow } from "natalia";
 
-## Why it exists
-
-Long-running work routinely needs to tell an outside observer “this one-time thing has happened”—*ready*, *paid*, *provisioned*, *undo settled*—without shipping a payload, without retaining history, and without a request/response round-trip. An event is the cheapest durable, replay-safe way to express exactly that.
-
-Because `set()` is **idempotent** and recorded as a buffered operation, it is safe under replay: re-executing the body re-issues `set()` harmlessly, and external observers see the flag flip only once the batch commits. The write-once contract is what makes the primitive trivial to reason about—there is no “current value,” no ordering question, no second state transition to account for.
-
-The other reason events exist is the **`never` terminal**: if a workflow reaches a terminal state without ever setting an event, observers are not left blocking forever. `wait()` resolves to a `never` result, and `isSet()` reports `never`. The latch can be *opened* exactly once, and the engine guarantees observers always learn its final disposition.
-
-## What it is NOT
-
-- **Not** a message or payload carrier: there is no schema and no data on `set()`. If you need to convey a value, you want a **channel** (inbound) or an **attribute**/**stream** (outbound).
-- **Not** mutable or resettable: once set it stays set. There is no `unset` or `clear`, and a second `set()` is a no-op.
-- **Not** awaitable from *inside* the declaring workflow: the in-body accessor exposes **only `set()`**. A workflow cannot `wait()` on its own event—for intra-workflow coordination use channels and scopes. Events flow *outward*.
-- **Not** a selectable branch: only channels participate in `ctx.listen`. Events do not appear in the multiplexing surface.
-- **Not** cross-instance or pub/sub: an event belongs to one instance. Fan-out to many subscribers is a **topic**.
-
-## Examples
-
-**Declaring events and raising one from the body**
-
-```typescript
 const order = defineWorkflow({
   name: "order",
-  args: z.object({ sku: z.string() }),
+  args: z.object({ orderId: z.string(), sku: z.string() }),
   metadata: z.undefined(),
   result: z.void(),
-  events: { orderReady: true, paid: true },
+  identity: {
+    schema: z.object({ orderId: z.string() }),
+    deriveIdentity: ({ args }) => ({ orderId: args.orderId }),
+    deriveIdempotencyKey: (id) => `order:${id.orderId}`,
+  },
+  steps: { reserveInventory },
+  events: { inventoryReserved: true, shipped: true },
   async execute(ctx) {
     await ctx.steps.reserveInventory({ sku: ctx.args.sku });
-    ctx.events.orderReady.set(); // void, buffered, idempotent on replay
-    // …
+    ctx.events.inventoryReserved.set();
   },
 });
 ```
 
-**Blocking on an event from a handle**
+## Observing from a handle
+
+### Watch (`wait` — unbound `client.*` handles only)
+
+`handle.events.<name>.wait({ signal? })` blocks until the event is set or the instance reaches a terminal state without setting it:
 
 ```typescript
-const result = await handle.events.orderReady.wait();
-if (result.ok) {
-  // result.status === "set"
-} else {
-  // result.status === "never" — the workflow ended without ever setting it
+const handle = client.workflows.order.get({ orderId: "o-42" });
+const res = await handle.events.inventoryReserved.wait({
+  signal: AbortSignal.timeout(10_000),
+});
+
+if (res.ok) {
+  // res.status === "set"
 }
 ```
 
-**Polling without blocking** (inside `client.session`)
+### Snapshot (`isSet` — available on both `client.*` and `s.*`)
 
 ```typescript
-await client.session(async (session) => {
-  const check = await handle.events.orderReady.isSet(session);
-  // check.status: "set" | "not_set" | "never" | "not_found"
+const check = await handle.events.inventoryReserved.isSet();
+// check.status: "set" | "not_set" | "never" | "not_found"
+
+await client.session(async (s) => {
+  const bound = s.workflows.order.get({ orderId: "o-42" });
+  const inTx = await bound.events.inventoryReserved.isSet();
 });
 ```
 
-**Bounding a wait with an abort signal**
+The same event reader surface is available on attached child handles (`parent.childWorkflows.<slot>.get(id).events.<name>`) and step compensation block handles (`compHandle.events.<name>`).
 
-`wait()` has no built-in deadline—it resolves on *set* or on *never*. To cap how long you are willing to block, pass an `AbortSignal`; aborting rejects rather than returning a status.
+## Reference
 
-```typescript
-const result = await handle.events.orderReady.wait({
-  signal: AbortSignal.timeout(5_000),
-});
-```
-
-**Observing a child’s event from a parent**
-
-The same external accessor is available on attached and detached child handles, typed to that workflow’s declared events:
-
-```typescript
-const r = await childHandle.events.childReady.wait();
-```
+| Method | Modes | Outcomes |
+| --- | --- | --- |
+| `wait({ signal? })` | Unbound `client.*` | `{ ok: true, status: "set" }`, `{ ok: false, status: "never" }`, `{ ok: false, status: "not_found" }` |
+| `isSet()` | Unbound `client.*` & session `s.*` | `{ ok: true, status: "set" }`, `{ ok: false, status: "not_set" }`, `{ ok: false, status: "never" }`, `{ ok: false, status: "not_found" }` |

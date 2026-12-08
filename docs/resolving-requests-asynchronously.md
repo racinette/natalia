@@ -1,63 +1,50 @@
 # Resolving Requests Asynchronously
 
-A request is resolved when the engine records a typed **response** for that request invocation. For workflow replay, that recorded response is the durable handoff back into the workflow.
+A request invocation completes when the engine records a typed **response** for it, waking the awaiting workflow with that durable payload.
 
-There are several ways to reach that state:
+Resolution can happen through any of four paths:
 
-- A registered request handler returns the response.
-- The handler exhausts its retry budget and the engine moves the invocation to **`manual`** (with persisted attempt history).
-- The handler throws **`ctx.errors.X(..., { manual: true })`**, and a later actor resolves the request through its request handle.
-- No handler is registered, and all resolution happens through the external client API.
+- A registered forward handler returns the response.
+- The forward handler exhausts its retry budget and transitions to `status: "manual"`, after which an external actor calls `request.resolve(response)`.
+- The forward handler throws `ctx.errors.X(..., { manual: true })`, parking the request at `status: "manual"` for external resolution.
+- No handler is registered on the worker, and an external service, webhook, or operator resolves requests directly via `client.requests.<name>`.
 
-The later actor can be a human operator, an admin UI, a runbook, a webhook handler, a topic or queue consumer, another service, or a domain event listener. The important boundary is the same in every case: until **`resolve`** succeeds, the workflow has not observed a response.
+## Atomic commit boundaries
 
-See [Operator sessions](./operator-sessions.md) for how client-side resolution calls are scoped.
+When an external resolver performs a domain side effect before resolving a Natalia request, make the domain write and the request resolution atomic (or idempotent on retry keyed by `request.id`).
 
-## Commit Boundaries
+### Shared database transaction (`adoptSession`)
 
-When an external resolver performs a broader effect before resolving the request, it must make that effect atomic with the resolution or retryable until the resolution is accepted.
-
-For example, a ticket-return listener might:
-
-1. Reserve a returned ticket for the waiting customer.
-2. Resolve the Natalia request with `{ reservationId, ticketId, expiresAt }`.
-
-If the process crashes between those two operations, the ticket may be reserved but the workflow is still waiting. A retry must be able to finish the same resolution rather than leak the reservation or create a second one.
-
-## Reliable Patterns
-
-- **Shared session** — when the domain write and Natalia resolution share a database transaction, adopt that transaction with `client.adoptSession(foreignTx)` and pass the resulting session to both Natalia IO and your side writes before the foreign transaction commits.
-- **Outbox/retry loop** — commit the domain effect with an outbox row keyed by the request id; a worker keeps calling **`resolve(session, …)`** inside `client.session` until it succeeds.
-- **External callback** — pass the request id as the correlation and idempotency key to the external system; the callback resolver treats retries and “already resolved” as successful completion.
-
-The request id is the natural idempotency key. Any external effect performed before **`resolve`** should be keyed by that id when possible:
+When your application table lives in the same PostgreSQL database, adopt your open transaction via `client.adoptSession(foreignTx)` so the domain write and `request.resolve(...)` commit together:
 
 ```typescript
 await appDb.transaction(async (foreignTx) => {
-  const session = client.adoptSession(foreignTx);
-  const request = client.requests.reserveFlightTicket.get(requestId);
-  const row = await request.fetchRow(session, { fields: { payload: true, status: true } });
+  const s = client.adoptSession(foreignTx);
+  const request = s.requests.reserveFlightTicket.get(requestId);
+  const row = await request.fetchRow({ fields: { payload: true, status: true } });
 
   if (!row || row.status !== "manual") {
     return;
   }
 
-  const reservation = await reserveTicketForCustomer({
+  const reservation = await reserveTicketForCustomer(foreignTx, {
     ticketId: event.ticketId,
     customerId: row.payload.customerId,
     idempotencyKey: request.id,
   });
 
-  await request.resolve(session, reservation);
+  await request.resolve(reservation);
 });
 ```
 
-If the resolver crashes after reserving the ticket but before the foreign transaction commits, a retry with the same **`request.id`** can recover the same reservation and complete the handoff.
+### External services and callbacks
 
-## What Is Not Resolution
+When the domain effect lives in an external service:
 
-Timeouts and compensation are not forward request resolutions.
+- Pass `request.id` as the external provider's idempotency key.
+- Handle `{ status: "already_terminal", current: "resolved" | "cancelled" }` from `request.resolve(response)` cleanly on webhook or worker retries (reconciling or releasing the external reservation if the workflow already cancelled the request).
 
-- A workflow-side **`timeout`** is the caller's observation boundary — `{ ok: false, status: "timeout" }` when the call passed `timeout` and the deadline elapsed.
-- **`escalateToManual(session, …)`** parks the invocation for external resolution without a typed response; the workflow keeps waiting until `resolve(session, …)` or call-time timeout.
-- Request compensation is a later cleanup lifecycle driven by the forward outcome.
+## Timeouts, escalation, and compensation
+
+- **Call-time `timeout`** — when the workflow call passed `{ timeout }` and the boundary elapses before `resolve`, the engine transitions the request to `status: "cancelled"` (`cancelledReason: "timeout"`), aborts any in-flight handler attempt, and delivers `{ ok: false, status: "timeout" }` to the workflow. If the request is compensable and at least one attempt started, eager compensation runs immediately.
+- **`escalateToManual(...)`** — aborts any in-flight handler attempt and parks a `pending` or `claimed` request at `status: "manual"`. The workflow continues waiting until `resolve(...)` succeeds or a call-time `timeout` / scope exit cancels the request.

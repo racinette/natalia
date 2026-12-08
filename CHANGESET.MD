@@ -1,6 +1,9 @@
 # Public API proposals (CHANGESET)
 
-This document records **proposed** changes and open questions for the **public** surface. It is **not** a changelog. Authoritative “what we’re building” lives in **`REFACTOR.MD`** and the **`src/types`** tree; here we only keep work that is still **ahead of us** or **undecided**. Occasional **baseline** one-liners exist solely so a proposal isn’t read in a vacuum — they are not a substitute for the spec.
+> [!NOTE]
+> **Historical backlog & proposals.** Canonical public API types live in [`src/types/`](./src/types), user guides live in [`docs/`](./docs/README.md), and settled API/storage design decisions live in [`docs/implementation-details/api-decisions.md`](./docs/implementation-details/api-decisions.md) and [`docs/implementation-details/storage-postgresql.md`](./docs/implementation-details/storage-postgresql.md). Proposals below that have already landed (including session-bound `s.*` clients, `defineSchedule` / `ctx.ticks`, `ctx.select`, and declarative per-definition `retention`) are superseded by `docs/` and `src/types/`.
+
+This document records **proposed** changes and open questions for the **public** surface. It is **not** a changelog.
 
 ---
 

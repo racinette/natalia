@@ -1,84 +1,50 @@
 # Patches
 
-## What it is
+A **patch** is a named, replay-safe version gate declared on a workflow (`patches: { <name>: boolean }`) so you can evolve workflow code while existing instances are still running.
 
-A **patch** is a named, deterministic **branch point** you declare on a workflow so you can change a durable body without breaking the histories that are already in flight. You list patches on the definition, then read one in the body with `await ctx.patches.<name>`—which resolves to a `boolean`—and take the new code path or the legacy one accordingly.
-
-```typescript
-patches: { antifraud: true, legacyRetry: false }
-```
-
-The boolean **in the definition** is the **rollout state** of the patch, not a per-instance value:
-
-- **`true` — active.** New executions take the patched (new) code path.
-- **`false` — deprecated.** New executions take the legacy path, but histories that already entered the patched branch keep replaying it.
-
-The boolean you read in the body (`await ctx.patches.antifraud`) is the **recorded decision** for *this* instance: the engine persists each patch check, so replay observes the same answer it observed the first time.
-
-## Why it exists
-
-Workflow bodies are **durable and replayed**: the engine requires that replaying the same code reaches the same recorded operations, in the same order, observing the same recorded results. That guarantee is what makes a half-finished workflow resumable—but it is also what makes naive edits dangerous. Change the body of a workflow that has live instances, and replay can diverge from the recorded history, breaking the instance.
-
-A patch is the escape hatch. It turns “I edited the code” into a **recorded, deterministic decision**: a brand-new execution sees the patch as active and runs the new branch; an old history that already committed the legacy branch continues down the legacy branch on replay. Both replay deterministically because the decision was written into history at the patch check, not re-derived from the current source.
-
-The intended **lifecycle** is three-step:
-
-1. **Introduce** the patch as `true`. New runs adopt the new behavior; in-flight runs keep their recorded decision.
-2. **Deprecate** to `false` once no live history still needs the legacy branch. New runs stop taking the patched path.
-3. **Remove** the patch and the legacy branch entirely when nothing references it.
-
-## What it is NOT
-
-- **Not** “patch + replay,” the operator workflow for resolving a halt by deploying fixed code and replaying. That reuses the word *patch* for a redeploy-and-resume operation; the `ctx.patches` primitive is a versioning gate inside the body. Keep them distinct.
-- **Not** a per-instance runtime flag you toggle from a client or set from inside the body. The accessor is **read-only**—there is no setter. The definition boolean is the only control surface, and it governs rollout, not individual instances.
-- **Not** a suspending or dispatched operation. Reading a patch is an **awaitable read**: it flushes the buffer, then resolves immediately with a boolean. It does not wait on anything external.
-- **Not** schema-typed like channels, streams, attributes, or events. Patch values are plain booleans.
-
-## Examples
-
-**Declaring patches**
+Inside `execute` (and inside `ctx.scope` callbacks), `ctx.patches.<name>` is a **synchronous `boolean` getter**:
 
 ```typescript
-const flight = defineWorkflow({
-  name: "flight",
-  args: z.object({ flightId: z.string() }),
+import { z } from "zod";
+import { defineWorkflow } from "natalia";
+
+const checkout = defineWorkflow({
+  name: "checkout",
+  args: z.object({ orderId: z.string() }),
   metadata: z.undefined(),
-  result: z.void(),
+  result: z.object({ ok: z.boolean() }),
+  identity: {
+    schema: z.object({ orderId: z.string() }),
+    deriveIdentity: ({ args }) => ({ orderId: args.orderId }),
+    deriveIdempotencyKey: (id) => `checkout:${id.orderId}`,
+  },
   patches: {
-    antifraud: true,    // active: new runs take the patched path
-    legacyRetry: false, // deprecated: only replaying histories take it
+    antifraudV2: true,
   },
-  steps: { fraudCheck },
+  steps: { fraudCheckV1, fraudCheckV2 },
   async execute(ctx) {
-    // …
-    return undefined;
+    if (ctx.patches.antifraudV2) {
+      await ctx.steps.fraudCheckV2({ orderId: ctx.args.orderId });
+    } else {
+      await ctx.steps.fraudCheckV1({ orderId: ctx.args.orderId });
+    }
+    return { ok: true };
   },
 });
 ```
 
-**Branching on a patch in the body**
+## Live and replay evaluation rules
 
-```typescript
-if (await ctx.patches.antifraud) {
-  const result = await ctx.join(ctx.steps.fraudCheck({ flightId: ctx.args.flightId }));
-  // new behavior, only on executions started after the patch went active
-} else {
-  // legacy path, preserved for histories already in flight
-}
-```
+`ctx.patches` properties are non-enumerable getters, so logging or spreading `ctx` never records accidental patch markers. On the first read of `ctx.patches.<name>` within an instance:
 
-**Reading a patch inside a scope**
+| Execution state | Value returned by `ctx.patches.<name>` | Persistence |
+| --- | --- | --- |
+| **Live run** (not yet recorded for `<name>`) | Current boolean from `patches.<name>` on the definition | Buffered `patch_check` marker committed with the next batch (first-read-wins for `<name>`). |
+| **Replay with recorded marker** | Recorded boolean from the history marker | Reuses recorded decision regardless of current definition boolean. |
+| **Replay past point with no marker** (instance ran past this point before the patch existed) | `false` | Takes the legacy `else` branch deterministically. |
+| **Replay encountering a marker for a removed patch** | Ignored | History markers for deleted patch names are skipped safely. |
 
-The accessor is available wherever the body runs, including inside a `ctx.scope` callback:
+## Rollout lifecycle
 
-```typescript
-await ctx.scope("checkout", { /* entries */ }, async (ctx, handles) => {
-  if (await ctx.patches.antifraud) {
-    // new
-  } else {
-    // legacy
-  }
-});
-```
-
-> **Note on replay semantics.** The *intent*—new runs follow the definition boolean, in-flight histories keep their recorded decision—is the contract. The precise engine rule for how flipping a patch from `true` to `false` interacts with a replaying instance that has *not yet* reached the patch check is governed by the execution model rather than this primitive’s surface; treat the lifecycle above as the authoritative behavior to design against.
+1. **Introduce (`patches: { myChange: true }`)** — branch with `if (ctx.patches.myChange) { /* new */ } else { /* legacy */ }`. New instances record `true`; in-flight instances that already passed the check take `false`. If you need to roll back for new runs without breaking runs that already took `true`, flip `myChange: false`.
+2. **Retire** — once no live workflow instances remain on the `false` path (including older live instances without the marker), delete `myChange` from `patches` and keep only the new branch body. Recorded markers for `myChange` in remaining histories are ignored on replay.

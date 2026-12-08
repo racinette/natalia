@@ -1,135 +1,120 @@
 # Operator sessions
 
-Operator-facing reads and writes against durable engine state run inside an explicit **session**. A session is the unit of work the storage driver provides: snapshot reads, queries, mutations, and (when the backend supports it) atomic batches of those operations together.
-
-Construct a client with a **storage driver**. The driver defines what `session.raw` is (for example, an open database transaction on Postgres) and advertises **capabilities** on each session.
+Unbound calls on `client.*` run in an implicit one-shot transaction. When you need multiple reads and mutations to share one consistent snapshot or commit atomically together — or when you want Natalia operations to participate in an application transaction you already opened — use a **session-bound client** (`client.session` or `client.adoptSession`).
 
 ## Quick start
 
 ```typescript
 import { createWorkflowClient } from "natalia";
-import { postgresDriver } from "./postgres-driver"; // your driver package
+import { eq } from "natalia/search";
+import { postgresDriver } from "./postgres-driver";
+import { orderWorkflow } from "./workflows";
 
-const client = createWorkflowClient({ orderWorkflow }, postgresDriver);
+const client = createWorkflowClient({ order: orderWorkflow }, postgresDriver);
 
-await client.session(async (session) => {
-  const halted = await client.workflows.order.find(
-    session,
+// Single one-shot calls use `client` directly:
+const { handle, created } = await client.workflows.order.start(
+  { orderId: "o-101" },
+  { metadata: undefined },
+);
+
+// Multi-operation atomic read-decide-act uses `client.session`:
+await client.session(async (s) => {
+  const haltedBlocks = await s.compensations.steps.bookHotel.find(
     ({ status }) => eq(status, "halted"),
     { fields: { id: true, args: true }, limit: 50 },
   );
 
-  for (const wf of halted) {
-    await wf.skip(session, { orderId: wf.row.args.orderId, status: "expired" });
+  for (const block of haltedBlocks) {
+    await block.skip({ kind: "manual_refund" });
   }
 });
 ```
 
-Every **snapshot / command** operator call in that callback receives the same `session` as its **first argument**. The driver opens the session before the callback runs and finalizes it when the callback completes or throws.
+Inside `client.session(async (s) => ...)`, call methods on `s.*` (and on handles obtained from `s.*`). The driver opens the transaction before the callback runs, commits when the callback resolves, and rolls back if the callback throws. Using `s` or any handle bound to `s` after the callback settles throws `SessionClosedError`.
+
+> [!WARNING]
+> Inside a `client.session(async (s) => ...)` callback, always call `s.*` rather than unbound `client.*`. Unbound `client.*` calls (including watch calls like `execute` and `wait`) acquire a separate connection from the pool, which bypasses the open transaction snapshot and will self-deadlock on a single-connection pool. To rebind an existing identity inside a session without I/O, call `s.workflows.<def>.get(identity)`.
 
 ## Obtaining a session
 
 | Entry | When to use |
-|-------|-------------|
-| `client.session(fn)` | Normal operator scripts. The driver owns acquire and finalize. |
-| `client.adoptSession(raw)` | Natalia IO inside a **foreign transaction** you already started. You own finalize; Natalia does not commit or roll back an adopted session. |
+| --- | --- |
+| `client.*` (unbound) | Single queries, starts, commands, handler registrations, and all long-poll watch calls. |
+| `client.session(fn)` | Multi-operation operator scripts where the storage driver owns transaction acquire, commit, and rollback. |
+| `client.adoptSession(raw)` | Natalia reads and commands inside a **foreign transaction** your application already opened. Your code owns commit and rollback. |
 
-**Adopt** requires an **already-started transaction** (or the driver’s equivalent). Pass the same handle you use for other work in that unit:
+### Adopting a foreign transaction
 
 ```typescript
 await appDb.transaction(async (foreignTx) => {
-  const session = client.adoptSession(foreignTx);
+  const s = client.adoptSession(foreignTx);
 
-  await nataliaHandle.fetchRow(session, { fields: { status: true } });
-  await appDb.insert(auditTable).values({ ... });
-
-  // foreignTx commits here — session.raw === foreignTx throughout
+  const { handle } = await s.workflows.order.start(
+    { orderId: "o-102" },
+    { metadata: undefined },
+  );
+  await handle.channels.payment.send({ amount: 2500 });
+  await appDb.insert(auditTable).values({ orderId: "o-102" });
+  // foreignTx commits both the application row and the Natalia start + channel send together
 });
 ```
 
-## Session shape
+## Session metadata and capabilities
+
+Every bound session `s` exposes `OperatorSession<TRaw>` metadata alongside the client namespaces (`s.workflows`, `s.requests`, `s.queues`, `s.topics`, `s.schedules`, `s.compensations`):
 
 ```typescript
 interface OperatorSession<TRaw> {
   readonly capabilities: {
-    readonly atomic: boolean;   // multi-op batches behave as one unit
+    readonly atomic: boolean;   // multi-op batches commit or roll back as one unit
     readonly isolated: boolean; // reads share a consistent snapshot
   };
   readonly origin: "engine" | "adopted";
-  readonly raw: TRaw; // driver handle for the open scope; present for the whole session
+  readonly raw: TRaw;           // underlying driver transaction handle
 }
 ```
 
-Query `session.capabilities` when operator logic depends on backend semantics. Weaker drivers may report `atomic: false` while still exposing the same API.
+## Snapshot / command IO vs Watch IO
 
-Use `session.raw` for side SQL or driver calls that must share the same scope as Natalia IO inside `client.session` or an adopted session.
+### Snapshot and command methods (available on both `client.*` and `s.*`)
 
-## Two classes of operator IO
-
-### Snapshot / command — session required (first argument)
-
-Short-lived durable access: point reads, queries, counts, mutations.
+Short-lived database operations: starts, queries, row fetches, signals, channel sends, non-blocking reads, dead-letter actions, request resolutions, and schedule commands.
 
 ```typescript
-await handle.fetchRow(session, { fields: { status: true } });
-await client.workflows.order.find(session, ({ status }) => eq(status, "running"));
-await handle.skip(session, result, { strategy: "sigkill" });
-await handle.streams.metrics.readNowait(session, 0);
-await handle.channels.approval.send(session, { approved: true });
-await client.workflows.order.start(session, {
-  args: { orderId: "o-1" },
-  metadata: undefined,
-});
-await deadLetter.retry(session);
-await request.resolve(session, response);
+const { handle } = await s.workflows.order.start({ orderId: "o-1" }, { metadata: undefined });
+await handle.fetchRow({ fields: { status: true } });
+await s.workflows.order.find(({ status }) => eq(status, "running"));
+await handle.channels.approval.send({ approved: true });
+await handle.streams.metrics.readNowait(0);
+await handle.attributes.progress.getNowait();
+await handle.events.orderReady.isSet();
+await handle.sigterm();
+await deadLetter.retry();
+await request.resolve(response);
 ```
 
-`.get(id)` on namespaces is synchronous identity grounding only — no session.
+### Watch methods and worker registrations (available on unbound `client.*` only)
 
-Handler-runtime namespaces inside workflow and queue/request callbacks (`ctx.attempts`, `info.attempts`, …) do not take a session; the engine owns storage scope there.
+Long-poll waits hold no open database transaction while waiting for notifications, so they exist exclusively on unbound `client.*` and handles obtained from `client.*` — TypeScript omits them from `s.*` at compile time:
 
-### Watch — no session
-
-Long-lived waits: block until state appears or the instance reaches a terminal disposition. Pass **`signal`** only (native `AbortSignal` helpers).
+- `client.workflows.<def>.execute(args, opts)`
+- `handle.wait({ signal })`
+- `handle.streams.<name>.read(offset, { signal })`
+- `handle.events.<name>.wait({ signal })`
+- `handle.attributes.<name>.get({ afterVersion, signal })`
+- Process-level registrations: `registerHandler`, `registerConsumer`, `registerBatchConsumer`
 
 ```typescript
-await handle.streams.metrics.read(offset, { signal: AbortSignal.timeout(60_000) });
-await handle.events.orderReady.wait({ signal });
-await handle.wait({ signal });
+const handle = client.workflows.order.get({ orderId: "o-1" });
+await handle.events.orderReady.wait({ signal: AbortSignal.timeout(60_000) });
+await handle.streams.metrics.read(0, { signal: AbortSignal.timeout(60_000) });
+const terminal = await handle.wait({ signal: AbortSignal.timeout(300_000) });
 ```
 
-Watch IO performs a short snapshot, releases any transactional scope, waits on the driver’s notification path, then reads again to deliver the result. Do not wrap tail-follow loops in `client.session` — iterate with watch `read` calls instead.
+## Related guides
 
-## Read-decide-act
-
-Keep inspection and mutation in one `client.session` callback so they share one session:
-
-```typescript
-await client.session(async (session) => {
-  const blocks = await order.compensations.steps.bookHotel.find(
-    session,
-    ({ status }) => eq(status, "halted"),
-    { fields: { args: true } },
-  );
-
-  for (const block of blocks) {
-    await block.skip(session, { kind: "abandoned" });
-  }
-
-  await order.skip(session, { orderId: "…", status: "force-cleared" }, {
-    strategy: "sigkill",
-  });
-});
-```
-
-## Workflow body
-
-Workflow `execute` and compensation `undo` do not take a session. The engine schedules their buffered writes inside its own durable batch commit.
-
-## Related primitives
-
-- [Streams](./primitives/streams.md) — `readNowait(session, offset)` for snapshots; blocking `read(offset, { signal })` for watch
-- [Events](./primitives/events.md) — `isSet(session)` for snapshots; `wait({ signal })` for watch
-- [Queues](./primitives/queues.md) — dead-letter operator actions
-- [Requests](./primitives/requests.md) — manual resolution and compensation operator actions
-- [Resolving requests asynchronously](./resolving-requests-asynchronously.md) — atomic resolution with foreign transactions via `adoptSession`
+- [Streams](./primitives/streams.md) — `readNowait(offset)` snapshots vs blocking `read(offset, { signal })`
+- [Events](./primitives/events.md) — `isSet()` snapshots vs `wait({ signal })`
+- [Attributes](./primitives/attributes.md) — `getNowait()` snapshots vs `get({ afterVersion, signal })`
+- [Resolving requests asynchronously](./resolving-requests-asynchronously.md) — atomic request resolution with `adoptSession`

@@ -1,21 +1,21 @@
 # Explicit workflow and compensation contracts
 
-Workflow and compensation authoring require **explicit schemas** at definition time and **explicit keys** at invocation time. There are no omission fallbacks for empty slots.
+Workflow, schedule, and compensation definitions declare explicit schemas for inputs, metadata, and outputs, and invocations pass positional `(args, opts)` with explicit `metadata`.
 
 ## Definition time
 
-Every workflow — whether created with `defineWorkflowHeader`, `defineWorkflowInterface`, or `defineWorkflow` — must declare:
+Every workflow (`defineWorkflowHeader`, `defineWorkflowInterface`, `defineWorkflow`) declares:
 
 | Field | When empty | Example |
 | --- | --- | --- |
-| **`args`** | No start payload | `z.undefined()` |
-| **`metadata`** | No operator metadata | `z.undefined()` |
-| **`result`** | No meaningful completion value | `z.void()` |
-| **`identity`** | Always required — see [Workflow identity](./primitives/workflow-identity.md) | `schema` + `deriveIdempotencyKey`; optional `deriveIdentity` |
+| `args` | No start payload | `z.undefined()` |
+| `metadata` | No caller metadata | `z.undefined()` |
+| `result` | No completion payload | `z.void()` |
+| `identity` | Required for top-level workflows; omitted for child-only workflows | `{ schema, deriveIdempotencyKey, deriveIdentity? }` |
 
-Optional maps (`errors`, `channels`, `streams`, …) stay optional: omit the slot when the workflow does not use that feature.
+Persisted JSONB-backed schemas (`args`, `result`, step `args`/`result`, queue `message`, request `payload`/`response`, topic `record`/`metadata`, schedule `params`) statically require JSON-serializable decoded outputs (primitives, plain objects, arrays, `void`/`undefined`, plus `Date` for coerced schemas like `z.coerce.date()`), rejecting `bigint`, `Map`, `Set`, `symbol`, and functions at compile time.
 
-Compensable **steps** and **requests** declare an explicit **`compensation.result`** schema. Use **`z.void()`** when `undo` / the compensation handler has no structured return.
+Compensable **steps** and **requests** declare an explicit `compensation.result` schema (`z.void()` when there is no structured return):
 
 ```typescript
 const notify = defineStep({
@@ -24,11 +24,9 @@ const notify = defineStep({
   result: z.object({ sent: z.boolean() }),
   compensation: {
     result: z.void(),
-    async undo(_ctx) {
-      return undefined;
-    },
+    async undo() {},
   },
-  async execute(ctx) {
+  async execute() {
     return { sent: true };
   },
 });
@@ -43,53 +41,47 @@ const reserve = defineRequest({
 });
 ```
 
-Request compensation is always **`compensation: { result, errors? }`**. Register the handler on the client; the definition does not accept inline `undo`.
-
 ## Invocation time
 
-Starts and attached child calls require an options bag with explicit **`args`** and **`metadata`**. When the schema decodes to `undefined`, pass the key with value **`undefined`**. Globally addressable starts also follow [workflow identity](./primitives/workflow-identity.md): pass **`identity`** when the definition has no `deriveIdentity`; omit `identity` when `deriveIdentity` is declared. Start options never include `idempotencyKey`.
+All workflow starts and child workflow calls use positional `(args, opts)`. Pass `undefined` for `args` or `opts.metadata` when the corresponding schema is `z.undefined()`.
 
 ```typescript
 // Client root start — explicit identity (no deriveIdentity on definition)
-await client.workflows.report.start(session, {
-  args: { month: "2026-06" },
-  metadata: { tenantId: "acme" },
-  identity: { tenantId: "acme", month: "2026-06" },
-});
+const { handle } = await client.workflows.report.start(
+  { month: "2026-06" },
+  {
+    metadata: { tenantId: "acme" },
+    identity: { tenantId: "acme", month: "2026-06" },
+  },
+);
 
-await client.workflows.noop.start(session, {
-  args: undefined,
+await client.workflows.noop.start(undefined, {
   metadata: undefined,
   identity: { key: "noop-1" },
 });
 
-// Client root start — derived identity (deriveIdentity on definition)
-await client.workflows.processOrder.start(session, {
-  args: { orderId: "o-1" },
-  metadata: { tenantId: "acme" },
-});
-
-// Attached child (inside execute)
-await ctx.childWorkflows.processOrder(
+// Client root start — derived identity (deriveIdentity declared on definition)
+await client.workflows.processOrder.start(
   { orderId: "o-1" },
-  { metadata: undefined },
+  { metadata: { tenantId: "acme" } },
 );
 
-// External root start — derived identity on target
-await ctx.externalWorkflows.reconcile.start(
+// Attached child call (inside execute or undo)
+await ctx.childWorkflows.processOrder(
+  { orderId: "o-1" },
+  { metadata: undefined, deadline: 120 },
+);
+
+// External root start (inside execute or undo)
+ctx.externalWorkflows.reconcile.start(
   { window: "2026-06-29" },
-  { metadata: undefined },
+  { metadata: undefined, delay: 60 },
 );
 ```
 
-Child calls always pass a second argument (the start-options bag). Execution deadlines (`deadlineSeconds` / `deadlineUntil`) belong in that same bag together with **`metadata`**.
+Optional start timing controls (`delay?: TimeBoundary` and `deadline?: TimeBoundary`, where `TimeBoundary = number | Date`) and `seed?: string` live in the same `opts` bag alongside `metadata`.
 
-## Header layering
+## Related guides
 
-Graph references use **`WorkflowReference`** (`defineWorkflowHeader`). The full public contract is **`WorkflowHeader`** (`WorkflowInterface`, `WorkflowDefinition`). See [Workflow contract authoring](./header-interface-implementation.md) for the header → interface → implementation chain.
-
-## Type regression
-
-`src/types-regression-tests/21_explicit_contracts.ts` locks invocation and compensation rules. `src/types-regression-tests/20_contract_layer_wiring.ts` covers interface `.implement()` wiring with explicit schemas.
-
-See the [documentation index](./README.md) for primitive guides and divergence trackers.
+- [Workflow identity](./primitives/workflow-identity.md) — derived vs explicit identity and child-only workflows
+- [Workflow contract authoring](./header-interface-implementation.md) — header → interface → implementation layering

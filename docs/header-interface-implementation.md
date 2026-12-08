@@ -1,42 +1,39 @@
 # Workflow contract authoring: header, interface, implementation
 
-This document describes how workflow contracts are layered and which authoring API to use at each level.
+Workflow contracts can be authored in a single `defineWorkflow` call or split across three layers (`defineWorkflowHeader` → `.extend` → `.implement`) so services and clients can share public types and break circular workflow references without importing execution bodies.
 
-## What you need to start a workflow
+## Contract fields and start shape
 
-Every workflow declares locked fields up front:
+Every workflow header or definition declares:
 
-- **`name`** — definition name.
-- **`args`** — start payload schema. Use `z.undefined()` when the workflow takes no input.
-- **`metadata`** — operator/context metadata schema. Use `z.undefined()` when there is none.
-- **`result`** — completion schema. Use `z.void()` when the workflow returns nothing meaningful.
-- **`identity`** — [workflow identity](./primitives/workflow-identity.md) block (`schema`, `deriveIdempotencyKey`, optional `deriveIdentity`).
+- **`name`** — definition name literal.
+- **`args`** — start payload schema (`z.undefined()` when empty).
+- **`metadata`** — caller/operator metadata schema (`z.undefined()` when empty).
+- **`result`** — completion schema (`z.void()` when empty).
+- **`identity`** — [workflow identity](./primitives/workflow-identity.md) block for top-level workflows, or omitted for child-only workflows.
 
-Optional maps (`errors`, `channels`, …) follow the same explicit pattern: declare a schema, or omit the slot entirely when the workflow does not use that feature.
-
-When you **start** a workflow — from the client, from an attached child call, or from an external start — pass **`args`** and **`metadata`** in the start options (use `undefined` when the schema is `z.undefined()`). If the workflow has no `deriveIdentity`, also pass **`identity`**. Start options never include `idempotencyKey`. See [Workflow identity](./primitives/workflow-identity.md).
+Starts everywhere take positional `(args, opts)`:
 
 ```typescript
-await client.workflows.report.start(session, {
-  args: { month: "2026-06" },
-  metadata: { tenantId: "acme" },
-  identity: { tenantId: "acme", month: "2026-06" },
-});
+await client.workflows.report.start(
+  { month: "2026-06" },
+  {
+    metadata: { tenantId: "acme" },
+    identity: { tenantId: "acme", month: "2026-06" },
+  },
+);
 
-await client.workflows.processOrder.start(session, {
-  args: { orderId: "o-42" },
-  metadata: { tenantId: "acme" },
-  // identity derived via deriveIdentity on the definition
-});
+await client.workflows.processOrder.start(
+  { orderId: "o-42" },
+  { metadata: { tenantId: "acme" } },
+);
 ```
 
 ## Three layers
 
 ### 1. Header (`defineWorkflowHeader`)
 
-The **minimal graph reference** for a workflow: the locked contract fields above (including **`identity`**), optional **channels**, and optional **errors**.
-
-`defineWorkflowHeader` produces a **`WorkflowReference`**. Use it to break import cycles and to type **`childWorkflows`** / **`externalWorkflows`** slots without pulling in full implementations.
+The minimal graph reference (`WorkflowReference`): locked core fields (`name`, `args`, `metadata`, `result`, optional `identity`), optional `channels`, and optional `errors`. Use headers to break import cycles across `childWorkflows` and `externalWorkflows`.
 
 ```typescript
 const fulfillOrderHeader = defineWorkflowHeader({
@@ -58,49 +55,24 @@ const fulfillOrderHeader = defineWorkflowHeader({
 });
 ```
 
-### 2. Interface (`defineWorkflowInterface` or `header.extend`)
+### 2. Interface (`header.extend` or `defineWorkflowInterface`)
 
-The **public** contract: everything a client can discover and introspect — streams, events, step *interfaces*, requests, child-workflow references, patches, retention knobs, and so on. No `execute`, no step bodies, no request handlers.
+The full public contract (`WorkflowHeader`): adds client-visible declarations (`streams`, `events`, `attributes`, step interfaces, `requests`, `queues`, `topics`, `schedules`, `childWorkflows`, `patches`, `rng`, `retention`, `evictAfterSeconds`).
 
-This layer satisfies **`WorkflowHeader`**, the full public contract type used by clients and operator surfaces.
+Header-locked fields (`name`, `args`, `metadata`, `result`, `errors`, `channels`, `identity`) are fixed on the header and cannot be overridden in `.extend({ ... })`.
+
+When a client holds a handle typed only from a `WorkflowHeader` reference, calling `handle.extend(fulfillOrderInterface)` widens the handle to the full public interface without I/O.
 
 ### 3. Implementation (`interface.implement` or `defineWorkflow`)
 
-What the executor runs: concrete **`execute`**, step bodies, request handler registration targets, compensation **`undo`** callbacks, and wiring such as **`externalWorkflows`**.
-
-When a workflow already has a header or interface, call **`.implement({ execute, … })`**. Use **`defineWorkflow({ … })`** directly for self-contained workflows that do not need the layered graph.
-
-## Why `externalWorkflows` is not on the interface
-
-External workflows are **independent roots** you **create** (`.start`) or **reference** (`.get`). Interaction is **send-only** through **channels** — not a typed handle to another workflow's lifecycle.
-
-Declare **`externalWorkflows`** on **`.implement({ externalWorkflows, … })`** so **`ctx.externalWorkflows`** stays an implementation-only surface.
-
-## Authoring hierarchy
-
-Follow **header → interface → implementation** when you want explicit layering and reusable step interfaces.
-
-### `header.extend({ … })`
-
-Move from **header → interface** with **`defineWorkflowHeader(…).extend({ … })`**:
-
-- Header-locked fields (`name`, `args`, `metadata`, `result`, `errors`, `channels`, **`identity`**) cannot appear in the extend payload.
-- Runtime rejects any of those keys on the extend object.
-
-The extend payload adds public fields only (streams, events, step interfaces, child-workflow references, …).
-
-### `interface.implement({ … })`
-
-Move from **interface → implementation** with **`.implement({ execute, steps, …, externalWorkflows? })`**.
+The executable `WorkflowDefinition`: supplies concrete `execute`, step implementations, and implementation-only `externalWorkflows` dependencies.
 
 ## Summary
 
-| Layer              | Type (conceptual)   | Role                                                                 |
-| ------------------ | ------------------- | -------------------------------------------------------------------- |
-| **Header**         | `WorkflowReference` | Minimal graph reference; **channels** are the typed ingress.         |
-| **Interface**      | `WorkflowHeader`    | Full public, client-introspectable surface.                          |
-| **Implementation** | `WorkflowDefinition`| Runnable graph: `execute`, concrete steps/requests, compensations.   |
+| Layer | Conceptual type | Role |
+| --- | --- | --- |
+| **Header** | `WorkflowReference` | Graph-safe reference for `childWorkflows`, `externalWorkflows`, and `defineSchedule`. |
+| **Interface** | `WorkflowHeader` | Full public contract for `createWorkflowClient` and operator introspection. |
+| **Implementation** | `WorkflowDefinition` | Executable definition registered on `WorkflowEngine`. |
 
-**Authoring path:** `defineWorkflowHeader` → `.extend` (additive public fields) → `.implement` (implementation-only extras like `externalWorkflows`).
-
-For required schemas and invocation keys, see [Explicit contracts](./explicit-contracts.md). For identity declaration and start/get lookup, see [Workflow identity](./primitives/workflow-identity.md).
+See [Explicit contracts](./explicit-contracts.md) and [Workflow identity](./primitives/workflow-identity.md) for schema and identity rules.

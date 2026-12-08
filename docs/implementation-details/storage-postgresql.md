@@ -145,7 +145,7 @@ FROM moved_events;
 
 ## Cross-Table Idempotency & Introspection
 
-### Duplicate `start` (#12)
+### Duplicate `start`
 
 A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Duplicate starts are serialized per `(workflow_name, idempotency_key)` with a transaction-scoped advisory lock:
 
