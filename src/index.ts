@@ -55,4 +55,5 @@ export { buildStorageSchemaCatalog } from "./internal/schema-catalog";
 
 // Public API - Errors
 export { EngineShutdownError, SessionClosedError } from "./internal/errors";
+export { ScopeNameCollisionError } from "./internal/scope-runtime-registry";
 export { SchemaValidationError } from "./internal/standard-schema";

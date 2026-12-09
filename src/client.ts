@@ -69,6 +69,7 @@ import {
 import {
   getStorageBackend,
   type BackendQuerySpec,
+  type PrimitivePlaneTarget,
   type RegisteredChildWorkflowMeta,
   type RegisteredWorkflowMeta,
   type StorageBackend,
@@ -167,52 +168,195 @@ async function decodeFieldIfPresent(
 }
 
 interface RawPrimitiveMapsLike {
+  readonly name?: string;
   readonly channels?: Record<string, unknown>;
   readonly streams?: Record<string, unknown>;
   readonly events?: Record<string, unknown>;
   readonly attributes?: Record<string, unknown>;
   readonly errors?: Record<string, unknown>;
+  readonly childWorkflows?: Record<string, RawPrimitiveMapsLike>;
+  readonly externalWorkflows?: Record<string, RawPrimitiveMapsLike>;
 }
 
-function buildPrimitivePlaneStubs(
-  decl: RawPrimitiveMapsLike | undefined,
-  mode: ClientMode,
-  assertAvailable: () => void,
-): {
+function isStandardSchema(val: unknown): val is StandardSchemaV1 {
+  return Boolean(val && typeof val === "object" && "~standard" in val);
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw (
+      signal.reason ??
+      new DOMException("The operation was aborted.", "AbortError")
+    );
+  }
+}
+
+async function runWatchLoop<TResult>(params: {
+  readonly subscribe: (triggerWake: () => void) => Promise<() => Promise<void>>;
+  readonly checkOnce: () => Promise<TResult | null>;
+  readonly pollMs: number;
+  readonly signal?: AbortSignal;
+  readonly assertAvailable: () => void;
+}): Promise<TResult> {
+  const { subscribe, checkOnce, pollMs, signal, assertAvailable } = params;
+  assertAvailable();
+  throwIfAborted(signal);
+
+  let wakeResolve: (() => void) | null = null;
+  let wakeSeq = 0;
+  const triggerWake = () => {
+    wakeSeq += 1;
+    if (wakeResolve) {
+      const r = wakeResolve;
+      wakeResolve = null;
+      r();
+    }
+  };
+
+  const unlisten = await subscribe(triggerWake);
+  try {
+    for (;;) {
+      assertAvailable();
+      throwIfAborted(signal);
+      const seenWakeSeq = wakeSeq;
+
+      const settled = await checkOnce();
+      if (settled !== null) {
+        return settled;
+      }
+
+      if (wakeSeq !== seenWakeSeq) {
+        continue;
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        const pollTimer = setTimeout(() => {
+          cleanup();
+          resolve();
+        }, pollMs);
+
+        const onAbort = () => {
+          cleanup();
+          reject(
+            signal?.reason ??
+              new DOMException("The operation was aborted.", "AbortError"),
+          );
+        };
+
+        const cleanup = () => {
+          clearTimeout(pollTimer);
+          signal?.removeEventListener("abort", onAbort);
+          if (wakeResolve === onNotify) {
+            wakeResolve = null;
+          }
+        };
+
+        const onNotify = () => {
+          cleanup();
+          resolve();
+        };
+
+        wakeResolve = onNotify;
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  } finally {
+    await unlisten();
+  }
+}
+
+function targetRootDefinitionName(target: PrimitivePlaneTarget): string {
+  switch (target.kind) {
+    case "workflow":
+      return target.definitionName;
+    case "child":
+      return target.parentDefinitionName;
+    case "comp":
+      return target.workflowDefinitionName;
+  }
+}
+
+function buildPrimitivePlane<TRaw>(params: {
+  readonly decl: RawPrimitiveMapsLike | undefined;
+  readonly target: PrimitivePlaneTarget;
+  readonly mode: ClientMode;
+  readonly runTx: TxRunner<TRaw>;
+  readonly getBackend: () => StorageBackend<TRaw>;
+  readonly getPollMs: () => number;
+  readonly assertAvailable: () => void;
+}): {
   readonly channels: Record<string, unknown>;
   readonly streams: Record<string, unknown>;
   readonly events: Record<string, unknown>;
   readonly attributes: Record<string, unknown>;
 } {
+  const { decl, target, mode, runTx, getBackend, getPollMs, assertAvailable } =
+    params;
   const channels: Record<string, unknown> = {};
   const streams: Record<string, unknown> = {};
   const events: Record<string, unknown> = {};
   const attributes: Record<string, unknown> = {};
+  const rootDefName = targetRootDefinitionName(target);
 
   if (decl?.channels) {
-    for (const chName of Object.keys(decl.channels)) {
+    for (const [chName, rawSchema] of Object.entries(decl.channels)) {
       channels[chName] = {
-        send: async (_data: unknown) => {
+        send: async (data: unknown) => {
           assertAvailable();
-          throw new Error("Not implemented");
+          if (isStandardSchema(rawSchema)) {
+            await validateStandardSchema(
+              rawSchema,
+              data,
+              `${rootDefName}.channels.${chName}`,
+            );
+          }
+          return runTx((backend, raw) =>
+            backend.sendChannelMessage(raw, target, chName, data),
+          );
         },
       };
     }
   }
 
   if (decl?.streams) {
-    for (const stName of Object.keys(decl.streams)) {
-      const reader: Record<string, unknown> = {
-        readNowait: async (_offset: number) => {
-          assertAvailable();
-          throw new Error("Not implemented");
-        },
-      };
-      if (mode === "unbound") {
-        reader.read = async (_offset: number, _opts?: unknown) => {
-          assertAvailable();
-          throw new Error("Not implemented");
+    for (const [stName, rawSchema] of Object.entries(decl.streams)) {
+      const readNowait = async (offset: number) => {
+        const res = await runTx((backend, raw) =>
+          backend.readStreamOffset(raw, target, stName, offset),
+        );
+        if (!res.ok) return res;
+        const decoded = isStandardSchema(rawSchema)
+          ? await validateStandardSchema(
+              rawSchema,
+              res.data,
+              `${rootDefName}.streams.${stName}`,
+            )
+          : res.data;
+        return {
+          ok: true as const,
+          status: "read" as const,
+          data: decoded,
+          offset: res.offset,
         };
+      };
+
+      const reader: Record<string, unknown> = { readNowait };
+      if (mode === "unbound") {
+        reader.read = async (
+          offset: number,
+          opts?: { readonly signal?: AbortSignal },
+        ) =>
+          runWatchLoop({
+            subscribe: (wake) =>
+              getBackend().subscribePrimitiveWatch(rootDefName, () => wake()),
+            checkOnce: async () => {
+              const snap = await readNowait(offset);
+              return snap.status === "not_set" ? null : snap;
+            },
+            pollMs: getPollMs(),
+            signal: opts?.signal,
+            assertAvailable,
+          });
       }
       streams[stName] = reader;
     }
@@ -220,35 +364,69 @@ function buildPrimitivePlaneStubs(
 
   if (decl?.events) {
     for (const evName of Object.keys(decl.events)) {
-      const accessor: Record<string, unknown> = {
-        isSet: async () => {
-          assertAvailable();
-          throw new Error("Not implemented");
-        },
-      };
+      const isSet = async () =>
+        runTx((backend, raw) => backend.checkEventSet(raw, target, evName));
+
+      const accessor: Record<string, unknown> = { isSet };
       if (mode === "unbound") {
-        accessor.wait = async (_opts?: unknown) => {
-          assertAvailable();
-          throw new Error("Not implemented");
-        };
+        accessor.wait = async (opts?: { readonly signal?: AbortSignal }) =>
+          runWatchLoop({
+            subscribe: (wake) =>
+              getBackend().subscribePrimitiveWatch(rootDefName, () => wake()),
+            checkOnce: async () => {
+              const snap = await isSet();
+              return snap.status === "not_set" ? null : snap;
+            },
+            pollMs: getPollMs(),
+            signal: opts?.signal,
+            assertAvailable,
+          });
       }
       events[evName] = accessor;
     }
   }
 
   if (decl?.attributes) {
-    for (const attrName of Object.keys(decl.attributes)) {
+    for (const [attrName, rawSchema] of Object.entries(decl.attributes)) {
+      const fetchAttr = async (afterVersion?: number) => {
+        const res = await runTx((backend, raw) =>
+          backend.getAttributeSnapshot(raw, target, attrName, afterVersion),
+        );
+        if (!res.ok) return res;
+        const decoded = isStandardSchema(rawSchema)
+          ? await validateStandardSchema(
+              rawSchema,
+              res.value,
+              `${rootDefName}.attributes.${attrName}`,
+            )
+          : res.value;
+        return {
+          ok: true as const,
+          status: "ok" as const,
+          value: decoded,
+          version: res.version,
+        };
+      };
+
       const accessor: Record<string, unknown> = {
-        getNowait: async () => {
-          assertAvailable();
-          throw new Error("Not implemented");
-        },
+        getNowait: () => fetchAttr(undefined),
       };
       if (mode === "unbound") {
-        accessor.get = async (_opts?: unknown) => {
-          assertAvailable();
-          throw new Error("Not implemented");
-        };
+        accessor.get = async (opts?: {
+          readonly signal?: AbortSignal;
+          readonly afterVersion?: number;
+        }) =>
+          runWatchLoop({
+            subscribe: (wake) =>
+              getBackend().subscribePrimitiveWatch(rootDefName, () => wake()),
+            checkOnce: async () => {
+              const snap = await fetchAttr(opts?.afterVersion);
+              return snap.status === "not_set" ? null : snap;
+            },
+            pollMs: getPollMs(),
+            signal: opts?.signal,
+            assertAvailable,
+          });
       }
       attributes[attrName] = accessor;
     }
@@ -274,6 +452,7 @@ export abstract class AbstractWorkflowClient<
   public readonly driver: TDriver;
   protected readonly schemaCatalog: StorageSchemaCatalog;
   private readonly rawWorkflowDefs: Readonly<Record<string, unknown>>;
+  private readonly rawWorkflowsByName = new Map<string, RawPrimitiveMapsLike>();
 
   public readonly workflows: {
     [K in keyof TWfs]: WorkflowClientAccessor<TWfs[K]>;
@@ -317,6 +496,26 @@ export abstract class AbstractWorkflowClient<
     this.driver = driver;
     this.rawWorkflowDefs = workflows;
     this.schemaCatalog = buildStorageSchemaCatalog(workflows, options);
+
+    const registerRawWfTree = (raw: RawPrimitiveMapsLike | undefined): void => {
+      if (!raw || typeof raw !== "object") return;
+      if (raw.name && !this.rawWorkflowsByName.has(raw.name)) {
+        this.rawWorkflowsByName.set(raw.name, raw);
+      }
+      if (raw.childWorkflows) {
+        for (const child of Object.values(raw.childWorkflows)) {
+          registerRawWfTree(child);
+        }
+      }
+      if (raw.externalWorkflows) {
+        for (const ext of Object.values(raw.externalWorkflows)) {
+          registerRawWfTree(ext);
+        }
+      }
+    };
+    for (const raw of Object.values(workflows)) {
+      registerRawWfTree(raw as RawPrimitiveMapsLike);
+    }
 
     const unboundRunner: TxRunner<InferSessionRaw<TDriver>> = async (fn) => {
       this.assertClientAvailable();
@@ -616,10 +815,30 @@ export abstract class AbstractWorkflowClient<
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
   ): WorkflowHandleExternal<AnyWorkflowHeader, TMode> {
-    const primitives = buildPrimitivePlaneStubs(rawWf, mode, assertAvailable);
+    const resolvedRawWf = rawWf ?? this.rawWorkflowsByName.get(wfMeta.name);
+    const primitives = buildPrimitivePlane({
+      decl: resolvedRawWf,
+      target: {
+        kind: "workflow",
+        definitionName: wfMeta.name,
+        id: grounding.id,
+        idempotencyKey: grounding.idempotencyKey,
+      },
+      mode,
+      runTx,
+      getBackend: () =>
+        getStorageBackend(this.driver) as StorageBackend<
+          InferSessionRaw<TDriver>
+        >,
+      getPollMs: () => this.getWorkflowWatchPollMs(),
+      assertAvailable,
+    });
 
     const childWorkflows: Record<string, unknown> = {};
     for (const [childSlot, childMeta] of Object.entries(wfMeta.childSlots)) {
+      const rawChild =
+        resolvedRawWf?.childWorkflows?.[childSlot] ??
+        this.rawWorkflowsByName.get(childMeta.name);
       childWorkflows[childSlot] = this.buildAttachedChildNamespace(
         wfMeta.name,
         {
@@ -628,6 +847,7 @@ export abstract class AbstractWorkflowClient<
           parentIsComp: false,
         },
         childMeta,
+        rawChild,
         mode,
         runTx,
         assertAvailable,
@@ -640,11 +860,15 @@ export abstract class AbstractWorkflowClient<
     )) {
       const targetMeta = this.schemaCatalog.workflowsByName.get(targetWfName);
       if (targetMeta) {
+        const rawTarget =
+          resolvedRawWf?.externalWorkflows?.[extSlot] ??
+          this.rawWorkflowsByName.get(targetMeta.name);
         externalWorkflows[extSlot] = this.buildExternalLineageNamespace(
           wfMeta.name,
           grounding,
           extSlot,
           targetMeta,
+          rawTarget,
           mode,
           runTx,
           assertAvailable,
@@ -1118,11 +1342,16 @@ export abstract class AbstractWorkflowClient<
 
   private buildAttachedChildHandle<TMode extends ClientMode>(
     parentDefinitionName: string,
+    parentRef: {
+      readonly workflowId?: string;
+      readonly idempotencyKey?: string;
+      readonly compId?: string;
+      readonly parentIsComp: boolean;
+    },
     resolveParentId: (
       backend: StorageBackend<InferSessionRaw<TDriver>>,
       raw: InferSessionRaw<TDriver>,
     ) => Promise<string | null>,
-    parentIsComp: boolean,
     childMeta: RegisteredChildWorkflowMeta,
     rawChild: RawPrimitiveMapsLike | undefined,
     childId: string,
@@ -1130,11 +1359,30 @@ export abstract class AbstractWorkflowClient<
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
   ): AttachedChildWorkflowExternalHandle<AnyWorkflowHeader, TMode> {
-    const primitives = buildPrimitivePlaneStubs(
-      rawChild,
+    const primitives = buildPrimitivePlane({
+      decl: rawChild ?? this.rawWorkflowsByName.get(childMeta.name),
+      target: {
+        kind: "child",
+        parentDefinitionName,
+        parentId: parentRef.parentIsComp
+          ? parentRef.compId
+          : parentRef.workflowId,
+        parentIdempotencyKey: parentRef.parentIsComp
+          ? undefined
+          : parentRef.idempotencyKey,
+        parentIsComp: parentRef.parentIsComp,
+        childSlot: childMeta.slot,
+        childId,
+      },
       mode,
+      runTx,
+      getBackend: () =>
+        getStorageBackend(this.driver) as StorageBackend<
+          InferSessionRaw<TDriver>
+        >,
+      getPollMs: () => this.getWorkflowWatchPollMs(),
       assertAvailable,
-    );
+    });
     const handle: Record<string, unknown> = {
       id: childId as AttachedChildWorkflowId<AnyWorkflowHeader>,
       attributes: primitives.attributes,
@@ -1149,7 +1397,7 @@ export abstract class AbstractWorkflowClient<
             raw,
             parentDefinitionName,
             parentId,
-            parentIsComp,
+            parentRef.parentIsComp,
             childMeta.slot,
             childId,
             opts?.fields,
@@ -1175,8 +1423,8 @@ export abstract class AbstractWorkflowClient<
         };
         return this.buildAttachedChildHandle(
           parentDefinitionName,
+          parentRef,
           resolveParentId,
-          parentIsComp,
           extMeta,
           c,
           childId,
@@ -1201,6 +1449,7 @@ export abstract class AbstractWorkflowClient<
       readonly parentIsComp: boolean;
     },
     childMeta: RegisteredChildWorkflowMeta,
+    rawChild: RawPrimitiveMapsLike | undefined,
     mode: TMode,
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
@@ -1228,10 +1477,10 @@ export abstract class AbstractWorkflowClient<
         assertAvailable();
         return this.buildAttachedChildHandle(
           parentDefinitionName,
+          parentRef,
           resolveParentId,
-          parentRef.parentIsComp,
           childMeta,
-          undefined,
+          rawChild,
           childId,
           mode,
           runTx,
@@ -1258,10 +1507,10 @@ export abstract class AbstractWorkflowClient<
           for (const item of items) {
             const handle = this.buildAttachedChildHandle(
               parentDefinitionName,
+              parentRef,
               resolveParentId,
-              parentRef.parentIsComp,
               childMeta,
-              undefined,
+              rawChild,
               item.id,
               mode,
               runTx,
@@ -1306,6 +1555,7 @@ export abstract class AbstractWorkflowClient<
     },
     slot: string,
     targetMeta: RegisteredWorkflowMeta,
+    rawTarget: RawPrimitiveMapsLike | undefined,
     mode: TMode,
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
@@ -1328,7 +1578,7 @@ export abstract class AbstractWorkflowClient<
         const idempotencyKey = targetMeta.deriveIdempotencyKey(decodedIdentity);
         return this.buildWorkflowHandle(
           targetMeta,
-          undefined,
+          rawTarget,
           { idempotencyKey },
           mode,
           runTx,
@@ -1353,7 +1603,7 @@ export abstract class AbstractWorkflowClient<
           for (const item of items) {
             const handle = this.buildWorkflowHandle(
               targetMeta,
-              undefined,
+              rawTarget,
               { id: item.id, idempotencyKey: item.idempotencyKey },
               mode,
               runTx,
@@ -1495,11 +1745,22 @@ export abstract class AbstractWorkflowClient<
       TMode
     > => {
       const wfDefForSub = knownWfDefName ?? workflowDefinitionNames[0] ?? "";
-      const primitives = buildPrimitivePlaneStubs(
-        undefined,
+      const primitives = buildPrimitivePlane({
+        decl: undefined,
+        target: {
+          kind: "comp",
+          workflowDefinitionName: wfDefForSub,
+          compId,
+        },
         mode,
+        runTx,
+        getBackend: () =>
+          getStorageBackend(this.driver) as StorageBackend<
+            InferSessionRaw<TDriver>
+          >,
+        getPollMs: () => this.getWorkflowWatchPollMs(),
         assertAvailable,
-      );
+      });
       return {
         id: compId as CompensationId<unknown>,
         attributes: primitives.attributes as never,

@@ -1,7 +1,10 @@
 import type {
   Attempt,
+  AttributeGetNowaitResult,
+  ChannelSendResult,
   CompensationBlockRow,
   DeadLetterRow,
+  EventCheckResult,
   HaltRecord,
   OperatorSession,
   Predicate,
@@ -14,9 +17,11 @@ import type {
   SearchSortDirection,
   SigkillOutcome,
   StorageDriver,
+  StreamReadNowaitResult,
   TopicConsumerRow,
   WorkflowId,
   WorkflowRow,
+  WorkflowStatus,
   WorkflowTerminalStatus,
   WorkflowTerminationReason,
 } from "../types";
@@ -193,6 +198,57 @@ export interface WorkflowNewEventInput {
   readonly payload?: unknown;
 }
 
+export type WorkflowOutboundCommand =
+  | {
+      readonly kind: "start_external";
+      readonly callerRootDefinitionName: string;
+      readonly callerWorkflowId: string;
+      readonly slot: string;
+      readonly targetDefinitionName: string;
+      readonly idempotencyKey: string;
+      readonly args: unknown;
+      readonly metadata: unknown;
+      readonly scheduledAt: Date | null;
+      readonly deadlineAt: Date | null;
+      readonly seed: string | null;
+    }
+  | {
+      readonly kind: "channel_send_external";
+      readonly targetDefinitionName: string;
+      readonly targetIdempotencyKey: string;
+      readonly channel: string;
+      readonly payload: unknown;
+    }
+  | {
+      readonly kind: "channel_send_child";
+      readonly rootDefinitionName: string;
+      readonly childId: string;
+      readonly channel: string;
+      readonly payload: unknown;
+    };
+
+export type PrimitivePlaneTarget =
+  | {
+      readonly kind: "workflow";
+      readonly definitionName: string;
+      readonly id?: string;
+      readonly idempotencyKey?: string;
+    }
+  | {
+      readonly kind: "child";
+      readonly parentDefinitionName: string;
+      readonly parentId?: string;
+      readonly parentIdempotencyKey?: string;
+      readonly parentIsComp: boolean;
+      readonly childSlot: string;
+      readonly childId: string;
+    }
+  | {
+      readonly kind: "comp";
+      readonly workflowDefinitionName: string;
+      readonly compId: string;
+    };
+
 export interface WorkflowBatchCommitInput {
   readonly definitionName: string;
   readonly workflowId: WorkflowId;
@@ -205,6 +261,7 @@ export interface WorkflowBatchCommitInput {
   readonly events: Readonly<Record<string, boolean>>;
   readonly patches: Readonly<Record<string, boolean>>;
   readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
 }
 
 export interface WorkflowHaltInput {
@@ -216,6 +273,7 @@ export interface WorkflowHaltInput {
   readonly events: Readonly<Record<string, boolean>>;
   readonly patches: Readonly<Record<string, boolean>>;
   readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
   readonly errorType: string | null;
   readonly errorMessage: string | null;
   readonly errorStacktrace: string | null;
@@ -241,6 +299,166 @@ export interface WorkflowFinalizeInput {
   readonly events: Readonly<Record<string, boolean>>;
   readonly patches: Readonly<Record<string, boolean>>;
   readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
+}
+
+export interface TryPopChannelAndCommitInput {
+  readonly target:
+    | {
+        readonly kind: "workflow";
+        readonly definitionName: string;
+        readonly workflowId: WorkflowId;
+        readonly expectedLeaseEpoch: number;
+      }
+    | {
+        readonly kind: "child";
+        readonly rootDefinitionName: string;
+        readonly rootWorkflowId: WorkflowId;
+        readonly rootExpectedLeaseEpoch: number;
+        readonly childId: string;
+      };
+  readonly channels: readonly string[];
+  readonly currentSeq: number;
+  readonly leaseOwner: string | null;
+  readonly leaseSeconds: number | null;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly precedingEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
+  readonly buildConsumedEvent: (msg: {
+    readonly seq: number;
+    readonly channel: string;
+    readonly payload: unknown;
+    readonly payloadIsUndefined: boolean;
+    readonly atMs: number;
+  }) => WorkflowNewEventInput;
+  readonly buildEmptyEvent?: (atMs: number, nextSeq: number) => WorkflowNewEventInput;
+  readonly parkIfEmpty?: { readonly wakeAt: Date };
+}
+
+export type TryPopChannelAndCommitResult =
+  | { readonly fenced: true }
+  | {
+      readonly fenced: false;
+      readonly found: true;
+      readonly channel: string;
+      readonly payload: unknown;
+      readonly payloadIsUndefined: boolean;
+      readonly atMs: number;
+      readonly newLastSeq: number;
+    }
+  | {
+      readonly fenced: false;
+      readonly found: false;
+      readonly parked: boolean;
+      readonly atMs: number;
+      readonly newLastSeq: number;
+    };
+
+export interface ChildWorkflowUpsertInput {
+  readonly rootDefinitionName: string;
+  readonly rootWorkflowId: WorkflowId;
+  readonly rootExpectedLeaseEpoch: number;
+  readonly childId: string;
+  readonly parentId: string;
+  readonly parentIsComp: boolean;
+  readonly childSlot: string;
+  readonly childDefinitionName: string;
+  readonly args: unknown;
+  readonly metadata: unknown;
+  readonly seed: string | null;
+  readonly scheduledAt: Date | null;
+  readonly deadlineAt: Date | null;
+}
+
+export interface ClaimedChildWorkflowSnapshot {
+  readonly id: string;
+  readonly parentId: string;
+  readonly childSlot: string;
+  readonly definitionName: string;
+  readonly status: WorkflowStatus;
+  readonly lastSeq: number;
+  readonly seed: string | null;
+  readonly args: unknown;
+  readonly metadata: unknown;
+  readonly result: unknown;
+  readonly resultDefined: boolean;
+  readonly error: {
+    readonly type: string | null;
+    readonly code?: string | null;
+    readonly message: string | null;
+    readonly details: unknown;
+  } | null;
+  readonly terminationReason: WorkflowTerminationReason | null;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly createdAt: Date;
+  readonly startedAt: Date;
+  readonly scheduledAt: Date | null;
+  readonly deadlineAt: Date | null;
+  readonly history: readonly WorkflowReplayEvent[];
+}
+
+export interface ChildWorkflowBatchCommitInput {
+  readonly rootDefinitionName: string;
+  readonly rootWorkflowId: WorkflowId;
+  readonly rootExpectedLeaseEpoch: number;
+  readonly childId: string;
+  readonly newLastSeq: number;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
+}
+
+export interface ChildWorkflowHaltInput {
+  readonly rootDefinitionName: string;
+  readonly rootWorkflowId: WorkflowId;
+  readonly rootExpectedLeaseEpoch: number;
+  readonly childId: string;
+  readonly lastSeq: number;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
+  readonly errorType: string | null;
+  readonly errorMessage: string | null;
+  readonly errorStacktrace: string | null;
+  readonly errorDetails: unknown;
+}
+
+export interface ChildWorkflowFinalizeInput {
+  readonly rootDefinitionName: string;
+  readonly rootWorkflowId: WorkflowId;
+  readonly rootExpectedLeaseEpoch: number;
+  readonly childId: string;
+  readonly status: WorkflowTerminalStatus;
+  readonly result?: unknown;
+  readonly resultDefined?: boolean;
+  readonly error?: {
+    readonly type: string | null;
+    readonly code?: string | null;
+    readonly message: string | null;
+    readonly details: unknown;
+  } | null;
+  readonly terminationReason?: WorkflowTerminationReason | null;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
+}
+
+export interface ChildWorkflowTerminateInput {
+  readonly rootDefinitionName: string;
+  readonly rootWorkflowId: WorkflowId;
+  readonly rootExpectedLeaseEpoch: number;
+  readonly childId: string;
+  readonly reason: WorkflowTerminationReason;
 }
 
 export type WorkflowWaitSnapshot =
@@ -671,6 +889,63 @@ export interface StorageBackend<TRaw> {
     definitionName: string,
     target: { readonly id?: string; readonly idempotencyKey?: string },
   ): Promise<WorkflowWaitSnapshot>;
+
+  // --- Instance I/O primitive plane (channels, streams, events, attributes) ---
+  sendChannelMessage(
+    raw: TRaw,
+    target: PrimitivePlaneTarget,
+    channel: string,
+    payload: unknown,
+  ): Promise<ChannelSendResult>;
+
+  readStreamOffset(
+    raw: TRaw,
+    target: PrimitivePlaneTarget,
+    streamName: string,
+    offset: number,
+  ): Promise<StreamReadNowaitResult<unknown>>;
+
+  checkEventSet(
+    raw: TRaw,
+    target: PrimitivePlaneTarget,
+    eventName: string,
+  ): Promise<EventCheckResult>;
+
+  getAttributeSnapshot(
+    raw: TRaw,
+    target: PrimitivePlaneTarget,
+    attrName: string,
+    afterVersion?: number,
+  ): Promise<AttributeGetNowaitResult<unknown>>;
+
+  subscribePrimitiveWatch(
+    rootDefinitionName: string,
+    callback: (targetId: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  subscribeWorkflowChannel(
+    rootDefinitionName: string,
+    callback: (targetId: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  tryPopChannelAndCommitBatch(
+    input: TryPopChannelAndCommitInput,
+  ): Promise<TryPopChannelAndCommitResult>;
+
+  // --- Attached child workflow runtime lifecycle ---
+  upsertChildWorkflow(
+    input: ChildWorkflowUpsertInput,
+  ): Promise<ClaimedChildWorkflowSnapshot | null>;
+
+  commitChildWorkflowBatch(
+    input: ChildWorkflowBatchCommitInput,
+  ): Promise<boolean>;
+
+  haltChildWorkflow(input: ChildWorkflowHaltInput): Promise<boolean>;
+
+  finalizeChildWorkflow(input: ChildWorkflowFinalizeInput): Promise<boolean>;
+
+  terminateChildWorkflow(input: ChildWorkflowTerminateInput): Promise<boolean>;
 
   close?(): Promise<void>;
 }

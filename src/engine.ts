@@ -362,6 +362,8 @@ export class WorkflowEngine<
             snapshot,
             executorId: this.resolvedExecutorId,
             leaseSeconds,
+            channelPollIntervalMs:
+              this.config.polling?.channelPollIntervalMs ?? 200,
             defaultEvictAfterSeconds: this.config.defaultEvictAfterSeconds,
             logger: this.config.logger,
             abortSignal: runAbort.signal,

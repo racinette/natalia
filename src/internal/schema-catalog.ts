@@ -176,6 +176,44 @@ export function buildStorageSchemaCatalog(
     const compensableStepSlots: Record<string, string> = {};
     const compensableRequestSlots: Record<string, string> = {};
 
+    const visitChildDependencies = (childRaw: RawWorkflowLike): void => {
+      if (childRaw.requests) {
+        for (const req of Object.values(childRaw.requests)) {
+          registerRequest(req);
+        }
+      }
+      if (childRaw.queues) {
+        for (const q of Object.values(childRaw.queues)) {
+          registerQueue(q);
+        }
+      }
+      if (childRaw.topics) {
+        for (const t of Object.values(childRaw.topics)) {
+          registerTopic(t);
+        }
+      }
+      if (childRaw.schedules) {
+        for (const s of Object.values(childRaw.schedules)) {
+          registerSchedule(s);
+        }
+      }
+      if (childRaw.externalWorkflows) {
+        for (const [extSlot, extRaw] of Object.entries(
+          childRaw.externalWorkflows,
+        )) {
+          const extName = extRaw.name ?? extSlot;
+          if (!workflowsByName.has(extName)) {
+            visitWorkflow(extSlot, extRaw, false);
+          }
+        }
+      }
+      if (childRaw.childWorkflows) {
+        for (const nestedChild of Object.values(childRaw.childWorkflows)) {
+          visitChildDependencies(nestedChild);
+        }
+      }
+    };
+
     if (wf.childWorkflows) {
       for (const [childSlot, childRaw] of Object.entries(wf.childWorkflows)) {
         const childName = childRaw.name ?? childSlot;
@@ -186,6 +224,7 @@ export function buildStorageSchemaCatalog(
           metadataSchema: childRaw.metadata,
           resultSchema: childRaw.result,
         };
+        visitChildDependencies(childRaw);
       }
     }
 

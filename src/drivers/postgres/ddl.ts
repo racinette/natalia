@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.eventsLive)} (
   created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsLive}_wf_seq_idx`)} ON ${q(t.eventsLive)} (workflow_id, seq);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsLive}_stream_idx`)} ON ${q(t.eventsLive)} (workflow_id, slot, ((payload->>'offset')::int)) WHERE kind = 'stream_written';
 
 CREATE TABLE IF NOT EXISTS ${q(t.eventsArchive)} (
   finished_at  TIMESTAMPTZ NOT NULL,
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.eventsArchive)} (
   created_at   TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsArchive}_wf_seq_idx`)} ON ${q(t.eventsArchive)} (workflow_id, seq);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsArchive}_stream_idx`)} ON ${q(t.eventsArchive)} (workflow_id, slot, ((payload->>'offset')::int)) WHERE kind = 'stream_written';
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsArchive}_finished_idx`)} ON ${q(t.eventsArchive)} (finished_at);
 
 CREATE TABLE IF NOT EXISTS ${q(t.childrenLive)} (
