@@ -15,6 +15,7 @@ import type {
   DeadLetterHandleExternal,
   DeadLetterId,
   DeadLetterNamespaceExternal,
+  DeadLetterRetryOptions,
   DeadLetterRow,
   FetchRowOptions,
   FindOptions,
@@ -26,6 +27,7 @@ import type {
   Predicate,
   QueryPredicate,
   QueueHandlerAttempt,
+  QueueHandlerRegistrationOptions,
   QueueNamespaceExternal,
   RequestCompensationInstanceId,
   RequestCompensationNamespaceExternal,
@@ -60,12 +62,21 @@ import type {
 } from "./types";
 import type { StandardSchemaV1 } from "./types/standard-schema";
 import { createWhereScopeProxy } from "./types/search-query";
+import {
+  getNextCronTick,
+  parseCronExpression,
+  validateTimezone,
+} from "./internal/cron";
 import { SessionClosedError } from "./internal/errors";
+import { startQueueHandlerWorker } from "./internal/queue-worker";
 import {
   startRequestHandlerWorker,
   type RequestWorkerOptions,
-  type RunningRequestWorker,
 } from "./internal/request-worker";
+import {
+  startTopicConsumerWorker,
+  type TopicWorkerRegistrationOptions,
+} from "./internal/topic-worker";
 import { buildStorageSchemaCatalog } from "./internal/schema-catalog";
 import {
   validateStandardSchema,
@@ -519,7 +530,9 @@ export abstract class AbstractWorkflowClient<
   private readonly rawWorkflowDefs: Readonly<Record<string, unknown>>;
   private readonly rawWorkflowsByName = new Map<string, RawPrimitiveMapsLike>();
   private readonly rawStepsByName = new Map<string, RawStepDefLike>();
-  protected readonly registeredRequestWorkers = new Set<RunningRequestWorker>();
+  protected readonly registeredWorkers = new Set<{
+    readonly stop: () => Promise<void>;
+  }>();
 
   public readonly workflows: {
     [K in keyof TWfs]: WorkflowClientAccessor<TWfs[K]>;
@@ -755,8 +768,8 @@ export abstract class AbstractWorkflowClient<
   }
 
   protected async stopAllRegisteredWorkers(): Promise<void> {
-    const workers = [...this.registeredRequestWorkers];
-    this.registeredRequestWorkers.clear();
+    const workers = [...this.registeredWorkers];
+    this.registeredWorkers.clear();
     await Promise.allSettled(workers.map((w) => w.stop()));
   }
 
@@ -2369,9 +2382,9 @@ export abstract class AbstractWorkflowClient<
           options,
           pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
         });
-        this.registeredRequestWorkers.add(worker);
+        this.registeredWorkers.add(worker);
         return () => {
-          this.registeredRequestWorkers.delete(worker);
+          this.registeredWorkers.delete(worker);
           worker.unsubscribe();
         };
       };
@@ -2483,13 +2496,26 @@ export abstract class AbstractWorkflowClient<
           return decodeDeadLetter(row);
         });
       }) as DeadLetterHandleExternal["fetchRow"],
-      retry: async (_opts?: unknown) => {
-        assertAvailable();
-        throw new Error("Not implemented");
+      retry: async (opts?: DeadLetterRetryOptions) => {
+        const ttlSpecified = Boolean(
+          opts && "ttl" in opts && opts.ttl !== undefined,
+        );
+        const ttlVal = ttlSpecified ? opts!.ttl : undefined;
+        const ttlSeconds =
+          typeof ttlVal === "number" ? Math.max(0, ttlVal) : null;
+        const expiresAt = ttlVal instanceof Date ? ttlVal : null;
+        return runTx((backend, raw) =>
+          backend.retryDeadLetter(raw, queueName, id, {
+            ttlSpecified,
+            ttlSeconds,
+            expiresAt,
+          }),
+        );
       },
       purge: async () => {
-        assertAvailable();
-        throw new Error("Not implemented");
+        return runTx((backend, raw) =>
+          backend.purgeDeadLetter(raw, queueName, id),
+        );
       },
     });
 
@@ -2530,9 +2556,29 @@ export abstract class AbstractWorkflowClient<
 
     const ns: Record<string, unknown> = { deadLetters };
     if (mode === "unbound") {
-      ns.registerHandler = () => {
+      ns.registerHandler = (
+        handler: (ctx: unknown) => Promise<void>,
+        options: QueueHandlerRegistrationOptions,
+      ) => {
         assertAvailable();
-        throw new Error("Not implemented");
+        if (!queueMeta) {
+          throw new Error(`Queue "${queueName}" is not registered`);
+        }
+        const backend = getStorageBackend(this.driver) as StorageBackend<
+          InferSessionRaw<TDriver>
+        >;
+        const worker = startQueueHandlerWorker({
+          backend,
+          queueMeta,
+          handler,
+          options,
+          pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+        });
+        this.registeredWorkers.add(worker);
+        return () => {
+          this.registeredWorkers.delete(worker);
+          worker.unsubscribe();
+        };
       };
     }
     return ns as unknown as QueueNamespaceExternal;
@@ -2618,12 +2664,14 @@ export abstract class AbstractWorkflowClient<
         );
       }) as TopicConsumerHandleExternal["fetchRow"],
       skip: async () => {
-        assertAvailable();
-        throw new Error("Not implemented");
+        return runTx((backend, raw) =>
+          backend.skipTopicConsumer(raw, topicName, name),
+        );
       },
       delete: async () => {
-        assertAvailable();
-        throw new Error("Not implemented");
+        return runTx((backend, raw) =>
+          backend.deleteTopicConsumer(raw, topicName, name),
+        );
       },
     });
 
@@ -2660,15 +2708,62 @@ export abstract class AbstractWorkflowClient<
       },
     };
 
+    const topicMeta = this.schemaCatalog.topicsByName.get(topicName);
     const ns: Record<string, unknown> = { consumers };
     if (mode === "unbound") {
-      ns.registerConsumer = () => {
+      ns.registerConsumer = (
+        consumerName: string,
+        handler: (ctx: unknown) => Promise<void>,
+        options: TopicWorkerRegistrationOptions,
+      ) => {
         assertAvailable();
-        throw new Error("Not implemented");
+        if (!topicMeta) {
+          throw new Error(`Topic "${topicName}" is not registered`);
+        }
+        const backend = getStorageBackend(this.driver) as StorageBackend<
+          InferSessionRaw<TDriver>
+        >;
+        const worker = startTopicConsumerWorker({
+          backend,
+          topicMeta,
+          consumerName,
+          mode: "single",
+          handler,
+          options,
+          pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+        });
+        this.registeredWorkers.add(worker);
+        return () => {
+          this.registeredWorkers.delete(worker);
+          worker.unsubscribe();
+        };
       };
-      ns.registerBatchConsumer = () => {
+      ns.registerBatchConsumer = (
+        consumerName: string,
+        handler: (ctx: unknown) => Promise<void>,
+        options: TopicWorkerRegistrationOptions,
+      ) => {
         assertAvailable();
-        throw new Error("Not implemented");
+        if (!topicMeta) {
+          throw new Error(`Topic "${topicName}" is not registered`);
+        }
+        const backend = getStorageBackend(this.driver) as StorageBackend<
+          InferSessionRaw<TDriver>
+        >;
+        const worker = startTopicConsumerWorker({
+          backend,
+          topicMeta,
+          consumerName,
+          mode: "batch",
+          handler,
+          options,
+          pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+        });
+        this.registeredWorkers.add(worker);
+        return () => {
+          this.registeredWorkers.delete(worker);
+          worker.unsubscribe();
+        };
       };
     }
 
@@ -2790,6 +2885,10 @@ export abstract class AbstractWorkflowClient<
             ? tzSource({ params: decodedParams, metadata: decodedMetadata })
             : (tzSource ?? "UTC");
 
+        const parsedExpr = parseCronExpression(expression);
+        validateTimezone(timezone);
+        const nextTickAt = getNextCronTick(parsedExpr, timezone, new Date());
+
         return runTx(async (backend, raw) => {
           const created = await backend.createSchedule(raw, {
             scheduleName,
@@ -2798,7 +2897,7 @@ export abstract class AbstractWorkflowClient<
             metadata: decodedMetadata,
             expression,
             timezone,
-            nextTickAt: null,
+            nextTickAt,
           });
           return {
             handle: makeHandle(created.idempotencyKey, created.id),

@@ -1,0 +1,689 @@
+import type {
+  ErrorDefinitions,
+  Predicate,
+  TopicBatchOptions,
+  TopicConsumerRetryPolicy,
+  TopicErrorAction,
+  TopicFailureDisposition,
+  WhereFn,
+} from "../types";
+import { TopicHandlerDeclaredError } from "../types/results";
+import { createWhereScopeProxy } from "../types/search-query";
+import type { StandardSchemaV1 } from "../types/standard-schema";
+import {
+  validateStandardSchema,
+  validateStandardSchemaSync,
+} from "./standard-schema";
+import type {
+  RegisteredTopicMeta,
+  StorageBackend,
+  TopicFetchedRecord,
+} from "./storage-backend";
+
+function isStandardSchema(val: unknown): val is StandardSchemaV1 {
+  return Boolean(val && typeof val === "object" && "~standard" in val);
+}
+
+export function buildTopicErrorFactories(
+  contextLabel: string,
+  errorDefs: Readonly<Record<string, unknown>> | undefined,
+): Record<string, (...args: unknown[]) => TopicHandlerDeclaredError> {
+  const factories: Record<
+    string,
+    (...args: unknown[]) => TopicHandlerDeclaredError
+  > = {};
+  if (!errorDefs) return factories;
+
+  for (const [code, errDef] of Object.entries(errorDefs)) {
+    if (errDef === true) {
+      factories[code] = (message: unknown, opts: unknown) => {
+        const action = (
+          opts && typeof opts === "object" && "action" in opts
+            ? (opts as { action: TopicErrorAction }).action
+            : "retry"
+        ) as TopicErrorAction;
+        return new TopicHandlerDeclaredError(
+          code,
+          String(message ?? ""),
+          undefined,
+          action,
+        );
+      };
+    } else if (isStandardSchema(errDef)) {
+      factories[code] = (message: unknown, details: unknown, opts: unknown) => {
+        const validated = validateStandardSchemaSync(
+          errDef,
+          details,
+          `${contextLabel}.errors.${code}`,
+        );
+        const action = (
+          opts && typeof opts === "object" && "action" in opts
+            ? (opts as { action: TopicErrorAction }).action
+            : "retry"
+        ) as TopicErrorAction;
+        return new TopicHandlerDeclaredError(
+          code,
+          String(message ?? ""),
+          validated,
+          action,
+        );
+      };
+    }
+  }
+  return factories;
+}
+
+function compareCursor(
+  aXid: string,
+  aId: number,
+  bXid: string,
+  bId: number,
+): number {
+  const ax = BigInt(aXid);
+  const bx = BigInt(bXid);
+  if (ax < bx) return -1;
+  if (ax > bx) return 1;
+  if (aId < bId) return -1;
+  if (aId > bId) return 1;
+  return 0;
+}
+
+function predecessorCursor(rec: {
+  readonly xid: string;
+  readonly id: number;
+}): { readonly xid: string; readonly id: number } {
+  return { xid: rec.xid, id: Math.max(0, rec.id - 1) };
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function raceWithAttemptAbort<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+  abortReason: () => Error,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason());
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export interface TopicWorkerRegistrationOptions {
+  readonly errors?: ErrorDefinitions;
+  readonly filter?: WhereFn<Record<string, unknown>>;
+  readonly retryPolicy: TopicConsumerRetryPolicy;
+  readonly onAttemptsExhausted?: TopicFailureDisposition;
+  readonly onOffsetExpired?: TopicFailureDisposition;
+  readonly batch?: TopicBatchOptions;
+}
+
+export interface RunningTopicWorker {
+  readonly unsubscribe: () => void;
+  readonly stop: () => Promise<void>;
+}
+
+/**
+ * Start a singleton active-standby consumer worker for a registered topic
+ * (single-record or batch delivery) with SQL-compiled `filter`, `xid8`
+ * watermark visibility, and buffer-safe cursor leapfrog.
+ */
+export function startTopicConsumerWorker<TRaw>(params: {
+  readonly backend: StorageBackend<TRaw>;
+  readonly topicMeta: RegisteredTopicMeta;
+  readonly consumerName: string;
+  readonly mode: "single" | "batch";
+  readonly handler: (ctx: unknown) => Promise<void>;
+  readonly options: TopicWorkerRegistrationOptions;
+  readonly pollIntervalMs?: number;
+}): RunningTopicWorker {
+  const { backend, topicMeta, consumerName, mode, handler, options } = params;
+  const pollMs = params.pollIntervalMs ?? 100;
+  const maxRecords =
+    mode === "batch" ? Math.max(1, options.batch?.maxRecords ?? 100) : 1;
+  const batchIntervalMs =
+    mode === "batch"
+      ? Math.max(0, (options.batch?.intervalSeconds ?? 5) * 1000)
+      : 0;
+  const onAttemptsExhausted: TopicFailureDisposition =
+    options.onAttemptsExhausted ?? "halt";
+  const onOffsetExpired: TopicFailureDisposition =
+    options.onOffsetExpired ?? "skip";
+
+  const filterPredicate: Predicate | true | undefined = options.filter
+    ? options.filter(createWhereScopeProxy("") as never)
+    : undefined;
+
+  const errorFactories = buildTopicErrorFactories(
+    `${topicMeta.name}.${consumerName}`,
+    options.errors,
+  );
+
+  const workerAbort = new AbortController();
+  let stopped = false;
+  let deleted = false;
+  let lockId: number | null = null;
+  let releaseLock: (() => Promise<void>) | null = null;
+
+  let committedXid = "0";
+  let committedId = 0;
+  let ghostXid = "0";
+  let ghostId = 0;
+  let buffer: TopicFetchedRecord[] = [];
+  let bufferFirstAddedAtMs: number | null = null;
+  let batchFlushTimer: NodeJS.Timeout | null = null;
+
+  let tickBusy = false;
+  let tickQueued = false;
+  let activeTickPromise: Promise<void> = Promise.resolve();
+
+  const clearBatchTimer = () => {
+    if (batchFlushTimer) {
+      clearTimeout(batchFlushTimer);
+      batchFlushTimer = null;
+    }
+  };
+
+  const resetCursors = (xid: string, id: number) => {
+    committedXid = xid;
+    committedId = id;
+    ghostXid = xid;
+    ghostId = id;
+    buffer = [];
+    bufferFirstAddedAtMs = null;
+    clearBatchTimer();
+  };
+
+  const persistSafeCursor = async (): Promise<boolean> => {
+    const target =
+      buffer.length === 0
+        ? { xid: ghostXid, id: ghostId }
+        : predecessorCursor(buffer[0]!);
+    if (compareCursor(target.xid, target.id, committedXid, committedId) <= 0) {
+      return true;
+    }
+    const ok = await backend.commitTopicConsumerCursor(
+      topicMeta.name,
+      consumerName,
+      target.xid,
+      target.id,
+    );
+    if (ok) {
+      committedXid = target.xid;
+      committedId = target.id;
+    }
+    return ok;
+  };
+
+  const deliverBatch = async (
+    batch: readonly TopicFetchedRecord[],
+  ): Promise<void> => {
+    if (batch.length === 0) return;
+
+    const first = batch[0]!;
+    const last = batch[batch.length - 1]!;
+    const policy = options.retryPolicy;
+    const intervalSeconds = policy.intervalSeconds ?? 1;
+    const backoffRate = policy.backoffRate ?? 2;
+    const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
+    const maxAttempts = policy.maxAttempts;
+    const timeoutSeconds = policy.timeoutSeconds;
+
+    // Decode payloads & metadata once before invoking handler
+    const decodedItems: {
+      readonly id: number;
+      readonly record: unknown;
+      readonly metadata: unknown;
+    }[] = [];
+    for (const item of batch) {
+      const decodedRec = topicMeta.recordSchema
+        ? await validateStandardSchema(
+            topicMeta.recordSchema,
+            item.record,
+            `${topicMeta.name}.record`,
+          )
+        : item.record;
+      const decodedMeta = topicMeta.metadataSchema
+        ? await validateStandardSchema(
+            topicMeta.metadataSchema,
+            item.metadata,
+            `${topicMeta.name}.metadata`,
+          )
+        : item.metadata;
+      decodedItems.push({
+        id: item.id,
+        record: decodedRec,
+        metadata: decodedMeta,
+      });
+    }
+
+    let attemptNumber = 1;
+    for (;;) {
+      if (stopped || deleted || workerAbort.signal.aborted) {
+        return;
+      }
+
+      const startedAt = new Date();
+      const attemptAbort = new AbortController();
+      let timedOut = false;
+      const onWorkerAbort = () => attemptAbort.abort();
+      workerAbort.signal.addEventListener("abort", onWorkerAbort, {
+        once: true,
+      });
+
+      let timeoutTimer: NodeJS.Timeout | null = null;
+      if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
+        timeoutTimer = setTimeout(() => {
+          timedOut = true;
+          attemptAbort.abort();
+        }, timeoutSeconds * 1000);
+        timeoutTimer.unref();
+      }
+
+      try {
+        const ctx =
+          mode === "single"
+            ? {
+                id: decodedItems[0]!.id,
+                record: decodedItems[0]!.record,
+                metadata: decodedItems[0]!.metadata,
+                signal: attemptAbort.signal,
+                errors: errorFactories,
+              }
+            : {
+                records: decodedItems,
+                signal: attemptAbort.signal,
+                errors: errorFactories,
+              };
+
+        await raceWithAttemptAbort(
+          handler(ctx),
+          attemptAbort.signal,
+          () =>
+            new Error(
+              timedOut
+                ? "Topic consumer attempt timeout exceeded"
+                : "Topic consumer aborted",
+            ),
+        );
+
+        if (stopped || deleted || (attemptAbort.signal.aborted && !timedOut)) {
+          return;
+        }
+
+        // Batch succeeded: advance committed cursor using buffer-safe formula!
+        const target =
+          buffer.length === 0
+            ? { xid: ghostXid, id: ghostId }
+            : predecessorCursor(buffer[0]!);
+        const effectiveTarget =
+          compareCursor(target.xid, target.id, last.xid, last.id) >= 0
+            ? target
+            : { xid: last.xid, id: last.id };
+
+        const committed = await backend.commitTopicConsumerCursor(
+          topicMeta.name,
+          consumerName,
+          effectiveTarget.xid,
+          effectiveTarget.id,
+        );
+        if (committed) {
+          committedXid = effectiveTarget.xid;
+          committedId = effectiveTarget.id;
+        }
+        return;
+      } catch (err) {
+        if (stopped || deleted || (workerAbort.signal.aborted && !timedOut)) {
+          return;
+        }
+
+        const isDeclared =
+          err instanceof TopicHandlerDeclaredError &&
+          Boolean(
+            options.errors &&
+              Object.prototype.hasOwnProperty.call(options.errors, err.code),
+          );
+
+        const errorType = isDeclared
+          ? err.code
+          : err instanceof Error
+            ? err.name
+            : "Error";
+        const errorMessage =
+          err instanceof Error ? err.message : String(err);
+        const errorDetails = isDeclared ? err.details : undefined;
+
+        const requestedAction: TopicErrorAction = isDeclared
+          ? err.action
+          : "retry";
+
+        let disposition: "retry" | "skip" | "halt";
+        if (requestedAction === "skip") {
+          disposition = "skip";
+        } else if (requestedAction === "halt") {
+          disposition = "halt";
+        } else {
+          const exhausted =
+            maxAttempts !== null && attemptNumber >= maxAttempts;
+          disposition = exhausted ? onAttemptsExhausted : "retry";
+        }
+
+        const recorded = await backend.recordTopicConsumerAttemptFailure({
+          topicName: topicMeta.name,
+          consumerName,
+          fromXid: first.xid,
+          fromId: first.id,
+          toXid: last.xid,
+          toId: last.id,
+          attemptNumber,
+          startedAt,
+          errorType,
+          errorMessage,
+          errorDetails,
+          disposition,
+        });
+
+        if (!recorded) {
+          // Consumer row was deleted externally.
+          deleted = true;
+          return;
+        }
+
+        if (disposition === "skip") {
+          committedXid = last.xid;
+          committedId = last.id;
+          await persistSafeCursor();
+          return;
+        }
+
+        if (disposition === "halt") {
+          buffer = [];
+          bufferFirstAddedAtMs = null;
+          clearBatchTimer();
+          return;
+        }
+
+        // disposition === "retry"
+        const backoffSecs = Math.min(
+          maxIntervalSeconds,
+          intervalSeconds * Math.pow(backoffRate, attemptNumber - 1),
+        );
+        attemptNumber += 1;
+        await sleepAbortable(
+          Math.max(0, backoffSecs) * 1000,
+          workerAbort.signal,
+        );
+      } finally {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        workerAbort.signal.removeEventListener("abort", onWorkerAbort);
+      }
+    }
+  };
+
+  const runTick = async (): Promise<void> => {
+    if (stopped || deleted) return;
+
+    // 1. Ensure durable consumer row & singleton advisory lock
+    if (lockId === null) {
+      const ensured = await backend.ensureTopicConsumer(
+        topicMeta.name,
+        consumerName,
+      );
+      lockId = ensured.lockId;
+      resetCursors(ensured.lastXid, ensured.lastId);
+    }
+
+    if (!releaseLock) {
+      const acquired = await backend.tryAcquireTopicConsumerLock(
+        topicMeta.name,
+        lockId,
+      );
+      if (!acquired) {
+        return; // Standby: another worker holds the singleton lock.
+      }
+      if (stopped || deleted) {
+        await acquired();
+        return;
+      }
+      releaseLock = acquired;
+      // Reload fresh state after taking leadership (failover case!)
+      const fresh = await backend.fetchTopicConsumerState(
+        topicMeta.name,
+        consumerName,
+      );
+      if (!fresh) {
+        deleted = true;
+        const rel = releaseLock;
+        releaseLock = null;
+        await rel();
+        return;
+      }
+      resetCursors(fresh.lastXid, fresh.lastId);
+    }
+
+    // 2. Refresh consumer status & detect operator `skip()` or `delete()`
+    const state = await backend.fetchTopicConsumerState(
+      topicMeta.name,
+      consumerName,
+    );
+    if (!state) {
+      deleted = true;
+      buffer = [];
+      clearBatchTimer();
+      const rel = releaseLock;
+      releaseLock = null;
+      if (rel) await rel();
+      return;
+    }
+
+    if (state.status === "halted" || state.status === "offset_expired") {
+      buffer = [];
+      bufferFirstAddedAtMs = null;
+      clearBatchTimer();
+      return;
+    }
+
+    // If an operator called `skip()` and advanced DB cursor ahead of memory, re-sync!
+    if (
+      compareCursor(state.lastXid, state.lastId, committedXid, committedId) > 0
+    ) {
+      resetCursors(state.lastXid, state.lastId);
+    }
+
+    // 3. Check retention offset expiry
+    const expCheck = await backend.checkAndHandleTopicOffsetExpiry(
+      topicMeta.name,
+      consumerName,
+      onOffsetExpired,
+      topicMeta.retention,
+    );
+    if (!expCheck) {
+      deleted = true;
+      return;
+    }
+    if (expCheck.status === "offset_expired") {
+      buffer = [];
+      bufferFirstAddedAtMs = null;
+      clearBatchTimer();
+      return;
+    }
+    if (expCheck.expired && expCheck.status === "active") {
+      resetCursors(expCheck.lastXid, expCheck.lastId);
+    }
+
+    // 4. Fetch visible matching rows up to `maxRecords`
+    while (!stopped && !deleted && buffer.length < maxRecords) {
+      const need = maxRecords - buffer.length;
+      const fetched = await backend.fetchNextTopicRecords({
+        topicName: topicMeta.name,
+        afterXid: ghostXid,
+        afterId: ghostId,
+        filter: filterPredicate,
+        limit: need,
+      });
+
+      if (fetched.records.length > 0) {
+        if (buffer.length === 0) {
+          bufferFirstAddedAtMs = Date.now();
+        }
+        buffer.push(...fetched.records);
+      }
+
+      if (
+        fetched.reachedCeiling &&
+        fetched.ceilingXid !== null &&
+        fetched.ceilingId !== null
+      ) {
+        ghostXid = fetched.ceilingXid;
+        ghostId = fetched.ceilingId;
+      } else if (fetched.records.length > 0) {
+        const lastFetched = fetched.records[fetched.records.length - 1]!;
+        ghostXid = lastFetched.xid;
+        ghostId = lastFetched.id;
+      }
+
+      // Leapfrog non-matching stretches while upholding buffer-safe invariant.
+      await persistSafeCursor();
+
+      if (fetched.reachedCeiling || fetched.records.length === 0) {
+        break;
+      }
+    }
+
+    if (stopped || deleted || buffer.length === 0) {
+      return;
+    }
+
+    // 5. Evaluate batch flush triggers (size cap OR timer expiry)
+    const elapsedMs =
+      bufferFirstAddedAtMs !== null ? Date.now() - bufferFirstAddedAtMs : 0;
+    const shouldFlush =
+      mode === "single" ||
+      buffer.length >= maxRecords ||
+      elapsedMs >= batchIntervalMs;
+
+    if (!shouldFlush) {
+      if (!batchFlushTimer) {
+        const remainingMs = Math.max(5, batchIntervalMs - elapsedMs);
+        batchFlushTimer = setTimeout(() => {
+          batchFlushTimer = null;
+          scheduleTick();
+        }, remainingMs);
+        batchFlushTimer.unref();
+      }
+      return;
+    }
+
+    clearBatchTimer();
+    const batchToDeliver = buffer.splice(0, maxRecords);
+    bufferFirstAddedAtMs = buffer.length > 0 ? Date.now() : null;
+
+    await deliverBatch(batchToDeliver);
+
+    // If more rows remain in buffer or behind watermark, immediately pump again!
+    if (!stopped && !deleted) {
+      tickQueued = true;
+    }
+  };
+
+  const scheduleTick = () => {
+    if (stopped || deleted) return;
+    if (tickBusy) {
+      tickQueued = true;
+      return;
+    }
+    tickBusy = true;
+    activeTickPromise = runTick()
+      .catch(() => undefined)
+      .finally(() => {
+        tickBusy = false;
+        if (tickQueued && !stopped && !deleted) {
+          tickQueued = false;
+          scheduleTick();
+        }
+      });
+  };
+
+  const unlisteners: (() => Promise<void>)[] = [];
+  const initPromise = (async () => {
+    if (stopped) return;
+    try {
+      unlisteners.push(
+        await backend.subscribeTopicNotify(topicMeta.name, (payload) => {
+          if (payload === `deleted:${consumerName}`) {
+            deleted = true;
+            workerAbort.abort();
+            return;
+          }
+          scheduleTick();
+        }),
+      );
+    } catch {
+      // Fallback polling remains active.
+    }
+  })();
+
+  const pollInterval = setInterval(() => {
+    scheduleTick();
+  }, pollMs);
+  pollInterval.unref();
+
+  scheduleTick();
+
+  let stopPromise: Promise<void> | null = null;
+  const stop = (): Promise<void> => {
+    if (stopPromise) return stopPromise;
+    stopped = true;
+    clearInterval(pollInterval);
+    clearBatchTimer();
+    workerAbort.abort();
+
+    stopPromise = (async () => {
+      await initPromise;
+      for (const u of unlisteners.splice(0, unlisteners.length)) {
+        await u().catch(() => undefined);
+      }
+      await activeTickPromise.catch(() => undefined);
+      if (releaseLock) {
+        const rel = releaseLock;
+        releaseLock = null;
+        await rel().catch(() => undefined);
+      }
+    })();
+    return stopPromise;
+  };
+
+  return {
+    unsubscribe: () => {
+      void stop();
+    },
+    stop,
+  };
+}

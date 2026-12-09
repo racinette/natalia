@@ -442,6 +442,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   payload               JSONB,
   priority              INT NOT NULL DEFAULT 0,
   attempt_count         INT NOT NULL DEFAULT 0,
+  cycle_attempts        INT NOT NULL DEFAULT 0,
   lease_owner           TEXT,
   lease_expires_at      TIMESTAMPTZ,
   eligible_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -518,14 +519,23 @@ CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.records}_xid_id_idx`)} ON ${
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.records}_created_idx`)} ON ${q(t.records)} (created_at);
 
 CREATE TABLE IF NOT EXISTS ${q(t.consumers)} (
-  name        TEXT PRIMARY KEY,
-  lock_id     INT NOT NULL UNIQUE,
-  status      TEXT NOT NULL DEFAULT 'active',
-  last_xid    xid8 NOT NULL DEFAULT '0'::xid8,
-  last_id     BIGINT NOT NULL DEFAULT 0,
-  last_error  JSONB,
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  name           TEXT PRIMARY KEY,
+  lock_id        INT NOT NULL UNIQUE,
+  status         TEXT NOT NULL DEFAULT 'active',
+  last_xid       xid8 NOT NULL DEFAULT '0'::xid8,
+  last_id        BIGINT NOT NULL DEFAULT 0,
+  halted_to_xid  xid8,
+  halted_to_id   BIGINT,
+  last_error     JSONB,
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 ) WITH (fillfactor = 50);
+
+CREATE TABLE IF NOT EXISTS ${q(t.meta)} (
+  singleton   BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+  purged_xid  xid8 NOT NULL DEFAULT '0'::xid8,
+  purged_id   BIGINT NOT NULL DEFAULT 0
+) WITH (fillfactor = 50);
+INSERT INTO ${q(t.meta)} (singleton) VALUES (TRUE) ON CONFLICT DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS ${q(t.attempts)} (
   id              BIGSERIAL PRIMARY KEY,
@@ -782,8 +792,35 @@ export async function sweepPostgresExpiredRows(
       }
     }
     for (const topic of catalog.topicsByName.values()) {
-      const t = topicTableNames(topic.name);
-      await sweepTable(t.records, "created_at", topic.retention);
+      if (typeof topic.retention === "number" && topic.retention > 0) {
+        const t = topicTableNames(topic.name);
+        const qRecords = qualifiedTable(schemaName, t.records);
+        const qMeta = qualifiedTable(schemaName, t.meta);
+        const res = await exec.query<{ cnt: number }>(
+          `WITH deleted AS (
+             DELETE FROM ${qRecords}
+             WHERE ctid IN (
+               SELECT ctid FROM ${qRecords}
+               WHERE created_at < NOW() - make_interval(secs => $1::double precision)
+               LIMIT $2::int
+             )
+             RETURNING xid, id
+           ),
+           max_deleted AS (
+             SELECT xid, id FROM deleted ORDER BY xid DESC, id DESC LIMIT 1
+           ),
+           upd_meta AS (
+             UPDATE ${qMeta} m
+             SET purged_xid = md.xid,
+                 purged_id = md.id
+             FROM max_deleted md
+             WHERE (md.xid, md.id) > (m.purged_xid, m.purged_id)
+           )
+           SELECT COUNT(*)::int AS cnt FROM deleted`,
+          [topic.retention, batchSize],
+        );
+        totalDeleted += Number(res.rows[0]?.cnt ?? 0);
+      }
     }
     for (const sched of catalog.schedulesByName.values()) {
       const t = scheduleTableNames(sched.name);
@@ -793,8 +830,32 @@ export async function sweepPostgresExpiredRows(
 
   // `dead_letters` carries a primary key (`id`) and always sweeps via `deadLetterRetention`.
   for (const q of catalog.queuesByName.values()) {
-    const t = queueTableNames(q.name);
-    await sweepTable(t.deadLetters, "dead_lettered_at", q.deadLetterRetention);
+    if (
+      typeof q.deadLetterRetention === "number" &&
+      q.deadLetterRetention > 0
+    ) {
+      const t = queueTableNames(q.name);
+      const qDl = qualifiedTable(schemaName, t.deadLetters);
+      const qAtt = qualifiedTable(schemaName, t.attemptsLive);
+      const res = await exec.query<{ cnt: number }>(
+        `WITH deleted AS (
+           DELETE FROM ${qDl}
+           WHERE ctid IN (
+             SELECT ctid FROM ${qDl}
+             WHERE dead_lettered_at < NOW() - make_interval(secs => $1::double precision)
+             LIMIT $2::int
+           )
+           RETURNING id
+         ),
+         del_attempts AS (
+           DELETE FROM ${qAtt}
+           WHERE message_id IN (SELECT id FROM deleted)
+         )
+         SELECT COUNT(*)::int AS cnt FROM deleted`,
+        [q.deadLetterRetention, batchSize],
+      );
+      totalDeleted += Number(res.rows[0]?.cnt ?? 0);
+    }
   }
 
   return totalDeleted;

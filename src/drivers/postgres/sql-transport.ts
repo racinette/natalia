@@ -20,6 +20,10 @@ export interface SqlTransport<TRaw> extends SqlExecutor {
     channel: string,
     callback: (payload: string) => void,
   ): Promise<() => Promise<void>>;
+  acquireAdvisoryLock(
+    namespace: number,
+    key: number,
+  ): Promise<(() => Promise<void>) | null>;
   close(): Promise<void>;
 }
 
@@ -53,7 +57,23 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
   const rootExec = wrapPgQueryable(pool);
   let listenerClient: PoolClient | null = null;
   let listenerPromise: Promise<PoolClient> | null = null;
+  let lockClient: PoolClient | null = null;
+  let lockClientPromise: Promise<PoolClient> | null = null;
+  const heldLocks = new Set<string>();
   const channelSubscribers = new Map<string, Set<(payload: string) => void>>();
+
+  const ensureLockClient = async (): Promise<PoolClient> => {
+    if (lockClient) {
+      return lockClient;
+    }
+    if (!lockClientPromise) {
+      lockClientPromise = pool.connect().then((client) => {
+        lockClient = client;
+        return client;
+      });
+    }
+    return lockClientPromise;
+  };
 
   const ensureListener = async (): Promise<PoolClient> => {
     if (listenerClient) {
@@ -137,12 +157,60 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
       };
     },
 
+    async acquireAdvisoryLock(
+      namespace: number,
+      key: number,
+    ): Promise<(() => Promise<void>) | null> {
+      const lockKey = `${namespace}:${key}`;
+      if (heldLocks.has(lockKey)) {
+        return null;
+      }
+      heldLocks.add(lockKey);
+      try {
+        const client = await ensureLockClient();
+        const res = await client.query<{ locked: boolean }>(
+          "SELECT pg_try_advisory_lock($1::int, $2::int) AS locked",
+          [namespace, key],
+        );
+        if (!res.rows[0]?.locked) {
+          heldLocks.delete(lockKey);
+          return null;
+        }
+      } catch (err) {
+        heldLocks.delete(lockKey);
+        throw err;
+      }
+
+      let released = false;
+      return async () => {
+        if (released) return;
+        released = true;
+        heldLocks.delete(lockKey);
+        if (lockClient) {
+          await lockClient
+            .query("SELECT pg_advisory_unlock($1::int, $2::int)", [
+              namespace,
+              key,
+            ])
+            .catch(() => undefined);
+        }
+      };
+    },
+
     async close(): Promise<void> {
       if (listenerClient) {
         const client = listenerClient;
         listenerClient = null;
         listenerPromise = null;
         channelSubscribers.clear();
+        client.release();
+      }
+      if (lockClient) {
+        const client = lockClient;
+        lockClient = null;
+        lockClientPromise = null;
+        heldLocks.clear();
+        await client.query("SELECT pg_advisory_unlock_all()").catch(() => undefined);
         client.release();
       }
     },
@@ -212,6 +280,7 @@ export function createPgliteTransport<
 >(db: PgliteDatabaseLike<TTx>): SqlTransport<TTx> {
   const rootExec = wrapPgliteQueryable(db);
   const activeUnlisteners = new Set<() => Promise<void>>();
+  const heldLocks = new Set<string>();
 
   return {
     query: rootExec.query,
@@ -243,9 +312,52 @@ export function createPgliteTransport<
       return wrapped;
     },
 
+    async acquireAdvisoryLock(
+      namespace: number,
+      key: number,
+    ): Promise<(() => Promise<void>) | null> {
+      const lockKey = `${namespace}:${key}`;
+      if (heldLocks.has(lockKey)) {
+        return null;
+      }
+      heldLocks.add(lockKey);
+      try {
+        const res = await rootExec.query<{ locked: boolean }>(
+          "SELECT pg_try_advisory_lock($1::int, $2::int) AS locked",
+          [namespace, key],
+        );
+        if (!res.rows[0]?.locked) {
+          heldLocks.delete(lockKey);
+          return null;
+        }
+      } catch (err) {
+        heldLocks.delete(lockKey);
+        throw err;
+      }
+
+      let released = false;
+      return async () => {
+        if (released) return;
+        released = true;
+        heldLocks.delete(lockKey);
+        await rootExec
+          .query("SELECT pg_advisory_unlock($1::int, $2::int)", [
+            namespace,
+            key,
+          ])
+          .catch(() => undefined);
+      };
+    },
+
     async close(): Promise<void> {
       for (const unlisten of [...activeUnlisteners]) {
         await unlisten();
+      }
+      if (heldLocks.size > 0) {
+        heldLocks.clear();
+        await rootExec
+          .query("SELECT pg_advisory_unlock_all()")
+          .catch(() => undefined);
       }
     },
   };

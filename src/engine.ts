@@ -7,6 +7,10 @@ import type {
   TopLevelWorkflowDefinition,
 } from "./types";
 import { EngineShutdownError } from "./internal/errors";
+import {
+  startScheduleDispatcher,
+  type RunningScheduleDispatcher,
+} from "./internal/schedule-worker";
 import { ScopeRuntimeRegistry } from "./internal/scope-runtime-registry";
 import { tryGetStorageBackend } from "./internal/storage-backend";
 import { runClaimedWorkflow } from "./internal/workflow-runner";
@@ -155,6 +159,7 @@ export class WorkflowEngine<
   private gcInterval: NodeJS.Timeout | null = null;
   private pumpInterval: NodeJS.Timeout | null = null;
   private unlistenWakeup: (() => Promise<void>) | null = null;
+  private scheduleDispatcher: RunningScheduleDispatcher | null = null;
   private pumpInProgress = false;
   private pumpRequested = false;
   private isStarted = false;
@@ -234,6 +239,15 @@ export class WorkflowEngine<
         this.schedulePump();
       }, pollMs);
       this.pumpInterval.unref();
+
+      this.scheduleDispatcher = startScheduleDispatcher({
+        backend,
+        schemaCatalog: this.schemaCatalog,
+        executorId: this.resolvedExecutorId,
+        leaseSeconds: this.config.leaseSeconds ?? 30,
+        pollIntervalMs: pollMs,
+        logger: this.config.logger,
+      });
     }
 
     const gcSecs =
@@ -290,9 +304,13 @@ export class WorkflowEngine<
     }
 
     const activePromises = [
+      this.scheduleDispatcher
+        ? this.scheduleDispatcher.stop()
+        : Promise.resolve(),
       this.stopAllRegisteredWorkers(),
       ...[...this.activeRuns.values()].map((r) => r.promise),
     ];
+    this.scheduleDispatcher = null;
     if (activePromises.length > 0) {
       const drain = Promise.allSettled(activePromises);
       if (options?.signal) {

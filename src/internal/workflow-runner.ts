@@ -5,10 +5,13 @@ import type {
   RequestCallOptions,
   RequestCancellationReason,
   RetryPolicyOptions,
+  ScheduleTick,
   StepBoundary,
   StepCallOptions,
   StepCancellationReason,
   StepTimeoutCallOptions,
+  TicksHandle,
+  TicksOptions,
   TimeBoundary,
   TopLevelWorkflowDefinition,
   WorkflowId,
@@ -17,6 +20,11 @@ import type {
 } from "../types";
 import { ExplicitError } from "../types/results";
 import type { StandardSchemaV1 } from "../types/standard-schema";
+import {
+  getNextCronTick,
+  parseCronExpression,
+  validateTimezone,
+} from "./cron";
 import { buildRngAccessors } from "./deterministic-rng";
 import { createStepAttemptsReadNamespace } from "./predicate-eval";
 import {
@@ -132,6 +140,13 @@ class StepCompensationHaltedError extends Error {
     this.name = "StepCompensationHaltedError";
     this.compId = compId;
     this.stepName = stepName;
+  }
+}
+
+class TicksCancelledError extends Error {
+  constructor() {
+    super("TicksHandle was cancelled");
+    this.name = "TicksCancelledError";
   }
 }
 
@@ -1658,6 +1673,9 @@ async function executeWorkflowInstance<TRaw>(
       attributes: compDef.attributes,
       steps: compDef.steps,
       requests: compDef.requests,
+      queues: compDef.queues,
+      topics: compDef.topics,
+      schedules: compDef.schedules,
       childWorkflows: compDef.childWorkflows,
       externalWorkflows: compDef.externalWorkflows,
       evictAfterSeconds: wfDef.evictAfterSeconds,
@@ -2282,7 +2300,11 @@ async function executeWorkflowInstance<TRaw>(
     // Durable timers
     const executeDurableTimer = async (
       targetMsComputed: () => number,
+      cancelSignal?: AbortSignal,
     ): Promise<void> => {
+      if (cancelSignal?.aborted) {
+        throw new TicksCancelledError();
+      }
       const opKey = nextOpKey();
       const alreadyFired = indexed.timerFiredByOp.get(opKey);
       if (alreadyFired) {
@@ -2306,7 +2328,21 @@ async function executeWorkflowInstance<TRaw>(
         await flushBatch({ wakeAt: null });
       }
 
-      await maybePassivateForWait(targetMs, scopeAbortSignal);
+      const waitAbort =
+        cancelSignal && scopeAbortSignal
+          ? AbortSignal.any([scopeAbortSignal, cancelSignal])
+          : (cancelSignal ?? scopeAbortSignal);
+      try {
+        await maybePassivateForWait(targetMs, waitAbort);
+      } catch (waitErr) {
+        if (cancelSignal?.aborted) {
+          throw new TicksCancelledError();
+        }
+        throw waitErr;
+      }
+      if (cancelSignal?.aborted) {
+        throw new TicksCancelledError();
+      }
 
       const firedAtMs = Math.max(Date.now(), targetMs);
       if (firedAtMs > currentTimestampMs) currentTimestampMs = firedAtMs;
@@ -4443,6 +4479,310 @@ async function executeWorkflowInstance<TRaw>(
     }
 
     // =========================================================================
+    // `ctx.queues`, `ctx.topics`, `ctx.schedules` ACCESSORS
+    // =========================================================================
+    const queuesAccessors: Record<string, unknown> = {};
+    if (wfDef.queues) {
+      for (const [qSlot, qDef] of Object.entries(wfDef.queues)) {
+        queuesAccessors[qSlot] = {
+          enqueue(
+            message: unknown,
+            enqueueOpts?: {
+              readonly priority?: number;
+              readonly delay?: TimeBoundary;
+              readonly ttl?: TimeBoundary | null;
+            },
+          ): void {
+            if (isStandardSchema(qDef.message)) {
+              validateStandardSchemaSync(
+                qDef.message,
+                message,
+                `${qDef.name}.message`,
+              );
+            }
+            const priority = enqueueOpts?.priority ?? 0;
+            const rawDelay =
+              enqueueOpts?.delay !== undefined
+                ? enqueueOpts.delay
+                : qDef.defaultDelay;
+            const delaySeconds =
+              typeof rawDelay === "number" ? Math.max(0, rawDelay) : null;
+            const eligibleAt = rawDelay instanceof Date ? rawDelay : null;
+
+            const rawTtl =
+              enqueueOpts &&
+              "ttl" in enqueueOpts &&
+              enqueueOpts.ttl !== undefined
+                ? enqueueOpts.ttl
+                : qDef.defaultTtl;
+
+            let ttlSeconds: number | null = null;
+            let expiresAt: Date | null = null;
+            if (typeof rawTtl === "number") {
+              ttlSeconds = Math.max(0, rawTtl);
+            } else if (rawTtl instanceof Date) {
+              expiresAt = rawTtl;
+            }
+
+            bufferOutboundCommand(scopePrefix, {
+              kind: "queue_enqueue",
+              queueName: qDef.name,
+              payload: message,
+              priority,
+              delaySeconds,
+              eligibleAt,
+              ttlSeconds,
+              expiresAt,
+            });
+          },
+        };
+      }
+    }
+
+    const topicsAccessors: Record<string, unknown> = {};
+    if (wfDef.topics) {
+      for (const [tSlot, tDef] of Object.entries(wfDef.topics)) {
+        topicsAccessors[tSlot] = {
+          publish(
+            record: unknown,
+            publishOpts?: { readonly metadata?: unknown },
+          ): void {
+            if (isStandardSchema(tDef.record)) {
+              validateStandardSchemaSync(
+                tDef.record,
+                record,
+                `${tDef.name}.record`,
+              );
+            }
+            const rawMeta = publishOpts ? publishOpts.metadata : undefined;
+            if (tDef.metadata && isStandardSchema(tDef.metadata)) {
+              validateStandardSchemaSync(
+                tDef.metadata,
+                rawMeta,
+                `${tDef.name}.metadata`,
+              );
+            }
+            bufferOutboundCommand(scopePrefix, {
+              kind: "topic_publish",
+              topicName: tDef.name,
+              record,
+              metadata: rawMeta,
+            });
+          },
+        };
+      }
+    }
+
+    const schedulesAccessors: Record<string, unknown> = {};
+    if (wfDef.schedules) {
+      for (const [sSlot, sDef] of Object.entries(wfDef.schedules)) {
+        const makeInBodyScheduleHandle = (idempotencyKey: string) => ({
+          idempotencyKey,
+          pause(): void {
+            bufferOutboundCommand(scopePrefix, {
+              kind: "schedule_pause",
+              scheduleName: sDef.name,
+              idempotencyKey,
+            });
+          },
+          resume(): void {
+            bufferOutboundCommand(scopePrefix, {
+              kind: "schedule_resume",
+              scheduleName: sDef.name,
+              idempotencyKey,
+            });
+          },
+          delete(): void {
+            bufferOutboundCommand(scopePrefix, {
+              kind: "schedule_delete",
+              scheduleName: sDef.name,
+              idempotencyKey,
+            });
+          },
+        });
+
+        schedulesAccessors[sSlot] = {
+          get(identity: unknown) {
+            const decodedId = sDef.identity?.schema
+              ? validateStandardSchemaSync(
+                  sDef.identity.schema,
+                  identity,
+                  `${sDef.name}.identity`,
+                )
+              : identity;
+            if (!sDef.identity?.deriveIdempotencyKey) {
+              throw new Error(
+                `Schedule "${sDef.name}" is missing identity.deriveIdempotencyKey`,
+              );
+            }
+            return makeInBodyScheduleHandle(
+              sDef.identity.deriveIdempotencyKey(decodedId),
+            );
+          },
+          create(paramsArg: unknown, createOpts: Record<string, unknown>) {
+            const decodedParams = sDef.params
+              ? validateStandardSchemaSync(
+                  sDef.params,
+                  paramsArg,
+                  `${sDef.name}.params`,
+                )
+              : paramsArg;
+            const rawMeta = createOpts ? createOpts.metadata : undefined;
+            const decodedMeta = sDef.metadata
+              ? validateStandardSchemaSync(
+                  sDef.metadata,
+                  rawMeta,
+                  `${sDef.name}.metadata`,
+                )
+              : rawMeta;
+            const candidateIdentity = sDef.identity?.deriveIdentity
+              ? sDef.identity.deriveIdentity({
+                  params: decodedParams,
+                  metadata: decodedMeta,
+                })
+              : createOpts?.identity;
+            const decodedId = sDef.identity?.schema
+              ? validateStandardSchemaSync(
+                  sDef.identity.schema,
+                  candidateIdentity,
+                  `${sDef.name}.identity`,
+                )
+              : candidateIdentity;
+            if (!sDef.identity?.deriveIdempotencyKey) {
+              throw new Error(
+                `Schedule "${sDef.name}" is missing identity.deriveIdempotencyKey`,
+              );
+            }
+            const idempotencyKey =
+              sDef.identity.deriveIdempotencyKey(decodedId);
+            const exprSource = sDef.expression;
+            const expression =
+              typeof exprSource === "function"
+                ? exprSource({ params: decodedParams, metadata: decodedMeta })
+                : (exprSource ?? "* * * * *");
+            const tzSource = sDef.timezone;
+            const timezone =
+              typeof tzSource === "function"
+                ? tzSource({ params: decodedParams, metadata: decodedMeta })
+                : (tzSource ?? "UTC");
+
+            const parsed = parseCronExpression(expression);
+            validateTimezone(timezone);
+            const nextTickAt = getNextCronTick(
+              parsed,
+              timezone,
+              new Date(currentTimestampMs),
+            );
+
+            bufferOutboundCommand(scopePrefix, {
+              kind: "schedule_create",
+              scheduleName: sDef.name,
+              idempotencyKey,
+              params: decodedParams,
+              metadata: decodedMeta,
+              expression,
+              timezone,
+              nextTickAt,
+            });
+
+            return makeInBodyScheduleHandle(idempotencyKey);
+          },
+        };
+      }
+    }
+
+    // =========================================================================
+    // `ctx.ticks` IN-BODY CRON ITERATOR (ROOT WORKFLOW CONTEXT ONLY)
+    // =========================================================================
+    const ticksFn = (
+      expression: string,
+      options?: TicksOptions,
+    ): TicksHandle => {
+      const parsed = parseCronExpression(expression);
+      const timezone = options?.timezone ?? "UTC";
+      validateTimezone(timezone);
+
+      let cursorMs =
+        options?.resumeAt !== undefined
+          ? options.resumeAt instanceof Date
+            ? options.resumeAt.getTime()
+            : options.resumeAt
+          : currentTimestampMs;
+      let tickIndex = 0;
+      let cancelled = false;
+      const ticksAbort = new AbortController();
+
+      const sleepNext = async (): Promise<ScheduleTick> => {
+        if (cancelled) {
+          throw new TicksCancelledError();
+        }
+        const scheduledAt = getNextCronTick(
+          parsed,
+          timezone,
+          new Date(cursorMs),
+        );
+        const nextScheduledAt = getNextCronTick(parsed, timezone, scheduledAt);
+        const secondsUntilNext =
+          (nextScheduledAt.getTime() - scheduledAt.getTime()) / 1000;
+        const currentIndex = tickIndex++;
+        cursorMs = scheduledAt.getTime();
+
+        await executeDurableTimer(
+          () => scheduledAt.getTime(),
+          ticksAbort.signal,
+        );
+
+        return {
+          scheduledAt,
+          nextScheduledAt,
+          secondsUntilNext,
+          index: currentIndex,
+        };
+      };
+
+      const cancelFn = (): void => {
+        if (cancelled) return;
+        cancelled = true;
+        ticksAbort.abort();
+      };
+
+      const handle: TicksHandle = {
+        sleep: () => sleepNext() as unknown as ReturnType<TicksHandle["sleep"]>,
+        cancel: cancelFn,
+        [Symbol.asyncIterator](): AsyncIterableIterator<ScheduleTick> {
+          return {
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+            async next(): Promise<IteratorResult<ScheduleTick>> {
+              if (cancelled) {
+                return { done: true, value: undefined };
+              }
+              try {
+                const tick = await sleepNext();
+                if (cancelled) {
+                  return { done: true, value: undefined };
+                }
+                return { done: false, value: tick };
+              } catch (err) {
+                if (err instanceof TicksCancelledError) {
+                  return { done: true, value: undefined };
+                }
+                throw err;
+              }
+            },
+            async return(): Promise<IteratorResult<ScheduleTick>> {
+              cancelFn();
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      };
+
+      return handle;
+    };
+
+    // =========================================================================
     // `ctx.join`, `ctx.select`, `ctx.scope`, AND COMBINATORS
     // =========================================================================
     const joinFn = async (
@@ -5469,9 +5809,9 @@ async function executeWorkflowInstance<TRaw>(
       events: eventsAccessors,
       attributes: attributesAccessors,
       requests: requestsAccessors,
-      queues: {},
-      topics: {},
-      schedules: {},
+      queues: queuesAccessors,
+      topics: topicsAccessors,
+      schedules: schedulesAccessors,
       childWorkflows: childWorkflowsAccessors,
       externalWorkflows: externalWorkflowsAccessors,
       get timestamp(): number {
@@ -5499,6 +5839,10 @@ async function executeWorkflowInstance<TRaw>(
       atMost: atMostFn,
       some: someFn,
     };
+
+    if (scopePath.length === 0 && !isComp) {
+      ctxObj.ticks = ticksFn;
+    }
 
     if (compInfo !== undefined) {
       ctxObj.info = compInfo;

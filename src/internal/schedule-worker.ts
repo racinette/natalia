@@ -1,0 +1,293 @@
+import type { ScheduleTick, TimeBoundary } from "../types";
+import { getNextCronTick } from "./cron";
+import { validateStandardSchema } from "./standard-schema";
+import type {
+  RegisteredScheduleMeta,
+  RegisteredWorkflowMeta,
+  StorageBackend,
+  StorageSchemaCatalog,
+  WorkflowStartRecordInput,
+} from "./storage-backend";
+
+function resolveTimeBoundaryFromAnchor(
+  boundary: TimeBoundary | undefined,
+  anchorMs: number,
+): Date | null {
+  if (boundary === undefined) return null;
+  if (boundary instanceof Date) return boundary;
+  return new Date(anchorMs + Math.max(0, boundary) * 1000);
+}
+
+async function buildTargetWorkflowStartInput(
+  wfMeta: RegisteredWorkflowMeta,
+  startPayload: Record<string, unknown>,
+): Promise<WorkflowStartRecordInput> {
+  const decodedArgs = wfMeta.argsSchema
+    ? await validateStandardSchema(
+        wfMeta.argsSchema,
+        startPayload.args,
+        `${wfMeta.name}.args`,
+      )
+    : startPayload.args;
+
+  const decodedMetadata = wfMeta.metadataSchema
+    ? await validateStandardSchema(
+        wfMeta.metadataSchema,
+        startPayload.metadata,
+        `${wfMeta.name}.metadata`,
+      )
+    : startPayload.metadata;
+
+  const candidateIdentity = wfMeta.deriveIdentity
+    ? wfMeta.deriveIdentity({
+        args: decodedArgs,
+        metadata: decodedMetadata,
+      })
+    : startPayload.identity;
+
+  const decodedIdentity = wfMeta.identitySchema
+    ? await validateStandardSchema(
+        wfMeta.identitySchema,
+        candidateIdentity,
+        `${wfMeta.name}.identity`,
+      )
+    : candidateIdentity;
+
+  if (!wfMeta.deriveIdempotencyKey) {
+    throw new Error(
+      `Scheduled target workflow "${wfMeta.name}" is missing identity.deriveIdempotencyKey`,
+    );
+  }
+  const idempotencyKey = wfMeta.deriveIdempotencyKey(decodedIdentity);
+
+  const nowMs = Date.now();
+  const scheduledAt = resolveTimeBoundaryFromAnchor(
+    startPayload.delay as TimeBoundary | undefined,
+    nowMs,
+  );
+  const eligibilityAnchor = scheduledAt ? scheduledAt.getTime() : nowMs;
+  const deadlineAt = resolveTimeBoundaryFromAnchor(
+    startPayload.deadline as TimeBoundary | undefined,
+    eligibilityAnchor,
+  );
+  const seed =
+    typeof startPayload.seed === "string" ? startPayload.seed : null;
+
+  return {
+    definitionName: wfMeta.name,
+    idempotencyKey,
+    args: decodedArgs,
+    metadata: decodedMetadata,
+    scheduledAt,
+    deadlineAt,
+    seed,
+  };
+}
+
+export interface RunningScheduleDispatcher {
+  readonly triggerPump: () => void;
+  readonly stop: () => Promise<void>;
+}
+
+/**
+ * Start the background cron schedule dispatcher owned by `WorkflowEngine`.
+ *
+ * Claims due live schedules via `FOR UPDATE SKIP LOCKED`, derives deterministic
+ * nominal-timestamp `ScheduleTick` payloads, and atomically advances each
+ * schedule cursor while idempotently starting its target workflow.
+ */
+export function startScheduleDispatcher<TRaw>(params: {
+  readonly backend: StorageBackend<TRaw>;
+  readonly schemaCatalog: StorageSchemaCatalog;
+  readonly executorId: string;
+  readonly leaseSeconds: number;
+  readonly pollIntervalMs?: number;
+  readonly logger?: {
+    readonly error: (message: string, meta?: Record<string, unknown>) => void;
+  };
+}): RunningScheduleDispatcher {
+  const { backend, schemaCatalog, executorId, leaseSeconds, logger } = params;
+  const pollMs = params.pollIntervalMs ?? 200;
+
+  const runnableSchedules: RegisteredScheduleMeta[] = [];
+  for (const s of schemaCatalog.schedulesByName.values()) {
+    if (typeof s.start === "function") {
+      runnableSchedules.push(s);
+    }
+  }
+
+  let stopped = false;
+  let pumpBusy = false;
+  let pumpQueued = false;
+  let activePumpPromise: Promise<void> = Promise.resolve();
+
+  const pumpLoop = async (): Promise<void> => {
+    if (stopped || runnableSchedules.length === 0) return;
+
+    let anyCatchupRemaining = false;
+
+    for (const schedMeta of runnableSchedules) {
+      if (stopped) return;
+      const targetWfMeta = schemaCatalog.workflowsByName.get(
+        schedMeta.workflowName,
+      );
+      if (!targetWfMeta || !schedMeta.start) continue;
+
+      const claimed = await backend.claimDueSchedules(
+        schedMeta.name,
+        executorId,
+        leaseSeconds,
+        10,
+      );
+
+      for (const task of claimed) {
+        if (stopped) {
+          await backend
+            .releaseScheduleLease(schedMeta.name, task.id, executorId)
+            .catch(() => undefined);
+          return;
+        }
+
+        try {
+          const decodedParams = schedMeta.paramsSchema
+            ? await validateStandardSchema(
+                schedMeta.paramsSchema,
+                task.params,
+                `${schedMeta.name}.params`,
+              )
+            : task.params;
+
+          const decodedMetadata = schedMeta.metadataSchema
+            ? await validateStandardSchema(
+                schedMeta.metadataSchema,
+                task.metadata,
+                `${schedMeta.name}.metadata`,
+              )
+            : task.metadata;
+
+          const nextScheduledAt = getNextCronTick(
+            task.expression,
+            task.timezone,
+            task.scheduledAt,
+          );
+          const secondsUntilNext =
+            (nextScheduledAt.getTime() - task.scheduledAt.getTime()) / 1000;
+
+          const tick: ScheduleTick = {
+            scheduledAt: task.scheduledAt,
+            nextScheduledAt,
+            secondsUntilNext,
+            index: task.tickIndex,
+          };
+
+          const startPayload = schedMeta.start({
+            tick,
+            params: decodedParams,
+            metadata: decodedMetadata,
+          });
+
+          const targetWorkflowStart = await buildTargetWorkflowStartInput(
+            targetWfMeta,
+            startPayload,
+          );
+
+          await backend.completeScheduleTick({
+            scheduleName: schedMeta.name,
+            scheduleId: task.id,
+            workerId: executorId,
+            scheduledAt: task.scheduledAt,
+            nextScheduledAt,
+            targetWorkflowStart,
+          });
+
+          if (nextScheduledAt.getTime() <= Date.now()) {
+            anyCatchupRemaining = true;
+          }
+        } catch (err) {
+          logger?.error(`Schedule "${schedMeta.name}" tick failed`, {
+            scheduleId: task.id,
+            idempotencyKey: task.idempotencyKey,
+            error: err,
+          });
+          await backend
+            .releaseScheduleLease(schedMeta.name, task.id, executorId)
+            .catch(() => undefined);
+        }
+      }
+    }
+
+    if (anyCatchupRemaining && !stopped) {
+      pumpQueued = true;
+    }
+  };
+
+  const triggerPump = () => {
+    if (stopped || runnableSchedules.length === 0) return;
+    if (pumpBusy) {
+      pumpQueued = true;
+      return;
+    }
+    pumpBusy = true;
+    activePumpPromise = pumpLoop()
+      .catch((err) => {
+        if (!stopped) {
+          logger?.error("Schedule dispatcher pump failed", { error: err });
+        }
+      })
+      .finally(() => {
+        pumpBusy = false;
+        if (pumpQueued && !stopped) {
+          pumpQueued = false;
+          triggerPump();
+        }
+      });
+  };
+
+  const unlisteners: (() => Promise<void>)[] = [];
+  const initPromise = (async () => {
+    if (stopped || runnableSchedules.length === 0) return;
+    for (const schedMeta of runnableSchedules) {
+      if (stopped) return;
+      try {
+        unlisteners.push(
+          await backend.subscribeScheduleNotify(schedMeta.name, () => {
+            triggerPump();
+          }),
+        );
+      } catch {
+        // Fallback polling remains active.
+      }
+    }
+  })();
+
+  const pollInterval =
+    runnableSchedules.length > 0
+      ? setInterval(() => {
+          triggerPump();
+        }, pollMs)
+      : null;
+  pollInterval?.unref();
+
+  triggerPump();
+
+  let stopPromise: Promise<void> | null = null;
+  const stop = (): Promise<void> => {
+    if (stopPromise) return stopPromise;
+    stopped = true;
+    if (pollInterval) clearInterval(pollInterval);
+
+    stopPromise = (async () => {
+      await initPromise;
+      for (const u of unlisteners.splice(0, unlisteners.length)) {
+        await u().catch(() => undefined);
+      }
+      await activePumpPromise.catch(() => undefined);
+    })();
+    return stopPromise;
+  };
+
+  return {
+    triggerPump,
+    stop,
+  };
+}

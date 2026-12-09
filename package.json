@@ -25,6 +25,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "test": "node --import tsx --test \"test/**/*.test.ts\"",
+    "test:pg": "node --import tsx --test \"test/pg/**/*.pg.ts\"",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit"
   },

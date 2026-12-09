@@ -7,7 +7,9 @@ import type {
   CompensationBlockStatus,
   CompensationId,
   DeadLetterId,
+  DeadLetterPurgeOutcome,
   DeadLetterReason,
+  DeadLetterRetryOutcome,
   DeadLetterRow,
   EventCheckResult,
   HaltRecord,
@@ -35,8 +37,11 @@ import type {
   SkipOutcome,
   StepCompensationTerminalStatus,
   StreamReadNowaitResult,
+  TopicConsumerDeleteOutcome,
   TopicConsumerRow,
+  TopicConsumerSkipOutcome,
   TopicConsumerStatus,
+  TopicFailureDisposition,
   WorkflowErrorEnvelope,
   WorkflowId,
   WorkflowRow,
@@ -44,6 +49,7 @@ import type {
   WorkflowTerminalStatus,
   WorkflowTerminationReason,
 } from "../../types";
+import { getNextCronTick } from "../../internal/cron";
 import { SessionClosedError } from "../../internal/errors";
 import {
   STORAGE_BACKEND_SYMBOL,
@@ -55,11 +61,18 @@ import {
   type ChildWorkflowTerminateInput,
   type ChildWorkflowUpsertInput,
   type ClaimedChildWorkflowSnapshot,
+  type ClaimedQueueTask,
   type ClaimedRequestCompTask,
   type ClaimedRequestTask,
+  type ClaimedScheduleTask,
   type ClaimedStepCompensationSnapshot,
   type ClaimedWorkflowSnapshot,
+  type CompleteScheduleTickInput,
+  type DeadLetterRetrySpec,
+  type FetchTopicRecordsInput,
+  type FetchTopicRecordsResult,
   type PrimitivePlaneTarget,
+  type QueueAttemptFailureInput,
   type RequestAttemptFailureInput,
   type RequestCancelResult,
   type RequestCompAttemptFailureInput,
@@ -76,6 +89,9 @@ import {
   type StepCompensationUpsertInput,
   type StorageBackend,
   type StorageSchemaCatalog,
+  type TopicAttemptFailureInput,
+  type TopicConsumerState,
+  type TopicFetchedRecord,
   type TryPopChannelAndCommitInput,
   type TryPopChannelAndCommitResult,
   type WorkflowBatchCommitInput,
@@ -89,6 +105,7 @@ import {
   type WorkflowWaitSnapshot,
 } from "../../internal/storage-backend";
 import {
+  deriveStableInt32,
   queueTableNames,
   quotePgIdentifier,
   requestTableNames,
@@ -180,6 +197,11 @@ function needsField(
 // =============================================================================
 // COLUMN MAPS FOR `natalia/search` SQL COMPILATION
 // =============================================================================
+
+const TOPIC_RECORD_COLUMNS: TableColumnMap = {
+  record: { kind: "jsonb", sqlExpr: "r.record" },
+  metadata: { kind: "jsonb", sqlExpr: "r.metadata" },
+};
 
 const WORKFLOW_COLUMNS: TableColumnMap = {
   id: { kind: "scalar", sqlExpr: "r.id", scalarType: "text" },
@@ -599,6 +621,30 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       .digest("hex")
       .slice(0, 6);
     return `${prefix}_${schemaHash}_${requestTableNames(requestName).base}`;
+  }
+
+  private queueChannel(queueName: string): string {
+    const schemaHash = createHash("sha256")
+      .update(this.schemaName)
+      .digest("hex")
+      .slice(0, 6);
+    return `ntq_${schemaHash}_${queueTableNames(queueName).base}`;
+  }
+
+  private topicChannel(topicName: string): string {
+    const schemaHash = createHash("sha256")
+      .update(this.schemaName)
+      .digest("hex")
+      .slice(0, 6);
+    return `ntt_${schemaHash}_${topicTableNames(topicName).base}`;
+  }
+
+  private scheduleChannel(scheduleName: string): string {
+    const schemaHash = createHash("sha256")
+      .update(this.schemaName)
+      .digest("hex")
+      .slice(0, 6);
+    return `nts_${schemaHash}_${scheduleTableNames(scheduleName).base}`;
   }
 
   private q(tableName: string): string {
@@ -2604,11 +2650,10 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     return pickProjected(full, fields);
   }
 
-  async createSchedule(
-    raw: TRaw,
+  private async createScheduleWithExecutor(
+    exec: SqlExecutor,
     input: ScheduleCreateRecordInput,
   ): Promise<ScheduleCreateRecordResult> {
-    const exec = this.execFor(raw);
     const t = scheduleTableNames(input.scheduleName);
 
     await exec.query(
@@ -2641,6 +2686,10 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     }
 
     const id = randomUUID();
+    const resolvedNextTick =
+      input.nextTickAt ??
+      getNextCronTick(input.expression, input.timezone, new Date());
+
     await exec.query(
       `INSERT INTO ${this.q(t.live)} (
         id, idempotency_key, status, params, metadata, expression, timezone, next_tick_at
@@ -2654,15 +2703,27 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
         encodeJsonbParam(input.metadata),
         input.expression,
         input.timezone,
-        input.nextTickAt ? input.nextTickAt.toISOString() : null,
+        resolvedNextTick.toISOString(),
       ],
     );
+
+    await exec.query("SELECT pg_notify($1::text, $2::text)", [
+      this.scheduleChannel(input.scheduleName),
+      id,
+    ]);
 
     return {
       id,
       idempotencyKey: input.idempotencyKey,
       created: true,
     };
+  }
+
+  async createSchedule(
+    raw: TRaw,
+    input: ScheduleCreateRecordInput,
+  ): Promise<ScheduleCreateRecordResult> {
+    return this.createScheduleWithExecutor(this.execFor(raw), input);
   }
 
   async fetchScheduleRowByKey(
@@ -2748,6 +2809,33 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     return Number(res.rows[0]?.cnt ?? 0);
   }
 
+  private async pauseScheduleWithExecutor(
+    exec: SqlExecutor,
+    scheduleName: string,
+    idempotencyKey: string,
+  ): Promise<
+    | { readonly status: "paused" }
+    | { readonly status: "already_terminal"; readonly current: "deleted" }
+    | { readonly status: "not_found" }
+  > {
+    const t = scheduleTableNames(scheduleName);
+    const updated = await exec.query(
+      `UPDATE ${this.q(t.live)} SET status = 'paused' WHERE idempotency_key = $1 RETURNING id`,
+      [idempotencyKey],
+    );
+    if (updated.rowCount > 0) {
+      return { status: "paused" };
+    }
+    const archived = await exec.query(
+      `SELECT 1 FROM ${this.q(t.archive)} WHERE idempotency_key = $1 LIMIT 1`,
+      [idempotencyKey],
+    );
+    if (archived.rowCount > 0) {
+      return { status: "already_terminal", current: "deleted" };
+    }
+    return { status: "not_found" };
+  }
+
   async pauseSchedule(
     raw: TRaw,
     scheduleName: string,
@@ -2757,14 +2845,58 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     | { readonly status: "already_terminal"; readonly current: "deleted" }
     | { readonly status: "not_found" }
   > {
-    const exec = this.execFor(raw);
+    return this.pauseScheduleWithExecutor(
+      this.execFor(raw),
+      scheduleName,
+      idempotencyKey,
+    );
+  }
+
+  private async resumeScheduleWithExecutor(
+    exec: SqlExecutor,
+    scheduleName: string,
+    idempotencyKey: string,
+    nextTickAt?: Date | null,
+  ): Promise<
+    | { readonly status: "active" }
+    | { readonly status: "already_terminal"; readonly current: "deleted" }
+    | { readonly status: "not_found" }
+  > {
     const t = scheduleTableNames(scheduleName);
-    const updated = await exec.query(
-      `UPDATE ${this.q(t.live)} SET status = 'paused' WHERE idempotency_key = $1 RETURNING id`,
+    const liveRes = await exec.query<{
+      id: string;
+      expression: string;
+      timezone: string;
+      next_tick_at: unknown;
+    }>(
+      `SELECT id, expression, timezone, next_tick_at
+       FROM ${this.q(t.live)}
+       WHERE idempotency_key = $1
+       FOR UPDATE`,
       [idempotencyKey],
     );
-    if (updated.rowCount > 0) {
-      return { status: "paused" };
+    if (liveRes.rows[0]) {
+      const row = liveRes.rows[0];
+      const existingNext = toDateOrNull(row.next_tick_at);
+      let resolvedNext: Date | null;
+      if (nextTickAt !== undefined) {
+        resolvedNext = nextTickAt;
+      } else if (existingNext && existingNext.getTime() > Date.now()) {
+        resolvedNext = existingNext;
+      } else {
+        resolvedNext = getNextCronTick(row.expression, row.timezone, new Date());
+      }
+      await exec.query(
+        `UPDATE ${this.q(t.live)}
+         SET status = 'active', next_tick_at = $2::timestamptz
+         WHERE id = $1`,
+        [row.id, resolvedNext ? resolvedNext.toISOString() : null],
+      );
+      await exec.query("SELECT pg_notify($1::text, $2::text)", [
+        this.scheduleChannel(scheduleName),
+        row.id,
+      ]);
+      return { status: "active" };
     }
     const archived = await exec.query(
       `SELECT 1 FROM ${this.q(t.archive)} WHERE idempotency_key = $1 LIMIT 1`,
@@ -2786,33 +2918,16 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     | { readonly status: "already_terminal"; readonly current: "deleted" }
     | { readonly status: "not_found" }
   > {
-    const exec = this.execFor(raw);
-    const t = scheduleTableNames(scheduleName);
-    const updated =
-      nextTickAt !== undefined
-        ? await exec.query(
-            `UPDATE ${this.q(t.live)} SET status = 'active', next_tick_at = $2::timestamptz WHERE idempotency_key = $1 RETURNING id`,
-            [idempotencyKey, nextTickAt ? nextTickAt.toISOString() : null],
-          )
-        : await exec.query(
-            `UPDATE ${this.q(t.live)} SET status = 'active' WHERE idempotency_key = $1 RETURNING id`,
-            [idempotencyKey],
-          );
-    if (updated.rowCount > 0) {
-      return { status: "active" };
-    }
-    const archived = await exec.query(
-      `SELECT 1 FROM ${this.q(t.archive)} WHERE idempotency_key = $1 LIMIT 1`,
-      [idempotencyKey],
+    return this.resumeScheduleWithExecutor(
+      this.execFor(raw),
+      scheduleName,
+      idempotencyKey,
+      nextTickAt,
     );
-    if (archived.rowCount > 0) {
-      return { status: "already_terminal", current: "deleted" };
-    }
-    return { status: "not_found" };
   }
 
-  async deleteSchedule(
-    raw: TRaw,
+  private async deleteScheduleWithExecutor(
+    exec: SqlExecutor,
     scheduleName: string,
     idempotencyKey: string,
   ): Promise<
@@ -2820,7 +2935,6 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     | { readonly status: "already_terminal"; readonly current: "deleted" }
     | { readonly status: "not_found" }
   > {
-    const exec = this.execFor(raw);
     const t = scheduleTableNames(scheduleName);
     const moved = await exec.query(
       `WITH deleted AS (
@@ -2852,6 +2966,22 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       return { status: "already_terminal", current: "deleted" };
     }
     return { status: "not_found" };
+  }
+
+  async deleteSchedule(
+    raw: TRaw,
+    scheduleName: string,
+    idempotencyKey: string,
+  ): Promise<
+    | { readonly status: "deleted" }
+    | { readonly status: "already_terminal"; readonly current: "deleted" }
+    | { readonly status: "not_found" }
+  > {
+    return this.deleteScheduleWithExecutor(
+      this.execFor(raw),
+      scheduleName,
+      idempotencyKey,
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -3351,6 +3481,108 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
               ]);
             }
           }
+          break;
+        }
+        case "queue_enqueue": {
+          const t = queueTableNames(cmd.queueName);
+          const msgId = randomUUID();
+          await tx.query(
+            `WITH base AS (
+               SELECT
+                 CASE
+                   WHEN $4::timestamptz IS NOT NULL THEN $4::timestamptz
+                   WHEN $3::double precision IS NOT NULL AND $3::double precision > 0
+                     THEN NOW() + make_interval(secs => $3::double precision)
+                   ELSE NOW()
+                 END AS eligible_at
+             ),
+             calc AS (
+               SELECT
+                 eligible_at,
+                 CASE
+                   WHEN $6::timestamptz IS NOT NULL THEN $6::timestamptz
+                   WHEN $5::double precision IS NOT NULL
+                     THEN eligible_at + make_interval(secs => $5::double precision)
+                   ELSE NULL
+                 END AS expires_at,
+                 CASE
+                   WHEN $6::timestamptz IS NOT NULL
+                     THEN GREATEST(0, EXTRACT(EPOCH FROM ($6::timestamptz - eligible_at)))
+                   WHEN $5::double precision IS NOT NULL
+                     THEN $5::double precision
+                   ELSE NULL
+                 END AS window_secs
+               FROM base
+             )
+             INSERT INTO ${this.q(t.live)} (
+               id, payload, priority, eligible_at, expires_at, original_window_secs
+             )
+             SELECT
+               $1, $2::jsonb, $7::int, calc.eligible_at, calc.expires_at, calc.window_secs
+             FROM calc`,
+            [
+              msgId,
+              encodeJsonbParam(cmd.payload),
+              cmd.delaySeconds,
+              cmd.eligibleAt ? cmd.eligibleAt.toISOString() : null,
+              cmd.ttlSeconds,
+              cmd.expiresAt ? cmd.expiresAt.toISOString() : null,
+              cmd.priority,
+            ],
+          );
+          await tx.query("SELECT pg_notify($1::text, $2::text)", [
+            this.queueChannel(cmd.queueName),
+            msgId,
+          ]);
+          break;
+        }
+        case "topic_publish": {
+          const t = topicTableNames(cmd.topicName);
+          await tx.query(
+            `INSERT INTO ${this.q(t.records)} (record, metadata)
+             VALUES ($1::jsonb, $2::jsonb)`,
+            [encodeJsonbParam(cmd.record), encodeJsonbParam(cmd.metadata)],
+          );
+          await tx.query("SELECT pg_notify($1::text, 'published')", [
+            this.topicChannel(cmd.topicName),
+          ]);
+          break;
+        }
+        case "schedule_create": {
+          await this.createScheduleWithExecutor(tx, {
+            scheduleName: cmd.scheduleName,
+            idempotencyKey: cmd.idempotencyKey,
+            params: cmd.params,
+            metadata: cmd.metadata,
+            expression: cmd.expression,
+            timezone: cmd.timezone,
+            nextTickAt: cmd.nextTickAt,
+          });
+          break;
+        }
+        case "schedule_pause": {
+          await this.pauseScheduleWithExecutor(
+            tx,
+            cmd.scheduleName,
+            cmd.idempotencyKey,
+          );
+          break;
+        }
+        case "schedule_resume": {
+          await this.resumeScheduleWithExecutor(
+            tx,
+            cmd.scheduleName,
+            cmd.idempotencyKey,
+            cmd.nextTickAt,
+          );
+          break;
+        }
+        case "schedule_delete": {
+          await this.deleteScheduleWithExecutor(
+            tx,
+            cmd.scheduleName,
+            cmd.idempotencyKey,
+          );
           break;
         }
       }
@@ -6375,6 +6607,969 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       this.reqChannel("ntrca", requestName),
       callback,
     );
+  }
+
+  // ---------------------------------------------------------------------------
+  // QUEUE RUNTIME & DEAD-LETTER OPERATOR ACTIONS
+  // ---------------------------------------------------------------------------
+
+  async expireOverdueQueueMessages(queueName: string): Promise<number> {
+    const t = queueTableNames(queueName);
+    return this.transport.transaction(async (_raw, tx) => {
+      const res = await tx.query<{ cnt: number }>(
+        `WITH expired AS (
+           DELETE FROM ${this.q(t.live)}
+           WHERE expires_at IS NOT NULL
+             AND expires_at <= NOW()
+             AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+           RETURNING *
+         ),
+         ins AS (
+           INSERT INTO ${this.q(t.deadLetters)} (
+             id, payload, reason, priority, attempt_count,
+             original_window_secs, dead_lettered_at, created_at
+           )
+           SELECT
+             id, payload, 'ttl_expired', priority, attempt_count,
+             original_window_secs, NOW(), created_at
+           FROM expired
+           ON CONFLICT (id) DO NOTHING
+           RETURNING id
+         )
+         SELECT COUNT(*)::int AS cnt FROM ins`,
+      );
+      return Number(res.rows[0]?.cnt ?? 0);
+    });
+  }
+
+  async claimEligibleQueueMessages(
+    queueName: string,
+    workerId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedQueueTask[]> {
+    if (limit <= 0) return [];
+    const t = queueTableNames(queueName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const claimed = await tx.query<Record<string, unknown>>(
+        `WITH candidates AS (
+           SELECT id
+           FROM ${this.q(t.live)}
+           WHERE eligible_at <= NOW()
+             AND (expires_at IS NULL OR expires_at > NOW())
+             AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+           ORDER BY priority DESC, eligible_at ASC, id ASC
+           LIMIT $3::int
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE ${this.q(t.live)} AS m
+         SET attempt_count = m.attempt_count + 1,
+             cycle_attempts = m.cycle_attempts + 1,
+             lease_owner = $1::text,
+             lease_expires_at = NOW() + make_interval(secs => $2::double precision)
+         FROM candidates
+         WHERE m.id = candidates.id
+         RETURNING
+           m.id,
+           m.payload,
+           (m.payload IS NULL) AS payload_is_null,
+           m.priority,
+           m.attempt_count,
+           m.cycle_attempts,
+           m.created_at,
+           m.expires_at`,
+        [workerId, leaseSeconds, limit],
+      );
+
+      const tasks: ClaimedQueueTask[] = [];
+      for (const row of claimed.rows) {
+        const msgId = row.id as string;
+        const attemptNumber = Number(row.attempt_count);
+        // Write-ahead attempt row before handler executes
+        await tx.query(
+          `INSERT INTO ${this.q(t.attemptsLive)} (
+             message_id, attempt_number, dead_letter, started_at
+           ) VALUES ($1, $2::int, FALSE, NOW())`,
+          [msgId, attemptNumber],
+        );
+        tasks.push({
+          id: msgId,
+          queueName,
+          payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
+          priority: Number(row.priority),
+          attemptNumber,
+          cycleAttemptNumber: Number(row.cycle_attempts),
+          createdAt: toDate(row.created_at),
+          expiresAt: toDateOrNull(row.expires_at),
+        });
+      }
+      return tasks;
+    });
+  }
+
+  async completeQueueMessageAttempt(
+    queueName: string,
+    messageId: string,
+    attemptNumber: number,
+  ): Promise<boolean> {
+    const t = queueTableNames(queueName);
+    return this.transport.transaction(async (_raw, tx) => {
+      const finishedAtIso = new Date().toISOString();
+      const moved = await tx.query<{ id: string }>(
+        `WITH deleted AS (
+           DELETE FROM ${this.q(t.live)}
+           WHERE id = $1
+             AND attempt_count = $2::int
+           RETURNING *
+         )
+         INSERT INTO ${this.q(t.archive)} (
+           finished_at, id, payload, priority, attempt_count, created_at
+         )
+         SELECT
+           $3::timestamptz, id, payload, priority, attempt_count, created_at
+         FROM deleted
+         RETURNING id`,
+        [messageId, attemptNumber, finishedAtIso],
+      );
+      if (moved.rowCount === 0) return false;
+
+      // Delete the successful attempt row (which never failed) and archive prior failed attempts
+      await tx.query(
+        `DELETE FROM ${this.q(t.attemptsLive)}
+         WHERE message_id = $1 AND attempt_number = $2::int AND failed_at IS NULL`,
+        [messageId, attemptNumber],
+      );
+      await tx.query(
+        `WITH moved_att AS (
+           DELETE FROM ${this.q(t.attemptsLive)}
+           WHERE message_id = $1
+           RETURNING *
+         )
+         INSERT INTO ${this.q(t.attemptsArchive)} (
+           finished_at, message_id, attempt_number, dead_letter,
+           code, message, error_type, details, started_at, failed_at
+         )
+         SELECT
+           $2::timestamptz, message_id, attempt_number, dead_letter,
+           code, message, error_type, details, started_at, failed_at
+         FROM moved_att`,
+        [messageId, finishedAtIso],
+      );
+      return true;
+    });
+  }
+
+  async recordQueueAttemptFailure(
+    input: QueueAttemptFailureInput,
+  ): Promise<boolean> {
+    const t = queueTableNames(input.queueName);
+    return this.transport.transaction(async (_raw, tx) => {
+      await tx.query(
+        `UPDATE ${this.q(t.attemptsLive)}
+         SET dead_letter = $3::boolean,
+             code = $4::text,
+             message = $5::text,
+             error_type = $6::text,
+             details = $7::jsonb,
+             failed_at = NOW()
+         WHERE message_id = $1 AND attempt_number = $2::int`,
+        [
+          input.messageId,
+          input.attemptNumber,
+          input.deadLetter,
+          input.code,
+          input.message,
+          input.errorType,
+          encodeJsonbParam(input.details),
+        ],
+      );
+
+      if (input.deadLetter) {
+        const reason = input.deadLetterReason ?? "max_attempts";
+        const moved = await tx.query<{ id: string }>(
+          `WITH deleted AS (
+             DELETE FROM ${this.q(t.live)}
+             WHERE id = $1 AND attempt_count = $2::int
+             RETURNING *
+           )
+           INSERT INTO ${this.q(t.deadLetters)} (
+             id, payload, reason, priority, attempt_count,
+             original_window_secs, dead_lettered_at, created_at
+           )
+           SELECT
+             id, payload, $3::text, priority, attempt_count,
+             original_window_secs, NOW(), created_at
+           FROM deleted
+           ON CONFLICT (id) DO NOTHING
+           RETURNING id`,
+          [input.messageId, input.attemptNumber, reason],
+        );
+        return moved.rowCount > 0;
+      }
+
+      const eligibleIso = input.nextEligibleAt
+        ? input.nextEligibleAt.toISOString()
+        : new Date().toISOString();
+      const updated = await tx.query<{ id: string }>(
+        `UPDATE ${this.q(t.live)}
+         SET lease_owner = NULL,
+             lease_expires_at = NULL,
+             eligible_at = $3::timestamptz
+         WHERE id = $1 AND attempt_count = $2::int
+         RETURNING id`,
+        [input.messageId, input.attemptNumber, eligibleIso],
+      );
+      return updated.rowCount > 0;
+    });
+  }
+
+  async retryDeadLetter(
+    raw: TRaw,
+    queueName: string,
+    deadLetterId: string,
+    spec?: DeadLetterRetrySpec,
+  ): Promise<DeadLetterRetryOutcome> {
+    const exec = this.execFor(raw);
+    const t = queueTableNames(queueName);
+
+    const ttlSpecified = Boolean(spec?.ttlSpecified);
+    const ttlSeconds = spec?.ttlSeconds ?? null;
+    const expiresAtIso = spec?.expiresAt ? spec.expiresAt.toISOString() : null;
+
+    const moved = await exec.query<{ id: string }>(
+      `WITH deleted AS (
+         DELETE FROM ${this.q(t.deadLetters)}
+         WHERE id = $1
+         RETURNING *
+       ),
+       calc AS (
+         SELECT
+           d.id,
+           d.payload,
+           d.priority,
+           d.attempt_count,
+           d.created_at,
+           CASE
+             WHEN $2::boolean THEN
+               CASE
+                 WHEN $4::timestamptz IS NOT NULL THEN $4::timestamptz
+                 WHEN $3::double precision IS NOT NULL
+                   THEN NOW() + make_interval(secs => $3::double precision)
+                 ELSE NULL
+               END
+             ELSE
+               CASE
+                 WHEN d.original_window_secs IS NOT NULL
+                   THEN NOW() + make_interval(secs => d.original_window_secs)
+                 ELSE NULL
+               END
+           END AS new_expires_at,
+           CASE
+             WHEN $2::boolean THEN
+               CASE
+                 WHEN $4::timestamptz IS NOT NULL
+                   THEN GREATEST(0, EXTRACT(EPOCH FROM ($4::timestamptz - NOW())))
+                 WHEN $3::double precision IS NOT NULL
+                   THEN $3::double precision
+                 ELSE NULL
+               END
+             ELSE d.original_window_secs
+           END AS new_window_secs
+         FROM deleted d
+       )
+       INSERT INTO ${this.q(t.live)} (
+         id, payload, priority, attempt_count, cycle_attempts,
+         lease_owner, lease_expires_at, eligible_at, expires_at,
+         original_window_secs, created_at
+       )
+       SELECT
+         id, payload, priority, attempt_count, 0,
+         NULL, NULL, NOW(), new_expires_at,
+         new_window_secs, created_at
+       FROM calc
+       RETURNING id`,
+      [deadLetterId, ttlSpecified, ttlSeconds, expiresAtIso],
+    );
+
+    if (moved.rowCount === 0) {
+      return { status: "not_found" };
+    }
+
+    await exec.query("SELECT pg_notify($1::text, $2::text)", [
+      this.queueChannel(queueName),
+      deadLetterId,
+    ]);
+    return { status: "retried" };
+  }
+
+  async purgeDeadLetter(
+    raw: TRaw,
+    queueName: string,
+    deadLetterId: string,
+  ): Promise<DeadLetterPurgeOutcome> {
+    const exec = this.execFor(raw);
+    const t = queueTableNames(queueName);
+
+    const deleted = await exec.query<{ id: string }>(
+      `DELETE FROM ${this.q(t.deadLetters)} WHERE id = $1 RETURNING id`,
+      [deadLetterId],
+    );
+    if (deleted.rowCount === 0) {
+      return { status: "not_found" };
+    }
+    await exec.query(
+      `DELETE FROM ${this.q(t.attemptsLive)} WHERE message_id = $1`,
+      [deadLetterId],
+    );
+    return { status: "purged" };
+  }
+
+  async subscribeQueueNotify(
+    queueName: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(this.queueChannel(queueName), callback);
+  }
+
+  // ---------------------------------------------------------------------------
+  // TOPIC RUNTIME & CONSUMER OPERATOR ACTIONS
+  // ---------------------------------------------------------------------------
+
+  async ensureTopicConsumer(
+    topicName: string,
+    consumerName: string,
+  ): Promise<TopicConsumerState> {
+    const t = topicTableNames(topicName);
+    const lockId = deriveStableInt32(
+      `${this.schemaName}:${topicName}:${consumerName}`,
+    );
+
+    const res = await this.transport.query<Record<string, unknown>>(
+      `INSERT INTO ${this.q(t.consumers)} (name, lock_id)
+       VALUES ($1, $2::int)
+       ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+       RETURNING name, lock_id, status, last_xid::text AS last_xid, last_id, updated_at`,
+      [consumerName, lockId],
+    );
+
+    const row = res.rows[0]!;
+    return {
+      name: row.name as string,
+      lockId: Number(row.lock_id),
+      status: row.status as TopicConsumerStatus,
+      lastXid: String(row.last_xid ?? "0"),
+      lastId: Number(row.last_id ?? 0),
+      updatedAt: toDate(row.updated_at),
+    };
+  }
+
+  async tryAcquireTopicConsumerLock(
+    _topicName: string,
+    lockId: number,
+  ): Promise<(() => Promise<void>) | null> {
+    // Namespace 2 reserved for topic consumer singleton locks per `topics-postgresql.md`.
+    return this.transport.acquireAdvisoryLock(2, lockId);
+  }
+
+  async fetchTopicConsumerState(
+    topicName: string,
+    consumerName: string,
+  ): Promise<TopicConsumerState | null> {
+    const t = topicTableNames(topicName);
+    const res = await this.transport.query<Record<string, unknown>>(
+      `SELECT name, lock_id, status, last_xid::text AS last_xid, last_id, updated_at
+       FROM ${this.q(t.consumers)}
+       WHERE name = $1
+       LIMIT 1`,
+      [consumerName],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      name: row.name as string,
+      lockId: Number(row.lock_id),
+      status: row.status as TopicConsumerStatus,
+      lastXid: String(row.last_xid ?? "0"),
+      lastId: Number(row.last_id ?? 0),
+      updatedAt: toDate(row.updated_at),
+    };
+  }
+
+  async checkAndHandleTopicOffsetExpiry(
+    topicName: string,
+    consumerName: string,
+    policy: TopicFailureDisposition,
+    retentionSeconds: number | null | undefined,
+  ): Promise<{
+    readonly expired: boolean;
+    readonly status: TopicConsumerStatus;
+    readonly lastXid: string;
+    readonly lastId: number;
+  } | null> {
+    const t = topicTableNames(topicName);
+    return this.transport.transaction(async (_raw, tx) => {
+      const cRes = await tx.query<Record<string, unknown>>(
+        `SELECT status, last_xid::text AS last_xid, last_id, updated_at
+         FROM ${this.q(t.consumers)}
+         WHERE name = $1
+         FOR UPDATE`,
+        [consumerName],
+      );
+      const cRow = cRes.rows[0];
+      if (!cRow) return null;
+
+      const status = cRow.status as TopicConsumerStatus;
+      const lastXid = String(cRow.last_xid ?? "0");
+      const lastId = Number(cRow.last_id ?? 0);
+
+      if (status !== "active" || lastId <= 0) {
+        return { expired: false, status, lastXid, lastId };
+      }
+
+      const metaRes = await tx.query<{
+        purged_xid: string;
+        purged_id: string | number;
+        is_behind_purged: boolean;
+      }>(
+        `SELECT
+           purged_xid::text AS purged_xid,
+           purged_id,
+           (purged_id > 0 AND ($1::xid8, $2::bigint) < (purged_xid, purged_id)) AS is_behind_purged
+         FROM ${this.q(t.meta)}
+         WHERE singleton = TRUE`,
+        [lastXid, lastId],
+      );
+
+      let expired = Boolean(metaRes.rows[0]?.is_behind_purged);
+      let targetXid = String(metaRes.rows[0]?.purged_xid ?? "0");
+      let targetId = Number(metaRes.rows[0]?.purged_id ?? 0);
+
+      // Also detect TimescaleDB chunk drops where `meta.purged_id` wasn't updated by the plain-PG sweeper.
+      if (
+        !expired &&
+        typeof retentionSeconds === "number" &&
+        retentionSeconds > 0
+      ) {
+        const updatedAt = toDate(cRow.updated_at);
+        if (Date.now() - updatedAt.getTime() > retentionSeconds * 1000) {
+          const oldest = await tx.query<{
+            xid: string;
+            id: string | number;
+            behind: boolean;
+          }>(
+            `SELECT
+               xid::text AS xid,
+               id,
+               (($1::xid8, $2::bigint) < (xid, GREATEST(0, id - 1))) AS behind
+             FROM ${this.q(t.records)}
+             ORDER BY xid ASC, id ASC
+             LIMIT 1`,
+            [lastXid, lastId],
+          );
+          if (oldest.rows[0]?.behind) {
+            expired = true;
+            targetXid = oldest.rows[0].xid;
+            targetId = Math.max(0, Number(oldest.rows[0].id) - 1);
+          }
+        }
+      }
+
+      if (!expired) {
+        return { expired: false, status, lastXid, lastId };
+      }
+
+      // Compute safe resume watermark just before the oldest surviving record (or at `purged`).
+      const oldestRes = await tx.query<{
+        xid: string;
+        id: string | number;
+        gt_target: boolean;
+      }>(
+        `SELECT
+           xid::text AS xid,
+           id,
+           ((xid, GREATEST(0, id - 1)) > ($1::xid8, $2::bigint)) AS gt_target
+         FROM ${this.q(t.records)}
+         ORDER BY xid ASC, id ASC
+         LIMIT 1`,
+        [targetXid, targetId],
+      );
+      if (oldestRes.rows[0]?.gt_target) {
+        targetXid = oldestRes.rows[0].xid;
+        targetId = Math.max(0, Number(oldestRes.rows[0].id) - 1);
+      }
+
+      if (policy === "skip") {
+        await tx.query(
+          `UPDATE ${this.q(t.consumers)}
+           SET last_xid = $2::xid8,
+               last_id = $3::bigint,
+               last_error = NULL,
+               halted_to_xid = NULL,
+               halted_to_id = NULL,
+               updated_at = NOW()
+           WHERE name = $1`,
+          [consumerName, targetXid, targetId],
+        );
+        return {
+          expired: true,
+          status: "active",
+          lastXid: targetXid,
+          lastId: targetId,
+        };
+      }
+
+      // policy === "halt"
+      const errEnvelope: WorkflowErrorEnvelope = {
+        type: "OffsetExpired",
+        message: `Topic "${topicName}" records after cursor (${lastXid}, ${lastId}) expired before consumer "${consumerName}" read them`,
+        details: {
+          lastId,
+          targetId,
+        },
+      };
+      await tx.query(
+        `UPDATE ${this.q(t.consumers)}
+         SET status = 'offset_expired',
+             last_error = $2::jsonb,
+             halted_to_xid = $3::xid8,
+             halted_to_id = $4::bigint,
+             updated_at = NOW()
+         WHERE name = $1`,
+        [consumerName, encodeJsonbParam(errEnvelope), targetXid, targetId],
+      );
+      return {
+        expired: true,
+        status: "offset_expired",
+        lastXid,
+        lastId,
+      };
+    });
+  }
+
+  async fetchNextTopicRecords(
+    input: FetchTopicRecordsInput,
+  ): Promise<FetchTopicRecordsResult> {
+    const t = topicTableNames(input.topicName);
+    const params = new SqlParamCollector();
+    const pAfterXid = params.add(input.afterXid);
+    const pAfterId = params.add(input.afterId);
+    const filterSql = compilePredicateToSql(
+      input.filter,
+      TOPIC_RECORD_COLUMNS,
+      params,
+    );
+    const limitPlusOne = Math.max(1, input.limit) + 1;
+    const pLimit = params.add(limitPlusOne);
+
+    const res = await this.transport.query<Record<string, unknown>>(
+      `WITH snap AS (
+         SELECT pg_snapshot_xmin(pg_current_snapshot()) AS xmin
+       ),
+       ceiling AS (
+         SELECT xid::text AS max_xid, id AS max_id
+         FROM ${this.q(t.records)}, snap
+         WHERE xid < snap.xmin
+           AND (xid, id) > (${pAfterXid}::xid8, ${pAfterId}::bigint)
+         ORDER BY xid DESC, id DESC
+         LIMIT 1
+       ),
+       matched AS (
+         SELECT
+           r.xid::text AS xid,
+           r.id,
+           r.record,
+           (r.record IS NULL) AS record_is_null,
+           r.metadata,
+           (r.metadata IS NULL) AS metadata_is_null
+         FROM ${this.q(t.records)} r, snap
+         WHERE r.xid < snap.xmin
+           AND (r.xid, r.id) > (${pAfterXid}::xid8, ${pAfterId}::bigint)
+           AND (${filterSql})
+         ORDER BY r.xid ASC, r.id ASC
+         LIMIT ${pLimit}::int
+       )
+       SELECT
+         c.max_xid AS ceiling_xid,
+         c.max_id AS ceiling_id,
+         m.xid,
+         m.id,
+         m.record,
+         m.record_is_null,
+         m.metadata,
+         m.metadata_is_null
+       FROM ceiling c
+       LEFT JOIN matched m ON TRUE
+       ORDER BY m.xid::xid8 ASC NULLS LAST, m.id ASC NULLS LAST`,
+      params.params,
+    );
+
+    if (res.rows.length === 0) {
+      return {
+        records: [],
+        ceilingXid: null,
+        ceilingId: null,
+        reachedCeiling: true,
+      };
+    }
+
+    const ceilingXid = String(res.rows[0]!.ceiling_xid);
+    const ceilingId = Number(res.rows[0]!.ceiling_id);
+
+    const allMatched: TopicFetchedRecord[] = [];
+    for (const r of res.rows) {
+      if (r.id === null || r.id === undefined) continue;
+      allMatched.push({
+        xid: String(r.xid),
+        id: Number(r.id),
+        record: decodeJsonbValue(r.record, Boolean(r.record_is_null)),
+        metadata: decodeJsonbValue(r.metadata, Boolean(r.metadata_is_null)),
+      });
+    }
+
+    const hasMore = allMatched.length > input.limit;
+    const records = hasMore ? allMatched.slice(0, input.limit) : allMatched;
+
+    return {
+      records,
+      ceilingXid,
+      ceilingId,
+      reachedCeiling: !hasMore,
+    };
+  }
+
+  async commitTopicConsumerCursor(
+    topicName: string,
+    consumerName: string,
+    xid: string,
+    id: number,
+  ): Promise<boolean> {
+    const t = topicTableNames(topicName);
+    const res = await this.transport.query(
+      `UPDATE ${this.q(t.consumers)}
+       SET last_xid = $2::xid8,
+           last_id = $3::bigint,
+           updated_at = NOW()
+       WHERE name = $1
+         AND status = 'active'
+         AND ($2::xid8, $3::bigint) >= (last_xid, last_id)
+       RETURNING name`,
+      [consumerName, xid, id],
+    );
+    return res.rowCount > 0;
+  }
+
+  async recordTopicConsumerAttemptFailure(
+    input: TopicAttemptFailureInput,
+  ): Promise<boolean> {
+    const t = topicTableNames(input.topicName);
+    return this.transport.transaction(async (_raw, tx) => {
+      const exists = await tx.query<{ name: string }>(
+        `SELECT name FROM ${this.q(t.consumers)} WHERE name = $1 FOR UPDATE`,
+        [input.consumerName],
+      );
+      if (exists.rowCount === 0) return false;
+
+      await tx.query(
+        `INSERT INTO ${this.q(t.attempts)} (
+           consumer_name, from_xid, from_id, to_xid, to_id,
+           attempt_number, error_type, error_message, error_details,
+           started_at, failed_at
+         ) VALUES (
+           $1, $2::xid8, $3::bigint, $4::xid8, $5::bigint,
+           $6::int, $7::text, $8::text, $9::jsonb,
+           $10::timestamptz, NOW()
+         )`,
+        [
+          input.consumerName,
+          input.fromXid,
+          input.fromId,
+          input.toXid,
+          input.toId,
+          input.attemptNumber,
+          input.errorType,
+          input.errorMessage,
+          encodeJsonbParam(input.errorDetails),
+          input.startedAt.toISOString(),
+        ],
+      );
+
+      if (input.disposition === "skip") {
+        await tx.query(
+          `UPDATE ${this.q(t.consumers)}
+           SET last_xid = $2::xid8,
+               last_id = $3::bigint,
+               last_error = NULL,
+               halted_to_xid = NULL,
+               halted_to_id = NULL,
+               updated_at = NOW()
+           WHERE name = $1`,
+          [input.consumerName, input.toXid, input.toId],
+        );
+      } else if (input.disposition === "halt") {
+        const errEnvelope: WorkflowErrorEnvelope = {
+          type: input.errorType,
+          message: input.errorMessage,
+          details: input.errorDetails as WorkflowErrorEnvelope["details"],
+        };
+        await tx.query(
+          `UPDATE ${this.q(t.consumers)}
+           SET status = 'halted',
+               last_error = $2::jsonb,
+               halted_to_xid = $3::xid8,
+               halted_to_id = $4::bigint,
+               updated_at = NOW()
+           WHERE name = $1`,
+          [
+            input.consumerName,
+            encodeJsonbParam(errEnvelope),
+            input.toXid,
+            input.toId,
+          ],
+        );
+      }
+
+      return true;
+    });
+  }
+
+  async skipTopicConsumer(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+  ): Promise<TopicConsumerSkipOutcome> {
+    const exec = this.execFor(raw);
+    const t = topicTableNames(topicName);
+
+    const cRes = await exec.query<{
+      status: string;
+      last_xid: string;
+      last_id: string | number;
+      halted_to_xid: string | null;
+      halted_to_id: string | number | null;
+    }>(
+      `SELECT
+         status,
+         last_xid::text AS last_xid,
+         last_id,
+         halted_to_xid::text AS halted_to_xid,
+         halted_to_id
+       FROM ${this.q(t.consumers)}
+       WHERE name = $1
+       FOR UPDATE`,
+      [consumerName],
+    );
+    const row = cRes.rows[0];
+    if (!row) {
+      return { status: "not_found" };
+    }
+
+    let nextXid = row.last_xid;
+    let nextId = Number(row.last_id);
+
+    if (row.halted_to_xid !== null && row.halted_to_id !== null) {
+      nextXid = row.halted_to_xid;
+      nextId = Number(row.halted_to_id);
+    } else if (row.status === "offset_expired") {
+      const meta = await exec.query<{ purged_xid: string; purged_id: string | number }>(
+        `SELECT purged_xid::text AS purged_xid, purged_id FROM ${this.q(t.meta)} WHERE singleton = TRUE`,
+      );
+      if (meta.rows[0]) {
+        nextXid = meta.rows[0].purged_xid;
+        nextId = Number(meta.rows[0].purged_id);
+      }
+      const oldest = await exec.query<{ xid: string; id: string | number }>(
+        `SELECT xid::text AS xid, id FROM ${this.q(t.records)} ORDER BY xid ASC, id ASC LIMIT 1`,
+      );
+      if (oldest.rows[0]) {
+        const predId = Math.max(0, Number(oldest.rows[0].id) - 1);
+        const cmp = await exec.query<{ gt: boolean }>(
+          `SELECT (($1::xid8, $2::bigint) > ($3::xid8, $4::bigint)) AS gt`,
+          [oldest.rows[0].xid, predId, nextXid, nextId],
+        );
+        if (cmp.rows[0]?.gt) {
+          nextXid = oldest.rows[0].xid;
+          nextId = predId;
+        }
+      }
+    } else {
+      const nextRec = await exec.query<{ xid: string; id: string | number }>(
+        `SELECT xid::text AS xid, id
+         FROM ${this.q(t.records)}
+         WHERE (xid, id) > ($1::xid8, $2::bigint)
+         ORDER BY xid ASC, id ASC
+         LIMIT 1`,
+        [nextXid, nextId],
+      );
+      if (nextRec.rows[0]) {
+        nextXid = nextRec.rows[0].xid;
+        nextId = Number(nextRec.rows[0].id);
+      }
+    }
+
+    await exec.query(
+      `UPDATE ${this.q(t.consumers)}
+       SET status = 'active',
+           last_xid = $2::xid8,
+           last_id = $3::bigint,
+           last_error = NULL,
+           halted_to_xid = NULL,
+           halted_to_id = NULL,
+           updated_at = NOW()
+       WHERE name = $1`,
+      [consumerName, nextXid, nextId],
+    );
+
+    await exec.query("SELECT pg_notify($1::text, $2::text)", [
+      this.topicChannel(topicName),
+      `skipped:${consumerName}`,
+    ]);
+
+    return { status: "skipped" };
+  }
+
+  async deleteTopicConsumer(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+  ): Promise<TopicConsumerDeleteOutcome> {
+    const exec = this.execFor(raw);
+    const t = topicTableNames(topicName);
+
+    const deleted = await exec.query<{ name: string }>(
+      `DELETE FROM ${this.q(t.consumers)} WHERE name = $1 RETURNING name`,
+      [consumerName],
+    );
+    if (deleted.rowCount === 0) {
+      return { status: "not_found" };
+    }
+    await exec.query(
+      `DELETE FROM ${this.q(t.attempts)} WHERE consumer_name = $1`,
+      [consumerName],
+    );
+    await exec.query("SELECT pg_notify($1::text, $2::text)", [
+      this.topicChannel(topicName),
+      `deleted:${consumerName}`,
+    ]);
+    return { status: "deleted" };
+  }
+
+  async subscribeTopicNotify(
+    topicName: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(this.topicChannel(topicName), callback);
+  }
+
+  // ---------------------------------------------------------------------------
+  // SCHEDULE RUNTIME WORKER ACTIONS
+  // ---------------------------------------------------------------------------
+
+  async claimDueSchedules(
+    scheduleName: string,
+    workerId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedScheduleTask[]> {
+    if (limit <= 0) return [];
+    const t = scheduleTableNames(scheduleName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const claimed = await tx.query<Record<string, unknown>>(
+        `WITH candidates AS (
+           SELECT id
+           FROM ${this.q(t.live)}
+           WHERE status = 'active'
+             AND next_tick_at IS NOT NULL
+             AND next_tick_at <= NOW()
+             AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+           ORDER BY next_tick_at ASC, id ASC
+           LIMIT $3::int
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE ${this.q(t.live)} AS s
+         SET lease_owner = $1::text,
+             lease_expires_at = NOW() + make_interval(secs => $2::double precision)
+         FROM candidates
+         WHERE s.id = candidates.id
+         RETURNING
+           s.id,
+           s.idempotency_key,
+           s.params,
+           (s.params IS NULL) AS params_is_null,
+           s.metadata,
+           (s.metadata IS NULL) AS metadata_is_null,
+           s.expression,
+           s.timezone,
+           s.tick_index,
+           s.next_tick_at`,
+        [workerId, leaseSeconds, limit],
+      );
+
+      return claimed.rows.map((r) => ({
+        id: r.id as string,
+        scheduleName,
+        idempotencyKey: r.idempotency_key as string,
+        params: decodeJsonbValue(r.params, Boolean(r.params_is_null)),
+        metadata: decodeJsonbValue(r.metadata, Boolean(r.metadata_is_null)),
+        expression: r.expression as string,
+        timezone: r.timezone as string,
+        tickIndex: Number(r.tick_index ?? 0),
+        scheduledAt: toDate(r.next_tick_at),
+      }));
+    });
+  }
+
+  async completeScheduleTick(input: CompleteScheduleTickInput): Promise<boolean> {
+    const t = scheduleTableNames(input.scheduleName);
+    return this.transport.transaction(async (_raw, tx) => {
+      const updated = await tx.query<{ id: string }>(
+        `UPDATE ${this.q(t.live)}
+         SET last_tick_at = $3::timestamptz,
+             next_tick_at = $4::timestamptz,
+             tick_index = tick_index + 1,
+             lease_owner = NULL,
+             lease_expires_at = NULL
+         WHERE id = $1
+           AND lease_owner = $2::text
+           AND status = 'active'
+         RETURNING id`,
+        [
+          input.scheduleId,
+          input.workerId,
+          input.scheduledAt.toISOString(),
+          input.nextScheduledAt.toISOString(),
+        ],
+      );
+      if (updated.rowCount === 0) {
+        return false;
+      }
+
+      await this.startWorkflowWithExecutor(tx, input.targetWorkflowStart);
+      return true;
+    });
+  }
+
+  async releaseScheduleLease(
+    scheduleName: string,
+    scheduleId: string,
+    workerId: string,
+  ): Promise<void> {
+    const t = scheduleTableNames(scheduleName);
+    await this.transport.query(
+      `UPDATE ${this.q(t.live)}
+       SET lease_owner = NULL,
+           lease_expires_at = NULL
+       WHERE id = $1 AND lease_owner = $2::text`,
+      [scheduleId, workerId],
+    );
+  }
+
+  async subscribeScheduleNotify(
+    scheduleName: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(this.scheduleChannel(scheduleName), callback);
   }
 }
 

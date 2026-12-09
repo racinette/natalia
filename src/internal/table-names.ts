@@ -137,6 +137,7 @@ export interface TopicTableNames {
   readonly records: string;
   readonly consumers: string;
   readonly attempts: string;
+  readonly meta: string;
   readonly notifyChannel: string;
 }
 
@@ -147,6 +148,7 @@ export function topicTableNames(definitionName: string): TopicTableNames {
     records: base,
     consumers: `${base}_consumers`,
     attempts: `${base}_attempts`,
+    meta: `${base}_meta`,
     notifyChannel: `nt_${base}`,
   };
 }

@@ -8,8 +8,51 @@ import type {
   RetryPolicyOptions,
   RngDefinitions,
   StepCancellationReason,
+  TimeBoundary,
 } from "../types";
 import type { StandardSchemaV1 } from "../types/standard-schema";
+
+export interface RawRuntimeQueueDef {
+  readonly name: string;
+  readonly message: StandardSchemaV1;
+  readonly errors?: ErrorDefinitions;
+  readonly defaultDelay?: TimeBoundary;
+  readonly defaultTtl?: TimeBoundary | null;
+}
+
+export interface RawRuntimeTopicDef {
+  readonly name: string;
+  readonly record: StandardSchemaV1;
+  readonly metadata?: StandardSchemaV1;
+}
+
+export interface RawRuntimeScheduleIdentityDef {
+  readonly schema?: StandardSchemaV1;
+  readonly deriveIdentity?: (input: {
+    readonly params: unknown;
+    readonly metadata: unknown;
+  }) => unknown;
+  readonly deriveIdempotencyKey?: (identity: unknown) => string;
+}
+
+export interface RawRuntimeScheduleDef {
+  readonly name: string;
+  readonly params?: StandardSchemaV1;
+  readonly metadata?: StandardSchemaV1;
+  readonly identity?: RawRuntimeScheduleIdentityDef;
+  readonly expression?:
+    | string
+    | ((input: {
+        readonly params: unknown;
+        readonly metadata: unknown;
+      }) => string);
+  readonly timezone?:
+    | string
+    | ((input: {
+        readonly params: unknown;
+        readonly metadata: unknown;
+      }) => string);
+}
 
 export interface RawRuntimeStepCompDef {
   readonly channels?: Readonly<Record<string, StandardSchemaV1>>;
@@ -18,6 +61,9 @@ export interface RawRuntimeStepCompDef {
   readonly attributes?: Readonly<Record<string, StandardSchemaV1>>;
   readonly steps?: Readonly<Record<string, RawRuntimeStepDef>>;
   readonly requests?: Readonly<Record<string, RawRuntimeRequestDef>>;
+  readonly queues?: Readonly<Record<string, RawRuntimeQueueDef>>;
+  readonly topics?: Readonly<Record<string, RawRuntimeTopicDef>>;
+  readonly schedules?: Readonly<Record<string, RawRuntimeScheduleDef>>;
   readonly childWorkflows?: Readonly<Record<string, RawRuntimeWorkflowDef>>;
   readonly externalWorkflows?: Readonly<Record<string, RawRuntimeWorkflowDef>>;
   readonly result: StandardSchemaV1;
@@ -69,6 +115,9 @@ export interface RawRuntimeWorkflowDef {
   readonly attributes?: Readonly<Record<string, StandardSchemaV1>>;
   readonly steps?: Readonly<Record<string, RawRuntimeStepDef>>;
   readonly requests?: Readonly<Record<string, RawRuntimeRequestDef>>;
+  readonly queues?: Readonly<Record<string, RawRuntimeQueueDef>>;
+  readonly topics?: Readonly<Record<string, RawRuntimeTopicDef>>;
+  readonly schedules?: Readonly<Record<string, RawRuntimeScheduleDef>>;
   readonly childWorkflows?: Readonly<Record<string, RawRuntimeWorkflowDef>>;
   readonly externalWorkflows?: Readonly<Record<string, RawRuntimeWorkflowDef>>;
   readonly patches?: PatchDefinitions;

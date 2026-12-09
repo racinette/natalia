@@ -4,6 +4,9 @@ import type {
   ChannelSendResult,
   CompensationBlockRow,
   CompensationBlockStatus,
+  DeadLetterPurgeOutcome,
+  DeadLetterReason,
+  DeadLetterRetryOutcome,
   DeadLetterRow,
   EventCheckResult,
   HaltRecord,
@@ -22,13 +25,19 @@ import type {
   RequestStatus,
   RetentionValue,
   ScheduleRow,
+  ScheduleTick,
   SearchSortDirection,
   SigkillOutcome,
   SkipOutcome,
   StepCompensationTerminalStatus,
   StorageDriver,
   StreamReadNowaitResult,
+  TimeBoundary,
+  TopicConsumerDeleteOutcome,
   TopicConsumerRow,
+  TopicConsumerSkipOutcome,
+  TopicConsumerStatus,
+  TopicFailureDisposition,
   WorkflowId,
   WorkflowRow,
   WorkflowStatus,
@@ -64,7 +73,9 @@ export interface RegisteredRequestMeta {
 export interface RegisteredQueueMeta {
   readonly name: string;
   readonly messageSchema?: StandardSchemaV1;
-  readonly defaultTtl?: number | Date;
+  readonly errors?: Readonly<Record<string, unknown>>;
+  readonly defaultDelay?: TimeBoundary;
+  readonly defaultTtl?: TimeBoundary | null;
   readonly retention?: RetentionValue;
   readonly deadLetterRetention?: RetentionValue;
 }
@@ -90,6 +101,11 @@ export interface RegisteredScheduleMeta {
   readonly expression?: string | ((input: { readonly params: unknown; readonly metadata: unknown }) => string);
   readonly timezone?: string | ((input: { readonly params: unknown; readonly metadata: unknown }) => string);
   readonly retention?: RetentionValue;
+  readonly start?: (input: {
+    readonly tick: ScheduleTick;
+    readonly params: unknown;
+    readonly metadata: unknown;
+  }) => Record<string, unknown>;
 }
 
 export interface RegisteredWorkflowMeta {
@@ -239,6 +255,48 @@ export type WorkflowOutboundCommand =
       readonly childId: string;
       readonly channel: string;
       readonly payload: unknown;
+    }
+  | {
+      readonly kind: "queue_enqueue";
+      readonly queueName: string;
+      readonly payload: unknown;
+      readonly priority: number;
+      readonly delaySeconds: number | null;
+      readonly eligibleAt: Date | null;
+      readonly ttlSeconds: number | null;
+      readonly expiresAt: Date | null;
+    }
+  | {
+      readonly kind: "topic_publish";
+      readonly topicName: string;
+      readonly record: unknown;
+      readonly metadata: unknown;
+    }
+  | {
+      readonly kind: "schedule_create";
+      readonly scheduleName: string;
+      readonly idempotencyKey: string;
+      readonly params: unknown;
+      readonly metadata: unknown;
+      readonly expression: string;
+      readonly timezone: string;
+      readonly nextTickAt: Date | null;
+    }
+  | {
+      readonly kind: "schedule_pause";
+      readonly scheduleName: string;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly kind: "schedule_resume";
+      readonly scheduleName: string;
+      readonly idempotencyKey: string;
+      readonly nextTickAt?: Date | null;
+    }
+  | {
+      readonly kind: "schedule_delete";
+      readonly scheduleName: string;
+      readonly idempotencyKey: string;
     };
 
 export type PrimitivePlaneTarget =
@@ -666,6 +724,107 @@ export interface RequestCompAttemptFailureInput {
   readonly errorType: string | null;
   readonly details: unknown;
   readonly nextEligibleAt: Date | null;
+}
+
+// =============================================================================
+// QUEUE, TOPIC, AND SCHEDULE RUNTIME CONTRACTS
+// =============================================================================
+
+export interface ClaimedQueueTask {
+  readonly id: string;
+  readonly queueName: string;
+  readonly payload: unknown;
+  readonly priority: number;
+  readonly attemptNumber: number;
+  readonly cycleAttemptNumber: number;
+  readonly createdAt: Date;
+  readonly expiresAt: Date | null;
+}
+
+export interface QueueAttemptFailureInput {
+  readonly queueName: string;
+  readonly messageId: string;
+  readonly attemptNumber: number;
+  readonly deadLetter: boolean;
+  readonly deadLetterReason: DeadLetterReason | null;
+  readonly code: string | null;
+  readonly message: string | null;
+  readonly errorType: string | null;
+  readonly details: unknown;
+  readonly nextEligibleAt: Date | null;
+}
+
+export interface DeadLetterRetrySpec {
+  readonly ttlSpecified: boolean;
+  readonly ttlSeconds: number | null;
+  readonly expiresAt: Date | null;
+}
+
+export interface TopicConsumerState {
+  readonly name: string;
+  readonly lockId: number;
+  readonly status: TopicConsumerStatus;
+  readonly lastXid: string;
+  readonly lastId: number;
+  readonly updatedAt: Date;
+}
+
+export interface TopicFetchedRecord {
+  readonly xid: string;
+  readonly id: number;
+  readonly record: unknown;
+  readonly metadata: unknown;
+}
+
+export interface FetchTopicRecordsInput {
+  readonly topicName: string;
+  readonly afterXid: string;
+  readonly afterId: number;
+  readonly filter?: Predicate | true;
+  readonly limit: number;
+}
+
+export interface FetchTopicRecordsResult {
+  readonly records: readonly TopicFetchedRecord[];
+  readonly ceilingXid: string | null;
+  readonly ceilingId: number | null;
+  readonly reachedCeiling: boolean;
+}
+
+export interface TopicAttemptFailureInput {
+  readonly topicName: string;
+  readonly consumerName: string;
+  readonly fromXid: string;
+  readonly fromId: number;
+  readonly toXid: string;
+  readonly toId: number;
+  readonly attemptNumber: number;
+  readonly startedAt: Date;
+  readonly errorType: string | null;
+  readonly errorMessage: string | null;
+  readonly errorDetails: unknown;
+  readonly disposition: "retry" | "skip" | "halt";
+}
+
+export interface ClaimedScheduleTask {
+  readonly id: string;
+  readonly scheduleName: string;
+  readonly idempotencyKey: string;
+  readonly params: unknown;
+  readonly metadata: unknown;
+  readonly expression: string;
+  readonly timezone: string;
+  readonly tickIndex: number;
+  readonly scheduledAt: Date;
+}
+
+export interface CompleteScheduleTickInput {
+  readonly scheduleName: string;
+  readonly scheduleId: string;
+  readonly workerId: string;
+  readonly scheduledAt: Date;
+  readonly nextScheduledAt: Date;
+  readonly targetWorkflowStart: WorkflowStartRecordInput;
 }
 
 export type WorkflowWaitSnapshot =
@@ -1298,6 +1457,123 @@ export interface StorageBackend<TRaw> {
   subscribeRequestCompAbort(
     requestName: string,
     callback: (compId: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  // --- Queues runtime & dead-letter operator actions ---
+  expireOverdueQueueMessages(queueName: string): Promise<number>;
+
+  claimEligibleQueueMessages(
+    queueName: string,
+    workerId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedQueueTask[]>;
+
+  completeQueueMessageAttempt(
+    queueName: string,
+    messageId: string,
+    attemptNumber: number,
+  ): Promise<boolean>;
+
+  recordQueueAttemptFailure(input: QueueAttemptFailureInput): Promise<boolean>;
+
+  retryDeadLetter(
+    raw: TRaw,
+    queueName: string,
+    deadLetterId: string,
+    spec?: DeadLetterRetrySpec,
+  ): Promise<DeadLetterRetryOutcome>;
+
+  purgeDeadLetter(
+    raw: TRaw,
+    queueName: string,
+    deadLetterId: string,
+  ): Promise<DeadLetterPurgeOutcome>;
+
+  subscribeQueueNotify(
+    queueName: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  // --- Topics runtime & consumer operator actions ---
+  ensureTopicConsumer(
+    topicName: string,
+    consumerName: string,
+  ): Promise<TopicConsumerState>;
+
+  tryAcquireTopicConsumerLock(
+    topicName: string,
+    lockId: number,
+  ): Promise<(() => Promise<void>) | null>;
+
+  fetchTopicConsumerState(
+    topicName: string,
+    consumerName: string,
+  ): Promise<TopicConsumerState | null>;
+
+  checkAndHandleTopicOffsetExpiry(
+    topicName: string,
+    consumerName: string,
+    policy: TopicFailureDisposition,
+    retentionSeconds: number | null | undefined,
+  ): Promise<{
+    readonly expired: boolean;
+    readonly status: TopicConsumerStatus;
+    readonly lastXid: string;
+    readonly lastId: number;
+  } | null>;
+
+  fetchNextTopicRecords(
+    input: FetchTopicRecordsInput,
+  ): Promise<FetchTopicRecordsResult>;
+
+  commitTopicConsumerCursor(
+    topicName: string,
+    consumerName: string,
+    xid: string,
+    id: number,
+  ): Promise<boolean>;
+
+  recordTopicConsumerAttemptFailure(
+    input: TopicAttemptFailureInput,
+  ): Promise<boolean>;
+
+  skipTopicConsumer(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+  ): Promise<TopicConsumerSkipOutcome>;
+
+  deleteTopicConsumer(
+    raw: TRaw,
+    topicName: string,
+    consumerName: string,
+  ): Promise<TopicConsumerDeleteOutcome>;
+
+  subscribeTopicNotify(
+    topicName: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  // --- Schedules runtime worker actions ---
+  claimDueSchedules(
+    scheduleName: string,
+    workerId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedScheduleTask[]>;
+
+  completeScheduleTick(input: CompleteScheduleTickInput): Promise<boolean>;
+
+  releaseScheduleLease(
+    scheduleName: string,
+    scheduleId: string,
+    workerId: string,
+  ): Promise<void>;
+
+  subscribeScheduleNotify(
+    scheduleName: string,
+    callback: (payload: string) => void,
   ): Promise<() => Promise<void>>;
 
   close?(): Promise<void>;

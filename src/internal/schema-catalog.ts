@@ -1,4 +1,4 @@
-import type { RetentionValue } from "../types";
+import type { RetentionValue, ScheduleTick, TimeBoundary } from "../types";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import type {
   RegisteredChildWorkflowMeta,
@@ -44,7 +44,9 @@ interface RawRequestLike {
 interface RawQueueLike {
   readonly name?: string;
   readonly message?: StandardSchemaV1;
-  readonly defaultTtl?: number | Date;
+  readonly errors?: Readonly<Record<string, unknown>>;
+  readonly defaultDelay?: TimeBoundary;
+  readonly defaultTtl?: TimeBoundary | null;
   readonly retention?: RetentionValue;
   readonly deadLetterRetention?: RetentionValue;
 }
@@ -69,6 +71,11 @@ interface RawScheduleLike {
     | string
     | ((input: { readonly params: unknown; readonly metadata: unknown }) => string);
   readonly retention?: RetentionValue;
+  readonly start?: (input: {
+    readonly tick: ScheduleTick;
+    readonly params: unknown;
+    readonly metadata: unknown;
+  }) => Record<string, unknown>;
 }
 
 interface RawStepLike {
@@ -155,6 +162,9 @@ export function buildStorageSchemaCatalog(
     queuesByName.set(q.name, {
       name: q.name,
       messageSchema: q.message ?? existing?.messageSchema,
+      errors: q.errors ?? existing?.errors,
+      defaultDelay:
+        q.defaultDelay !== undefined ? q.defaultDelay : existing?.defaultDelay,
       defaultTtl: q.defaultTtl !== undefined ? q.defaultTtl : existing?.defaultTtl,
       retention: q.retention !== undefined ? q.retention : existing?.retention,
       deadLetterRetention:
@@ -452,6 +462,7 @@ export function buildStorageSchemaCatalog(
       expression: s.expression ?? existing?.expression,
       timezone: s.timezone ?? existing?.timezone,
       retention: s.retention !== undefined ? s.retention : existing?.retention,
+      start: s.start ?? existing?.start,
     });
   };
 
