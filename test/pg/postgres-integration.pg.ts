@@ -416,6 +416,18 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     );
 
     try {
+      // Publish & consume a warmup record first so TimescaleDB hypertables create
+      // their initial time chunk before the concurrent open-tx `xid8` visibility test
+      // (avoiding TimescaleDB's one-time first-chunk DDL relation lock).
+      const warmupRes = await engineA.workflows.pubWf.execute(
+        { label: "warmup" },
+        { metadata: undefined },
+      );
+      assert.equal(warmupRes.ok, true);
+      await waitForCondition(() => seenA.includes("warmup"));
+      assert.deepEqual(seenA, ["warmup"]);
+      assert.equal(seenB.length, 0);
+
       const tTables = topicTableNames("pgAudit");
 
       // Open an uncommitted write transaction T_old holding back `pg_snapshot_xmin`!
@@ -436,7 +448,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
 
         // Because T_old holds back `pg_snapshot_xmin`, T_new MUST NOT be delivered prematurely!
         await new Promise((r) => setTimeout(r, 250));
-        assert.equal(seenA.length, 0);
+        assert.deepEqual(seenA, ["warmup"]);
         assert.equal(seenB.length, 0);
 
         // Commit T_old -> watermark advances -> BOTH records deliver in strict (xid, id) order!
@@ -445,8 +457,8 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         olderClient.release();
       }
 
-      await waitForCondition(() => seenA.length === 2);
-      assert.deepEqual(seenA, ["T_old_slow", "T_new_fast"]);
+      await waitForCondition(() => seenA.length === 3);
+      assert.deepEqual(seenA, ["warmup", "T_old_slow", "T_new_fast"]);
       assert.equal(seenB.length, 0);
 
       // Failover: unsubscribe leader A -> standby on poolB acquires Postgres advisory lock!
@@ -541,6 +553,13 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb') AS installed",
       );
       const hasTimescale = Boolean(tsExt.rows[0]?.installed);
+      if (process.env.NATALIA_EXPECT_TIMESCALE === "1") {
+        assert.equal(
+          hasTimescale,
+          true,
+          "Expected timescaledb extension to be installed when NATALIA_EXPECT_TIMESCALE=1",
+        );
+      }
 
       const wfTables = workflowTableNames("ts-wf");
       const qTables = queueTableNames("ts-q");
