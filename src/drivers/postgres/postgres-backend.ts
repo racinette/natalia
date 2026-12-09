@@ -16,11 +16,15 @@ import type {
   Predicate,
   QueueHandlerAttempt,
   RequestCancellationReason,
+  RequestCompensationEscalateToManualOutcome,
   RequestCompensationInstanceId,
   RequestCompensationRow,
   RequestCompensationStatus,
+  RequestCompensationTerminalStatus,
+  RequestEscalateToManualOutcome,
   RequestHandlerAttempt,
   RequestId,
+  RequestResolveOutcome,
   RequestRow,
   RequestStatus,
   ScheduleId,
@@ -28,6 +32,8 @@ import type {
   ScheduleStatus,
   SessionCapabilities,
   SigkillOutcome,
+  SkipOutcome,
+  StepCompensationTerminalStatus,
   StreamReadNowaitResult,
   TopicConsumerRow,
   TopicConsumerStatus,
@@ -49,10 +55,25 @@ import {
   type ChildWorkflowTerminateInput,
   type ChildWorkflowUpsertInput,
   type ClaimedChildWorkflowSnapshot,
+  type ClaimedRequestCompTask,
+  type ClaimedRequestTask,
+  type ClaimedStepCompensationSnapshot,
   type ClaimedWorkflowSnapshot,
   type PrimitivePlaneTarget,
+  type RequestAttemptFailureInput,
+  type RequestCancelResult,
+  type RequestCompAttemptFailureInput,
+  type RequestCompStateSnapshot,
+  type RequestCompUpsertInput,
+  type RequestManualEscalationRecord,
+  type RequestStateSnapshot,
+  type RequestUpsertInput,
   type ScheduleCreateRecordInput,
   type ScheduleCreateRecordResult,
+  type StepCompensationBatchCommitInput,
+  type StepCompensationFinalizeInput,
+  type StepCompensationHaltInput,
+  type StepCompensationUpsertInput,
   type StorageBackend,
   type StorageSchemaCatalog,
   type TryPopChannelAndCommitInput,
@@ -567,6 +588,17 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       .digest("hex")
       .slice(0, 6);
     return `ntc_${schemaHash}_${workflowTableNames(definitionName).base}`;
+  }
+
+  private reqChannel(
+    prefix: "ntr" | "ntrs" | "ntra" | "ntrc" | "ntrcs" | "ntrca",
+    requestName: string,
+  ): string {
+    const schemaHash = createHash("sha256")
+      .update(this.schemaName)
+      .digest("hex")
+      .slice(0, 6);
+    return `${prefix}_${schemaHash}_${requestTableNames(requestName).base}`;
   }
 
   private q(tableName: string): string {
@@ -2849,6 +2881,11 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
        SET status = 'running'
        WHERE status = 'halted'`,
     );
+    await this.transport.query(
+      `UPDATE ${this.q(t.compLive)}
+       SET status = 'running'
+       WHERE status = 'halted'`,
+    );
     const res = await this.transport.query(
       `UPDATE ${this.q(t.live)}
        SET status = 'running',
@@ -2870,18 +2907,25 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   ): Promise<void> {
     const t = workflowTableNames(definitionName);
 
+    const compIdsRes = await tx.query<{ id: string }>(
+      `SELECT id FROM ${this.q(t.compLive)} WHERE workflow_id = $1`,
+      [workflowId],
+    );
+    const compIds = compIdsRes.rows.map((r) => r.id);
+    const rootAndCompIds = [workflowId, ...compIds];
+
     const descRes = await tx.query<{ id: string }>(
       `WITH RECURSIVE descendants AS (
-         SELECT id FROM ${this.q(t.childrenLive)} WHERE parent_id = $1
+         SELECT id FROM ${this.q(t.childrenLive)} WHERE parent_id = ANY($1::text[])
          UNION ALL
          SELECT c.id FROM ${this.q(t.childrenLive)} c
          INNER JOIN descendants d ON c.parent_id = d.id
        )
        SELECT id FROM descendants`,
-      [workflowId],
+      [rootAndCompIds],
     );
     const childIds = descRes.rows.map((r) => r.id);
-    const allIds = [workflowId, ...childIds];
+    const allIds = [workflowId, ...compIds, ...childIds];
 
     if (childIds.length > 0) {
       await tx.query(
@@ -3142,6 +3186,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
          RETURNING
            w.id,
            w.idempotency_key,
+           w.sigterm_requested,
            w.lease_epoch,
            w.last_seq,
            w.seed,
@@ -3185,6 +3230,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
           id: wfId,
           definitionName,
           idempotencyKey: row.idempotency_key as string,
+          sigtermRequested: Boolean(row.sigterm_requested),
           leaseEpoch: Number(row.lease_epoch),
           lastSeq: Number(row.last_seq),
           seed: (row.seed as string | null) ?? null,
@@ -3329,7 +3375,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
              attributes = $7::jsonb,
              events = $8::jsonb,
              patches = $9::jsonb
-         WHERE id = $1 AND lease_epoch = $2::bigint
+         WHERE id = $1 AND lease_epoch = $2::bigint AND lease_owner IS NOT NULL
          RETURNING id`,
         [
           input.workflowId,
@@ -3392,7 +3438,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
              attributes = $4::jsonb,
              events = $5::jsonb,
              patches = $6::jsonb
-         WHERE id = $1 AND lease_epoch = $2::bigint
+         WHERE id = $1 AND lease_epoch = $2::bigint AND lease_owner IS NOT NULL
          RETURNING id`,
         [
           input.workflowId,
@@ -3471,7 +3517,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       const moved = await tx.query<{ id: string; idempotency_key: string }>(
         `WITH deleted_wf AS (
            DELETE FROM ${this.q(t.live)}
-           WHERE id = $1 AND lease_epoch = $2::bigint
+           WHERE id = $1 AND lease_epoch = $2::bigint AND lease_owner IS NOT NULL
            RETURNING *
          )
          INSERT INTO ${this.q(t.archive)} (
@@ -3556,7 +3602,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     raw: TRaw,
     definitionName: string,
     target: { readonly id?: string; readonly idempotencyKey?: string },
-    _signalKind: "sigkill" | "sigterm",
+    signalKind: "sigkill" | "sigterm",
   ): Promise<SigkillOutcome> {
     const exec = this.execFor(raw);
     const t = workflowTableNames(definitionName);
@@ -3566,6 +3612,38 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     const whereClause = target.id
       ? { sql: "id = $1", param: target.id }
       : { sql: "idempotency_key = $1", param: target.idempotencyKey ?? "" };
+
+    if (signalKind === "sigterm") {
+      // Check live row first: if untouched (`pending` with `last_seq = 0`), no
+      // compensations can be eligible, so terminate & archive immediately;
+      // otherwise set `sigterm_requested = TRUE` and notify the engine to unwind!
+      const liveCheck = await exec.query<{
+        id: string;
+        status: string;
+        last_seq: number;
+      }>(
+        `SELECT id, status, last_seq FROM ${this.q(t.live)} WHERE ${whereClause.sql} LIMIT 1`,
+        [whereClause.param],
+      );
+      if (liveCheck.rows[0]) {
+        const lr = liveCheck.rows[0];
+        if (!(lr.status === "pending" && Number(lr.last_seq) === 0)) {
+          await exec.query(
+            `UPDATE ${this.q(t.live)}
+             SET sigterm_requested = TRUE,
+                 status = 'running',
+                 wake_at = NOW()
+             WHERE id = $1`,
+            [lr.id],
+          );
+          await exec.query("SELECT pg_notify($1::text, $2::text)", [
+            this.engineChannel,
+            `sigterm:${definitionName}:${lr.id}`,
+          ]);
+          return { status: "terminated" };
+        }
+      }
+    }
 
     const moved = await exec.query<{ id: string; idempotency_key: string }>(
       `WITH deleted_wf AS (
@@ -4145,7 +4223,9 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     const instanceId =
       input.target.kind === "workflow"
         ? input.target.workflowId
-        : input.target.childId;
+        : input.target.kind === "child"
+          ? input.target.childId
+          : input.target.compId;
 
     const t = workflowTableNames(rootDefName);
 
@@ -4154,7 +4234,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       const fenced = await tx.query<{ id: string }>(
         `SELECT id
          FROM ${this.q(t.live)}
-         WHERE id = $1 AND lease_epoch = $2::bigint
+         WHERE id = $1 AND lease_epoch = $2::bigint AND lease_owner IS NOT NULL
          FOR UPDATE`,
         [rootWorkflowId, rootExpectedLeaseEpoch],
       );
@@ -4239,8 +4319,10 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
              WHERE id = $1`,
             [rootWorkflowId, input.leaseOwner, leaseExpiresIso],
           );
+          const subTable =
+            input.target.kind === "child" ? t.childrenLive : t.compLive;
           await tx.query(
-            `UPDATE ${this.q(t.childrenLive)}
+            `UPDATE ${this.q(subTable)}
              SET last_seq = $2::int,
                  attributes = $3::jsonb,
                  events = $4::jsonb,
@@ -4331,8 +4413,10 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
            WHERE id = $1`,
           [rootWorkflowId, rootLeaseOwner, rootLeaseExpires, rootWakeAt],
         );
+        const subTable =
+          input.target.kind === "child" ? t.childrenLive : t.compLive;
         await tx.query(
-          `UPDATE ${this.q(t.childrenLive)}
+          `UPDATE ${this.q(subTable)}
            SET last_seq = $2::int,
                attributes = $3::jsonb,
                events = $4::jsonb,
@@ -4770,6 +4854,1527 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
 
       return true;
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // STEP COMPENSATION BLOCK RUNTIME & OPERATOR ACTIONS
+  // ---------------------------------------------------------------------------
+
+  async upsertStepCompensation(
+    input: StepCompensationUpsertInput,
+  ): Promise<ClaimedStepCompensationSnapshot | null> {
+    const t = workflowTableNames(input.rootDefinitionName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const fenced = await tx.query<{ id: string }>(
+        `SELECT id FROM ${this.q(t.live)} WHERE id = $1 AND lease_epoch = $2::bigint`,
+        [input.rootWorkflowId, input.rootExpectedLeaseEpoch],
+      );
+      if (fenced.rowCount === 0) {
+        return null;
+      }
+
+      await tx.query(
+        `INSERT INTO ${this.q(t.compLive)} (
+           id, workflow_id, step_name, status, args, info, started_at
+         ) VALUES (
+           $1, $2, $3, 'running', $4::jsonb, $5::jsonb, NOW()
+         )
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          input.compId,
+          input.rootWorkflowId,
+          input.stepName,
+          encodeJsonbParam(input.args),
+          encodeJsonbParam(input.info),
+        ],
+      );
+
+      const compRes = await tx.query<Record<string, unknown>>(
+        `SELECT
+           id, workflow_id, step_name, status, last_seq,
+           args, (args IS NULL) AS args_is_null,
+           result, (result IS NULL) AS result_is_null, result_defined,
+           info, attributes, events, patches, created_at, started_at
+         FROM ${this.q(t.compLive)}
+         WHERE id = $1
+         LIMIT 1`,
+        [input.compId],
+      );
+      const row = compRes.rows[0];
+      if (!row) {
+        return null;
+      }
+
+      const evRes = await tx.query<Record<string, unknown>>(
+        `SELECT seq, kind, slot, payload, (payload IS NULL) AS payload_is_null, created_at
+         FROM ${this.q(t.eventsLive)}
+         WHERE workflow_id = $1
+         ORDER BY seq ASC`,
+        [input.compId],
+      );
+
+      const history: WorkflowReplayEvent[] = evRes.rows.map((ev) => ({
+        seq: Number(ev.seq),
+        kind: ev.kind as string,
+        slot: (ev.slot as string | null) ?? null,
+        payload: decodeJsonbValue(ev.payload, Boolean(ev.payload_is_null)),
+        createdAt: toDate(ev.created_at),
+      }));
+
+      return {
+        id: row.id as string,
+        workflowId: row.workflow_id as WorkflowId,
+        stepName: row.step_name as string,
+        status: row.status as CompensationBlockStatus,
+        lastSeq: Number(row.last_seq),
+        args: decodeJsonbValue(row.args, Boolean(row.args_is_null)),
+        result: decodeSettledResult(
+          row.result,
+          Boolean(row.result_is_null),
+          Boolean(row.result_defined),
+        ),
+        resultDefined: Boolean(row.result_defined),
+        info: row.info ?? null,
+        attributes: (row.attributes as Record<string, unknown> | null) ?? {},
+        events: (row.events as Record<string, boolean> | null) ?? {},
+        patches: (row.patches as Record<string, boolean> | null) ?? {},
+        createdAt: toDate(row.created_at),
+        startedAt: toDate(row.started_at ?? row.created_at),
+        history,
+      };
+    });
+  }
+
+  async commitStepCompensationBatch(
+    input: StepCompensationBatchCommitInput,
+  ): Promise<boolean> {
+    const t = workflowTableNames(input.rootDefinitionName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const fenced = await tx.query<{ id: string }>(
+        `SELECT id FROM ${this.q(t.live)} WHERE id = $1 AND lease_epoch = $2::bigint`,
+        [input.rootWorkflowId, input.rootExpectedLeaseEpoch],
+      );
+      if (fenced.rowCount === 0) {
+        return false;
+      }
+
+      const updated = await tx.query<{ id: string }>(
+        `UPDATE ${this.q(t.compLive)}
+         SET last_seq = $2::int,
+             attributes = $3::jsonb,
+             events = $4::jsonb,
+             patches = $5::jsonb
+         WHERE id = $1
+           AND status NOT IN ('completed', 'skipped')
+         RETURNING id`,
+        [
+          input.compId,
+          input.newLastSeq,
+          JSON.stringify(input.attributes),
+          JSON.stringify(input.events),
+          JSON.stringify(input.patches),
+        ],
+      );
+      if (updated.rowCount === 0) {
+        return false;
+      }
+
+      await this.insertWorkflowEvents(
+        tx,
+        t.eventsLive,
+        input.compId,
+        input.newEvents,
+      );
+
+      await this.executeOutboundCommands(tx, input.outboundCommands);
+
+      await tx.query(
+        `UPDATE ${this.q(t.haltsLive)}
+         SET status = 'resolved', updated_at = NOW()
+         WHERE comp_id = $1
+           AND status = 'pending'
+           AND (after_step_id IS NULL OR after_step_id < $2::int)`,
+        [input.compId, input.newLastSeq],
+      );
+
+      if (this.hasWatchRelevantEvents(input.newEvents)) {
+        await tx.query("SELECT pg_notify($1::text, $2::text)", [
+          this.wfWatchChannel(input.rootDefinitionName),
+          input.compId,
+        ]);
+      }
+
+      return true;
+    });
+  }
+
+  async haltStepCompensation(
+    input: StepCompensationHaltInput,
+  ): Promise<boolean> {
+    const t = workflowTableNames(input.rootDefinitionName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const fenced = await tx.query<{ id: string }>(
+        `SELECT id FROM ${this.q(t.live)} WHERE id = $1 AND lease_epoch = $2::bigint`,
+        [input.rootWorkflowId, input.rootExpectedLeaseEpoch],
+      );
+      if (fenced.rowCount === 0) {
+        return false;
+      }
+
+      const updated = await tx.query<{ id: string }>(
+        `UPDATE ${this.q(t.compLive)}
+         SET status = 'halted',
+             last_seq = $2::int,
+             halted_at = NOW(),
+             attributes = $3::jsonb,
+             events = $4::jsonb,
+             patches = $5::jsonb
+         WHERE id = $1
+           AND status NOT IN ('completed', 'skipped')
+         RETURNING id`,
+        [
+          input.compId,
+          input.lastSeq,
+          JSON.stringify(input.attributes),
+          JSON.stringify(input.events),
+          JSON.stringify(input.patches),
+        ],
+      );
+      if (updated.rowCount === 0) {
+        return false;
+      }
+
+      await this.insertWorkflowEvents(
+        tx,
+        t.eventsLive,
+        input.compId,
+        input.newEvents,
+      );
+      await this.executeOutboundCommands(tx, input.outboundCommands);
+
+      const nextHalt = await tx.query<{ next_id: number }>(
+        `SELECT COALESCE(MAX(id), 0)::int + 1 AS next_id
+         FROM ${this.q(t.haltsLive)}
+         WHERE comp_id = $1`,
+        [input.compId],
+      );
+      const haltId = Number(nextHalt.rows[0]?.next_id ?? 1);
+
+      await tx.query(
+        `INSERT INTO ${this.q(t.haltsLive)} (
+           id, workflow_id, comp_id, after_step_id, status,
+           error_type, error_message, error_stacktrace, error_details
+         ) VALUES (
+           $1::int, $2, $3, $4::int, 'pending',
+           $5, $6, $7, $8::jsonb
+         )`,
+        [
+          haltId,
+          input.rootWorkflowId,
+          input.compId,
+          input.lastSeq,
+          input.errorType,
+          input.errorMessage,
+          input.errorStacktrace,
+          encodeJsonbParam(input.errorDetails),
+        ],
+      );
+
+      if (this.hasWatchRelevantEvents(input.newEvents)) {
+        await tx.query("SELECT pg_notify($1::text, $2::text)", [
+          this.wfWatchChannel(input.rootDefinitionName),
+          input.compId,
+        ]);
+      }
+
+      return true;
+    });
+  }
+
+  async finalizeStepCompensation(
+    input: StepCompensationFinalizeInput,
+  ): Promise<boolean> {
+    const t = workflowTableNames(input.rootDefinitionName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const fenced = await tx.query<{ id: string }>(
+        `SELECT id FROM ${this.q(t.live)} WHERE id = $1 AND lease_epoch = $2::bigint`,
+        [input.rootWorkflowId, input.rootExpectedLeaseEpoch],
+      );
+      if (fenced.rowCount === 0) {
+        return false;
+      }
+
+      const updated = await tx.query<{ id: string }>(
+        `UPDATE ${this.q(t.compLive)}
+         SET status = 'completed',
+             result = $2::jsonb,
+             result_defined = $3::boolean,
+             attributes = $4::jsonb,
+             events = $5::jsonb,
+             patches = $6::jsonb,
+             completed_at = NOW()
+         WHERE id = $1
+           AND status NOT IN ('completed', 'skipped')
+         RETURNING id`,
+        [
+          input.compId,
+          encodeJsonbParam(input.result),
+          Boolean(input.resultDefined),
+          JSON.stringify(input.attributes),
+          JSON.stringify(input.events),
+          JSON.stringify(input.patches),
+        ],
+      );
+      if (updated.rowCount === 0) {
+        return false;
+      }
+
+      await this.insertWorkflowEvents(
+        tx,
+        t.eventsLive,
+        input.compId,
+        input.newEvents,
+      );
+      await this.executeOutboundCommands(tx, input.outboundCommands);
+
+      await tx.query(
+        `UPDATE ${this.q(t.haltsLive)}
+         SET status = 'resolved', updated_at = NOW()
+         WHERE comp_id = $1 AND status = 'pending'`,
+        [input.compId],
+      );
+
+      await tx.query(
+        `DELETE FROM ${this.q(t.channelsLive)} WHERE target_id = $1`,
+        [input.compId],
+      );
+
+      await tx.query("SELECT pg_notify($1::text, $2::text)", [
+        this.wfWatchChannel(input.rootDefinitionName),
+        input.compId,
+      ]);
+
+      return true;
+    });
+  }
+
+  async skipStepCompensation(
+    raw: TRaw,
+    workflowDefinitionNames: readonly string[],
+    stepName: string,
+    compId: string,
+    result: unknown,
+    resultDefined: boolean,
+  ): Promise<SkipOutcome<StepCompensationTerminalStatus>> {
+    const exec = this.execFor(raw);
+
+    for (const wfName of workflowDefinitionNames) {
+      const t = workflowTableNames(wfName);
+
+      const skipped = await exec.query<{ workflow_id: string }>(
+        `UPDATE ${this.q(t.compLive)}
+         SET status = 'skipped',
+             result = $3::jsonb,
+             result_defined = $4::boolean,
+             skipped_at = NOW()
+         WHERE id = $1
+           AND step_name = $2
+           AND status NOT IN ('completed', 'skipped')
+         RETURNING workflow_id`,
+        [compId, stepName, encodeJsonbParam(result), resultDefined],
+      );
+
+      if (skipped.rows[0]) {
+        const rootWfId = skipped.rows[0].workflow_id;
+
+        await exec.query(
+          `UPDATE ${this.q(t.haltsLive)}
+           SET status = 'skipped', updated_at = NOW()
+           WHERE comp_id = $1 AND status = 'pending'`,
+          [compId],
+        );
+
+        await exec.query(
+          `DELETE FROM ${this.q(t.channelsLive)} WHERE target_id = $1`,
+          [compId],
+        );
+
+        // Terminate any active children spawned by this compensation block.
+        await exec.query(
+          `WITH RECURSIVE descendants AS (
+             SELECT id FROM ${this.q(t.childrenLive)} WHERE parent_id = $1
+             UNION ALL
+             SELECT c.id FROM ${this.q(t.childrenLive)} c
+             INNER JOIN descendants d ON c.parent_id = d.id
+           )
+           UPDATE ${this.q(t.childrenLive)}
+           SET status = 'terminated',
+               termination_reason = 'terminated_by_parent',
+               terminated_at = NOW()
+           WHERE id IN (SELECT id FROM descendants)
+             AND status NOT IN ('completed', 'failed', 'terminated')`,
+          [compId],
+        );
+
+        // Wake the owning root workflow (even if it halted waiting on this comp block!).
+        await exec.query(
+          `UPDATE ${this.q(t.live)}
+           SET status = 'running',
+               wake_at = NOW()
+           WHERE id = $1
+             AND (status = 'halted' OR lease_owner IS NULL)`,
+          [rootWfId],
+        );
+
+        await exec.query("SELECT pg_notify($1::text, $2::text)", [
+          this.wfWatchChannel(wfName),
+          compId,
+        ]);
+        await exec.query("SELECT pg_notify($1::text, $2::text)", [
+          this.engineChannel,
+          `comp_skip:${wfName}:${rootWfId}:${compId}`,
+        ]);
+        return { status: "skipped" };
+      }
+
+      const liveTerm = await exec.query<{ status: string }>(
+        `SELECT status FROM ${this.q(t.compLive)} WHERE id = $1 AND step_name = $2 LIMIT 1`,
+        [compId, stepName],
+      );
+      if (liveTerm.rows[0]) {
+        return {
+          status: "already_terminal",
+          current: liveTerm.rows[0].status as StepCompensationTerminalStatus,
+        };
+      }
+
+      const archTerm = await exec.query<{ status: string }>(
+        `SELECT status FROM ${this.q(t.compArchive)} WHERE id = $1 AND step_name = $2 ORDER BY finished_at DESC LIMIT 1`,
+        [compId, stepName],
+      );
+      if (archTerm.rows[0]) {
+        return {
+          status: "already_terminal",
+          current: archTerm.rows[0].status as StepCompensationTerminalStatus,
+        };
+      }
+    }
+
+    return { status: "not_found" };
+  }
+
+  // ---------------------------------------------------------------------------
+  // REQUESTS RUNTIME & OPERATOR ACTIONS
+  // ---------------------------------------------------------------------------
+
+  private async wakeOwningWorkflowForRequest(
+    tx: SqlExecutor,
+    workflowDefinitionName: string | null,
+    workflowId: string | null,
+  ): Promise<void> {
+    if (!workflowDefinitionName || !workflowId) return;
+    const wt = workflowTableNames(workflowDefinitionName);
+    await tx.query(
+      `UPDATE ${this.q(wt.live)}
+       SET wake_at = NOW()
+       WHERE id = $1
+         AND status = 'running'
+         AND lease_owner IS NULL`,
+      [workflowId],
+    );
+    await tx.query("SELECT pg_notify($1::text, $2::text)", [
+      this.engineChannel,
+      `req:${workflowDefinitionName}:${workflowId}`,
+    ]);
+  }
+
+  private mapRequestStateSnapshot(
+    row: Record<string, unknown>,
+  ): RequestStateSnapshot {
+    return {
+      id: row.id as string,
+      status: row.status as RequestStatus,
+      attemptCount: Number(row.attempt_count ?? 0),
+      response: decodeSettledResult(
+        row.response,
+        Boolean(row.response_is_null),
+        Boolean(row.response_defined),
+      ),
+      responseDefined: Boolean(row.response_defined),
+      cancelledReason:
+        (row.cancelled_reason as RequestCancellationReason | null) ?? null,
+    };
+  }
+
+  async upsertRequest(input: RequestUpsertInput): Promise<RequestStateSnapshot> {
+    const t = requestTableNames(input.requestName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const arch = await tx.query<Record<string, unknown>>(
+        `SELECT id, status, attempt_count, response, (response IS NULL) AS response_is_null, response_defined, cancelled_reason
+         FROM ${this.q(t.archive)}
+         WHERE id = $1
+         ORDER BY finished_at DESC
+         LIMIT 1`,
+        [input.requestId],
+      );
+      if (arch.rows[0]) {
+        return this.mapRequestStateSnapshot(arch.rows[0]);
+      }
+
+      const inserted = await tx.query<{ id: string }>(
+        `INSERT INTO ${this.q(t.live)} (
+           id, workflow_id, workflow_definition, status, priority, payload, deadline_at
+         ) VALUES (
+           $1, $2, $3, 'pending', $4::int, $5::jsonb, $6::timestamptz
+         )
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [
+          input.requestId,
+          input.workflowId,
+          input.workflowDefinitionName,
+          input.priority,
+          encodeJsonbParam(input.payload),
+          input.deadlineAt ? input.deadlineAt.toISOString() : null,
+        ],
+      );
+
+      if (inserted.rowCount > 0) {
+        await tx.query("SELECT pg_notify($1::text, $2::text)", [
+          this.reqChannel("ntr", input.requestName),
+          input.requestId,
+        ]);
+      }
+
+      const live = await tx.query<Record<string, unknown>>(
+        `SELECT id, status, attempt_count, response, (response IS NULL) AS response_is_null, response_defined, cancelled_reason
+         FROM ${this.q(t.live)}
+         WHERE id = $1
+         LIMIT 1`,
+        [input.requestId],
+      );
+      if (live.rows[0]) {
+        return this.mapRequestStateSnapshot(live.rows[0]);
+      }
+
+      const archAfter = await tx.query<Record<string, unknown>>(
+        `SELECT id, status, attempt_count, response, (response IS NULL) AS response_is_null, response_defined, cancelled_reason
+         FROM ${this.q(t.archive)}
+         WHERE id = $1
+         ORDER BY finished_at DESC
+         LIMIT 1`,
+        [input.requestId],
+      );
+      if (archAfter.rows[0]) {
+        return this.mapRequestStateSnapshot(archAfter.rows[0]);
+      }
+
+      throw new Error(`Failed to upsert request "${input.requestName}" (${input.requestId})`);
+    });
+  }
+
+  async fetchRequestState(
+    requestName: string,
+    requestId: string,
+  ): Promise<RequestStateSnapshot | null> {
+    const t = requestTableNames(requestName);
+    const live = await this.transport.query<Record<string, unknown>>(
+      `SELECT id, status, attempt_count, response, (response IS NULL) AS response_is_null, response_defined, cancelled_reason
+       FROM ${this.q(t.live)}
+       WHERE id = $1
+       LIMIT 1`,
+      [requestId],
+    );
+    if (live.rows[0]) {
+      return this.mapRequestStateSnapshot(live.rows[0]);
+    }
+    const arch = await this.transport.query<Record<string, unknown>>(
+      `SELECT id, status, attempt_count, response, (response IS NULL) AS response_is_null, response_defined, cancelled_reason
+       FROM ${this.q(t.archive)}
+       WHERE id = $1
+       ORDER BY finished_at DESC
+       LIMIT 1`,
+      [requestId],
+    );
+    return arch.rows[0] ? this.mapRequestStateSnapshot(arch.rows[0]) : null;
+  }
+
+  async claimEligibleRequests(
+    requestName: string,
+    workerId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedRequestTask[]> {
+    if (limit <= 0) return [];
+    const t = requestTableNames(requestName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const claimed = await tx.query<Record<string, unknown>>(
+        `WITH candidates AS (
+           SELECT id
+           FROM ${this.q(t.live)}
+           WHERE (
+             (status = 'pending' AND eligible_at <= NOW())
+             OR (status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW())
+           )
+             AND (deadline_at IS NULL OR deadline_at > NOW())
+           ORDER BY priority DESC, created_at ASC, id ASC
+           LIMIT $3::int
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE ${this.q(t.live)} AS r
+         SET status = 'claimed',
+             attempt_count = r.attempt_count + 1,
+             lease_owner = $1::text,
+             lease_expires_at = NOW() + make_interval(secs => $2::double precision),
+             claimed_at = COALESCE(r.claimed_at, NOW())
+         FROM candidates
+         WHERE r.id = candidates.id
+         RETURNING
+           r.id,
+           r.workflow_id,
+           r.workflow_definition,
+           r.attempt_count,
+           r.payload,
+           (r.payload IS NULL) AS payload_is_null,
+           r.created_at,
+           r.deadline_at`,
+        [workerId, leaseSeconds, limit],
+      );
+
+      const tasks: ClaimedRequestTask[] = [];
+      for (const row of claimed.rows) {
+        const reqId = row.id as string;
+        const attemptNumber = Number(row.attempt_count);
+        // Write-ahead attempt start BEFORE returning task to worker!
+        await tx.query(
+          `INSERT INTO ${this.q(t.attemptsLive)} (
+             request_id, attempt_number, manual, started_at
+           ) VALUES ($1, $2::int, FALSE, NOW())`,
+          [reqId, attemptNumber],
+        );
+
+        tasks.push({
+          id: reqId,
+          requestName,
+          workflowId: (row.workflow_id as string | null) ?? null,
+          workflowDefinitionName:
+            (row.workflow_definition as string | null) ?? null,
+          attemptNumber,
+          payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
+          createdAt: toDate(row.created_at),
+          deadlineAt: toDateOrNull(row.deadline_at),
+        });
+      }
+
+      return tasks;
+    });
+  }
+
+  private async moveRequestAttemptsToArchive(
+    tx: SqlExecutor,
+    requestName: string,
+    requestId: string,
+    finishedAtIso: string,
+  ): Promise<void> {
+    const t = requestTableNames(requestName);
+    await tx.query(
+      `WITH moved AS (
+         DELETE FROM ${this.q(t.attemptsLive)}
+         WHERE request_id = $1
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.attemptsArchive)} (
+         finished_at, request_id, attempt_number, manual, code, message,
+         error_type, details, started_at, failed_at
+       )
+       SELECT
+         $2::timestamptz, request_id, attempt_number, manual, code, message,
+         error_type, details, started_at, failed_at
+       FROM moved`,
+      [requestId, finishedAtIso],
+    );
+  }
+
+  async completeRequestAttempt(
+    requestName: string,
+    requestId: string,
+    attemptNumber: number,
+    response: unknown,
+    responseDefined: boolean,
+  ): Promise<boolean> {
+    const t = requestTableNames(requestName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const finishedAtIso = new Date().toISOString();
+      const moved = await tx.query<{
+        id: string;
+        workflow_id: string | null;
+        workflow_definition: string | null;
+      }>(
+        `WITH deleted_req AS (
+           DELETE FROM ${this.q(t.live)}
+           WHERE id = $1
+             AND status = 'claimed'
+             AND attempt_count = $2::int
+           RETURNING *
+         )
+         INSERT INTO ${this.q(t.archive)} (
+           finished_at, id, workflow_id, workflow_definition, status, priority,
+           attempt_count, payload, response, response_defined, cancelled_reason,
+           created_at, claimed_at, resolved_at, manual_at, cancelled_at, deadline_at
+         )
+         SELECT
+           $3::timestamptz, id, workflow_id, workflow_definition, 'resolved', priority,
+           attempt_count, payload, $4::jsonb, $5::boolean, NULL,
+           created_at, claimed_at, $3::timestamptz, manual_at, NULL, deadline_at
+         FROM deleted_req
+         RETURNING id, workflow_id, workflow_definition`,
+        [
+          requestId,
+          attemptNumber,
+          finishedAtIso,
+          encodeJsonbParam(response),
+          responseDefined,
+        ],
+      );
+
+      if (!moved.rows[0]) {
+        return false;
+      }
+
+      await this.moveRequestAttemptsToArchive(
+        tx,
+        requestName,
+        requestId,
+        finishedAtIso,
+      );
+      await this.wakeOwningWorkflowForRequest(
+        tx,
+        moved.rows[0].workflow_definition,
+        moved.rows[0].workflow_id,
+      );
+      await tx.query("SELECT pg_notify($1::text, $2::text)", [
+        this.reqChannel("ntrs", requestName),
+        requestId,
+      ]);
+      return true;
+    });
+  }
+
+  async recordRequestAttemptFailure(
+    input: RequestAttemptFailureInput,
+  ): Promise<boolean> {
+    const t = requestTableNames(input.requestName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const nextStatus = input.escalateToManual ? "manual" : "pending";
+      const updated = await tx.query<{ id: string }>(
+        `UPDATE ${this.q(t.live)}
+         SET status = $3::text,
+             lease_owner = NULL,
+             lease_expires_at = NULL,
+             eligible_at = COALESCE($4::timestamptz, NOW()),
+             manual_at = CASE WHEN $3::text = 'manual' THEN COALESCE(manual_at, NOW()) ELSE manual_at END
+         WHERE id = $1
+           AND status = 'claimed'
+           AND attempt_count = $2::int
+         RETURNING id`,
+        [
+          input.requestId,
+          input.attemptNumber,
+          nextStatus,
+          input.nextEligibleAt ? input.nextEligibleAt.toISOString() : null,
+        ],
+      );
+
+      if (updated.rowCount === 0) {
+        return false;
+      }
+
+      await tx.query(
+        `UPDATE ${this.q(t.attemptsLive)}
+         SET manual = $3::boolean,
+             code = $4::text,
+             message = $5::text,
+             error_type = $6::text,
+             details = $7::jsonb,
+             failed_at = NOW()
+         WHERE request_id = $1 AND attempt_number = $2::int`,
+        [
+          input.requestId,
+          input.attemptNumber,
+          input.escalateToManual,
+          input.code,
+          input.message,
+          input.errorType,
+          encodeJsonbParam(input.details),
+        ],
+      );
+
+      return true;
+    });
+  }
+
+  async cancelRequest(
+    requestName: string,
+    requestId: string,
+    reason: RequestCancellationReason,
+  ): Promise<RequestCancelResult> {
+    const t = requestTableNames(requestName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const finishedAtIso = new Date().toISOString();
+      const moved = await tx.query<{ id: string; attempt_count: number }>(
+        `WITH deleted_req AS (
+           DELETE FROM ${this.q(t.live)}
+           WHERE id = $1
+           RETURNING *
+         )
+         INSERT INTO ${this.q(t.archive)} (
+           finished_at, id, workflow_id, workflow_definition, status, priority,
+           attempt_count, payload, response, response_defined, cancelled_reason,
+           created_at, claimed_at, resolved_at, manual_at, cancelled_at, deadline_at
+         )
+         SELECT
+           $2::timestamptz, id, workflow_id, workflow_definition, 'cancelled', priority,
+           attempt_count, payload, NULL, FALSE, $3::text,
+           created_at, claimed_at, NULL, manual_at, $2::timestamptz, deadline_at
+         FROM deleted_req
+         RETURNING id, attempt_count`,
+        [requestId, finishedAtIso, reason],
+      );
+
+      if (moved.rows[0]) {
+        await this.moveRequestAttemptsToArchive(
+          tx,
+          requestName,
+          requestId,
+          finishedAtIso,
+        );
+        await tx.query("SELECT pg_notify($1::text, $2::text)", [
+          this.reqChannel("ntra", requestName),
+          requestId,
+        ]);
+        await tx.query("SELECT pg_notify($1::text, $2::text)", [
+          this.reqChannel("ntrs", requestName),
+          requestId,
+        ]);
+        return {
+          status: "cancelled",
+          attemptCount: Number(moved.rows[0].attempt_count),
+        };
+      }
+
+      const arch = await tx.query<Record<string, unknown>>(
+        `SELECT status, attempt_count, response, (response IS NULL) AS response_is_null, response_defined
+         FROM ${this.q(t.archive)}
+         WHERE id = $1
+         ORDER BY finished_at DESC
+         LIMIT 1`,
+        [requestId],
+      );
+      if (arch.rows[0]) {
+        const r = arch.rows[0];
+        if (r.status === "resolved") {
+          return {
+            status: "already_resolved",
+            response: decodeSettledResult(
+              r.response,
+              Boolean(r.response_is_null),
+              Boolean(r.response_defined),
+            ),
+            responseDefined: Boolean(r.response_defined),
+            attemptCount: Number(r.attempt_count ?? 0),
+          };
+        }
+        return {
+          status: "already_cancelled",
+          attemptCount: Number(r.attempt_count ?? 0),
+        };
+      }
+
+      return { status: "not_found" };
+    });
+  }
+
+  async resolveRequest(
+    raw: TRaw,
+    requestName: string,
+    requestId: string,
+    response: unknown,
+    responseDefined: boolean,
+  ): Promise<RequestResolveOutcome> {
+    const exec = this.execFor(raw);
+    const t = requestTableNames(requestName);
+    const finishedAtIso = new Date().toISOString();
+
+    const moved = await exec.query<{
+      id: string;
+      workflow_id: string | null;
+      workflow_definition: string | null;
+    }>(
+      `WITH deleted_req AS (
+         DELETE FROM ${this.q(t.live)}
+         WHERE id = $1
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.archive)} (
+         finished_at, id, workflow_id, workflow_definition, status, priority,
+         attempt_count, payload, response, response_defined, cancelled_reason,
+         created_at, claimed_at, resolved_at, manual_at, cancelled_at, deadline_at
+       )
+       SELECT
+         $2::timestamptz, id, workflow_id, workflow_definition, 'resolved', priority,
+         attempt_count, payload, $3::jsonb, $4::boolean, NULL,
+         created_at, claimed_at, $2::timestamptz, manual_at, NULL, deadline_at
+       FROM deleted_req
+       RETURNING id, workflow_id, workflow_definition`,
+      [requestId, finishedAtIso, encodeJsonbParam(response), responseDefined],
+    );
+
+    if (moved.rows[0]) {
+      await this.moveRequestAttemptsToArchive(
+        exec,
+        requestName,
+        requestId,
+        finishedAtIso,
+      );
+      await this.wakeOwningWorkflowForRequest(
+        exec,
+        moved.rows[0].workflow_definition,
+        moved.rows[0].workflow_id,
+      );
+      await exec.query("SELECT pg_notify($1::text, $2::text)", [
+        this.reqChannel("ntra", requestName),
+        requestId,
+      ]);
+      await exec.query("SELECT pg_notify($1::text, $2::text)", [
+        this.reqChannel("ntrs", requestName),
+        requestId,
+      ]);
+      return { status: "resolved" };
+    }
+
+    const arch = await exec.query<{ status: string }>(
+      `SELECT status FROM ${this.q(t.archive)} WHERE id = $1 ORDER BY finished_at DESC LIMIT 1`,
+      [requestId],
+    );
+    if (arch.rows[0]) {
+      return {
+        status: "already_terminal",
+        current: arch.rows[0].status as "resolved" | "cancelled",
+      };
+    }
+
+    return { status: "not_found" };
+  }
+
+  async escalateRequestToManual(
+    raw: TRaw,
+    requestName: string,
+    requestId: string,
+    escalation: RequestManualEscalationRecord,
+  ): Promise<RequestEscalateToManualOutcome> {
+    const exec = this.execFor(raw);
+    const t = requestTableNames(requestName);
+
+    const updated = await exec.query<{ attempt_count: number }>(
+      `UPDATE ${this.q(t.live)}
+       SET status = 'manual',
+           lease_owner = NULL,
+           lease_expires_at = NULL,
+           manual_at = COALESCE(manual_at, NOW())
+       WHERE id = $1
+       RETURNING attempt_count`,
+      [requestId],
+    );
+
+    if (updated.rows[0]) {
+      const nextNum = await exec.query<{ next_num: number }>(
+        `SELECT COALESCE(MAX(attempt_number), 0)::int + 1 AS next_num
+         FROM ${this.q(t.attemptsLive)}
+         WHERE request_id = $1`,
+        [requestId],
+      );
+      const attemptNum = Number(nextNum.rows[0]?.next_num ?? 1);
+      await exec.query(
+        `INSERT INTO ${this.q(t.attemptsLive)} (
+           request_id, attempt_number, manual, code, message, error_type, details, started_at, failed_at
+         ) VALUES ($1, $2::int, TRUE, $3::text, $4::text, $5::text, $6::jsonb, NOW(), NOW())`,
+        [
+          requestId,
+          attemptNum,
+          escalation.code,
+          escalation.message,
+          escalation.errorType,
+          encodeJsonbParam(escalation.details),
+        ],
+      );
+
+      await exec.query("SELECT pg_notify($1::text, $2::text)", [
+        this.reqChannel("ntra", requestName),
+        requestId,
+      ]);
+      return { status: "manual" };
+    }
+
+    const arch = await exec.query<{ status: string }>(
+      `SELECT status FROM ${this.q(t.archive)} WHERE id = $1 ORDER BY finished_at DESC LIMIT 1`,
+      [requestId],
+    );
+    if (arch.rows[0]) {
+      return {
+        status: "already_terminal",
+        current: arch.rows[0].status as "resolved" | "cancelled",
+      };
+    }
+
+    return { status: "not_found" };
+  }
+
+  async subscribeRequestNotify(
+    requestName: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(this.reqChannel("ntr", requestName), callback);
+  }
+
+  async subscribeRequestSettlement(
+    requestName: string,
+    callback: (requestId: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(
+      this.reqChannel("ntrs", requestName),
+      callback,
+    );
+  }
+
+  async subscribeRequestAbort(
+    requestName: string,
+    callback: (requestId: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(
+      this.reqChannel("ntra", requestName),
+      callback,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // REQUEST COMPENSATION RUNTIME & OPERATOR ACTIONS
+  // ---------------------------------------------------------------------------
+
+  private mapRequestCompStateSnapshot(
+    row: Record<string, unknown>,
+  ): RequestCompStateSnapshot {
+    return {
+      id: row.id as string,
+      requestId: row.request_id as string,
+      status: row.status as RequestCompensationStatus,
+      result: decodeSettledResult(
+        row.result,
+        Boolean(row.result_is_null),
+        Boolean(row.result_defined),
+      ),
+      resultDefined: Boolean(row.result_defined),
+    };
+  }
+
+  async upsertRequestCompensation(
+    input: RequestCompUpsertInput,
+  ): Promise<RequestCompStateSnapshot> {
+    const t = requestTableNames(input.requestName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const arch = await tx.query<Record<string, unknown>>(
+        `SELECT id, request_id, status, result, (result IS NULL) AS result_is_null, result_defined
+         FROM ${this.q(t.compArchive)}
+         WHERE id = $1 OR request_id = $2
+         ORDER BY finished_at DESC
+         LIMIT 1`,
+        [input.compId, input.requestId],
+      );
+      if (arch.rows[0]) {
+        return this.mapRequestCompStateSnapshot(arch.rows[0]);
+      }
+
+      const inserted = await tx.query<{ id: string }>(
+        `INSERT INTO ${this.q(t.compLive)} (
+           id, request_id, workflow_id, workflow_definition, status, payload, forward_info
+         ) VALUES (
+           $1, $2, $3, $4, 'pending', $5::jsonb, $6::jsonb
+         )
+         ON CONFLICT (request_id) DO NOTHING
+         RETURNING id`,
+        [
+          input.compId,
+          input.requestId,
+          input.workflowId,
+          input.workflowDefinitionName,
+          encodeJsonbParam(input.payload),
+          JSON.stringify(input.forwardInfo),
+        ],
+      );
+
+      if (inserted.rowCount > 0) {
+        await tx.query("SELECT pg_notify($1::text, $2::text)", [
+          this.reqChannel("ntrc", input.requestName),
+          input.compId,
+        ]);
+      }
+
+      const live = await tx.query<Record<string, unknown>>(
+        `SELECT id, request_id, status, result, (result IS NULL) AS result_is_null, result_defined
+         FROM ${this.q(t.compLive)}
+         WHERE request_id = $1
+         LIMIT 1`,
+        [input.requestId],
+      );
+      if (live.rows[0]) {
+        return this.mapRequestCompStateSnapshot(live.rows[0]);
+      }
+
+      const archAfter = await tx.query<Record<string, unknown>>(
+        `SELECT id, request_id, status, result, (result IS NULL) AS result_is_null, result_defined
+         FROM ${this.q(t.compArchive)}
+         WHERE request_id = $1
+         ORDER BY finished_at DESC
+         LIMIT 1`,
+        [input.requestId],
+      );
+      if (archAfter.rows[0]) {
+        return this.mapRequestCompStateSnapshot(archAfter.rows[0]);
+      }
+
+      throw new Error(
+        `Failed to upsert request compensation "${input.requestName}" (${input.requestId})`,
+      );
+    });
+  }
+
+  async fetchRequestCompState(
+    requestName: string,
+    compId: string,
+  ): Promise<RequestCompStateSnapshot | null> {
+    const t = requestTableNames(requestName);
+    const live = await this.transport.query<Record<string, unknown>>(
+      `SELECT id, request_id, status, result, (result IS NULL) AS result_is_null, result_defined
+       FROM ${this.q(t.compLive)}
+       WHERE id = $1
+       LIMIT 1`,
+      [compId],
+    );
+    if (live.rows[0]) {
+      return this.mapRequestCompStateSnapshot(live.rows[0]);
+    }
+    const arch = await this.transport.query<Record<string, unknown>>(
+      `SELECT id, request_id, status, result, (result IS NULL) AS result_is_null, result_defined
+       FROM ${this.q(t.compArchive)}
+       WHERE id = $1
+       ORDER BY finished_at DESC
+       LIMIT 1`,
+      [compId],
+    );
+    return arch.rows[0] ? this.mapRequestCompStateSnapshot(arch.rows[0]) : null;
+  }
+
+  async claimEligibleRequestComps(
+    requestName: string,
+    workerId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedRequestCompTask[]> {
+    if (limit <= 0) return [];
+    const t = requestTableNames(requestName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const claimed = await tx.query<Record<string, unknown>>(
+        `WITH candidates AS (
+           SELECT id
+           FROM ${this.q(t.compLive)}
+           WHERE (
+             (status = 'pending' AND eligible_at <= NOW())
+             OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW())
+           )
+           ORDER BY created_at ASC, id ASC
+           LIMIT $3::int
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE ${this.q(t.compLive)} AS c
+         SET status = 'running',
+             attempt_count = c.attempt_count + 1,
+             lease_owner = $1::text,
+             lease_expires_at = NOW() + make_interval(secs => $2::double precision),
+             started_at = COALESCE(c.started_at, NOW())
+         FROM candidates
+         WHERE c.id = candidates.id
+         RETURNING
+           c.id,
+           c.request_id,
+           c.workflow_id,
+           c.workflow_definition,
+           c.attempt_count,
+           c.payload,
+           (c.payload IS NULL) AS payload_is_null,
+           c.forward_info,
+           c.created_at`,
+        [workerId, leaseSeconds, limit],
+      );
+
+      const tasks: ClaimedRequestCompTask[] = [];
+      for (const row of claimed.rows) {
+        const compId = row.id as string;
+        const reqId = row.request_id as string;
+        const attemptNumber = Number(row.attempt_count);
+        await tx.query(
+          `INSERT INTO ${this.q(t.compAttemptsLive)} (
+             comp_id, request_id, attempt_number, manual, started_at
+           ) VALUES ($1, $2, $3::int, FALSE, NOW())`,
+          [compId, reqId, attemptNumber],
+        );
+
+        tasks.push({
+          id: compId,
+          requestId: reqId,
+          requestName,
+          workflowId: (row.workflow_id as string | null) ?? null,
+          workflowDefinitionName:
+            (row.workflow_definition as string | null) ?? null,
+          attemptNumber,
+          payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
+          forwardInfo: row.forward_info as ClaimedRequestCompTask["forwardInfo"],
+          createdAt: toDate(row.created_at),
+        });
+      }
+
+      return tasks;
+    });
+  }
+
+  private async moveRequestCompAttemptsToArchive(
+    tx: SqlExecutor,
+    requestName: string,
+    compId: string,
+    finishedAtIso: string,
+  ): Promise<void> {
+    const t = requestTableNames(requestName);
+    await tx.query(
+      `WITH moved AS (
+         DELETE FROM ${this.q(t.compAttemptsLive)}
+         WHERE comp_id = $1
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.compAttemptsArchive)} (
+         finished_at, comp_id, request_id, attempt_number, manual, code, message,
+         error_type, details, started_at, failed_at
+       )
+       SELECT
+         $2::timestamptz, comp_id, request_id, attempt_number, manual, code, message,
+         error_type, details, started_at, failed_at
+       FROM moved`,
+      [compId, finishedAtIso],
+    );
+  }
+
+  async completeRequestCompAttempt(
+    requestName: string,
+    compId: string,
+    attemptNumber: number,
+    result: unknown,
+    resultDefined: boolean,
+  ): Promise<boolean> {
+    const t = requestTableNames(requestName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const finishedAtIso = new Date().toISOString();
+      const moved = await tx.query<{
+        id: string;
+        workflow_id: string | null;
+        workflow_definition: string | null;
+      }>(
+        `WITH deleted_comp AS (
+           DELETE FROM ${this.q(t.compLive)}
+           WHERE id = $1
+             AND status = 'running'
+             AND attempt_count = $2::int
+           RETURNING *
+         )
+         INSERT INTO ${this.q(t.compArchive)} (
+           finished_at, id, request_id, workflow_id, workflow_definition, status,
+           attempt_count, payload, forward_info, result, result_defined,
+           created_at, started_at, completed_at, manual_at, skipped_at
+         )
+         SELECT
+           $3::timestamptz, id, request_id, workflow_id, workflow_definition, 'completed',
+           attempt_count, payload, forward_info, $4::jsonb, $5::boolean,
+           created_at, started_at, $3::timestamptz, manual_at, NULL
+         FROM deleted_comp
+         RETURNING id, workflow_id, workflow_definition`,
+        [
+          compId,
+          attemptNumber,
+          finishedAtIso,
+          encodeJsonbParam(result),
+          resultDefined,
+        ],
+      );
+
+      if (!moved.rows[0]) {
+        return false;
+      }
+
+      await this.moveRequestCompAttemptsToArchive(
+        tx,
+        requestName,
+        compId,
+        finishedAtIso,
+      );
+      await this.wakeOwningWorkflowForRequest(
+        tx,
+        moved.rows[0].workflow_definition,
+        moved.rows[0].workflow_id,
+      );
+      await tx.query("SELECT pg_notify($1::text, $2::text)", [
+        this.reqChannel("ntrcs", requestName),
+        compId,
+      ]);
+      return true;
+    });
+  }
+
+  async recordRequestCompAttemptFailure(
+    input: RequestCompAttemptFailureInput,
+  ): Promise<boolean> {
+    const t = requestTableNames(input.requestName);
+
+    return this.transport.transaction(async (_raw, tx) => {
+      const nextStatus = input.escalateToManual ? "manual" : "pending";
+      const updated = await tx.query<{ id: string }>(
+        `UPDATE ${this.q(t.compLive)}
+         SET status = $3::text,
+             lease_owner = NULL,
+             lease_expires_at = NULL,
+             eligible_at = COALESCE($4::timestamptz, NOW()),
+             manual_at = CASE WHEN $3::text = 'manual' THEN COALESCE(manual_at, NOW()) ELSE manual_at END
+         WHERE id = $1
+           AND status = 'running'
+           AND attempt_count = $2::int
+         RETURNING id`,
+        [
+          input.compId,
+          input.attemptNumber,
+          nextStatus,
+          input.nextEligibleAt ? input.nextEligibleAt.toISOString() : null,
+        ],
+      );
+
+      if (updated.rowCount === 0) {
+        return false;
+      }
+
+      await tx.query(
+        `UPDATE ${this.q(t.compAttemptsLive)}
+         SET manual = $3::boolean,
+             code = $4::text,
+             message = $5::text,
+             error_type = $6::text,
+             details = $7::jsonb,
+             failed_at = NOW()
+         WHERE comp_id = $1 AND attempt_number = $2::int`,
+        [
+          input.compId,
+          input.attemptNumber,
+          input.escalateToManual,
+          input.code,
+          input.message,
+          input.errorType,
+          encodeJsonbParam(input.details),
+        ],
+      );
+
+      return true;
+    });
+  }
+
+  async skipRequestComp(
+    raw: TRaw,
+    requestName: string,
+    lookup: { readonly compId?: string; readonly requestId?: string },
+    result: unknown,
+    resultDefined: boolean,
+  ): Promise<SkipOutcome<RequestCompensationTerminalStatus>> {
+    const exec = this.execFor(raw);
+    const t = requestTableNames(requestName);
+    const finishedAtIso = new Date().toISOString();
+
+    const where = lookup.compId
+      ? { sql: "id = $1", param: lookup.compId }
+      : { sql: "request_id = $1", param: lookup.requestId ?? "" };
+
+    const moved = await exec.query<{
+      id: string;
+      workflow_id: string | null;
+      workflow_definition: string | null;
+    }>(
+      `WITH deleted_comp AS (
+         DELETE FROM ${this.q(t.compLive)}
+         WHERE ${where.sql}
+         RETURNING *
+       )
+       INSERT INTO ${this.q(t.compArchive)} (
+         finished_at, id, request_id, workflow_id, workflow_definition, status,
+         attempt_count, payload, forward_info, result, result_defined,
+         created_at, started_at, completed_at, manual_at, skipped_at
+       )
+       SELECT
+         $2::timestamptz, id, request_id, workflow_id, workflow_definition, 'skipped',
+         attempt_count, payload, forward_info, $3::jsonb, $4::boolean,
+         created_at, started_at, NULL, manual_at, $2::timestamptz
+       FROM deleted_comp
+       RETURNING id, workflow_id, workflow_definition`,
+      [where.param, finishedAtIso, encodeJsonbParam(result), resultDefined],
+    );
+
+    if (moved.rows[0]) {
+      const compId = moved.rows[0].id;
+      await this.moveRequestCompAttemptsToArchive(
+        exec,
+        requestName,
+        compId,
+        finishedAtIso,
+      );
+      await this.wakeOwningWorkflowForRequest(
+        exec,
+        moved.rows[0].workflow_definition,
+        moved.rows[0].workflow_id,
+      );
+      await exec.query("SELECT pg_notify($1::text, $2::text)", [
+        this.reqChannel("ntrca", requestName),
+        compId,
+      ]);
+      await exec.query("SELECT pg_notify($1::text, $2::text)", [
+        this.reqChannel("ntrcs", requestName),
+        compId,
+      ]);
+      return { status: "skipped" };
+    }
+
+    const arch = await exec.query<{ status: string }>(
+      `SELECT status FROM ${this.q(t.compArchive)} WHERE ${where.sql} ORDER BY finished_at DESC LIMIT 1`,
+      [where.param],
+    );
+    if (arch.rows[0]) {
+      return {
+        status: "already_terminal",
+        current: arch.rows[0].status as RequestCompensationTerminalStatus,
+      };
+    }
+
+    return { status: "not_found" };
+  }
+
+  async escalateRequestCompToManual(
+    raw: TRaw,
+    requestName: string,
+    lookup: { readonly compId?: string; readonly requestId?: string },
+    escalation: RequestManualEscalationRecord,
+  ): Promise<RequestCompensationEscalateToManualOutcome> {
+    const exec = this.execFor(raw);
+    const t = requestTableNames(requestName);
+
+    const where = lookup.compId
+      ? { sql: "id = $1", param: lookup.compId }
+      : { sql: "request_id = $1", param: lookup.requestId ?? "" };
+
+    const updated = await exec.query<{ id: string; request_id: string }>(
+      `UPDATE ${this.q(t.compLive)}
+       SET status = 'manual',
+           lease_owner = NULL,
+           lease_expires_at = NULL,
+           manual_at = COALESCE(manual_at, NOW())
+       WHERE ${where.sql}
+       RETURNING id, request_id`,
+      [where.param],
+    );
+
+    if (updated.rows[0]) {
+      const { id: compId, request_id: reqId } = updated.rows[0];
+      const nextNum = await exec.query<{ next_num: number }>(
+        `SELECT COALESCE(MAX(attempt_number), 0)::int + 1 AS next_num
+         FROM ${this.q(t.compAttemptsLive)}
+         WHERE comp_id = $1`,
+        [compId],
+      );
+      const attemptNum = Number(nextNum.rows[0]?.next_num ?? 1);
+      await exec.query(
+        `INSERT INTO ${this.q(t.compAttemptsLive)} (
+           comp_id, request_id, attempt_number, manual, code, message, error_type, details, started_at, failed_at
+         ) VALUES ($1, $2, $3::int, TRUE, $4::text, $5::text, $6::text, $7::jsonb, NOW(), NOW())`,
+        [
+          compId,
+          reqId,
+          attemptNum,
+          escalation.code,
+          escalation.message,
+          escalation.errorType,
+          encodeJsonbParam(escalation.details),
+        ],
+      );
+
+      await exec.query("SELECT pg_notify($1::text, $2::text)", [
+        this.reqChannel("ntrca", requestName),
+        compId,
+      ]);
+      return { status: "manual" };
+    }
+
+    const arch = await exec.query<{ status: string }>(
+      `SELECT status FROM ${this.q(t.compArchive)} WHERE ${where.sql} ORDER BY finished_at DESC LIMIT 1`,
+      [where.param],
+    );
+    if (arch.rows[0]) {
+      return {
+        status: "already_terminal",
+        current: arch.rows[0].status as RequestCompensationTerminalStatus,
+      };
+    }
+
+    return { status: "not_found" };
+  }
+
+  async subscribeRequestCompNotify(
+    requestName: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(
+      this.reqChannel("ntrc", requestName),
+      callback,
+    );
+  }
+
+  async subscribeRequestCompSettlement(
+    requestName: string,
+    callback: (compId: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(
+      this.reqChannel("ntrcs", requestName),
+      callback,
+    );
+  }
+
+  async subscribeRequestCompAbort(
+    requestName: string,
+    callback: (compId: string) => void,
+  ): Promise<() => Promise<void>> {
+    return this.transport.listen(
+      this.reqChannel("ntrca", requestName),
+      callback,
+    );
   }
 }
 

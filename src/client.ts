@@ -61,6 +61,11 @@ import type {
 import type { StandardSchemaV1 } from "./types/standard-schema";
 import { createWhereScopeProxy } from "./types/search-query";
 import { SessionClosedError } from "./internal/errors";
+import {
+  startRequestHandlerWorker,
+  type RequestWorkerOptions,
+  type RunningRequestWorker,
+} from "./internal/request-worker";
 import { buildStorageSchemaCatalog } from "./internal/schema-catalog";
 import {
   validateStandardSchema,
@@ -72,6 +77,7 @@ import {
   type PrimitivePlaneTarget,
   type RegisteredChildWorkflowMeta,
   type RegisteredWorkflowMeta,
+  type RequestManualEscalationRecord,
   type StorageBackend,
   type StorageSchemaCatalog,
 } from "./internal/storage-backend";
@@ -167,6 +173,11 @@ async function decodeFieldIfPresent(
   target[key] = await validateStandardSchema(schema, val, context);
 }
 
+interface RawStepDefLike {
+  readonly name?: string;
+  readonly compensation?: RawPrimitiveMapsLike;
+}
+
 interface RawPrimitiveMapsLike {
   readonly name?: string;
   readonly channels?: Record<string, unknown>;
@@ -174,12 +185,66 @@ interface RawPrimitiveMapsLike {
   readonly events?: Record<string, unknown>;
   readonly attributes?: Record<string, unknown>;
   readonly errors?: Record<string, unknown>;
+  readonly steps?: Record<string, RawStepDefLike>;
   readonly childWorkflows?: Record<string, RawPrimitiveMapsLike>;
   readonly externalWorkflows?: Record<string, RawPrimitiveMapsLike>;
 }
 
 function isStandardSchema(val: unknown): val is StandardSchemaV1 {
   return Boolean(val && typeof val === "object" && "~standard" in val);
+}
+
+async function buildManualEscalationRecord(
+  escalation: unknown,
+  errorDefs: Readonly<Record<string, unknown>> | undefined,
+  contextLabel: string,
+): Promise<RequestManualEscalationRecord> {
+  const esc = escalation as {
+    readonly code?: string;
+    readonly message?: string;
+    readonly type?: string | null;
+    readonly details?: unknown;
+  };
+  const message = String(esc?.message ?? "");
+  if (typeof esc?.code === "string") {
+    const errDef = errorDefs?.[esc.code];
+    if (errDef === undefined) {
+      throw new Error(
+        `Undeclared error code "${esc.code}" for ${contextLabel}.escalateToManual`,
+      );
+    }
+    if (errDef === true) {
+      return {
+        code: esc.code,
+        message,
+        errorType: null,
+        details: undefined,
+      };
+    }
+    const validatedDetails = isStandardSchema(errDef)
+      ? await validateStandardSchema(
+          errDef,
+          esc.details,
+          `${contextLabel}.errors.${esc.code}`,
+        )
+      : esc.details;
+    return {
+      code: esc.code,
+      message,
+      errorType: null,
+      details: {
+        ok: true,
+        status: "serialized",
+        result: validatedDetails,
+      },
+    };
+  }
+  return {
+    code: null,
+    message,
+    errorType: esc?.type ?? null,
+    details: { status: "unspecified" },
+  };
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -453,6 +518,8 @@ export abstract class AbstractWorkflowClient<
   protected readonly schemaCatalog: StorageSchemaCatalog;
   private readonly rawWorkflowDefs: Readonly<Record<string, unknown>>;
   private readonly rawWorkflowsByName = new Map<string, RawPrimitiveMapsLike>();
+  private readonly rawStepsByName = new Map<string, RawStepDefLike>();
+  protected readonly registeredRequestWorkers = new Set<RunningRequestWorker>();
 
   public readonly workflows: {
     [K in keyof TWfs]: WorkflowClientAccessor<TWfs[K]>;
@@ -497,10 +564,28 @@ export abstract class AbstractWorkflowClient<
     this.rawWorkflowDefs = workflows;
     this.schemaCatalog = buildStorageSchemaCatalog(workflows, options);
 
+    const visitedRawWfs = new Set<object>();
     const registerRawWfTree = (raw: RawPrimitiveMapsLike | undefined): void => {
-      if (!raw || typeof raw !== "object") return;
+      if (!raw || typeof raw !== "object" || visitedRawWfs.has(raw)) return;
+      visitedRawWfs.add(raw);
       if (raw.name && !this.rawWorkflowsByName.has(raw.name)) {
         this.rawWorkflowsByName.set(raw.name, raw);
+      }
+      if (raw.steps) {
+        for (const step of Object.values(raw.steps)) {
+          if (step && typeof step === "object") {
+            if (step.name && !this.rawStepsByName.has(step.name)) {
+              this.rawStepsByName.set(step.name, step);
+            }
+            if (step.compensation?.childWorkflows) {
+              for (const compChild of Object.values(
+                step.compensation.childWorkflows,
+              )) {
+                registerRawWfTree(compChild);
+              }
+            }
+          }
+        }
       }
       if (raw.childWorkflows) {
         for (const child of Object.values(raw.childWorkflows)) {
@@ -667,6 +752,12 @@ export abstract class AbstractWorkflowClient<
 
   protected getWorkflowWatchPollMs(): number {
     return 150;
+  }
+
+  protected async stopAllRegisteredWorkers(): Promise<void> {
+    const workers = [...this.registeredRequestWorkers];
+    this.registeredRequestWorkers.clear();
+    await Promise.allSettled(workers.map((w) => w.stop()));
   }
 
   // ===========================================================================
@@ -1714,6 +1805,7 @@ export abstract class AbstractWorkflowClient<
     assertAvailable: () => void,
   ): CompensationBlockNamespaceExternal<unknown, unknown, unknown, TMode> {
     const stepMeta = this.schemaCatalog.stepsByName.get(stepName);
+    const rawStep = this.rawStepsByName.get(stepName);
 
     const decodeCompRow = async (
       row: Partial<CompensationBlockRow<unknown>>,
@@ -1746,7 +1838,7 @@ export abstract class AbstractWorkflowClient<
     > => {
       const wfDefForSub = knownWfDefName ?? workflowDefinitionNames[0] ?? "";
       const primitives = buildPrimitivePlane({
-        decl: undefined,
+        decl: rawStep?.compensation,
         target: {
           kind: "comp",
           workflowDefinitionName: wfDefForSub,
@@ -1761,13 +1853,37 @@ export abstract class AbstractWorkflowClient<
         getPollMs: () => this.getWorkflowWatchPollMs(),
         assertAvailable,
       });
+
+      const compChildWorkflows: Record<string, unknown> = {};
+      if (stepMeta?.compensationChildSlots) {
+        for (const [childSlot, childMeta] of Object.entries(
+          stepMeta.compensationChildSlots,
+        )) {
+          const rawChild =
+            rawStep?.compensation?.childWorkflows?.[childSlot] ??
+            this.rawWorkflowsByName.get(childMeta.name);
+          compChildWorkflows[childSlot] = this.buildAttachedChildNamespace(
+            wfDefForSub,
+            {
+              compId,
+              parentIsComp: true,
+            },
+            childMeta,
+            rawChild,
+            mode,
+            runTx,
+            assertAvailable,
+          );
+        }
+      }
+
       return {
         id: compId as CompensationId<unknown>,
         attributes: primitives.attributes as never,
         events: primitives.events as never,
         channels: primitives.channels as never,
         streams: primitives.streams as never,
-        childWorkflows: {} as never,
+        childWorkflows: compChildWorkflows as never,
         halts: this.buildHaltsNamespace(
           wfDefForSub,
           { compId },
@@ -1795,9 +1911,26 @@ export abstract class AbstractWorkflowClient<
           unknown,
           TMode
         >["fetchRow"],
-        skip: async (..._args: unknown[]) => {
+        skip: async (...args: unknown[]) => {
           assertAvailable();
-          throw new Error("Not implemented");
+          let decodedResult: unknown = args.length > 0 ? args[0] : undefined;
+          if (stepMeta?.compensationResultSchema) {
+            decodedResult = await validateStandardSchema(
+              stepMeta.compensationResultSchema,
+              decodedResult,
+              `${stepName}.compensation.result`,
+            );
+          }
+          return runTx((backend, raw) =>
+            backend.skipStepCompensation(
+              raw,
+              knownWfDefName ? [knownWfDefName] : workflowDefinitionNames,
+              stepName,
+              compId,
+              decodedResult,
+              true,
+            ),
+          );
         },
       };
     };
@@ -1968,13 +2101,36 @@ export abstract class AbstractWorkflowClient<
           return decodeRow(found.row);
         });
       }) as RequestCompensationUniqueHandleExternal["fetchRow"],
-      skip: async (..._args: unknown[]) => {
+      skip: async (...args: unknown[]) => {
         assertAvailable();
-        throw new Error("Not implemented");
+        let decodedResult: unknown = args.length > 0 ? args[0] : undefined;
+        if (reqMeta?.compensationResultSchema) {
+          decodedResult = await validateStandardSchema(
+            reqMeta.compensationResultSchema,
+            decodedResult,
+            `${requestName}.compensation.result`,
+          );
+        }
+        return runTx((backend, raw) =>
+          backend.skipRequestComp(
+            raw,
+            requestName,
+            lookup,
+            decodedResult,
+            true,
+          ),
+        );
       },
-      escalateToManual: async (_escalation: unknown) => {
+      escalateToManual: async (escalation: unknown) => {
         assertAvailable();
-        throw new Error("Not implemented");
+        const record = await buildManualEscalationRecord(
+          escalation,
+          reqMeta?.compensationErrors,
+          `${requestName}.compensation`,
+        );
+        return runTx((backend, raw) =>
+          backend.escalateRequestCompToManual(raw, requestName, lookup, record),
+        );
       },
     };
   }
@@ -2114,13 +2270,35 @@ export abstract class AbstractWorkflowClient<
             return decodeRow(found);
           });
         },
-        resolve: async (_response: unknown) => {
+        resolve: async (response: unknown) => {
           assertAvailable();
-          throw new Error("Not implemented");
+          const decodedResponse = reqMeta?.responseSchema
+            ? await validateStandardSchema(
+                reqMeta.responseSchema,
+                response,
+                `${requestName}.response`,
+              )
+            : response;
+          return runTx((backend, raw) =>
+            backend.resolveRequest(
+              raw,
+              requestName,
+              requestId,
+              decodedResponse,
+              true,
+            ),
+          );
         },
-        escalateToManual: async (_escalation: unknown) => {
+        escalateToManual: async (escalation: unknown) => {
           assertAvailable();
-          throw new Error("Not implemented");
+          const record = await buildManualEscalationRecord(
+            escalation,
+            reqMeta?.errors,
+            requestName,
+          );
+          return runTx((backend, raw) =>
+            backend.escalateRequestToManual(raw, requestName, requestId, record),
+          );
         },
       };
 
@@ -2172,9 +2350,30 @@ export abstract class AbstractWorkflowClient<
     };
 
     if (mode === "unbound") {
-      ns.registerHandler = () => {
+      ns.registerHandler = (
+        handler: (ctx: unknown) => Promise<unknown>,
+        options?: RequestWorkerOptions,
+      ) => {
         assertAvailable();
-        throw new Error("Not implemented");
+        if (!reqMeta) {
+          throw new Error(`Request "${requestName}" is not registered`);
+        }
+        const backend = getStorageBackend(this.driver) as StorageBackend<
+          InferSessionRaw<TDriver>
+        >;
+        const worker = startRequestHandlerWorker({
+          driver: this.driver as StorageDriver<InferSessionRaw<TDriver>>,
+          backend,
+          requestMeta: reqMeta,
+          forwardHandler: handler,
+          options,
+          pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+        });
+        this.registeredRequestWorkers.add(worker);
+        return () => {
+          this.registeredRequestWorkers.delete(worker);
+          worker.unsubscribe();
+        };
       };
     }
 

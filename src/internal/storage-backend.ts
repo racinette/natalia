@@ -3,19 +3,29 @@ import type {
   AttributeGetNowaitResult,
   ChannelSendResult,
   CompensationBlockRow,
+  CompensationBlockStatus,
   DeadLetterRow,
   EventCheckResult,
   HaltRecord,
   OperatorSession,
   Predicate,
   QueueHandlerAttempt,
+  RequestCancellationReason,
+  RequestCompensationEscalateToManualOutcome,
   RequestCompensationRow,
+  RequestCompensationStatus,
+  RequestCompensationTerminalStatus,
+  RequestEscalateToManualOutcome,
   RequestHandlerAttempt,
+  RequestResolveOutcome,
   RequestRow,
+  RequestStatus,
   RetentionValue,
   ScheduleRow,
   SearchSortDirection,
   SigkillOutcome,
+  SkipOutcome,
+  StepCompensationTerminalStatus,
   StorageDriver,
   StreamReadNowaitResult,
   TopicConsumerRow,
@@ -36,6 +46,7 @@ export interface RegisteredStepMeta {
   readonly workflowNames: ReadonlySet<string>;
   readonly argsSchema?: StandardSchemaV1;
   readonly compensationResultSchema?: StandardSchemaV1;
+  readonly compensationChildSlots?: Readonly<Record<string, RegisteredChildWorkflowMeta>>;
   readonly isCompensable: boolean;
 }
 
@@ -43,7 +54,9 @@ export interface RegisteredRequestMeta {
   readonly name: string;
   readonly payloadSchema?: StandardSchemaV1;
   readonly responseSchema?: StandardSchemaV1;
+  readonly errors?: Readonly<Record<string, unknown>>;
   readonly compensationResultSchema?: StandardSchemaV1;
+  readonly compensationErrors?: Readonly<Record<string, unknown>>;
   readonly isCompensable: boolean;
   readonly retention?: RetentionValue;
 }
@@ -176,6 +189,7 @@ export interface ClaimedWorkflowSnapshot {
   readonly id: WorkflowId;
   readonly definitionName: string;
   readonly idempotencyKey: string;
+  readonly sigtermRequested: boolean;
   readonly leaseEpoch: number;
   readonly lastSeq: number;
   readonly seed: string | null;
@@ -316,6 +330,13 @@ export interface TryPopChannelAndCommitInput {
         readonly rootWorkflowId: WorkflowId;
         readonly rootExpectedLeaseEpoch: number;
         readonly childId: string;
+      }
+    | {
+        readonly kind: "comp";
+        readonly rootDefinitionName: string;
+        readonly rootWorkflowId: WorkflowId;
+        readonly rootExpectedLeaseEpoch: number;
+        readonly compId: string;
       };
   readonly channels: readonly string[];
   readonly currentSeq: number;
@@ -459,6 +480,192 @@ export interface ChildWorkflowTerminateInput {
   readonly rootExpectedLeaseEpoch: number;
   readonly childId: string;
   readonly reason: WorkflowTerminationReason;
+}
+
+// =============================================================================
+// STEP COMPENSATION RUNTIME CONTRACTS
+// =============================================================================
+
+export interface StepCompensationUpsertInput {
+  readonly rootDefinitionName: string;
+  readonly rootWorkflowId: WorkflowId;
+  readonly rootExpectedLeaseEpoch: number;
+  readonly compId: string;
+  readonly stepName: string;
+  readonly args: unknown;
+  readonly info: unknown;
+}
+
+export interface ClaimedStepCompensationSnapshot {
+  readonly id: string;
+  readonly workflowId: WorkflowId;
+  readonly stepName: string;
+  readonly status: CompensationBlockStatus;
+  readonly lastSeq: number;
+  readonly args: unknown;
+  readonly result: unknown;
+  readonly resultDefined: boolean;
+  readonly info: unknown;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly createdAt: Date;
+  readonly startedAt: Date;
+  readonly history: readonly WorkflowReplayEvent[];
+}
+
+export interface StepCompensationBatchCommitInput {
+  readonly rootDefinitionName: string;
+  readonly rootWorkflowId: WorkflowId;
+  readonly rootExpectedLeaseEpoch: number;
+  readonly compId: string;
+  readonly newLastSeq: number;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
+}
+
+export interface StepCompensationHaltInput {
+  readonly rootDefinitionName: string;
+  readonly rootWorkflowId: WorkflowId;
+  readonly rootExpectedLeaseEpoch: number;
+  readonly compId: string;
+  readonly lastSeq: number;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
+  readonly errorType: string | null;
+  readonly errorMessage: string | null;
+  readonly errorStacktrace: string | null;
+  readonly errorDetails: unknown;
+}
+
+export interface StepCompensationFinalizeInput {
+  readonly rootDefinitionName: string;
+  readonly rootWorkflowId: WorkflowId;
+  readonly rootExpectedLeaseEpoch: number;
+  readonly compId: string;
+  readonly result?: unknown;
+  readonly resultDefined?: boolean;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly events: Readonly<Record<string, boolean>>;
+  readonly patches: Readonly<Record<string, boolean>>;
+  readonly newEvents: readonly WorkflowNewEventInput[];
+  readonly outboundCommands?: readonly WorkflowOutboundCommand[];
+}
+
+// =============================================================================
+// REQUEST & REQUEST COMPENSATION RUNTIME CONTRACTS
+// =============================================================================
+
+export interface RequestUpsertInput {
+  readonly requestName: string;
+  readonly requestId: string;
+  readonly workflowId: WorkflowId;
+  readonly workflowDefinitionName: string;
+  readonly priority: number;
+  readonly payload: unknown;
+  readonly deadlineAt: Date | null;
+}
+
+export interface RequestStateSnapshot {
+  readonly id: string;
+  readonly status: RequestStatus;
+  readonly attemptCount: number;
+  readonly response: unknown;
+  readonly responseDefined: boolean;
+  readonly cancelledReason: RequestCancellationReason | null;
+}
+
+export interface ClaimedRequestTask {
+  readonly id: string;
+  readonly requestName: string;
+  readonly workflowId: string | null;
+  readonly workflowDefinitionName: string | null;
+  readonly attemptNumber: number;
+  readonly payload: unknown;
+  readonly createdAt: Date;
+  readonly deadlineAt: Date | null;
+}
+
+export interface RequestAttemptFailureInput {
+  readonly requestName: string;
+  readonly requestId: string;
+  readonly attemptNumber: number;
+  readonly escalateToManual: boolean;
+  readonly code: string | null;
+  readonly message: string | null;
+  readonly errorType: string | null;
+  readonly details: unknown;
+  readonly nextEligibleAt: Date | null;
+}
+
+export type RequestCancelResult =
+  | { readonly status: "cancelled"; readonly attemptCount: number }
+  | {
+      readonly status: "already_resolved";
+      readonly response: unknown;
+      readonly responseDefined: boolean;
+      readonly attemptCount: number;
+    }
+  | { readonly status: "already_cancelled"; readonly attemptCount: number }
+  | { readonly status: "not_found" };
+
+export interface RequestManualEscalationRecord {
+  readonly code: string | null;
+  readonly message: string;
+  readonly errorType: string | null;
+  readonly details: unknown;
+}
+
+export interface RequestCompUpsertInput {
+  readonly requestName: string;
+  readonly compId: string;
+  readonly requestId: string;
+  readonly workflowId: WorkflowId;
+  readonly workflowDefinitionName: string;
+  readonly payload: unknown;
+  readonly forwardInfo:
+    | { readonly status: "completed"; readonly response: unknown; readonly responseDefined: boolean }
+    | { readonly status: "cancelled"; readonly reason: RequestCancellationReason };
+}
+
+export interface RequestCompStateSnapshot {
+  readonly id: string;
+  readonly requestId: string;
+  readonly status: RequestCompensationStatus;
+  readonly result: unknown;
+  readonly resultDefined: boolean;
+}
+
+export interface ClaimedRequestCompTask {
+  readonly id: string;
+  readonly requestId: string;
+  readonly requestName: string;
+  readonly workflowId: string | null;
+  readonly workflowDefinitionName: string | null;
+  readonly attemptNumber: number;
+  readonly payload: unknown;
+  readonly forwardInfo:
+    | { readonly status: "completed"; readonly response: unknown; readonly responseDefined: boolean }
+    | { readonly status: "cancelled"; readonly reason: RequestCancellationReason };
+  readonly createdAt: Date;
+}
+
+export interface RequestCompAttemptFailureInput {
+  readonly requestName: string;
+  readonly compId: string;
+  readonly attemptNumber: number;
+  readonly escalateToManual: boolean;
+  readonly code: string | null;
+  readonly message: string | null;
+  readonly errorType: string | null;
+  readonly details: unknown;
+  readonly nextEligibleAt: Date | null;
 }
 
 export type WorkflowWaitSnapshot =
@@ -946,6 +1153,152 @@ export interface StorageBackend<TRaw> {
   finalizeChildWorkflow(input: ChildWorkflowFinalizeInput): Promise<boolean>;
 
   terminateChildWorkflow(input: ChildWorkflowTerminateInput): Promise<boolean>;
+
+  // --- Step compensation block runtime & operator actions ---
+  upsertStepCompensation(
+    input: StepCompensationUpsertInput,
+  ): Promise<ClaimedStepCompensationSnapshot | null>;
+
+  commitStepCompensationBatch(
+    input: StepCompensationBatchCommitInput,
+  ): Promise<boolean>;
+
+  haltStepCompensation(input: StepCompensationHaltInput): Promise<boolean>;
+
+  finalizeStepCompensation(
+    input: StepCompensationFinalizeInput,
+  ): Promise<boolean>;
+
+  skipStepCompensation(
+    raw: TRaw,
+    workflowDefinitionNames: readonly string[],
+    stepName: string,
+    compId: string,
+    result: unknown,
+    resultDefined: boolean,
+  ): Promise<SkipOutcome<StepCompensationTerminalStatus>>;
+
+  // --- Requests runtime & operator actions ---
+  upsertRequest(input: RequestUpsertInput): Promise<RequestStateSnapshot>;
+
+  fetchRequestState(
+    requestName: string,
+    requestId: string,
+  ): Promise<RequestStateSnapshot | null>;
+
+  claimEligibleRequests(
+    requestName: string,
+    workerId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedRequestTask[]>;
+
+  completeRequestAttempt(
+    requestName: string,
+    requestId: string,
+    attemptNumber: number,
+    response: unknown,
+    responseDefined: boolean,
+  ): Promise<boolean>;
+
+  recordRequestAttemptFailure(
+    input: RequestAttemptFailureInput,
+  ): Promise<boolean>;
+
+  cancelRequest(
+    requestName: string,
+    requestId: string,
+    reason: RequestCancellationReason,
+  ): Promise<RequestCancelResult>;
+
+  resolveRequest(
+    raw: TRaw,
+    requestName: string,
+    requestId: string,
+    response: unknown,
+    responseDefined: boolean,
+  ): Promise<RequestResolveOutcome>;
+
+  escalateRequestToManual(
+    raw: TRaw,
+    requestName: string,
+    requestId: string,
+    escalation: RequestManualEscalationRecord,
+  ): Promise<RequestEscalateToManualOutcome>;
+
+  subscribeRequestNotify(
+    requestName: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  subscribeRequestSettlement(
+    requestName: string,
+    callback: (requestId: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  subscribeRequestAbort(
+    requestName: string,
+    callback: (requestId: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  // --- Request compensation runtime & operator actions ---
+  upsertRequestCompensation(
+    input: RequestCompUpsertInput,
+  ): Promise<RequestCompStateSnapshot>;
+
+  fetchRequestCompState(
+    requestName: string,
+    compId: string,
+  ): Promise<RequestCompStateSnapshot | null>;
+
+  claimEligibleRequestComps(
+    requestName: string,
+    workerId: string,
+    leaseSeconds: number,
+    limit: number,
+  ): Promise<readonly ClaimedRequestCompTask[]>;
+
+  completeRequestCompAttempt(
+    requestName: string,
+    compId: string,
+    attemptNumber: number,
+    result: unknown,
+    resultDefined: boolean,
+  ): Promise<boolean>;
+
+  recordRequestCompAttemptFailure(
+    input: RequestCompAttemptFailureInput,
+  ): Promise<boolean>;
+
+  skipRequestComp(
+    raw: TRaw,
+    requestName: string,
+    lookup: { readonly compId?: string; readonly requestId?: string },
+    result: unknown,
+    resultDefined: boolean,
+  ): Promise<SkipOutcome<RequestCompensationTerminalStatus>>;
+
+  escalateRequestCompToManual(
+    raw: TRaw,
+    requestName: string,
+    lookup: { readonly compId?: string; readonly requestId?: string },
+    escalation: RequestManualEscalationRecord,
+  ): Promise<RequestCompensationEscalateToManualOutcome>;
+
+  subscribeRequestCompNotify(
+    requestName: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  subscribeRequestCompSettlement(
+    requestName: string,
+    callback: (compId: string) => void,
+  ): Promise<() => Promise<void>>;
+
+  subscribeRequestCompAbort(
+    requestName: string,
+    callback: (compId: string) => void,
+  ): Promise<() => Promise<void>>;
 
   close?(): Promise<void>;
 }

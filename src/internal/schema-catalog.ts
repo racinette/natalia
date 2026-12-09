@@ -33,9 +33,11 @@ interface RawRequestLike {
   readonly name?: string;
   readonly payload?: StandardSchemaV1;
   readonly response?: StandardSchemaV1;
+  readonly errors?: Readonly<Record<string, unknown>>;
   readonly retention?: RetentionValue;
   readonly compensation?: {
     readonly result?: StandardSchemaV1;
+    readonly errors?: Readonly<Record<string, unknown>>;
   };
 }
 
@@ -120,6 +122,7 @@ export function buildStorageSchemaCatalog(
       workflowNames: Set<string>;
       argsSchema?: StandardSchemaV1;
       compensationResultSchema?: StandardSchemaV1;
+      compensationChildSlots?: Record<string, RegisteredChildWorkflowMeta>;
       isCompensable: boolean;
     }
   >();
@@ -135,8 +138,11 @@ export function buildStorageSchemaCatalog(
       name: req.name,
       payloadSchema: req.payload ?? existing?.payloadSchema,
       responseSchema: req.response ?? existing?.responseSchema,
+      errors: req.errors ?? existing?.errors,
       compensationResultSchema:
         req.compensation?.result ?? existing?.compensationResultSchema,
+      compensationErrors:
+        req.compensation?.errors ?? existing?.compensationErrors,
       isCompensable:
         Boolean(req.compensation !== undefined) || Boolean(existing?.isCompensable),
       retention: req.retention !== undefined ? req.retention : existing?.retention,
@@ -177,6 +183,67 @@ export function buildStorageSchemaCatalog(
     const compensableRequestSlots: Record<string, string> = {};
 
     const visitChildDependencies = (childRaw: RawWorkflowLike): void => {
+      if (childRaw.steps) {
+        for (const step of Object.values(childRaw.steps)) {
+          if (step.name) {
+            const existingStep = stepsByName.get(step.name);
+            const wfSet = existingStep
+              ? existingStep.workflowNames
+              : new Set<string>();
+            wfSet.add(wfName);
+            const isComp =
+              step.compensation !== undefined ||
+              Boolean(existingStep?.isCompensable);
+            const compChildSlots: Record<string, RegisteredChildWorkflowMeta> = {
+              ...existingStep?.compensationChildSlots,
+            };
+            if (step.compensation?.childWorkflows) {
+              for (const [cSlot, cRaw] of Object.entries(
+                step.compensation.childWorkflows,
+              )) {
+                compChildSlots[cSlot] = {
+                  slot: cSlot,
+                  name: cRaw.name ?? cSlot,
+                  argsSchema: cRaw.args,
+                  metadataSchema: cRaw.metadata,
+                  resultSchema: cRaw.result,
+                };
+                visitChildDependencies(cRaw);
+              }
+            }
+            stepsByName.set(step.name, {
+              name: step.name,
+              workflowNames: wfSet,
+              argsSchema: step.args ?? existingStep?.argsSchema,
+              compensationResultSchema:
+                step.compensation?.result ??
+                existingStep?.compensationResultSchema,
+              compensationChildSlots: compChildSlots,
+              isCompensable: isComp,
+            });
+          }
+          if (step.compensation?.requests) {
+            for (const req of Object.values(step.compensation.requests)) {
+              registerRequest(req);
+            }
+          }
+          if (step.compensation?.queues) {
+            for (const q of Object.values(step.compensation.queues)) {
+              registerQueue(q);
+            }
+          }
+          if (step.compensation?.topics) {
+            for (const t of Object.values(step.compensation.topics)) {
+              registerTopic(t);
+            }
+          }
+          if (step.compensation?.schedules) {
+            for (const s of Object.values(step.compensation.schedules)) {
+              registerSchedule(s);
+            }
+          }
+        }
+      }
       if (childRaw.requests) {
         for (const req of Object.values(childRaw.requests)) {
           registerRequest(req);
@@ -273,12 +340,30 @@ export function buildStorageSchemaCatalog(
           wfSet.add(wfName);
           const isComp =
             step.compensation !== undefined || Boolean(existingStep?.isCompensable);
+          const compChildSlots: Record<string, RegisteredChildWorkflowMeta> = {
+            ...existingStep?.compensationChildSlots,
+          };
+          if (step.compensation?.childWorkflows) {
+            for (const [cSlot, cRaw] of Object.entries(
+              step.compensation.childWorkflows,
+            )) {
+              compChildSlots[cSlot] = {
+                slot: cSlot,
+                name: cRaw.name ?? cSlot,
+                argsSchema: cRaw.args,
+                metadataSchema: cRaw.metadata,
+                resultSchema: cRaw.result,
+              };
+              visitChildDependencies(cRaw);
+            }
+          }
           stepsByName.set(step.name, {
             name: step.name,
             workflowNames: wfSet,
             argsSchema: step.args ?? existingStep?.argsSchema,
             compensationResultSchema:
               step.compensation?.result ?? existingStep?.compensationResultSchema,
+            compensationChildSlots: compChildSlots,
             isCompensable: isComp,
           });
           if (step.compensation !== undefined) {

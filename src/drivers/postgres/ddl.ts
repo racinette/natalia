@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   id                TEXT PRIMARY KEY,
   idempotency_key   TEXT NOT NULL UNIQUE,
   status            TEXT NOT NULL,
+  sigterm_requested BOOLEAN NOT NULL DEFAULT FALSE,
   lease_owner       TEXT,
   lease_epoch       BIGINT NOT NULL DEFAULT 0,
   lease_expires_at  TIMESTAMPTZ,

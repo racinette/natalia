@@ -1,13 +1,13 @@
-import { createHash } from "node:crypto";
 import type {
   AttemptError,
-  ErrorDefinitions,
   JoinOptions,
-  PatchDefinitions,
+  JsonInput,
+  RequestCallOptions,
+  RequestCancellationReason,
   RetryPolicyOptions,
-  RngDefinitions,
   StepBoundary,
   StepCallOptions,
+  StepCancellationReason,
   StepTimeoutCallOptions,
   TimeBoundary,
   TopLevelWorkflowDefinition,
@@ -18,6 +18,24 @@ import type {
 import { ExplicitError } from "../types/results";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import { buildRngAccessors } from "./deterministic-rng";
+import { createStepAttemptsReadNamespace } from "./predicate-eval";
+import {
+  buildWorkflowDefinitionLookup,
+  deriveDeterministicChildId,
+  deriveDeterministicCompId,
+  deriveDeterministicRequestCompId,
+  deriveDeterministicRequestId,
+  deserializeSagaRefs,
+  flattenSagaEntries,
+  serializeSagaEntries,
+  toPublicAttempts,
+  type MutableStepAttempt,
+  type RawRuntimeWorkflowDef,
+  type SagaEntry,
+  type SerializedSagaRef,
+  type SerializedStepAttempt,
+  type WorkflowDefinitionLookup,
+} from "./saga-helpers";
 import {
   ScopeNameCollisionError,
   ScopeRuntimeRegistry,
@@ -37,7 +55,7 @@ import type {
 } from "./storage-backend";
 
 // =============================================================================
-// INTERNAL SYMBOLS & SIGNALS
+// INTERNAL SYMBOLS & CONTROL-FLOW SIGNALS
 // =============================================================================
 
 const INTERNAL_ENTRY_SYMBOL: unique symbol = Symbol.for(
@@ -52,10 +70,6 @@ const CHANNEL_RECEIVE_CALL_SYMBOL: unique symbol = Symbol.for(
 
 const FAR_FUTURE_WAKE_AT = new Date("9999-12-31T23:59:59.000Z");
 
-/**
- * Internal control-flow signal thrown to unwind the in-memory JS frame when a
- * workflow passivates (`evictAfterSeconds`) or loses its lease / is aborted.
- */
 class WorkflowYieldSignal extends Error {
   readonly reason: "passivated" | "fenced_or_aborted";
   readonly alreadyReleasedLease: boolean;
@@ -73,6 +87,13 @@ class WorkflowYieldSignal extends Error {
     this.reason = reason;
     this.alreadyReleasedLease = Boolean(options?.alreadyReleasedLease);
     this.wakeAt = options?.wakeAt ?? null;
+  }
+}
+
+class WorkflowSigtermSignal extends Error {
+  constructor() {
+    super("Workflow received sigterm");
+    this.name = "WorkflowSigtermSignal";
   }
 }
 
@@ -95,8 +116,27 @@ class ChildWorkflowHaltedError extends Error {
   }
 }
 
+class StepCompensationHaltedError extends Error {
+  readonly compId: string;
+  readonly stepName: string;
+
+  constructor(
+    compId: string,
+    stepName: string,
+    errorType: string,
+    errorMessage: string,
+  ) {
+    super(
+      `Step compensation "${stepName}" (${compId}) halted with ${errorType}: ${errorMessage}`,
+    );
+    this.name = "StepCompensationHaltedError";
+    this.compId = compId;
+    this.stepName = stepName;
+  }
+}
+
 // =============================================================================
-// SHARED HELPERS & RUNTIME DEFINITION SHAPES
+// SHARED HELPERS & ENTRY CONTRACTS
 // =============================================================================
 
 interface ParsedStepBoundary {
@@ -108,9 +148,7 @@ function parseStepBoundary(
   boundary: StepBoundary | undefined,
   anchorMs: number,
 ): ParsedStepBoundary {
-  if (boundary === undefined) {
-    return {};
-  }
+  if (boundary === undefined) return {};
   if (typeof boundary === "number") {
     return { wallDeadlineMs: anchorMs + Math.max(0, boundary) * 1000 };
   }
@@ -141,31 +179,38 @@ function resolveTimeBoundaryMs(
   return anchorMs + Math.max(0, boundary) * 1000;
 }
 
-function deriveDeterministicChildId(
-  parentInstanceId: string,
-  opKey: string,
-): string {
-  const hex = createHash("sha256")
-    .update(`child:${parentInstanceId}:${opKey}`)
-    .digest("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+function sleepAbortable(
+  ms: number,
+  abortSignal: AbortSignal,
+  sigtermSignal?: AbortSignal,
+): Promise<void> {
   if (ms <= 0) return Promise.resolve();
-  if (signal.aborted) {
+  if (abortSignal.aborted) {
     return Promise.reject(new WorkflowYieldSignal("fenced_or_aborted"));
   }
+  if (sigtermSignal?.aborted) {
+    return Promise.reject(new WorkflowSigtermSignal());
+  }
   return new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
+    const cleanup = () => {
       clearTimeout(timer);
+      abortSignal.removeEventListener("abort", onAbort);
+      sigtermSignal?.removeEventListener("abort", onSigterm);
+    };
+    const onAbort = () => {
+      cleanup();
       reject(new WorkflowYieldSignal("fenced_or_aborted"));
     };
+    const onSigterm = () => {
+      cleanup();
+      reject(new WorkflowSigtermSignal());
+    };
     const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
+      cleanup();
       resolve();
     }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
+    abortSignal.addEventListener("abort", onAbort, { once: true });
+    sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
   });
 }
 
@@ -173,55 +218,18 @@ function isStandardSchema(val: unknown): val is StandardSchemaV1 {
   return Boolean(val && typeof val === "object" && "~standard" in val);
 }
 
-interface RawRuntimeStepDef {
-  readonly name: string;
-  readonly args: StandardSchemaV1;
-  readonly result: StandardSchemaV1;
-  readonly retryPolicy?: RetryPolicyOptions;
-  readonly execute: (ctx: {
-    readonly args: unknown;
-    readonly signal: AbortSignal;
-  }) => Promise<unknown>;
-}
-
-interface RawRuntimeIdentityDef {
-  readonly schema?: StandardSchemaV1;
-  readonly deriveIdentity?: (input: {
-    readonly args: unknown;
-    readonly metadata: unknown;
-  }) => unknown;
-  readonly deriveIdempotencyKey?: (identity: unknown) => string;
-}
-
-interface RawRuntimeWorkflowDef {
-  readonly name: string;
-  readonly args: StandardSchemaV1;
-  readonly metadata: StandardSchemaV1;
-  readonly result: StandardSchemaV1;
-  readonly identity?: RawRuntimeIdentityDef;
-  readonly errors?: ErrorDefinitions;
-  readonly channels?: Readonly<Record<string, StandardSchemaV1>>;
-  readonly streams?: Readonly<Record<string, StandardSchemaV1>>;
-  readonly events?: Readonly<Record<string, true>>;
-  readonly attributes?: Readonly<Record<string, StandardSchemaV1>>;
-  readonly steps?: Readonly<Record<string, RawRuntimeStepDef>>;
-  readonly childWorkflows?: Readonly<Record<string, RawRuntimeWorkflowDef>>;
-  readonly externalWorkflows?: Readonly<Record<string, RawRuntimeWorkflowDef>>;
-  readonly patches?: PatchDefinitions;
-  readonly rng?: RngDefinitions;
-  readonly evictAfterSeconds?: number | null;
-  readonly execute: (ctx: unknown) => Promise<unknown>;
-}
-
 interface InternalEntryControl {
   readonly opKey: string;
-  readonly entryKind: "step" | "child" | "scope";
+  readonly entryKind: "step" | "child" | "scope" | "request";
   readonly start: () => Promise<unknown>;
   readonly isConsumed: () => boolean;
   readonly markConsumed: () => void;
   readonly isSettled: () => boolean;
   readonly getSettledValue: () => unknown;
-  readonly getSettledError: () => { readonly hasError: boolean; readonly error: unknown };
+  readonly getSettledError: () => {
+    readonly hasError: boolean;
+    readonly error: unknown;
+  };
   readonly onSettled: (cb: () => void) => () => void;
   readonly cancelByScopeExit: () => Promise<void>;
   readonly makeScopeHandle: () => unknown;
@@ -246,22 +254,26 @@ function getEntryControl(candidate: unknown): InternalEntryControl | null {
     typeof candidate === "object" &&
     INTERNAL_ENTRY_SYMBOL in candidate
   ) {
-    return (candidate as { readonly [INTERNAL_ENTRY_SYMBOL]: InternalEntryControl })[
-      INTERNAL_ENTRY_SYMBOL
-    ];
+    return (
+      candidate as { readonly [INTERNAL_ENTRY_SYMBOL]: InternalEntryControl }
+    )[INTERNAL_ENTRY_SYMBOL];
   }
   return null;
 }
 
-function getChannelHandleDesc(candidate: unknown): ChannelHandleDescriptor | null {
+function getChannelHandleDesc(
+  candidate: unknown,
+): ChannelHandleDescriptor | null {
   if (
     candidate &&
     typeof candidate === "object" &&
     CHANNEL_HANDLE_SYMBOL in candidate
   ) {
-    return (candidate as { readonly [CHANNEL_HANDLE_SYMBOL]: ChannelHandleDescriptor })[
-      CHANNEL_HANDLE_SYMBOL
-    ];
+    return (
+      candidate as {
+        readonly [CHANNEL_HANDLE_SYMBOL]: ChannelHandleDescriptor;
+      }
+    )[CHANNEL_HANDLE_SYMBOL];
   }
   return null;
 }
@@ -295,16 +307,42 @@ interface IndexedOpHistory {
     string,
     {
       readonly stepName: string;
+      readonly stepSlot: string;
+      readonly args: unknown;
       readonly hasTimeout: boolean;
       readonly dispatchedAtMs: number;
     }
   >;
   readonly stepAttemptCountByOp: ReadonlyMap<string, number>;
+  readonly stepAttemptsByOp: ReadonlyMap<string, readonly MutableStepAttempt[]>;
   readonly stepSettledByOp: ReadonlyMap<
     string,
     {
       readonly outcome: "completed" | "timeout" | "cancelled";
       readonly result?: unknown;
+      readonly reason?: string;
+      readonly atMs: number;
+    }
+  >;
+  readonly requestDispatchedByOp: ReadonlyMap<
+    string,
+    {
+      readonly requestId: string;
+      readonly reqName: string;
+      readonly reqSlot: string;
+      readonly payload: unknown;
+      readonly compensable: boolean;
+      readonly hasTimeout: boolean;
+      readonly dispatchedAtMs: number;
+      readonly deadlineMs: number | null;
+    }
+  >;
+  readonly requestSettledByOp: ReadonlyMap<
+    string,
+    {
+      readonly outcome: "resolved" | "timeout" | "cancelled";
+      readonly response?: unknown;
+      readonly responseDefined?: boolean;
       readonly reason?: string;
       readonly atMs: number;
     }
@@ -351,10 +389,7 @@ interface IndexedOpHistory {
   >;
   readonly childDispatchedByOp: ReadonlyMap<
     string,
-    {
-      readonly childId: string;
-      readonly dispatchedAtMs: number;
-    }
+    { readonly childId: string; readonly dispatchedAtMs: number }
   >;
   readonly childSettledByOp: ReadonlyMap<
     string,
@@ -367,9 +402,12 @@ interface IndexedOpHistory {
         readonly message: string;
         readonly details: unknown;
       };
+      readonly childSagaRefs?: readonly SerializedSagaRef[];
       readonly atMs: number;
     }
   >;
+  readonly compensatedKeys: ReadonlySet<string>;
+  readonly historySagaRefs: readonly SerializedSagaRef[];
   readonly streamCountByName: ReadonlyMap<string, number>;
   readonly attrCountByName: ReadonlyMap<string, number>;
   readonly outboundCmdCountByScope: ReadonlyMap<string, number>;
@@ -398,6 +436,7 @@ function recordOpKeyInPrefixMap(
 }
 
 function indexHistory(
+  ownerInstanceId: string,
   history: readonly WorkflowReplayEvent[],
 ): IndexedOpHistory {
   const maxLocalOpByPrefix = new Map<string, number>();
@@ -407,16 +446,42 @@ function indexHistory(
     string,
     {
       readonly stepName: string;
+      readonly stepSlot: string;
+      readonly args: unknown;
       readonly hasTimeout: boolean;
       readonly dispatchedAtMs: number;
     }
   >();
   const stepAttemptCountByOp = new Map<string, number>();
+  const stepAttemptsByOp = new Map<string, MutableStepAttempt[]>();
   const stepSettledByOp = new Map<
     string,
     {
       readonly outcome: "completed" | "timeout" | "cancelled";
       readonly result?: unknown;
+      readonly reason?: string;
+      readonly atMs: number;
+    }
+  >();
+  const requestDispatchedByOp = new Map<
+    string,
+    {
+      readonly requestId: string;
+      readonly reqName: string;
+      readonly reqSlot: string;
+      readonly payload: unknown;
+      readonly compensable: boolean;
+      readonly hasTimeout: boolean;
+      readonly dispatchedAtMs: number;
+      readonly deadlineMs: number | null;
+    }
+  >();
+  const requestSettledByOp = new Map<
+    string,
+    {
+      readonly outcome: "resolved" | "timeout" | "cancelled";
+      readonly response?: unknown;
+      readonly responseDefined?: boolean;
       readonly reason?: string;
       readonly atMs: number;
     }
@@ -473,9 +538,13 @@ function indexHistory(
         readonly message: string;
         readonly details: unknown;
       };
+      readonly childSagaRefs?: readonly SerializedSagaRef[];
       readonly atMs: number;
     }
   >();
+  const compensatedKeys = new Set<string>();
+  const historySagaRefs: SerializedSagaRef[] = [];
+  const sagaRefByKey = new Map<string, SerializedSagaRef>();
   const streamCountByName = new Map<string, number>();
   const attrCountByName = new Map<string, number>();
   const outboundCmdCountByScope = new Map<string, number>();
@@ -488,9 +557,7 @@ function indexHistory(
 
     switch (ev.kind) {
       case "patch_recorded": {
-        if (ev.slot) {
-          patchesFromEvents.set(ev.slot, Boolean(p.enabled));
-        }
+        if (ev.slot) patchesFromEvents.set(ev.slot, Boolean(p.enabled));
         break;
       }
       case "stream_written": {
@@ -503,9 +570,7 @@ function indexHistory(
         break;
       }
       case "event_set": {
-        if (ev.slot) {
-          eventsFromEvents.add(ev.slot);
-        }
+        if (ev.slot) eventsFromEvents.add(ev.slot);
         break;
       }
       case "attribute_set": {
@@ -521,6 +586,12 @@ function indexHistory(
           scopePrefix,
           (outboundCmdCountByScope.get(scopePrefix) ?? 0) + 1,
         );
+        break;
+      }
+      case "compensation_settled": {
+        if (typeof p.targetKey === "string") {
+          compensatedKeys.add(p.targetKey);
+        }
         break;
       }
       case "timer_scheduled": {
@@ -539,6 +610,8 @@ function indexHistory(
         if (opKey) {
           stepDispatchedByOp.set(opKey, {
             stepName: String(p.stepName ?? ""),
+            stepSlot: ev.slot ?? "",
+            args: p.args,
             hasTimeout: Boolean(p.hasTimeout),
             dispatchedAtMs:
               typeof p.dispatchedAtMs === "number"
@@ -553,6 +626,57 @@ function indexHistory(
           const prev = stepAttemptCountByOp.get(opKey) ?? 0;
           if (p.attemptNumber > prev) {
             stepAttemptCountByOp.set(opKey, p.attemptNumber);
+          }
+          const list = stepAttemptsByOp.get(opKey) ?? [];
+          const attemptObj: MutableStepAttempt = {
+            attemptNumber: p.attemptNumber,
+            startedAtMs:
+              typeof p.startedAtMs === "number"
+                ? p.startedAtMs
+                : ev.createdAt.getTime(),
+            failedAtMs: null,
+            type: null,
+            message: null,
+            details: undefined,
+          };
+          list.push(attemptObj);
+          stepAttemptsByOp.set(opKey, list);
+
+          if (p.compensable === true) {
+            const key = `${ownerInstanceId}:${opKey}`;
+            if (!sagaRefByKey.has(key)) {
+              const dispatched = stepDispatchedByOp.get(opKey);
+              const ref: SerializedSagaRef = {
+                kind: "step",
+                key,
+                ownerInstanceId,
+                opKey,
+                stepSlot: ev.slot ?? dispatched?.stepSlot ?? "",
+                stepName: String(p.stepName ?? dispatched?.stepName ?? ""),
+                rawArgs: "args" in p ? p.args : dispatched?.args,
+                status: "cancelled",
+                cancelReason: "workflow_ended",
+                attempts: list,
+              };
+              sagaRefByKey.set(key, ref);
+              historySagaRefs.push(ref);
+            }
+          }
+        }
+        break;
+      }
+      case "step_attempt_failed": {
+        if (opKey && typeof p.attemptNumber === "number") {
+          const list = stepAttemptsByOp.get(opKey);
+          const found = list?.find((a) => a.attemptNumber === p.attemptNumber);
+          if (found) {
+            found.failedAtMs =
+              typeof p.failedAtMs === "number"
+                ? p.failedAtMs
+                : ev.createdAt.getTime();
+            found.type = typeof p.type === "string" ? p.type : null;
+            found.message = typeof p.message === "string" ? p.message : null;
+            found.details = p.details as JsonInput | undefined;
           }
         }
         break;
@@ -571,6 +695,102 @@ function indexHistory(
             reason: typeof p.reason === "string" ? p.reason : undefined,
             atMs: typeof p.atMs === "number" ? p.atMs : ev.createdAt.getTime(),
           });
+          const key = `${ownerInstanceId}:${opKey}`;
+          const existing = sagaRefByKey.get(key);
+          if (existing && existing.kind === "step") {
+            const updated: SerializedSagaRef =
+              outcome === "completed"
+                ? {
+                    ...existing,
+                    status: "completed",
+                    result: p.result,
+                    cancelReason: undefined,
+                  }
+                : {
+                    ...existing,
+                    status: "cancelled",
+                    cancelReason:
+                      (p.reason as StepCancellationReason | undefined) ??
+                      "timeout",
+                  };
+            sagaRefByKey.set(key, updated);
+            const idx = historySagaRefs.indexOf(existing);
+            if (idx >= 0) historySagaRefs[idx] = updated;
+          }
+        }
+        break;
+      }
+      case "request_dispatched": {
+        if (opKey && typeof p.requestId === "string") {
+          const info = {
+            requestId: p.requestId,
+            reqName: String(p.reqName ?? ""),
+            reqSlot: ev.slot ?? "",
+            payload: p.payload,
+            compensable: Boolean(p.compensable),
+            hasTimeout: Boolean(p.hasTimeout),
+            dispatchedAtMs:
+              typeof p.dispatchedAtMs === "number"
+                ? p.dispatchedAtMs
+                : ev.createdAt.getTime(),
+            deadlineMs: typeof p.deadlineMs === "number" ? p.deadlineMs : null,
+          };
+          requestDispatchedByOp.set(opKey, info);
+          if (info.compensable && !sagaRefByKey.has(info.requestId)) {
+            const ref: SerializedSagaRef = {
+              kind: "request",
+              key: info.requestId,
+              requestId: info.requestId,
+              opKey,
+              reqSlot: info.reqSlot,
+              reqName: info.reqName,
+              payload: info.payload,
+              status: "in_flight",
+            };
+            sagaRefByKey.set(info.requestId, ref);
+            historySagaRefs.push(ref);
+          }
+        }
+        break;
+      }
+      case "request_settled": {
+        if (opKey) {
+          const outcome =
+            p.outcome === "timeout"
+              ? "timeout"
+              : p.outcome === "cancelled"
+                ? "cancelled"
+                : "resolved";
+          requestSettledByOp.set(opKey, {
+            outcome,
+            response: p.response,
+            responseDefined: Boolean(p.responseDefined),
+            reason: typeof p.reason === "string" ? p.reason : undefined,
+            atMs: typeof p.atMs === "number" ? p.atMs : ev.createdAt.getTime(),
+          });
+          if (typeof p.requestId === "string") {
+            const existing = sagaRefByKey.get(p.requestId);
+            if (existing && existing.kind === "request") {
+              const updated: SerializedSagaRef =
+                outcome === "resolved"
+                  ? {
+                      ...existing,
+                      status: "completed",
+                      response: p.response,
+                      responseDefined: Boolean(p.responseDefined),
+                    }
+                  : {
+                      ...existing,
+                      status: "cancelled",
+                      cancelReason:
+                        (p.reason as RequestCancellationReason | undefined) ??
+                        "timeout",
+                    };
+              sagaRefByKey.set(p.requestId, updated);
+              const idx = historySagaRefs.indexOf(existing);
+              if (idx >= 0) historySagaRefs[idx] = updated;
+            }
+          }
         }
         break;
       }
@@ -609,7 +829,11 @@ function indexHistory(
         break;
       }
       case "select_started": {
-        if (opKey && p.oneShotDeadlines && typeof p.oneShotDeadlines === "object") {
+        if (
+          opKey &&
+          p.oneShotDeadlines &&
+          typeof p.oneShotDeadlines === "object"
+        ) {
           selectStartedByOp.set(opKey, {
             oneShotDeadlines: p.oneShotDeadlines as Record<
               string,
@@ -663,6 +887,9 @@ function indexHistory(
                 : p.outcome === "terminated"
                   ? "terminated"
                   : "completed";
+          const childSagaRefs = Array.isArray(p.childSagaRefs)
+            ? (p.childSagaRefs as SerializedSagaRef[])
+            : undefined;
           childSettledByOp.set(opKey, {
             outcome,
             result: p.result,
@@ -674,8 +901,17 @@ function indexHistory(
                   readonly details: unknown;
                 }
               | undefined,
+            childSagaRefs,
             atMs: typeof p.atMs === "number" ? p.atMs : ev.createdAt.getTime(),
           });
+          if (outcome === "completed" && childSagaRefs) {
+            for (const cRef of childSagaRefs) {
+              if (!sagaRefByKey.has(cRef.key)) {
+                sagaRefByKey.set(cRef.key, cRef);
+                historySagaRefs.push(cRef);
+              }
+            }
+          }
         }
         break;
       }
@@ -688,7 +924,10 @@ function indexHistory(
     timerFiredByOp,
     stepDispatchedByOp,
     stepAttemptCountByOp,
+    stepAttemptsByOp,
     stepSettledByOp,
+    requestDispatchedByOp,
+    requestSettledByOp,
     channelWaitStartedByOp,
     channelRecvByOp,
     joinWaitStartedByOp,
@@ -697,6 +936,8 @@ function indexHistory(
     selectYieldByOp,
     childDispatchedByOp,
     childSettledByOp,
+    compensatedKeys,
+    historySagaRefs,
     streamCountByName,
     attrCountByName,
     outboundCmdCountByScope,
@@ -706,7 +947,7 @@ function indexHistory(
 }
 
 // =============================================================================
-// SHARED CHANNEL NOTIFICATION HUB (ONE `LISTEN` PER ROOT WORKFLOW RUN)
+// SHARED CHANNEL NOTIFICATION HUB
 // =============================================================================
 
 class ChannelNotificationHub<TRaw> {
@@ -725,9 +966,7 @@ class ChannelNotificationHub<TRaw> {
         .subscribeWorkflowChannel(this.rootDefinitionName, (targetId) => {
           const set = this.listeners.get(targetId);
           if (set) {
-            for (const fn of set) {
-              fn();
-            }
+            for (const fn of set) fn();
           }
         })
         .then((unsub) => {
@@ -747,9 +986,7 @@ class ChannelNotificationHub<TRaw> {
       const current = this.listeners.get(instanceId);
       if (current) {
         current.delete(onNotify);
-        if (current.size === 0) {
-          this.listeners.delete(instanceId);
-        }
+        if (current.size === 0) this.listeners.delete(instanceId);
       }
     };
   }
@@ -782,12 +1019,8 @@ function classifyEntryOutcome(
   | { readonly ok: false; readonly error: unknown } {
   if (rawResult !== null && typeof rawResult === "object" && "ok" in rawResult) {
     const obj = rawResult as Record<string, unknown>;
-    if (obj.ok === false) {
-      return { ok: false, error: rawResult };
-    }
-    if (obj.ok === true && "result" in obj) {
-      return { ok: true, value: obj.result };
-    }
+    if (obj.ok === false) return { ok: false, error: rawResult };
+    if (obj.ok === true && "result" in obj) return { ok: true, value: obj.result };
   }
   return { ok: true, value: rawResult };
 }
@@ -795,7 +1028,6 @@ function classifyEntryOutcome(
 function collectScopeEntriesAndHandles(entries: Record<string, unknown>): {
   readonly allControls: readonly InternalEntryControl[];
   readonly handles: Record<string, unknown>;
-  readonly totalEntryCount: number;
 } {
   const allControls: InternalEntryControl[] = [];
   const handles: Record<string, unknown> = {};
@@ -842,25 +1074,22 @@ function collectScopeEntriesAndHandles(entries: Record<string, unknown>): {
     );
   }
 
-  return {
-    allControls,
-    handles,
-    totalEntryCount: allControls.length,
-  };
+  return { allControls, handles };
 }
 
 // =============================================================================
-// UNIFIED WORKFLOW / ATTACHED CHILD INSTANCE EXECUTOR
+// UNIFIED WORKFLOW / ATTACHED CHILD / STEP COMPENSATION INSTANCE EXECUTOR
 // =============================================================================
 
 interface ExecutionInstanceAdapter {
-  readonly isChild: boolean;
+  readonly instanceKind: "root" | "child" | "comp";
   readonly instanceId: string;
   readonly rootDefinitionName: string;
   readonly rootWorkflowId: WorkflowId;
   readonly rootExpectedLeaseEpoch: number;
   readonly definitionName: string;
   readonly idempotencyKey: string | null;
+  readonly sigtermRequested: boolean;
   readonly seed: string | null;
   readonly args: unknown;
   readonly attributes: Readonly<Record<string, unknown>>;
@@ -929,6 +1158,7 @@ type ExecutionInstanceOutcome =
       readonly kind: "completed";
       readonly rawResult: unknown;
       readonly decodedResult: unknown;
+      readonly eligibleCompensations: readonly SagaEntry[];
     }
   | {
       readonly kind: "failed";
@@ -952,6 +1182,7 @@ type ExecutionInstanceOutcome =
 interface ExecuteInstanceParams<TRaw> {
   readonly backend: StorageBackend<TRaw>;
   readonly wfDef: RawRuntimeWorkflowDef;
+  readonly definitionLookup: WorkflowDefinitionLookup;
   readonly adapter: ExecutionInstanceAdapter;
   readonly channelHub: ChannelNotificationHub<TRaw>;
   readonly executorId: string;
@@ -960,6 +1191,13 @@ interface ExecuteInstanceParams<TRaw> {
   readonly defaultEvictAfterSeconds?: number | null;
   readonly logger?: WorkflowLogger;
   readonly abortSignal: AbortSignal;
+  readonly sigtermSignal?: AbortSignal;
+  readonly compInfo?: unknown;
+  readonly inScopeContext?: boolean;
+  readonly registerCompSkipAbort?: (
+    compId: string,
+    ctrl: AbortController,
+  ) => () => void;
 }
 
 async function executeWorkflowInstance<TRaw>(
@@ -968,21 +1206,36 @@ async function executeWorkflowInstance<TRaw>(
   const {
     backend,
     wfDef,
+    definitionLookup,
     adapter,
     channelHub,
     executorId,
     leaseSeconds,
     channelPollIntervalMs,
     defaultEvictAfterSeconds,
-    abortSignal,
+    abortSignal: externalAbortSignal,
+    sigtermSignal,
+    compInfo,
+    registerCompSkipAbort,
   } = params;
+
+  const instanceStopAbort = new AbortController();
+  const abortSignal = AbortSignal.any([
+    externalAbortSignal,
+    instanceStopAbort.signal,
+  ]);
+  let activeScopeDepth = params.inScopeContext ? 1 : 0;
+
+  const isRoot = adapter.instanceKind === "root";
+  const isChild = adapter.instanceKind === "child";
+  const isComp = adapter.instanceKind === "comp";
 
   const effectiveEvictAfter =
     wfDef.evictAfterSeconds !== undefined
       ? wfDef.evictAfterSeconds
       : defaultEvictAfterSeconds;
 
-  const indexed = indexHistory(adapter.history);
+  const indexed = indexHistory(adapter.instanceId, adapter.history);
   let currentSeq = adapter.lastSeq;
   let currentTimestampMs = adapter.startedAt.getTime();
   let isLive = adapter.history.length === 0;
@@ -991,20 +1244,32 @@ async function executeWorkflowInstance<TRaw>(
 
   const attributesState: Record<string, unknown> = { ...adapter.attributes };
   const eventsState: Record<string, boolean> = { ...adapter.events };
-  for (const evName of indexed.eventsFromEvents) {
-    eventsState[evName] = true;
-  }
+  for (const evName of indexed.eventsFromEvents) eventsState[evName] = true;
   const patchesState: Record<string, boolean> = { ...adapter.patches };
-  for (const [k, v] of indexed.patchesFromEvents.entries()) {
-    patchesState[k] = v;
-  }
+  for (const [k, v] of indexed.patchesFromEvents.entries()) patchesState[k] = v;
 
   const patchDecisions = new Map<string, boolean>();
   for (const [k, v] of Object.entries(patchesState)) {
     patchDecisions.set(k, Boolean(v));
   }
 
-  // Instance-wide replay counters for streams & attributes.
+  // Saga tracking for LIFO compensation unwind & eager deduplication
+  const compensatedKeys = new Set<string>(indexed.compensatedKeys);
+  const sagaEntries: SagaEntry[] = [];
+  const sagaEntryByKey = new Map<string, SagaEntry>();
+  const liveRequestsToCancel = new Map<
+    string,
+    { readonly reqName: string; readonly requestId: string }
+  >();
+
+  const registerSagaEntry = (entry: SagaEntry): void => {
+    if (!sagaEntryByKey.has(entry.key)) {
+      sagaEntryByKey.set(entry.key, entry);
+      sagaEntries.push(entry);
+    }
+  };
+
+  // Instance-wide replay counters
   const streamWriteCounters = new Map<string, number>();
   const attrWriteCounters = new Map<string, number>();
   const outboundCmdCountersByScope = new Map<string, number>();
@@ -1033,9 +1298,7 @@ async function executeWorkflowInstance<TRaw>(
     const nextIndex = (outboundCmdCountersByScope.get(scopePrefix) ?? 0) + 1;
     outboundCmdCountersByScope.set(scopePrefix, nextIndex);
     const persisted = indexed.outboundCmdCountByScope.get(scopePrefix) ?? 0;
-    if (nextIndex <= persisted) {
-      return;
-    }
+    if (nextIndex <= persisted) return;
     isLive = true;
     bufferEvent("outbound_command", scopePrefix, {
       scopePrefix,
@@ -1063,8 +1326,6 @@ async function executeWorkflowInstance<TRaw>(
     return { events, commands };
   };
 
-  // Serialize all DB transactions on this instance so concurrent entries inside
-  // `ctx.scope` commit strictly monotonic `seq` values with zero races.
   let commitTail: Promise<unknown> = Promise.resolve();
   const withCommitLock = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = commitTail.then(fn, fn);
@@ -1092,11 +1353,7 @@ async function executeWorkflowInstance<TRaw>(
         throw new WorkflowYieldSignal("fenced_or_aborted");
       }
       const { events, commands } = drainBufferedToSequenced();
-      if (
-        options?.onlyIfDirty &&
-        events.length === 0 &&
-        commands.length === 0
-      ) {
+      if (options?.onlyIfDirty && events.length === 0 && commands.length === 0) {
         return;
       }
       const ok = await adapter.commitBatch({
@@ -1117,12 +1374,16 @@ async function executeWorkflowInstance<TRaw>(
 
   const checkDeadlineOrAbort = async (
     localAbort?: AbortSignal,
+    allowSigterm = true,
   ): Promise<void> => {
     if (abortSignal.aborted) {
       throw new WorkflowYieldSignal("fenced_or_aborted");
     }
     if (localAbort?.aborted) {
       throw new WorkflowYieldSignal("fenced_or_aborted");
+    }
+    if (allowSigterm && sigtermSignal?.aborted) {
+      throw new WorkflowSigtermSignal();
     }
     if (adapter.deadlineAt && Date.now() >= adapter.deadlineAt.getTime()) {
       await withCommitLock(async () => {
@@ -1149,12 +1410,13 @@ async function executeWorkflowInstance<TRaw>(
     if (remainingMs <= 0) return;
 
     if (
+      activeScopeDepth === 0 &&
       effectiveEvictAfter !== undefined &&
       effectiveEvictAfter !== null &&
       remainingMs > effectiveEvictAfter * 1000
     ) {
       const wakeAt = new Date(targetWakeMs);
-      if (!adapter.isChild) {
+      if (isRoot) {
         await flushBatch({ releaseLease: true, wakeAt });
         throw new WorkflowYieldSignal("passivated", {
           alreadyReleasedLease: true,
@@ -1187,7 +1449,7 @@ async function executeWorkflowInstance<TRaw>(
       const combined = localAbort
         ? AbortSignal.any([abortSignal, localAbort])
         : abortSignal;
-      await sleepAbortable(chunkMs, combined);
+      await sleepAbortable(chunkMs, combined, sigtermSignal);
       if (Date.now() < targetWakeMs) {
         await flushBatch({ wakeAt: null });
       }
@@ -1195,16 +1457,573 @@ async function executeWorkflowInstance<TRaw>(
     await checkDeadlineOrAbort(localAbort);
   };
 
-  // If this instance has a `scheduledAt` (e.g. attached child with `delay`), wait until eligible.
+  // ===========================================================================
+  // STEP & REQUEST COMPENSATION RUNNERS (EAGER + LIFO UNWIND)
+  // ===========================================================================
+
+  const runStepCompensation = async (
+    entry: Extract<SagaEntry, { kind: "step" }>,
+  ): Promise<void> => {
+    if (compensatedKeys.has(entry.key)) return;
+    const compDef = entry.stepDef.compensation;
+    if (!compDef) return;
+
+    const compId = deriveDeterministicCompId(
+      adapter.rootWorkflowId,
+      entry.ownerInstanceId,
+      entry.opKey,
+    );
+
+    const serializedAttempts: SerializedStepAttempt[] = entry.attempts.map(
+      (a) => ({
+        attemptNumber: a.attemptNumber,
+        startedAtMs: a.startedAtMs,
+        failedAtMs: a.failedAtMs,
+        type: a.type,
+        message: a.message,
+        details: a.details,
+      }),
+    );
+
+    const infoForStorage =
+      entry.status === "completed"
+        ? {
+            status: "completed" as const,
+            result: entry.result,
+            attempts: serializedAttempts,
+          }
+        : {
+            status: "cancelled" as const,
+            reason: entry.cancelReason ?? ("workflow_ended" as const),
+            attempts: serializedAttempts,
+          };
+
+    const compSnap = await backend.upsertStepCompensation({
+      rootDefinitionName: adapter.rootDefinitionName,
+      rootWorkflowId: adapter.rootWorkflowId,
+      rootExpectedLeaseEpoch: adapter.rootExpectedLeaseEpoch,
+      compId,
+      stepName: entry.stepDef.name,
+      args: entry.rawArgs,
+      info: infoForStorage,
+    });
+
+    if (!compSnap) {
+      throw new WorkflowYieldSignal("fenced_or_aborted");
+    }
+
+    if (compSnap.status === "completed" || compSnap.status === "skipped") {
+      compensatedKeys.add(entry.key);
+      bufferEvent("compensation_settled", entry.stepSlot, {
+        targetKey: entry.key,
+        compId,
+        status: compSnap.status,
+      });
+      await flushBatch({ wakeAt: null });
+      return;
+    }
+
+    // Reconstruct immutable attempts & decoded forward result from persisted `compSnap.info`
+    const storedInfo = (compSnap.info ?? infoForStorage) as {
+      readonly status: "completed" | "cancelled";
+      readonly result?: unknown;
+      readonly reason?: StepCancellationReason;
+      readonly attempts?: readonly SerializedStepAttempt[];
+    };
+    const publicAttempts = toPublicAttempts(
+      storedInfo.attempts ?? serializedAttempts,
+    );
+    const attemptsNs = createStepAttemptsReadNamespace(publicAttempts);
+
+    let liveCompInfo: unknown;
+    if (storedInfo.status === "completed") {
+      const decodedFwdResult = await validateStandardSchema(
+        entry.stepDef.result,
+        storedInfo.result,
+        `${entry.stepDef.name}.result`,
+      );
+      liveCompInfo = {
+        status: "completed" as const,
+        result: decodedFwdResult,
+        attempts: attemptsNs,
+      };
+    } else {
+      liveCompInfo = {
+        status: "cancelled" as const,
+        reason: storedInfo.reason ?? "workflow_ended",
+        attempts: attemptsNs,
+      };
+    }
+
+    const compSkipAbort = new AbortController();
+    const unregSkip = registerCompSkipAbort
+      ? registerCompSkipAbort(compId, compSkipAbort)
+      : () => undefined;
+
+    const compAdapter: ExecutionInstanceAdapter = {
+      instanceKind: "comp",
+      instanceId: compSnap.id,
+      rootDefinitionName: adapter.rootDefinitionName,
+      rootWorkflowId: adapter.rootWorkflowId,
+      rootExpectedLeaseEpoch: adapter.rootExpectedLeaseEpoch,
+      definitionName: entry.stepDef.name,
+      idempotencyKey: null,
+      sigtermRequested: false,
+      seed: null,
+      args: compSnap.args,
+      attributes: compSnap.attributes,
+      events: compSnap.events,
+      patches: compSnap.patches,
+      startedAt: compSnap.startedAt,
+      scheduledAt: null,
+      deadlineAt: null,
+      history: compSnap.history,
+      lastSeq: compSnap.lastSeq,
+      commitBatch: (p) =>
+        backend.commitStepCompensationBatch({
+          rootDefinitionName: adapter.rootDefinitionName,
+          rootWorkflowId: adapter.rootWorkflowId,
+          rootExpectedLeaseEpoch: adapter.rootExpectedLeaseEpoch,
+          compId: compSnap.id,
+          newLastSeq: p.newLastSeq,
+          attributes: p.attributes,
+          events: p.events,
+          patches: p.patches,
+          newEvents: p.newEvents,
+          outboundCommands: p.outboundCommands,
+        }),
+      tryPopChannel: (p) =>
+        backend.tryPopChannelAndCommitBatch({
+          target: {
+            kind: "comp",
+            rootDefinitionName: adapter.rootDefinitionName,
+            rootWorkflowId: adapter.rootWorkflowId,
+            rootExpectedLeaseEpoch: adapter.rootExpectedLeaseEpoch,
+            compId: compSnap.id,
+          },
+          channels: p.channels,
+          currentSeq: p.currentSeq,
+          leaseOwner: executorId,
+          leaseSeconds,
+          attributes: p.attributes,
+          events: p.events,
+          patches: p.patches,
+          precedingEvents: p.precedingEvents,
+          outboundCommands: p.outboundCommands,
+          buildConsumedEvent: p.buildConsumedEvent,
+          buildEmptyEvent: p.buildEmptyEvent,
+          parkIfEmpty: p.parkIfEmpty,
+        }),
+      halt: (p) =>
+        backend.haltStepCompensation({
+          rootDefinitionName: adapter.rootDefinitionName,
+          rootWorkflowId: adapter.rootWorkflowId,
+          rootExpectedLeaseEpoch: adapter.rootExpectedLeaseEpoch,
+          compId: compSnap.id,
+          lastSeq: p.lastSeq,
+          attributes: p.attributes,
+          events: p.events,
+          patches: p.patches,
+          newEvents: p.newEvents,
+          outboundCommands: p.outboundCommands,
+          errorType: p.errorType,
+          errorMessage: p.errorMessage,
+          errorStacktrace: p.errorStacktrace,
+          errorDetails: p.errorDetails,
+        }),
+      finalize: (p) =>
+        backend.finalizeStepCompensation({
+          rootDefinitionName: adapter.rootDefinitionName,
+          rootWorkflowId: adapter.rootWorkflowId,
+          rootExpectedLeaseEpoch: adapter.rootExpectedLeaseEpoch,
+          compId: compSnap.id,
+          result: p.result,
+          resultDefined: p.resultDefined,
+          attributes: p.attributes,
+          events: p.events,
+          patches: p.patches,
+          newEvents: p.newEvents,
+          outboundCommands: p.outboundCommands,
+        }),
+    };
+
+    const syntheticCompWfDef: RawRuntimeWorkflowDef = {
+      name: entry.stepDef.name,
+      args: entry.stepDef.args,
+      metadata: entry.stepDef.args, // unused for comp
+      result: compDef.result,
+      channels: compDef.channels,
+      streams: compDef.streams,
+      events: compDef.events,
+      attributes: compDef.attributes,
+      steps: compDef.steps,
+      requests: compDef.requests,
+      childWorkflows: compDef.childWorkflows,
+      externalWorkflows: compDef.externalWorkflows,
+      evictAfterSeconds: wfDef.evictAfterSeconds,
+      execute: compDef.undo,
+    };
+
+    try {
+      const compOutcome = await executeWorkflowInstance({
+        backend,
+        wfDef: syntheticCompWfDef,
+        definitionLookup,
+        adapter: compAdapter,
+        channelHub,
+        executorId,
+        leaseSeconds,
+        channelPollIntervalMs,
+        defaultEvictAfterSeconds,
+        logger: params.logger,
+        abortSignal: AbortSignal.any([abortSignal, compSkipAbort.signal]),
+        sigtermSignal: undefined, // Compensations are NOT interrupted by sigterm!
+        compInfo: liveCompInfo,
+        registerCompSkipAbort,
+      });
+
+      if (compSkipAbort.signal.aborted && !abortSignal.aborted) {
+        // Operator skipped this compensation block while it was running!
+        compensatedKeys.add(entry.key);
+        bufferEvent("compensation_settled", entry.stepSlot, {
+          targetKey: entry.key,
+          compId,
+          status: "skipped",
+        });
+        await flushBatch({ wakeAt: null });
+        return;
+      }
+
+      if (compOutcome.kind === "yielded") {
+        throw new WorkflowYieldSignal(compOutcome.reason, {
+          alreadyReleasedLease: compOutcome.alreadyReleasedLease,
+          wakeAt: compOutcome.wakeAt,
+        });
+      }
+
+      if (compOutcome.kind === "halted") {
+        throw new StepCompensationHaltedError(
+          compId,
+          entry.stepDef.name,
+          compOutcome.errorType,
+          compOutcome.errorMessage,
+        );
+      }
+
+      compensatedKeys.add(entry.key);
+      bufferEvent("compensation_settled", entry.stepSlot, {
+        targetKey: entry.key,
+        compId,
+        status: "completed",
+      });
+      await flushBatch({ wakeAt: null });
+    } finally {
+      unregSkip();
+    }
+  };
+
+  const runRequestCompensation = async (
+    entry: Extract<SagaEntry, { kind: "request" }>,
+  ): Promise<void> => {
+    if (compensatedKeys.has(entry.key)) return;
+    if (!entry.reqDef.compensation) return;
+
+    const compId = deriveDeterministicRequestCompId(entry.requestId);
+    const forwardInfo =
+      entry.status === "completed"
+        ? {
+            status: "completed" as const,
+            response: entry.response,
+            responseDefined: Boolean(entry.responseDefined),
+          }
+        : {
+            status: "cancelled" as const,
+            reason: entry.cancelReason ?? ("workflow_ended" as const),
+          };
+
+    const initial = await backend.upsertRequestCompensation({
+      requestName: entry.reqDef.name,
+      compId,
+      requestId: entry.requestId,
+      workflowId: adapter.rootWorkflowId,
+      workflowDefinitionName: adapter.rootDefinitionName,
+      payload: entry.payload,
+      forwardInfo,
+    });
+
+    if (initial.status === "completed" || initial.status === "skipped") {
+      compensatedKeys.add(entry.key);
+      bufferEvent("compensation_settled", entry.reqSlot, {
+        targetKey: entry.key,
+        compId: initial.id,
+        status: initial.status,
+      });
+      await flushBatch({ wakeAt: null });
+      return;
+    }
+
+    const waitStartedAtMs = Date.now();
+    let wakeResolve: (() => void) | null = null;
+    const triggerWake = () => {
+      if (wakeResolve) {
+        const r = wakeResolve;
+        wakeResolve = null;
+        r();
+      }
+    };
+
+    const unsub = await backend.subscribeRequestCompSettlement(
+      entry.reqDef.name,
+      (settledCompId) => {
+        if (!settledCompId || settledCompId === initial.id) {
+          triggerWake();
+        }
+      },
+    );
+
+    try {
+      for (;;) {
+        if (abortSignal.aborted) {
+          throw new WorkflowYieldSignal("fenced_or_aborted");
+        }
+        const state = await backend.fetchRequestCompState(
+          entry.reqDef.name,
+          initial.id,
+        );
+        if (state && (state.status === "completed" || state.status === "skipped")) {
+          compensatedKeys.add(entry.key);
+          bufferEvent("compensation_settled", entry.reqSlot, {
+            targetKey: entry.key,
+            compId: initial.id,
+            status: state.status,
+          });
+          await flushBatch({ wakeAt: null });
+          return;
+        }
+
+        if (
+          effectiveEvictAfter !== undefined &&
+          effectiveEvictAfter !== null &&
+          Date.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+        ) {
+          if (isRoot) {
+            await flushBatch({
+              releaseLease: true,
+              wakeAt: FAR_FUTURE_WAKE_AT,
+            });
+            throw new WorkflowYieldSignal("passivated", {
+              alreadyReleasedLease: true,
+              wakeAt: FAR_FUTURE_WAKE_AT,
+            });
+          }
+          await flushBatch({ onlyIfDirty: true });
+          throw new WorkflowYieldSignal("passivated", {
+            alreadyReleasedLease: false,
+            wakeAt: FAR_FUTURE_WAKE_AT,
+          });
+        }
+
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            cleanup();
+            resolve();
+          }, Math.max(20, channelPollIntervalMs));
+          const onAbort = () => {
+            cleanup();
+            reject(new WorkflowYieldSignal("fenced_or_aborted"));
+          };
+          const cleanup = () => {
+            clearTimeout(timer);
+            abortSignal.removeEventListener("abort", onAbort);
+            if (wakeResolve === onNotify) wakeResolve = null;
+          };
+          const onNotify = () => {
+            cleanup();
+            resolve();
+          };
+          wakeResolve = onNotify;
+          abortSignal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+    } finally {
+      await unsub();
+    }
+  };
+
+  const cancelAllLiveRequestsForWorkflowEnd = async (): Promise<void> => {
+    for (const [reqId, info] of [...liveRequestsToCancel.entries()]) {
+      liveRequestsToCancel.delete(reqId);
+      const cancelRes = await backend.cancelRequest(
+        info.reqName,
+        info.requestId,
+        "workflow_ended",
+      );
+      const saga = sagaEntryByKey.get(reqId);
+      if (saga && saga.kind === "request") {
+        if (cancelRes.status === "already_resolved") {
+          saga.status = "completed";
+          saga.response = cancelRes.response;
+          saga.responseDefined = cancelRes.responseDefined;
+        } else if (
+          (cancelRes.status === "cancelled" ||
+            cancelRes.status === "already_cancelled") &&
+          cancelRes.attemptCount >= 1
+        ) {
+          saga.status = "cancelled";
+          saga.cancelReason = "workflow_ended";
+        } else {
+          // 0 attempts started -> not eligible!
+          compensatedKeys.add(reqId);
+        }
+      }
+    }
+  };
+
+  const unwindSagaLifo = async (): Promise<void> => {
+    await cancelAllLiveRequestsForWorkflowEnd();
+    const flat = flattenSagaEntries(sagaEntries);
+    for (let i = flat.length - 1; i >= 0; i--) {
+      const entry = flat[i]!;
+      if (compensatedKeys.has(entry.key)) continue;
+
+      if (entry.kind === "step") {
+        await runStepCompensation(entry);
+      } else if (entry.kind === "request") {
+        if (entry.status === "in_flight") {
+          const cancelRes = await backend.cancelRequest(
+            entry.reqDef.name,
+            entry.requestId,
+            "workflow_ended",
+          );
+          if (cancelRes.status === "already_resolved") {
+            entry.status = "completed";
+            entry.response = cancelRes.response;
+            entry.responseDefined = cancelRes.responseDefined;
+          } else if (
+            (cancelRes.status === "cancelled" ||
+              cancelRes.status === "already_cancelled") &&
+            cancelRes.attemptCount >= 1
+          ) {
+            entry.status = "cancelled";
+            entry.cancelReason = "workflow_ended";
+          } else {
+            compensatedKeys.add(entry.key);
+            continue;
+          }
+        }
+        await runRequestCompensation(entry);
+      }
+    }
+  };
+
+  // ===========================================================================
+  // IMMEDIATE SIGTERM UNWIND (e.g. `sigterm()` received while passivated/halted)
+  // ===========================================================================
+  if (adapter.sigtermRequested || sigtermSignal?.aborted) {
+    // Reconstruct every eligible compensation from persisted history!
+    const reconstructed = deserializeSagaRefs(
+      indexed.historySagaRefs,
+      definitionLookup,
+    );
+    for (const e of reconstructed) {
+      registerSagaEntry(e);
+    }
+    // Also cancel any non-compensable live requests recorded in history!
+    for (const [opKey, disp] of indexed.requestDispatchedByOp.entries()) {
+      if (!indexed.requestSettledByOp.has(opKey)) {
+        liveRequestsToCancel.set(disp.requestId, {
+          reqName: disp.reqName,
+          requestId: disp.requestId,
+        });
+      }
+    }
+    try {
+      await unwindSagaLifo();
+      const termReason: WorkflowTerminationReason = isChild
+        ? "terminated_by_parent"
+        : "terminated_by_signal";
+      await withCommitLock(async () => {
+        const { events, commands } = drainBufferedToSequenced();
+        await adapter.finalize({
+          status: "terminated",
+          terminationReason: termReason,
+          attributes: attributesState,
+          events: eventsState,
+          patches: patchesState,
+          newEvents: events,
+          outboundCommands: commands,
+        });
+      });
+      return { kind: "terminated", reason: termReason };
+    } catch (unwindErr) {
+      if (unwindErr instanceof WorkflowYieldSignal) {
+        if (
+          unwindErr.reason === "passivated" &&
+          !unwindErr.alreadyReleasedLease &&
+          isRoot
+        ) {
+          await flushBatch({
+            releaseLease: true,
+            wakeAt: unwindErr.wakeAt ?? FAR_FUTURE_WAKE_AT,
+          }).catch(() => undefined);
+        }
+        return {
+          kind: "yielded",
+          reason: unwindErr.reason,
+          alreadyReleasedLease: unwindErr.alreadyReleasedLease,
+          wakeAt: unwindErr.wakeAt,
+        };
+      }
+      const fault =
+        unwindErr instanceof Error ? unwindErr : new Error(String(unwindErr));
+      await withCommitLock(async () => {
+        const { events, commands } = drainBufferedToSequenced();
+        await adapter.halt({
+          lastSeq: currentSeq,
+          attributes: attributesState,
+          events: eventsState,
+          patches: patchesState,
+          newEvents: events,
+          outboundCommands: commands,
+          errorType: fault.name,
+          errorMessage: fault.message,
+          errorStacktrace: fault.stack ?? null,
+          errorDetails: undefined,
+        });
+      });
+      return {
+        kind: "halted",
+        errorType: fault.name,
+        errorMessage: fault.message,
+      };
+    }
+  }
+
+  // Wait until `scheduledAt` if delayed (e.g. attached child with `delay`)
   if (adapter.scheduledAt && Date.now() < adapter.scheduledAt.getTime()) {
     try {
       await maybePassivateForWait(adapter.scheduledAt.getTime());
     } catch (err) {
+      if (err instanceof WorkflowSigtermSignal) {
+        const termReason: WorkflowTerminationReason = isChild
+          ? "terminated_by_parent"
+          : "terminated_by_signal";
+        await withCommitLock(async () => {
+          const { events, commands } = drainBufferedToSequenced();
+          await adapter.finalize({
+            status: "terminated",
+            terminationReason: termReason,
+            attributes: attributesState,
+            events: eventsState,
+            patches: patchesState,
+            newEvents: events,
+            outboundCommands: commands,
+          });
+        });
+        return { kind: "terminated", reason: termReason };
+      }
       if (err instanceof WorkflowYieldSignal) {
-        if (
-          adapter.deadlineAt &&
-          Date.now() >= adapter.deadlineAt.getTime()
-        ) {
+        if (adapter.deadlineAt && Date.now() >= adapter.deadlineAt.getTime()) {
           return { kind: "terminated", reason: "deadline_exceeded" };
         }
         return {
@@ -1242,11 +2061,7 @@ async function executeWorkflowInstance<TRaw>(
         errorDetails: undefined,
       });
     });
-    return {
-      kind: "halted",
-      errorType: e.name,
-      errorMessage: e.message,
-    };
+    return { kind: "halted", errorType: e.name, errorMessage: e.message };
   }
 
   // Replay-aware logger
@@ -1286,13 +2101,12 @@ async function executeWorkflowInstance<TRaw>(
     }
   }
 
-  // RNG accessors
   const rngAccessors = buildRngAccessors(
     wfDef.rng,
     adapter.seed ?? adapter.instanceId,
   );
 
-  // Streams accessors (synchronous buffered write returning 0-based offset)
+  // Streams
   const streamsAccessors: Record<string, { write(data: unknown): number }> = {};
   if (wfDef.streams) {
     for (const [stName, stSchema] of Object.entries(wfDef.streams)) {
@@ -1301,9 +2115,7 @@ async function executeWorkflowInstance<TRaw>(
           const offset = streamWriteCounters.get(stName) ?? 0;
           streamWriteCounters.set(stName, offset + 1);
           const persistedCount = indexed.streamCountByName.get(stName) ?? 0;
-          if (offset < persistedCount) {
-            return offset;
-          }
+          if (offset < persistedCount) return offset;
           if (isStandardSchema(stSchema)) {
             validateStandardSchemaSync(
               stSchema,
@@ -1323,15 +2135,13 @@ async function executeWorkflowInstance<TRaw>(
     }
   }
 
-  // Events accessors (synchronous buffered idempotent latch)
+  // Events
   const eventsAccessors: Record<string, { set(): void }> = {};
   if (wfDef.events) {
     for (const evName of Object.keys(wfDef.events)) {
       eventsAccessors[evName] = {
         set(): void {
-          if (eventsState[evName] === true) {
-            return;
-          }
+          if (eventsState[evName] === true) return;
           isLive = true;
           eventsState[evName] = true;
           bufferEvent("event_set", evName, { set: true });
@@ -1340,7 +2150,7 @@ async function executeWorkflowInstance<TRaw>(
     }
   }
 
-  // Attributes accessors (synchronous buffered monotonic versioned write)
+  // Attributes
   const attributesAccessors: Record<string, { set(value: unknown): void }> = {};
   if (wfDef.attributes) {
     for (const [attrName, attrSchema] of Object.entries(wfDef.attributes)) {
@@ -1349,9 +2159,7 @@ async function executeWorkflowInstance<TRaw>(
           const nextVersion = (attrWriteCounters.get(attrName) ?? 0) + 1;
           attrWriteCounters.set(attrName, nextVersion);
           const persistedCount = indexed.attrCountByName.get(attrName) ?? 0;
-          if (nextVersion <= persistedCount) {
-            return;
-          }
+          if (nextVersion <= persistedCount) return;
           if (isStandardSchema(attrSchema)) {
             validateStandardSchemaSync(
               attrSchema,
@@ -1372,7 +2180,7 @@ async function executeWorkflowInstance<TRaw>(
     }
   }
 
-  // Wait helper for channel arrival, timer expiry, or abort
+  // Wait helper for channel arrival, timer expiry, or abort/sigterm
   const waitForChannelOrTimeout = async (
     waitUntilMs: number | null,
     localAbort?: AbortSignal,
@@ -1382,6 +2190,9 @@ async function executeWorkflowInstance<TRaw>(
       : abortSignal;
     if (combinedSignal.aborted) {
       throw new WorkflowYieldSignal("fenced_or_aborted");
+    }
+    if (sigtermSignal?.aborted) {
+      throw new WorkflowSigtermSignal();
     }
 
     const now = Date.now();
@@ -1403,38 +2214,34 @@ async function executeWorkflowInstance<TRaw>(
         done = true;
         clearTimeout(timer);
         combinedSignal.removeEventListener("abort", onAbort);
+        sigtermSignal?.removeEventListener("abort", onSigterm);
         if (unsubHub) {
           unsubHub();
           unsubHub = null;
         }
-        if (err !== undefined) {
-          reject(err);
-        } else {
-          resolve();
-        }
+        if (err !== undefined) reject(err);
+        else resolve();
       };
 
-      const onAbort = () => finish(new WorkflowYieldSignal("fenced_or_aborted"));
+      const onAbort = () =>
+        finish(new WorkflowYieldSignal("fenced_or_aborted"));
+      const onSigterm = () => finish(new WorkflowSigtermSignal());
       const timer = setTimeout(() => finish(), delayMs);
       combinedSignal.addEventListener("abort", onAbort, { once: true });
+      sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
 
       void channelHub
         .subscribe(adapter.instanceId, () => finish())
         .then((u) => {
-          if (done) {
-            u();
-          } else {
-            unsubHub = u;
-          }
+          if (done) u();
+          else unsubHub = u;
         })
-        .catch(() => {
-          // Polling timer will still wake cleanly.
-        });
+        .catch(() => undefined);
     });
   };
 
   // ===========================================================================
-  // SCOPED CONTEXT FACTORY (ROOT AND NESTED SCOPES)
+  // SCOPED CONTEXT FACTORY
   // ===========================================================================
 
   const buildScopedContext = (
@@ -1446,7 +2253,7 @@ async function executeWorkflowInstance<TRaw>(
     const nextOpKey = (): string => `${scopePrefix}${++localOpCounter}`;
     const maxLocalOp = indexed.maxLocalOpByPrefix.get(scopePrefix) ?? 0;
 
-    // Non-enumerable `ctx.patches` getters aware of this scope's op progress
+    // Non-enumerable `ctx.patches`
     const patchesAccessor: Record<string, boolean> = {};
     if (wfDef.patches) {
       for (const patchName of Object.keys(wfDef.patches)) {
@@ -1472,7 +2279,7 @@ async function executeWorkflowInstance<TRaw>(
       }
     }
 
-    // Durable timer (`ctx.sleep` / `ctx.sleepUntil`)
+    // Durable timers
     const executeDurableTimer = async (
       targetMsComputed: () => number,
     ): Promise<void> => {
@@ -1482,9 +2289,7 @@ async function executeWorkflowInstance<TRaw>(
         if (alreadyFired.atMs > currentTimestampMs) {
           currentTimestampMs = alreadyFired.atMs;
         }
-        if (localOpCounter >= maxLocalOp) {
-          isLive = true;
-        }
+        if (localOpCounter >= maxLocalOp) isLive = true;
         return;
       }
 
@@ -1504,9 +2309,7 @@ async function executeWorkflowInstance<TRaw>(
       await maybePassivateForWait(targetMs, scopeAbortSignal);
 
       const firedAtMs = Math.max(Date.now(), targetMs);
-      if (firedAtMs > currentTimestampMs) {
-        currentTimestampMs = firedAtMs;
-      }
+      if (firedAtMs > currentTimestampMs) currentTimestampMs = firedAtMs;
       bufferEvent("timer_fired", null, { opId: opKey, atMs: firedAtMs });
       await flushBatch({ wakeAt: null });
     };
@@ -1521,12 +2324,8 @@ async function executeWorkflowInstance<TRaw>(
         if (alreadyRecv.atMs > currentTimestampMs) {
           currentTimestampMs = alreadyRecv.atMs;
         }
-        if (localOpCounter >= maxLocalOp) {
-          isLive = true;
-        }
-        if (!alreadyRecv.found) {
-          return desc.defaultValue;
-        }
+        if (localOpCounter >= maxLocalOp) isLive = true;
+        if (!alreadyRecv.found) return desc.defaultValue;
         const rawMsg = alreadyRecv.payloadIsUndefined
           ? undefined
           : alreadyRecv.payload;
@@ -1547,8 +2346,10 @@ async function executeWorkflowInstance<TRaw>(
       if (existingWait) {
         deadlineMs = existingWait.deadlineMs;
       } else if (desc.hasDeadline && desc.deadline !== undefined) {
-        const anchor = Math.max(currentTimestampMs, Date.now());
-        deadlineMs = resolveTimeBoundaryMs(desc.deadline, anchor);
+        deadlineMs = resolveTimeBoundaryMs(
+          desc.deadline,
+          Math.max(currentTimestampMs, Date.now()),
+        );
       }
 
       const waitStartedAtMs = Date.now();
@@ -1557,7 +2358,6 @@ async function executeWorkflowInstance<TRaw>(
       for (;;) {
         await checkDeadlineOrAbort(scopeAbortSignal);
 
-        // Try atomic pop + commit
         const popResult = await withCommitLock(async () => {
           if (abortSignal.aborted || scopeAbortSignal?.aborted) {
             throw new WorkflowYieldSignal("fenced_or_aborted");
@@ -1585,9 +2385,7 @@ async function executeWorkflowInstance<TRaw>(
               },
             }),
           });
-          if (res.fenced) {
-            throw new WorkflowYieldSignal("fenced_or_aborted");
-          }
+          if (res.fenced) throw new WorkflowYieldSignal("fenced_or_aborted");
           currentSeq = res.newLastSeq;
           return res;
         });
@@ -1632,7 +2430,6 @@ async function executeWorkflowInstance<TRaw>(
           await flushBatch({ wakeAt: null });
         }
 
-        // Check passivation threshold for channel wait
         if (
           effectiveEvictAfter !== undefined &&
           effectiveEvictAfter !== null &&
@@ -1668,9 +2465,7 @@ async function executeWorkflowInstance<TRaw>(
                 },
               }),
             });
-            if (res.fenced) {
-              throw new WorkflowYieldSignal("fenced_or_aborted");
-            }
+            if (res.fenced) throw new WorkflowYieldSignal("fenced_or_aborted");
             currentSeq = res.newLastSeq;
             return res;
           });
@@ -1724,12 +2519,8 @@ async function executeWorkflowInstance<TRaw>(
         if (alreadyRecv.atMs > currentTimestampMs) {
           currentTimestampMs = alreadyRecv.atMs;
         }
-        if (localOpCounter >= maxLocalOp) {
-          isLive = true;
-        }
-        if (!alreadyRecv.found) {
-          return defaultValue;
-        }
+        if (localOpCounter >= maxLocalOp) isLive = true;
+        if (!alreadyRecv.found) return defaultValue;
         const rawMsg = alreadyRecv.payloadIsUndefined
           ? undefined
           : alreadyRecv.payload;
@@ -1783,19 +2574,13 @@ async function executeWorkflowInstance<TRaw>(
             },
           }),
         });
-        if (res.fenced) {
-          throw new WorkflowYieldSignal("fenced_or_aborted");
-        }
+        if (res.fenced) throw new WorkflowYieldSignal("fenced_or_aborted");
         currentSeq = res.newLastSeq;
         return res;
       });
 
-      if (popRes.atMs > currentTimestampMs) {
-        currentTimestampMs = popRes.atMs;
-      }
-      if (!popRes.found) {
-        return defaultValue;
-      }
+      if (popRes.atMs > currentTimestampMs) currentTimestampMs = popRes.atMs;
+      if (!popRes.found) return defaultValue;
       const rawMsg = popRes.payloadIsUndefined ? undefined : popRes.payload;
       return isStandardSchema(schema)
         ? validateStandardSchema(
@@ -1806,7 +2591,7 @@ async function executeWorkflowInstance<TRaw>(
         : rawMsg;
     };
 
-    // Build `ctx.channels` handles
+    // Build `ctx.channels`
     const channelsAccessors: Record<string, unknown> = {};
     if (wfDef.channels) {
       for (const [chName, chSchema] of Object.entries(wfDef.channels)) {
@@ -1853,26 +2638,24 @@ async function executeWorkflowInstance<TRaw>(
       }
     }
 
-    // Helper to create an entry wrapper object around an `InternalEntryControl`
     const wrapEntry = (
       control: InternalEntryControl,
       extraProps?: Record<string, unknown>,
-    ): unknown => {
-      const obj: Record<string, unknown> = {
-        ...extraProps,
-        [INTERNAL_ENTRY_SYMBOL]: control,
-        then(
-          onfulfilled?: ((val: unknown) => unknown) | null,
-          onrejected?: ((reason: unknown) => unknown) | null,
-        ) {
-          control.markConsumed();
-          return control.start().then(onfulfilled, onrejected);
-        },
-      };
-      return obj;
-    };
+    ): unknown => ({
+      ...extraProps,
+      [INTERNAL_ENTRY_SYMBOL]: control,
+      then(
+        onfulfilled?: ((val: unknown) => unknown) | null,
+        onrejected?: ((reason: unknown) => unknown) | null,
+      ) {
+        control.markConsumed();
+        return control.start().then(onfulfilled, onrejected);
+      },
+    });
 
-    // Build `ctx.steps` accessors
+    // =========================================================================
+    // `ctx.steps` ACCESSORS (with write-ahead attempts + eager/LIFO compensation)
+    // =========================================================================
     const stepsAccessors: Record<
       string,
       (
@@ -1891,6 +2674,8 @@ async function executeWorkflowInstance<TRaw>(
           const hasTimeout = Boolean(
             callOpts && "timeout" in callOpts && callOpts.timeout !== undefined,
           );
+          const sagaKey = `${adapter.instanceId}:${opKey}`;
+          const isCompensable = stepDef.compensation !== undefined;
 
           const entryAbort = new AbortController();
           let consumed = false;
@@ -1902,11 +2687,51 @@ async function executeWorkflowInstance<TRaw>(
           const settledListeners = new Set<() => void>();
           let execPromise: Promise<unknown> | null = null;
 
-          const notifySettled = () => {
-            for (const fn of settledListeners) {
-              fn();
+          // Track persisted attempts for this step invocation
+          const attemptsList: MutableStepAttempt[] = [
+            ...(indexed.stepAttemptsByOp.get(opKey) ?? []).map((a) => ({
+              ...a,
+            })),
+          ];
+
+          let stepSagaEntry: Extract<SagaEntry, { kind: "step" }> | null = null;
+          const ensureStepSagaRegistered = (): Extract<
+            SagaEntry,
+            { kind: "step" }
+          > | null => {
+            if (!isCompensable) return null;
+            if (!stepSagaEntry) {
+              stepSagaEntry = {
+                kind: "step",
+                key: sagaKey,
+                ownerInstanceId: adapter.instanceId,
+                opKey,
+                stepSlot: slot,
+                stepDef,
+                rawArgs: rawStepArgs,
+                status: "cancelled",
+                cancelReason: "workflow_ended",
+                attempts: attemptsList,
+              };
+              registerSagaEntry(stepSagaEntry);
             }
+            return stepSagaEntry;
+          };
+
+          const notifySettled = () => {
+            for (const fn of settledListeners) fn();
             settledListeners.clear();
+          };
+
+          const triggerEagerStepComp = async (
+            reason: StepCancellationReason,
+          ): Promise<void> => {
+            if (!isCompensable || attemptsList.length === 0) return;
+            const saga = ensureStepSagaRegistered();
+            if (!saga) return;
+            saga.status = "cancelled";
+            saga.cancelReason = reason;
+            await runStepCompensation(saga);
           };
 
           const runStepBody = async (): Promise<unknown> => {
@@ -1915,15 +2740,45 @@ async function executeWorkflowInstance<TRaw>(
               if (histSettled.atMs > currentTimestampMs) {
                 currentTimestampMs = histSettled.atMs;
               }
-              if (localOpCounter >= maxLocalOp) {
-                isLive = true;
-              }
+              if (localOpCounter >= maxLocalOp) isLive = true;
+
               if (histSettled.outcome === "timeout") {
+                // If previous run crashed mid-eager-compensation, finish it now!
+                if (
+                  isCompensable &&
+                  attemptsList.length > 0 &&
+                  !compensatedKeys.has(sagaKey)
+                ) {
+                  await triggerEagerStepComp(
+                    (histSettled.reason as StepCancellationReason | undefined) ??
+                      "timeout",
+                  );
+                }
                 return { ok: false as const, status: "timeout" as const };
               }
               if (histSettled.outcome === "cancelled") {
+                if (
+                  isCompensable &&
+                  attemptsList.length > 0 &&
+                  !compensatedKeys.has(sagaKey)
+                ) {
+                  await triggerEagerStepComp(
+                    (histSettled.reason as StepCancellationReason | undefined) ??
+                      "scope_exit",
+                  );
+                }
                 return { ok: false as const, status: "cancelled" as const };
               }
+
+              // Re-register completed compensable step on replay so LIFO unwind includes it!
+              if (isCompensable && attemptsList.length > 0) {
+                const saga = ensureStepSagaRegistered();
+                if (saga) {
+                  saga.status = "completed";
+                  saga.result = histSettled.result;
+                }
+              }
+
               const decodedRes = await validateStandardSchema(
                 stepDef.result,
                 histSettled.result,
@@ -1955,6 +2810,11 @@ async function executeWorkflowInstance<TRaw>(
                 dispatchedAtMs: dispatchAnchorMs,
               });
               await flushBatch({ wakeAt: null });
+            }
+
+            // If previous run already recorded >=1 attempts before crashing, ensure saga registered!
+            if (attemptsList.length > 0) {
+              ensureStepSagaRegistered();
             }
 
             const retryPolicy: Required<
@@ -2009,6 +2869,7 @@ async function executeWorkflowInstance<TRaw>(
                   atMs,
                 });
                 await flushBatch({ wakeAt: null });
+                await triggerEagerStepComp("timeout");
                 return { ok: false as const, status: "timeout" as const };
               }
 
@@ -2026,19 +2887,35 @@ async function executeWorkflowInstance<TRaw>(
                   atMs,
                 });
                 await flushBatch({ wakeAt: null });
+                await triggerEagerStepComp("attempts_exhausted");
                 return { ok: false as const, status: "timeout" as const };
               }
 
               attemptNumber += 1;
               const attemptStartedAtMs = Date.now();
+              const currentAttemptObj: MutableStepAttempt = {
+                attemptNumber,
+                startedAtMs: attemptStartedAtMs,
+                failedAtMs: null,
+                type: null,
+                message: null,
+                details: undefined,
+              };
+              attemptsList.push(currentAttemptObj);
 
+              // Write-ahead attempt start BEFORE invoking `stepDef.execute`!
               bufferEvent("step_attempt_started", slot, {
                 opId: opKey,
                 stepName: stepDef.name,
                 attemptNumber,
                 startedAtMs: attemptStartedAtMs,
+                compensable: isCompensable,
+                args: attemptNumber === 1 ? rawStepArgs : undefined,
               });
               await flushBatch({ wakeAt: null });
+
+              // Now durably eligible for compensation!
+              ensureStepSagaRegistered();
 
               if (cancelledByScope || entryAbort.signal.aborted) {
                 return { ok: false as const, status: "cancelled" as const };
@@ -2048,8 +2925,13 @@ async function executeWorkflowInstance<TRaw>(
               const timers: NodeJS.Timeout[] = [];
               let abortedByWallDeadline = false;
               let abortedByAttemptTimeout = false;
+              let abortedBySigterm = false;
 
               const onAbortForward = () => attemptAbort.abort();
+              const onSigtermForward = () => {
+                abortedBySigterm = true;
+                attemptAbort.abort();
+              };
               abortSignal.addEventListener("abort", onAbortForward, {
                 once: true,
               });
@@ -2057,6 +2939,9 @@ async function executeWorkflowInstance<TRaw>(
                 once: true,
               });
               scopeAbortSignal?.addEventListener("abort", onAbortForward, {
+                once: true,
+              });
+              sigtermSignal?.addEventListener("abort", onSigtermForward, {
                 once: true,
               });
 
@@ -2105,7 +2990,12 @@ async function executeWorkflowInstance<TRaw>(
                     const onStepAbort = () => {
                       if (cancelledByScope || entryAbort.signal.aborted) {
                         reject(new Error("__scope_cancelled__"));
-                      } else if (abortSignal.aborted || scopeAbortSignal?.aborted) {
+                      } else if (abortedBySigterm || sigtermSignal?.aborted) {
+                        reject(new WorkflowSigtermSignal());
+                      } else if (
+                        abortSignal.aborted ||
+                        scopeAbortSignal?.aborted
+                      ) {
                         reject(new WorkflowYieldSignal("fenced_or_aborted"));
                       } else if (abortedByWallDeadline) {
                         reject(new Error("Step wall-clock timeout exceeded"));
@@ -2162,6 +3052,7 @@ async function executeWorkflowInstance<TRaw>(
                     atMs,
                   });
                   await flushBatch({ wakeAt: null });
+                  await triggerEagerStepComp("timeout");
                   return { ok: false as const, status: "timeout" as const };
                 }
 
@@ -2186,6 +3077,11 @@ async function executeWorkflowInstance<TRaw>(
                 });
                 await flushBatch({ wakeAt: null });
 
+                if (stepSagaEntry) {
+                  stepSagaEntry.status = "completed";
+                  stepSagaEntry.result = rawResult;
+                }
+
                 return hasTimeout
                   ? { ok: true as const, result: decodedResult }
                   : decodedResult;
@@ -2193,7 +3089,10 @@ async function executeWorkflowInstance<TRaw>(
                 if (cancelledByScope || entryAbort.signal.aborted) {
                   return { ok: false as const, status: "cancelled" as const };
                 }
-                if (stepErr instanceof WorkflowYieldSignal) {
+                if (
+                  stepErr instanceof WorkflowYieldSignal ||
+                  stepErr instanceof WorkflowSigtermSignal
+                ) {
                   throw stepErr;
                 }
                 await checkDeadlineOrAbort(scopeAbortSignal);
@@ -2215,6 +3114,11 @@ async function executeWorkflowInstance<TRaw>(
                   asAttemptErr.name === "AttemptError"
                     ? asAttemptErr.details
                     : undefined;
+
+                currentAttemptObj.failedAtMs = failedAtMs;
+                currentAttemptObj.type = errType;
+                currentAttemptObj.message = errMsg;
+                currentAttemptObj.details = errDetails;
 
                 bufferEvent("step_attempt_failed", slot, {
                   opId: opKey,
@@ -2240,6 +3144,7 @@ async function executeWorkflowInstance<TRaw>(
                     atMs: failedAtMs,
                   });
                   await flushBatch({ wakeAt: null });
+                  await triggerEagerStepComp("timeout");
                   return { ok: false as const, status: "timeout" as const };
                 }
 
@@ -2258,6 +3163,7 @@ async function executeWorkflowInstance<TRaw>(
                     atMs: failedAtMs,
                   });
                   await flushBatch({ wakeAt: null });
+                  await triggerEagerStepComp("attempts_exhausted");
                   return { ok: false as const, status: "timeout" as const };
                 }
 
@@ -2296,6 +3202,7 @@ async function executeWorkflowInstance<TRaw>(
                     atMs: timeoutAtMs,
                   });
                   await flushBatch({ wakeAt: null });
+                  await triggerEagerStepComp("timeout");
                   return { ok: false as const, status: "timeout" as const };
                 }
 
@@ -2308,12 +3215,11 @@ async function executeWorkflowInstance<TRaw>(
                   throw waitErr;
                 }
               } finally {
-                for (const t of timers) {
-                  clearTimeout(t);
-                }
+                for (const t of timers) clearTimeout(t);
                 abortSignal.removeEventListener("abort", onAbortForward);
                 entryAbort.signal.removeEventListener("abort", onAbortForward);
                 scopeAbortSignal?.removeEventListener("abort", onAbortForward);
+                sigtermSignal?.removeEventListener("abort", onSigtermForward);
               }
             }
           };
@@ -2366,7 +3272,10 @@ async function executeWorkflowInstance<TRaw>(
               if (cancelledByScope) return;
               cancelledByScope = true;
               entryAbort.abort();
-              if (!indexed.stepSettledByOp.has(opKey) && !settled) {
+              if (execPromise) {
+                await execPromise.catch(() => undefined);
+              }
+              if (!indexed.stepSettledByOp.has(opKey)) {
                 const atMs = Date.now();
                 bufferEvent("step_settled", slot, {
                   opId: opKey,
@@ -2377,8 +3286,474 @@ async function executeWorkflowInstance<TRaw>(
                 });
                 await flushBatch({ wakeAt: null });
               }
+              // Eager step compensation on scope_exit if >= 1 attempt started!
+              await triggerEagerStepComp("scope_exit");
+            },
+            makeScopeHandle() {
+              return wrapEntry(control);
+            },
+          };
+
+          return wrapEntry(control);
+        };
+      }
+    }
+
+    // =========================================================================
+    // `ctx.requests` ACCESSORS (forward dispatch, timeout, scope-exit & comp)
+    // =========================================================================
+    const requestsAccessors: Record<
+      string,
+      (payload: unknown, callOpts?: RequestCallOptions) => unknown
+    > = {};
+
+    if (wfDef.requests) {
+      for (const [reqSlot, reqDef] of Object.entries(wfDef.requests)) {
+        requestsAccessors[reqSlot] = (
+          rawPayload: unknown,
+          callOpts?: RequestCallOptions,
+        ) => {
+          const opKey = nextOpKey();
+          const requestId = deriveDeterministicRequestId(
+            adapter.rootWorkflowId,
+            adapter.instanceId,
+            opKey,
+          );
+          const priority = callOpts?.priority ?? 0;
+          const hasTimeout = Boolean(
+            callOpts && "timeout" in callOpts && callOpts.timeout !== undefined,
+          );
+          const isCompensable = reqDef.compensation !== undefined;
+
+          const entryAbort = new AbortController();
+          let consumed = false;
+          let cancelledByScope = false;
+          let settled = false;
+          let settledValue: unknown = undefined;
+          let hasSettledError = false;
+          let settledError: unknown = undefined;
+          const settledListeners = new Set<() => void>();
+          let execPromise: Promise<unknown> | null = null;
+
+          let reqSagaEntry: Extract<SagaEntry, { kind: "request" }> | null =
+            null;
+          const ensureReqSagaRegistered = (
+            payloadVal: unknown,
+          ): Extract<SagaEntry, { kind: "request" }> | null => {
+            if (!isCompensable) return null;
+            if (!reqSagaEntry) {
+              reqSagaEntry = {
+                kind: "request",
+                key: requestId,
+                requestId,
+                opKey,
+                reqSlot,
+                reqDef,
+                payload: payloadVal,
+                status: "in_flight",
+              };
+              registerSagaEntry(reqSagaEntry);
+            }
+            return reqSagaEntry;
+          };
+
+          const notifySettled = () => {
+            for (const fn of settledListeners) fn();
+            settledListeners.clear();
+          };
+
+          const runRequestBody = async (): Promise<unknown> => {
+            const histSettled = indexed.requestSettledByOp.get(opKey);
+            if (histSettled) {
+              if (histSettled.atMs > currentTimestampMs) {
+                currentTimestampMs = histSettled.atMs;
+              }
+              if (localOpCounter >= maxLocalOp) isLive = true;
+
+              if (histSettled.outcome === "resolved") {
+                if (isCompensable) {
+                  const saga = ensureReqSagaRegistered(rawPayload);
+                  if (saga) {
+                    saga.status = "completed";
+                    saga.response = histSettled.response;
+                    saga.responseDefined = histSettled.responseDefined;
+                  }
+                }
+                const decodedResp =
+                  histSettled.responseDefined || histSettled.response !== undefined
+                    ? await validateStandardSchema(
+                        reqDef.response,
+                        histSettled.response,
+                        `${reqDef.name}.response`,
+                      )
+                    : histSettled.response;
+                return hasTimeout
+                  ? { ok: true as const, result: decodedResp }
+                  : decodedResp;
+              }
+
+              // Timeout or cancelled on replay: finish any pending eager compensation
+              if (isCompensable && !compensatedKeys.has(requestId)) {
+                const state = await backend.fetchRequestState(
+                  reqDef.name,
+                  requestId,
+                );
+                if (state && state.attemptCount >= 1) {
+                  const saga = ensureReqSagaRegistered(rawPayload);
+                  if (saga) {
+                    saga.status = "cancelled";
+                    saga.cancelReason =
+                      (histSettled.reason as
+                        | RequestCancellationReason
+                        | undefined) ?? "timeout";
+                    await runRequestCompensation(saga);
+                  }
+                }
+              }
+              return { ok: false as const, status: "timeout" as const };
+            }
+
+            isLive = true;
+            await checkDeadlineOrAbort(scopeAbortSignal);
+
+            await validateStandardSchema(
+              reqDef.payload,
+              rawPayload,
+              `${reqDef.name}.payload`,
+            );
+
+            const existingDispatch = indexed.requestDispatchedByOp.get(opKey);
+            const dispatchAnchorMs =
+              existingDispatch?.dispatchedAtMs ?? Date.now();
+            const deadlineMs = existingDispatch
+              ? existingDispatch.deadlineMs
+              : hasTimeout
+                ? resolveTimeBoundaryMs(
+                    (callOpts as { readonly timeout: TimeBoundary }).timeout,
+                    dispatchAnchorMs,
+                  )
+                : null;
+
+            if (!existingDispatch) {
+              bufferEvent("request_dispatched", reqSlot, {
+                opId: opKey,
+                requestId,
+                reqName: reqDef.name,
+                payload: rawPayload,
+                compensable: isCompensable,
+                hasTimeout,
+                dispatchedAtMs: dispatchAnchorMs,
+                deadlineMs,
+              });
+              await flushBatch({ wakeAt: null });
+            }
+
+            ensureReqSagaRegistered(rawPayload);
+            liveRequestsToCancel.set(requestId, {
+              reqName: reqDef.name,
+              requestId,
+            });
+
+            let state = await backend.upsertRequest({
+              requestName: reqDef.name,
+              requestId,
+              workflowId: adapter.rootWorkflowId,
+              workflowDefinitionName: adapter.rootDefinitionName,
+              priority,
+              payload: rawPayload,
+              deadlineAt: deadlineMs !== null ? new Date(deadlineMs) : null,
+            });
+
+            const settleResolved = async (
+              rawResp: unknown,
+              respDefined: boolean,
+            ) => {
+              liveRequestsToCancel.delete(requestId);
+              const decodedResp = await validateStandardSchema(
+                reqDef.response,
+                rawResp,
+                `${reqDef.name}.response`,
+              );
+              const atMs = Date.now();
+              if (atMs > currentTimestampMs) currentTimestampMs = atMs;
+              if (reqSagaEntry) {
+                reqSagaEntry.status = "completed";
+                reqSagaEntry.response = rawResp;
+                reqSagaEntry.responseDefined = respDefined;
+              }
+              bufferEvent("request_settled", reqSlot, {
+                opId: opKey,
+                requestId,
+                outcome: "resolved",
+                response: rawResp,
+                responseDefined: respDefined,
+                atMs,
+              });
+              await flushBatch({ wakeAt: null });
+              return hasTimeout
+                ? { ok: true as const, result: decodedResp }
+                : decodedResp;
+            };
+
+            if (state.status === "resolved") {
+              return settleResolved(state.response, state.responseDefined);
+            }
+
+            const waitStartedAtMs = Date.now();
+            let wakeResolve: (() => void) | null = null;
+            const triggerWake = () => {
+              if (wakeResolve) {
+                const r = wakeResolve;
+                wakeResolve = null;
+                r();
+              }
+            };
+
+            const unsub = await backend.subscribeRequestSettlement(
+              reqDef.name,
+              (settledId) => {
+                if (!settledId || settledId === requestId) triggerWake();
+              },
+            );
+
+            try {
+              for (;;) {
+                if (cancelledByScope || entryAbort.signal.aborted) {
+                  return { ok: false as const, status: "cancelled" as const };
+                }
+                await checkDeadlineOrAbort(scopeAbortSignal);
+
+                const latest = await backend.fetchRequestState(
+                  reqDef.name,
+                  requestId,
+                );
+                if (latest) state = latest;
+
+                if (state.status === "resolved") {
+                  return settleResolved(state.response, state.responseDefined);
+                }
+
+                if (
+                  state.status === "cancelled" ||
+                  (deadlineMs !== null && Date.now() >= deadlineMs)
+                ) {
+                  const cancelRes = await backend.cancelRequest(
+                    reqDef.name,
+                    requestId,
+                    "timeout",
+                  );
+                  liveRequestsToCancel.delete(requestId);
+
+                  if (cancelRes.status === "already_resolved") {
+                    return settleResolved(
+                      cancelRes.response,
+                      cancelRes.responseDefined,
+                    );
+                  }
+
+                  const atMs = Math.max(Date.now(), deadlineMs ?? Date.now());
+                  if (atMs > currentTimestampMs) currentTimestampMs = atMs;
+                  bufferEvent("request_settled", reqSlot, {
+                    opId: opKey,
+                    requestId,
+                    outcome: "timeout",
+                    reason: "timeout",
+                    atMs,
+                  });
+                  await flushBatch({ wakeAt: null });
+
+                  if (
+                    isCompensable &&
+                    (cancelRes.status === "cancelled" ||
+                      cancelRes.status === "already_cancelled") &&
+                    cancelRes.attemptCount >= 1
+                  ) {
+                    const saga = ensureReqSagaRegistered(rawPayload);
+                    if (saga) {
+                      saga.status = "cancelled";
+                      saga.cancelReason = "timeout";
+                      await runRequestCompensation(saga);
+                    }
+                  } else if (isCompensable) {
+                    compensatedKeys.add(requestId);
+                  }
+
+                  return { ok: false as const, status: "timeout" as const };
+                }
+
+                if (
+                  activeScopeDepth === 0 &&
+                  effectiveEvictAfter !== undefined &&
+                  effectiveEvictAfter !== null &&
+                  Date.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+                ) {
+                  const parkWakeAt =
+                    deadlineMs !== null
+                      ? new Date(deadlineMs)
+                      : FAR_FUTURE_WAKE_AT;
+                  if (isRoot) {
+                    await flushBatch({
+                      releaseLease: true,
+                      wakeAt: parkWakeAt,
+                    });
+                    throw new WorkflowYieldSignal("passivated", {
+                      alreadyReleasedLease: true,
+                      wakeAt: parkWakeAt,
+                    });
+                  }
+                  await flushBatch({ onlyIfDirty: true });
+                  throw new WorkflowYieldSignal("passivated", {
+                    alreadyReleasedLease: false,
+                    wakeAt: parkWakeAt,
+                  });
+                }
+
+                const now = Date.now();
+                const stopMs = Math.min(
+                  deadlineMs ?? Number.POSITIVE_INFINITY,
+                  adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY,
+                  now + Math.max(20, channelPollIntervalMs),
+                );
+                const waitMs = Math.max(0, stopMs - now);
+
+                await new Promise<void>((resolve, reject) => {
+                  const combined = scopeAbortSignal
+                    ? AbortSignal.any([
+                        abortSignal,
+                        scopeAbortSignal,
+                        entryAbort.signal,
+                      ])
+                    : AbortSignal.any([abortSignal, entryAbort.signal]);
+
+                  const cleanup = () => {
+                    clearTimeout(timer);
+                    combined.removeEventListener("abort", onAbort);
+                    sigtermSignal?.removeEventListener("abort", onSigterm);
+                    if (wakeResolve === onNotify) wakeResolve = null;
+                  };
+                  const onNotify = () => {
+                    cleanup();
+                    resolve();
+                  };
+                  const onAbort = () => {
+                    cleanup();
+                    if (cancelledByScope || entryAbort.signal.aborted) {
+                      resolve();
+                    } else {
+                      reject(new WorkflowYieldSignal("fenced_or_aborted"));
+                    }
+                  };
+                  const onSigterm = () => {
+                    cleanup();
+                    reject(new WorkflowSigtermSignal());
+                  };
+                  const timer = setTimeout(() => {
+                    cleanup();
+                    resolve();
+                  }, waitMs);
+
+                  wakeResolve = onNotify;
+                  combined.addEventListener("abort", onAbort, { once: true });
+                  sigtermSignal?.addEventListener("abort", onSigterm, {
+                    once: true,
+                  });
+                });
+              }
+            } finally {
+              await unsub();
+            }
+          };
+
+          const control: InternalEntryControl = {
+            opKey,
+            entryKind: "request",
+            start() {
+              if (!execPromise) {
+                execPromise = runRequestBody().then(
+                  (val) => {
+                    settled = true;
+                    settledValue = val;
+                    notifySettled();
+                    return val;
+                  },
+                  (err) => {
+                    settled = true;
+                    hasSettledError = true;
+                    settledError = err;
+                    notifySettled();
+                    throw err;
+                  },
+                );
+                execPromise.catch(() => undefined);
+              }
+              return execPromise;
+            },
+            isConsumed: () => consumed,
+            markConsumed: () => {
+              consumed = true;
+            },
+            isSettled: () => settled,
+            getSettledValue: () => settledValue,
+            getSettledError: () => ({
+              hasError: hasSettledError,
+              error: settledError,
+            }),
+            onSettled(cb) {
+              if (settled) {
+                cb();
+                return () => undefined;
+              }
+              settledListeners.add(cb);
+              return () => {
+                settledListeners.delete(cb);
+              };
+            },
+            async cancelByScopeExit() {
+              if (cancelledByScope) return;
+              cancelledByScope = true;
+              entryAbort.abort();
               if (execPromise) {
                 await execPromise.catch(() => undefined);
+              }
+              liveRequestsToCancel.delete(requestId);
+              const cancelRes = await backend.cancelRequest(
+                reqDef.name,
+                requestId,
+                "scope_exit",
+              );
+
+              if (!indexed.requestSettledByOp.has(opKey)) {
+                const atMs = Date.now();
+                bufferEvent("request_settled", reqSlot, {
+                  opId: opKey,
+                  requestId,
+                  outcome: "cancelled",
+                  reason: "scope_exit",
+                  atMs,
+                });
+                await flushBatch({ wakeAt: null });
+              }
+
+              if (isCompensable && !compensatedKeys.has(requestId)) {
+                const saga = ensureReqSagaRegistered(rawPayload);
+                if (saga) {
+                  if (cancelRes.status === "already_resolved") {
+                    saga.status = "completed";
+                    saga.response = cancelRes.response;
+                    saga.responseDefined = cancelRes.responseDefined;
+                    await runRequestCompensation(saga);
+                  } else if (
+                    (cancelRes.status === "cancelled" ||
+                      cancelRes.status === "already_cancelled") &&
+                    cancelRes.attemptCount >= 1
+                  ) {
+                    saga.status = "cancelled";
+                    saga.cancelReason = "scope_exit";
+                    await runRequestCompensation(saga);
+                  } else {
+                    compensatedKeys.add(requestId);
+                  }
+                }
               }
             },
             makeScopeHandle() {
@@ -2391,7 +3766,9 @@ async function executeWorkflowInstance<TRaw>(
       }
     }
 
-    // Build `ctx.childWorkflows` accessors (attached children)
+    // =========================================================================
+    // `ctx.childWorkflows` ACCESSORS (attached children + saga propagation)
+    // =========================================================================
     const childWorkflowsAccessors: Record<
       string,
       (args: unknown, callOpts?: Record<string, unknown>) => unknown
@@ -2411,7 +3788,9 @@ async function executeWorkflowInstance<TRaw>(
             callOpts && callOpts.deadline !== undefined,
           );
 
-          const childAbort = new AbortController();
+          // Child termination on scope exit uses `childSigtermAbort` so child
+          // unwinds its own eligible compensations cleanly before terminating!
+          const childSigtermAbort = new AbortController();
           let consumed = false;
           let cancelledByScope = false;
           let settled = false;
@@ -2422,9 +3801,7 @@ async function executeWorkflowInstance<TRaw>(
           let execPromise: Promise<unknown> | null = null;
 
           const notifySettled = () => {
-            for (const fn of settledListeners) {
-              fn();
-            }
+            for (const fn of settledListeners) fn();
             settledListeners.clear();
           };
 
@@ -2463,9 +3840,7 @@ async function executeWorkflowInstance<TRaw>(
               if (histSettled.atMs > currentTimestampMs) {
                 currentTimestampMs = histSettled.atMs;
               }
-              if (localOpCounter >= maxLocalOp) {
-                isLive = true;
-              }
+              if (localOpCounter >= maxLocalOp) isLive = true;
               if (histSettled.outcome === "timeout") {
                 return { ok: false as const, status: "timeout" as const };
               }
@@ -2481,6 +3856,23 @@ async function executeWorkflowInstance<TRaw>(
                   status: "failed" as const,
                   error: decodedErr,
                 };
+              }
+              // Re-attach completed child's compensable saga entries onto parent!
+              if (
+                histSettled.childSagaRefs &&
+                histSettled.childSagaRefs.length > 0
+              ) {
+                const childEntries = deserializeSagaRefs(
+                  histSettled.childSagaRefs,
+                  definitionLookup,
+                );
+                if (childEntries.length > 0) {
+                  registerSagaEntry({
+                    kind: "child_saga",
+                    key: `child:${childId}`,
+                    entries: childEntries,
+                  });
+                }
               }
               const decodedRes = await validateStandardSchema(
                 childDef.result,
@@ -2538,7 +3930,7 @@ async function executeWorkflowInstance<TRaw>(
               rootExpectedLeaseEpoch: adapter.rootExpectedLeaseEpoch,
               childId,
               parentId: adapter.instanceId,
-              parentIsComp: false,
+              parentIsComp: isComp,
               childSlot,
               childDefinitionName: childDef.name,
               args: decodedChildArgs,
@@ -2551,8 +3943,22 @@ async function executeWorkflowInstance<TRaw>(
               throw new WorkflowYieldSignal("fenced_or_aborted");
             }
 
-            // If child already reached a terminal state before parent crashed, return its result.
             if (childSnap.status === "completed") {
+              const childHist = indexHistory(childSnap.id, childSnap.history);
+              const childSagaRefs = childHist.historySagaRefs.filter(
+                (r) => !childHist.compensatedKeys.has(r.key),
+              );
+              const childEntries = deserializeSagaRefs(
+                childSagaRefs,
+                definitionLookup,
+              );
+              if (childEntries.length > 0) {
+                registerSagaEntry({
+                  kind: "child_saga",
+                  key: `child:${childId}`,
+                  entries: childEntries,
+                });
+              }
               const decodedRes = await validateStandardSchema(
                 childDef.result,
                 childSnap.result,
@@ -2565,6 +3971,7 @@ async function executeWorkflowInstance<TRaw>(
                 childId,
                 outcome: "completed",
                 result: childSnap.result,
+                childSagaRefs,
                 atMs,
               });
               await flushBatch({ wakeAt: null });
@@ -2603,20 +4010,25 @@ async function executeWorkflowInstance<TRaw>(
               return { ok: false as const, status: "timeout" as const };
             }
 
-            const combinedChildAbort = AbortSignal.any(
-              scopeAbortSignal
-                ? [abortSignal, scopeAbortSignal, childAbort.signal]
-                : [abortSignal, childAbort.signal],
-            );
+            const combinedChildAbort = scopeAbortSignal
+              ? AbortSignal.any([abortSignal, scopeAbortSignal])
+              : abortSignal;
+            const combinedChildSigterm = sigtermSignal
+              ? AbortSignal.any([sigtermSignal, childSigtermAbort.signal])
+              : childSigtermAbort.signal;
 
             const childAdapter: ExecutionInstanceAdapter = {
-              isChild: true,
+              instanceKind: "child",
               instanceId: childSnap.id,
               rootDefinitionName: adapter.rootDefinitionName,
               rootWorkflowId: adapter.rootWorkflowId,
               rootExpectedLeaseEpoch: adapter.rootExpectedLeaseEpoch,
               definitionName: childDef.name,
               idempotencyKey: null,
+              sigtermRequested:
+                cancelledByScope ||
+                childSigtermAbort.signal.aborted ||
+                Boolean(sigtermSignal?.aborted),
               seed: childSnap.seed,
               args: childSnap.args,
               attributes: childSnap.attributes,
@@ -2701,6 +4113,7 @@ async function executeWorkflowInstance<TRaw>(
             const childOutcome = await executeWorkflowInstance({
               backend,
               wfDef: childDef,
+              definitionLookup,
               adapter: childAdapter,
               channelHub,
               executorId,
@@ -2709,10 +4122,17 @@ async function executeWorkflowInstance<TRaw>(
               defaultEvictAfterSeconds,
               logger: params.logger,
               abortSignal: combinedChildAbort,
+              sigtermSignal: combinedChildSigterm,
+              inScopeContext: activeScopeDepth > 0,
+              registerCompSkipAbort,
             });
 
-            if (cancelledByScope || childAbort.signal.aborted) {
+            if (cancelledByScope || childSigtermAbort.signal.aborted) {
               return { ok: false as const, status: "timeout" as const };
+            }
+
+            if (sigtermSignal?.aborted) {
+              throw new WorkflowSigtermSignal();
             }
 
             if (childOutcome.kind === "yielded") {
@@ -2735,11 +4155,22 @@ async function executeWorkflowInstance<TRaw>(
             if (atMs > currentTimestampMs) currentTimestampMs = atMs;
 
             if (childOutcome.kind === "completed") {
+              const childSagaRefs = serializeSagaEntries(
+                childOutcome.eligibleCompensations,
+              );
+              if (childOutcome.eligibleCompensations.length > 0) {
+                registerSagaEntry({
+                  kind: "child_saga",
+                  key: `child:${childId}`,
+                  entries: childOutcome.eligibleCompensations,
+                });
+              }
               bufferEvent("child_settled", childSlot, {
                 opId: opKey,
                 childId,
                 outcome: "completed",
                 result: childOutcome.rawResult,
+                childSagaRefs,
                 atMs,
               });
               await flushBatch({ wakeAt: null });
@@ -2768,7 +4199,6 @@ async function executeWorkflowInstance<TRaw>(
               };
             }
 
-            // `terminated` (e.g., `deadline_exceeded`)
             bufferEvent("child_settled", childSlot, {
               opId: opKey,
               childId,
@@ -2859,8 +4289,12 @@ async function executeWorkflowInstance<TRaw>(
             async cancelByScopeExit() {
               if (cancelledByScope) return;
               cancelledByScope = true;
-              childAbort.abort();
-              if (!indexed.childSettledByOp.has(opKey) && !settled) {
+              childSigtermAbort.abort();
+              // Await child's clean unwind & finalization before returning!
+              if (execPromise) {
+                await execPromise.catch(() => undefined);
+              }
+              if (!indexed.childSettledByOp.has(opKey)) {
                 await backend.terminateChildWorkflow({
                   rootDefinitionName: adapter.rootDefinitionName,
                   rootWorkflowId: adapter.rootWorkflowId,
@@ -2878,9 +4312,6 @@ async function executeWorkflowInstance<TRaw>(
                 });
                 await flushBatch({ wakeAt: null });
               }
-              if (execPromise) {
-                await execPromise.catch(() => undefined);
-              }
             },
             makeScopeHandle() {
               return wrapEntry(control, {
@@ -2894,7 +4325,9 @@ async function executeWorkflowInstance<TRaw>(
       }
     }
 
-    // Build `ctx.externalWorkflows` accessors (synchronous buffered start & channel send)
+    // =========================================================================
+    // `ctx.externalWorkflows` ACCESSORS
+    // =========================================================================
     const externalWorkflowsAccessors: Record<string, unknown> = {};
     if (wfDef.externalWorkflows) {
       for (const [extSlot, extDef] of Object.entries(wfDef.externalWorkflows)) {
@@ -2922,10 +4355,7 @@ async function executeWorkflowInstance<TRaw>(
               };
             }
           }
-          return {
-            idempotencyKey,
-            channels: extChannels,
-          };
+          return { idempotencyKey, channels: extChannels };
         };
 
         externalWorkflowsAccessors[extSlot] = {
@@ -2942,9 +4372,9 @@ async function executeWorkflowInstance<TRaw>(
                 `External workflow "${extDef.name}" is missing identity.deriveIdempotencyKey`,
               );
             }
-            const idempotencyKey =
-              extDef.identity.deriveIdempotencyKey(decodedId);
-            return makeExternalHandle(idempotencyKey);
+            return makeExternalHandle(
+              extDef.identity.deriveIdempotencyKey(decodedId),
+            );
           },
           start(args: unknown, startOpts: Record<string, unknown>) {
             const decodedExtArgs = validateStandardSchemaSync(
@@ -3012,12 +4442,13 @@ async function executeWorkflowInstance<TRaw>(
       }
     }
 
-    // `ctx.join(handle, opts?)`
+    // =========================================================================
+    // `ctx.join`, `ctx.select`, `ctx.scope`, AND COMBINATORS
+    // =========================================================================
     const joinFn = async (
       handle: unknown,
       joinOpts?: JoinOptions,
     ): Promise<unknown> => {
-      // Flush any buffered outbound channel sends / external starts BEFORE waiting!
       await flushBatch({ onlyIfDirty: true });
 
       const ctrl = getEntryControl(handle);
@@ -3030,16 +4461,13 @@ async function executeWorkflowInstance<TRaw>(
         return ctrl.start();
       }
 
-      // Bounded join with `{ timeout }`: does NOT cancel entry on timeout!
       const joinOpKey = nextOpKey();
       const histResolved = indexed.joinResolvedByOp.get(joinOpKey);
       if (histResolved) {
         if (histResolved.atMs > currentTimestampMs) {
           currentTimestampMs = histResolved.atMs;
         }
-        if (localOpCounter >= maxLocalOp) {
-          isLive = true;
-        }
+        if (localOpCounter >= maxLocalOp) isLive = true;
         if (histResolved.timedOut) {
           return { ok: false as const, status: "join_timeout" as const };
         }
@@ -3091,28 +4519,25 @@ async function executeWorkflowInstance<TRaw>(
           done = true;
           clearTimeout(timer);
           combined.removeEventListener("abort", onAbort);
+          sigtermSignal?.removeEventListener("abort", onSigterm);
           unsubSettled();
-          if (err !== undefined) {
-            reject(err);
-          } else {
-            resolve(entryWon);
-          }
+          if (err !== undefined) reject(err);
+          else resolve(entryWon);
         };
 
         const onAbort = () =>
           finish(false, new WorkflowYieldSignal("fenced_or_aborted"));
+        const onSigterm = () => finish(false, new WorkflowSigtermSignal());
         const remMs = Math.max(0, deadlineMs - Date.now());
         const timer = setTimeout(() => finish(false), remMs);
         combined.addEventListener("abort", onAbort, { once: true });
+        sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
         const unsubSettled = ctrl.onSettled(() => finish(true));
       });
 
       if (wonByEntry) {
-        // Re-throw if entry failed with yield/halt error before marking resolved
         const errInfo = ctrl.getSettledError();
-        if (errInfo.hasError) {
-          throw errInfo.error;
-        }
+        if (errInfo.hasError) throw errInfo.error;
         const atMs = Date.now();
         if (atMs > currentTimestampMs) currentTimestampMs = atMs;
         bufferEvent("join_resolved", null, {
@@ -3136,7 +4561,6 @@ async function executeWorkflowInstance<TRaw>(
       return { ok: false as const, status: "join_timeout" as const };
     };
 
-    // `ctx.select(sources)`
     const selectFn = (sources: Record<string, unknown>) => {
       interface SelectEntryItem {
         readonly key: string;
@@ -3234,9 +4658,7 @@ async function executeWorkflowInstance<TRaw>(
             allEntryItems.push(item);
           }
           entryItemsByKey.set(key, items);
-          if (items.length > 0) {
-            remaining.add(key);
-          }
+          if (items.length > 0) remaining.add(key);
           continue;
         }
 
@@ -3259,9 +4681,7 @@ async function executeWorkflowInstance<TRaw>(
             allEntryItems.push(item);
           }
           entryItemsByKey.set(key, items);
-          if (items.length > 0) {
-            remaining.add(key);
-          }
+          if (items.length > 0) remaining.add(key);
           continue;
         }
 
@@ -3276,13 +4696,8 @@ async function executeWorkflowInstance<TRaw>(
       const ensureInitialized = async (): Promise<void> => {
         if (initialized) return;
         initialized = true;
+        for (const item of allEntryItems) item.control.start();
 
-        // Start any entries that weren't already started by an enclosing scope
-        for (const item of allEntryItems) {
-          item.control.start();
-        }
-
-        // Compute or restore deterministic deadline anchors for one-shot receives
         const hasAnyOneShotDeadline = channelBranches.some(
           (b) => b.oneShot && b.hasDeadline && b.deadline !== undefined,
         );
@@ -3316,22 +4731,13 @@ async function executeWorkflowInstance<TRaw>(
         item.yielded = true;
         item.control.markConsumed();
         const siblings = entryItemsByKey.get(item.key) ?? [];
-        if (siblings.every((s) => s.yielded)) {
-          remaining.delete(item.key);
-        }
+        if (siblings.every((s) => s.yielded)) remaining.delete(item.key);
       };
 
       const buildEntryEvent = (item: SelectEntryItem, result: unknown) => {
-        const ev: Record<string, unknown> = {
-          key: item.key,
-          result,
-        };
-        if (item.itemIndex !== undefined) {
-          ev.index = item.itemIndex;
-        }
-        if (item.mapKey !== undefined) {
-          ev.mapKey = item.mapKey;
-        }
+        const ev: Record<string, unknown> = { key: item.key, result };
+        if (item.itemIndex !== undefined) ev.index = item.itemIndex;
+        if (item.mapKey !== undefined) ev.mapKey = item.mapKey;
         return ev;
       };
 
@@ -3348,16 +4754,12 @@ async function executeWorkflowInstance<TRaw>(
           }
 
           const yieldOpKey = nextOpKey();
-
-          // 1. Replay path: reproduce exact historical winning branch
           const histYield = indexed.selectYieldByOp.get(yieldOpKey);
           if (histYield) {
             if (histYield.atMs > currentTimestampMs) {
               currentTimestampMs = histYield.atMs;
             }
-            if (localOpCounter >= maxLocalOp) {
-              isLive = true;
-            }
+            if (localOpCounter >= maxLocalOp) isLive = true;
 
             if (histYield.kind === "entry") {
               const candidates = entryItemsByKey.get(histYield.key) ?? [];
@@ -3377,7 +4779,6 @@ async function executeWorkflowInstance<TRaw>(
               return { done: false, value: buildEntryEvent(matched, res) };
             }
 
-            // Channel event replay
             const br = channelBranchByKey.get(histYield.key);
             if (!br) {
               throw new Error(
@@ -3404,28 +4805,21 @@ async function executeWorkflowInstance<TRaw>(
                   `${wfDef.name}.channels.${br.channelName}`,
                 )
               : rawMsg;
-            return {
-              done: false,
-              value: { key: br.key, message: decoded },
-            };
+            return { done: false, value: { key: br.key, message: decoded } };
           }
 
-          // 2. Live path
           isLive = true;
           const waitStartedAtMs = Date.now();
 
           for (;;) {
             await checkDeadlineOrAbort(scopeAbortSignal);
 
-            // 2a. Check if any unyielded entry is ALREADY settled
             const readyEntry = allEntryItems.find(
               (item) => !item.yielded && item.control.isSettled(),
             );
             if (readyEntry) {
               const errInfo = readyEntry.control.getSettledError();
-              if (errInfo.hasError) {
-                throw errInfo.error;
-              }
+              if (errInfo.hasError) throw errInfo.error;
               const result = readyEntry.control.getSettledValue();
               const atMs = Date.now();
               if (atMs > currentTimestampMs) currentTimestampMs = atMs;
@@ -3445,7 +4839,6 @@ async function executeWorkflowInstance<TRaw>(
               };
             }
 
-            // 2b. Check active channel branches in DB atomically
             const activeChannels = channelBranches.filter((b) => !b.exhausted);
             if (activeChannels.length > 0) {
               const watchedChannelNames = [
@@ -3486,9 +4879,7 @@ async function executeWorkflowInstance<TRaw>(
                     };
                   },
                 });
-                if (res.fenced) {
-                  throw new WorkflowYieldSignal("fenced_or_aborted");
-                }
+                if (res.fenced) throw new WorkflowYieldSignal("fenced_or_aborted");
                 currentSeq = res.newLastSeq;
                 return res;
               });
@@ -3520,7 +4911,6 @@ async function executeWorkflowInstance<TRaw>(
                 };
               }
 
-              // 2c. Check expired one-shot channel deadlines
               const nowMs = Date.now();
               const expiredOneShot = activeChannels.find(
                 (b) =>
@@ -3551,7 +4941,6 @@ async function executeWorkflowInstance<TRaw>(
               }
             }
 
-            // 2d. Passivation check when ONLY waiting on channels (no live entries running)
             const activeEntries = allEntryItems.filter((item) => !item.yielded);
             if (
               activeEntries.length === 0 &&
@@ -3610,9 +4999,7 @@ async function executeWorkflowInstance<TRaw>(
                     };
                   },
                 });
-                if (res.fenced) {
-                  throw new WorkflowYieldSignal("fenced_or_aborted");
-                }
+                if (res.fenced) throw new WorkflowYieldSignal("fenced_or_aborted");
                 currentSeq = res.newLastSeq;
                 return res;
               });
@@ -3652,8 +5039,6 @@ async function executeWorkflowInstance<TRaw>(
               }
             }
 
-            // 2e. Wait until ANY active entry settles, a channel notification arrives,
-            //     or the earliest deadline / poll interval fires!
             const earliestDeadline = activeChannels.reduce<number>(
               (min, b) =>
                 b.oneShot && b.deadlineMs !== null
@@ -3686,21 +5071,21 @@ async function executeWorkflowInstance<TRaw>(
                 done = true;
                 clearTimeout(timer);
                 combined.removeEventListener("abort", onAbort);
-                for (const u of unsubs) {
-                  u();
-                }
+                sigtermSignal?.removeEventListener("abort", onSigterm);
+                for (const u of unsubs) u();
                 unsubs.length = 0;
-                if (err !== undefined) {
-                  reject(err);
-                } else {
-                  resolve();
-                }
+                if (err !== undefined) reject(err);
+                else resolve();
               };
 
               const onAbort = () =>
                 finish(new WorkflowYieldSignal("fenced_or_aborted"));
+              const onSigterm = () => finish(new WorkflowSigtermSignal());
               const timer = setTimeout(() => finish(), waitMs);
               combined.addEventListener("abort", onAbort, { once: true });
+              sigtermSignal?.addEventListener("abort", onSigterm, {
+                once: true,
+              });
 
               for (const item of activeEntries) {
                 unsubs.push(item.control.onSettled(() => finish()));
@@ -3710,11 +5095,8 @@ async function executeWorkflowInstance<TRaw>(
                 void channelHub
                   .subscribe(adapter.instanceId, () => finish())
                   .then((u) => {
-                    if (done) {
-                      u();
-                    } else {
-                      unsubs.push(u);
-                    }
+                    if (done) u();
+                    else unsubs.push(u);
                   })
                   .catch(() => undefined);
               }
@@ -3736,7 +5118,6 @@ async function executeWorkflowInstance<TRaw>(
       };
     };
 
-    // `ctx.scope(name, entries, callback)` -> returns `AwaitableEntry<R>`
     const scopeFn = (
       name: string,
       entries: Record<string, unknown>,
@@ -3757,9 +5138,7 @@ async function executeWorkflowInstance<TRaw>(
       let activeControls: readonly InternalEntryControl[] = [];
 
       const notifySettled = () => {
-        for (const fn of settledListeners) {
-          fn();
-        }
+        for (const fn of settledListeners) fn();
         settledListeners.clear();
       };
 
@@ -3781,23 +5160,26 @@ async function executeWorkflowInstance<TRaw>(
           combinedInnerAbort,
         );
 
-        // Start all entries concurrently!
-        for (const ctrl of allControls) {
-          ctrl.start();
-        }
+        activeScopeDepth += 1;
+        for (const ctrl of allControls) ctrl.start();
 
-        let callbackYielded = false;
+        let skipScopeExitCancel = false;
         try {
           return await callback(sctx, handles);
         } catch (err) {
-          if (err instanceof WorkflowYieldSignal) {
-            callbackYielded = true;
+          if (
+            err instanceof WorkflowYieldSignal ||
+            err instanceof WorkflowSigtermSignal
+          ) {
+            skipScopeExitCancel = true;
           }
           throw err;
         } finally {
+          activeScopeDepth -= 1;
           scopeRegistry.leaveChildScope(scopePath, name);
-          // Do NOT cancel durable entries when unwinding for passivation or lease abort!
-          if (!callbackYielded && !abortSignal.aborted) {
+          if (skipScopeExitCancel) {
+            localScopeAbort.abort();
+          } else if (!abortSignal.aborted) {
             for (const ctrl of allControls) {
               if (!ctrl.isConsumed()) {
                 await ctrl.cancelByScopeExit();
@@ -3872,7 +5254,6 @@ async function executeWorkflowInstance<TRaw>(
       return wrapEntry(control);
     };
 
-    // Combinator helpers built directly over `scopeFn` & `select`
     const buildKeyedSuccess = (
       ev: Record<string, unknown>,
       value: unknown,
@@ -3904,11 +5285,8 @@ async function executeWorkflowInstance<TRaw>(
         const assembled: Record<string, unknown> = {};
 
         for (const [k, v] of Object.entries(handles)) {
-          if (Array.isArray(v)) {
-            assembled[k] = new Array(v.length);
-          } else if (v instanceof Map) {
-            assembled[k] = new Map<unknown, unknown>();
-          }
+          if (Array.isArray(v)) assembled[k] = new Array(v.length);
+          else if (v instanceof Map) assembled[k] = new Map<unknown, unknown>();
         }
 
         for await (const ev of sctx.select(handles)) {
@@ -3941,7 +5319,6 @@ async function executeWorkflowInstance<TRaw>(
             },
           };
         }
-
         return { ok: true as const, result: assembled };
       });
 
@@ -3951,7 +5328,6 @@ async function executeWorkflowInstance<TRaw>(
           select(h: unknown): AsyncIterable<Record<string, unknown>>;
         };
         const failures: Record<string, unknown>[] = [];
-
         for await (const ev of sctx.select(handlesRaw)) {
           const outcome = classifyEntryOutcome(ev.result);
           if (outcome.ok) {
@@ -3962,7 +5338,6 @@ async function executeWorkflowInstance<TRaw>(
           }
           failures.push(buildKeyedFailure(ev, outcome.error));
         }
-
         return {
           ok: false as const,
           error: {
@@ -3979,9 +5354,7 @@ async function executeWorkflowInstance<TRaw>(
       entries: Record<string, unknown>,
     ) =>
       scopeFn(name, entries, async (sctxRaw, handlesRaw) => {
-        if (count <= 0) {
-          return { ok: true as const, result: [] };
-        }
+        if (count <= 0) return { ok: true as const, result: [] };
         const sctx = sctxRaw as {
           select(h: unknown): AsyncIterable<Record<string, unknown>>;
         };
@@ -3992,7 +5365,6 @@ async function executeWorkflowInstance<TRaw>(
           else if (v instanceof Map) total += v.size;
           else total += 1;
         }
-
         const completed: Record<string, unknown>[] = [];
         const failures: Record<string, unknown>[] = [];
         let seen = 0;
@@ -4035,7 +5407,6 @@ async function executeWorkflowInstance<TRaw>(
             };
           }
         }
-
         return {
           ok: false as const,
           error: {
@@ -4057,9 +5428,7 @@ async function executeWorkflowInstance<TRaw>(
       entries: Record<string, unknown>,
     ) =>
       scopeFn(name, entries, async (sctxRaw, handlesRaw) => {
-        if (count <= 0) {
-          return [];
-        }
+        if (count <= 0) return [];
         const sctx = sctxRaw as {
           select(h: unknown): AsyncIterable<Record<string, unknown>>;
         };
@@ -4068,9 +5437,7 @@ async function executeWorkflowInstance<TRaw>(
           const outcome = classifyEntryOutcome(ev.result);
           if (outcome.ok) {
             completed.push(buildKeyedSuccess(ev, outcome.value));
-            if (completed.length >= count) {
-              return completed;
-            }
+            if (completed.length >= count) return completed;
           }
         }
         return completed;
@@ -4084,14 +5451,12 @@ async function executeWorkflowInstance<TRaw>(
         const completed: Record<string, unknown>[] = [];
         for await (const ev of sctx.select(handlesRaw)) {
           const outcome = classifyEntryOutcome(ev.result);
-          if (outcome.ok) {
-            completed.push(buildKeyedSuccess(ev, outcome.value));
-          }
+          if (outcome.ok) completed.push(buildKeyedSuccess(ev, outcome.value));
         }
         return completed;
       });
 
-    return {
+    const ctxObj: Record<string, unknown> = {
       workflowId: adapter.instanceId,
       args: decodedArgs,
       logger: replayLogger,
@@ -4103,7 +5468,7 @@ async function executeWorkflowInstance<TRaw>(
       streams: streamsAccessors,
       events: eventsAccessors,
       attributes: attributesAccessors,
-      requests: {},
+      requests: requestsAccessors,
       queues: {},
       topics: {},
       schedules: {},
@@ -4134,6 +5499,12 @@ async function executeWorkflowInstance<TRaw>(
       atMost: atMostFn,
       some: someFn,
     };
+
+    if (compInfo !== undefined) {
+      ctxObj.info = compInfo;
+    }
+
+    return ctxObj;
   };
 
   const rootCtx = buildScopedContext("", []);
@@ -4166,18 +5537,50 @@ async function executeWorkflowInstance<TRaw>(
       });
     });
 
+    const remainingEligible = flattenSagaEntries(sagaEntries).filter(
+      (e) => !compensatedKeys.has(e.key),
+    );
+
     return {
       kind: "completed",
       rawResult: storedResult,
       decodedResult: decodedWorkflowResult,
+      eligibleCompensations: remainingEligible,
     };
   } catch (err) {
     let caughtErr: unknown = err;
+
+    // 1. Graceful `sigterm` (or attached child scope-exit cancellation) -> LIFO unwind!
+    if (caughtErr instanceof WorkflowSigtermSignal) {
+      try {
+        await unwindSagaLifo();
+        const termReason: WorkflowTerminationReason = isChild
+          ? "terminated_by_parent"
+          : "terminated_by_signal";
+        await withCommitLock(async () => {
+          const { events, commands } = drainBufferedToSequenced();
+          await adapter.finalize({
+            status: "terminated",
+            terminationReason: termReason,
+            attributes: attributesState,
+            events: eventsState,
+            patches: patchesState,
+            newEvents: events,
+            outboundCommands: commands,
+          });
+        });
+        return { kind: "terminated", reason: termReason };
+      } catch (unwindErr) {
+        caughtErr = unwindErr;
+      }
+    }
+
+    // 2. Yield / Passivation / Lease fenced / sigkill abort
     if (caughtErr instanceof WorkflowYieldSignal) {
       if (
         caughtErr.reason === "passivated" &&
         !caughtErr.alreadyReleasedLease &&
-        !adapter.isChild
+        isRoot
       ) {
         await flushBatch({
           releaseLease: true,
@@ -4194,6 +5597,7 @@ async function executeWorkflowInstance<TRaw>(
         wakeAt: caughtErr.wakeAt,
       };
     }
+
     if (abortSignal.aborted) {
       return {
         kind: "yielded",
@@ -4203,8 +5607,9 @@ async function executeWorkflowInstance<TRaw>(
       };
     }
 
-    // Declared ExplicitError -> terminal `failed`
+    // 3. Declared ExplicitError -> LIFO compensation unwind, then terminal `failed`!
     if (
+      !isComp &&
       caughtErr instanceof ExplicitError &&
       Object.prototype.hasOwnProperty.call(declaredErrorDefs, caughtErr.code)
     ) {
@@ -4221,6 +5626,8 @@ async function executeWorkflowInstance<TRaw>(
                   `${wfDef.name}.errors.${explicitErr.code}`,
                 )
               : explicitErr.details;
+
+        await unwindSagaLifo();
 
         await withCommitLock(async () => {
           const { events, commands } = drainBufferedToSequenced();
@@ -4246,12 +5653,30 @@ async function executeWorkflowInstance<TRaw>(
           message: explicitErr.message,
           details: validatedDetails,
         };
-      } catch (validationFault) {
-        caughtErr = validationFault;
+      } catch (unwindOrValidationFault) {
+        if (unwindOrValidationFault instanceof WorkflowYieldSignal) {
+          if (
+            unwindOrValidationFault.reason === "passivated" &&
+            !unwindOrValidationFault.alreadyReleasedLease &&
+            isRoot
+          ) {
+            await flushBatch({
+              releaseLease: true,
+              wakeAt: unwindOrValidationFault.wakeAt ?? FAR_FUTURE_WAKE_AT,
+            }).catch(() => undefined);
+          }
+          return {
+            kind: "yielded",
+            reason: unwindOrValidationFault.reason,
+            alreadyReleasedLease: unwindOrValidationFault.alreadyReleasedLease,
+            wakeAt: unwindOrValidationFault.wakeAt,
+          };
+        }
+        caughtErr = unwindOrValidationFault;
       }
     }
 
-    // Any other throw -> Execution Halt (`status = 'halted'`)
+    // 4. Any other throw -> Execution Halt (`status = 'halted'`)
     const fault =
       caughtErr instanceof Error ? caughtErr : new Error(String(caughtErr));
 
@@ -4279,6 +5704,8 @@ async function executeWorkflowInstance<TRaw>(
       errorType: fault.name,
       errorMessage: fault.message,
     };
+  } finally {
+    instanceStopAbort.abort();
   }
 }
 
@@ -4296,28 +5723,30 @@ export interface RunClaimedWorkflowOptions<TRaw> {
   readonly defaultEvictAfterSeconds?: number | null;
   readonly logger?: WorkflowLogger;
   readonly abortSignal: AbortSignal;
+  readonly sigtermSignal?: AbortSignal;
+  readonly registerCompSkipAbort?: (
+    compId: string,
+    ctrl: AbortController,
+  ) => () => void;
 }
 
-/**
- * Execute or resume one claimed root workflow instance through replay, I/O,
- * structured concurrency scopes, attached child workflows, external workflows,
- * passivation, halts, or terminal finalization.
- */
 export async function runClaimedWorkflow<TRaw>(
   opts: RunClaimedWorkflowOptions<TRaw>,
 ): Promise<void> {
   const wfDef = opts.definition as unknown as RawRuntimeWorkflowDef;
   const { backend, snapshot } = opts;
   const channelHub = new ChannelNotificationHub(backend, wfDef.name);
+  const definitionLookup = buildWorkflowDefinitionLookup(wfDef);
 
   const rootAdapter: ExecutionInstanceAdapter = {
-    isChild: false,
+    instanceKind: "root",
     instanceId: snapshot.id,
     rootDefinitionName: wfDef.name,
     rootWorkflowId: snapshot.id,
     rootExpectedLeaseEpoch: snapshot.leaseEpoch,
     definitionName: wfDef.name,
     idempotencyKey: snapshot.idempotencyKey,
+    sigtermRequested: snapshot.sigtermRequested,
     seed: snapshot.seed,
     args: snapshot.args,
     attributes: snapshot.attributes,
@@ -4403,6 +5832,7 @@ export async function runClaimedWorkflow<TRaw>(
     await executeWorkflowInstance({
       backend,
       wfDef,
+      definitionLookup,
       adapter: rootAdapter,
       channelHub,
       executorId: opts.executorId,
@@ -4411,6 +5841,8 @@ export async function runClaimedWorkflow<TRaw>(
       defaultEvictAfterSeconds: opts.defaultEvictAfterSeconds,
       logger: opts.logger,
       abortSignal: opts.abortSignal,
+      sigtermSignal: opts.sigtermSignal,
+      registerCompSkipAbort: opts.registerCompSkipAbort,
     });
   } finally {
     await channelHub.close();

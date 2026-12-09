@@ -145,7 +145,12 @@ export class WorkflowEngine<
   >();
   private readonly activeRuns = new Map<
     string,
-    { readonly promise: Promise<void>; readonly abort: AbortController }
+    {
+      readonly promise: Promise<void>;
+      readonly abort: AbortController;
+      readonly sigtermAbort: AbortController;
+      readonly compSkipAborts: Map<string, AbortController>;
+    }
   >();
   private gcInterval: NodeJS.Timeout | null = null;
   private pumpInterval: NodeJS.Timeout | null = null;
@@ -204,6 +209,21 @@ export class WorkflowEngine<
           const wfId = parts[parts.length - 1];
           if (wfId) {
             this.activeRuns.get(wfId)?.abort.abort();
+          }
+        } else if (payload.startsWith("sigterm:")) {
+          const parts = payload.split(":");
+          const wfId = parts[parts.length - 1];
+          if (wfId) {
+            this.activeRuns.get(wfId)?.sigtermAbort.abort();
+          }
+        } else if (payload.startsWith("comp_skip:")) {
+          const parts = payload.split(":");
+          if (parts.length >= 4) {
+            const compId = parts[parts.length - 1];
+            const wfId = parts[parts.length - 2];
+            if (wfId && compId) {
+              this.activeRuns.get(wfId)?.compSkipAborts.get(compId)?.abort();
+            }
           }
         }
         this.schedulePump();
@@ -269,7 +289,10 @@ export class WorkflowEngine<
       active.abort.abort();
     }
 
-    const activePromises = [...this.activeRuns.values()].map((r) => r.promise);
+    const activePromises = [
+      this.stopAllRegisteredWorkers(),
+      ...[...this.activeRuns.values()].map((r) => r.promise),
+    ];
     if (activePromises.length > 0) {
       const drain = Promise.allSettled(activePromises);
       if (options?.signal) {
@@ -356,6 +379,8 @@ export class WorkflowEngine<
         for (const snapshot of claimed) {
           if (this.isShutdown) return;
           const runAbort = new AbortController();
+          const runSigtermAbort = new AbortController();
+          const compSkipAborts = new Map<string, AbortController>();
           const runPromise = runClaimedWorkflow({
             backend,
             definition: wfDef,
@@ -367,6 +392,15 @@ export class WorkflowEngine<
             defaultEvictAfterSeconds: this.config.defaultEvictAfterSeconds,
             logger: this.config.logger,
             abortSignal: runAbort.signal,
+            sigtermSignal: runSigtermAbort.signal,
+            registerCompSkipAbort: (compId, ctrl) => {
+              compSkipAborts.set(compId, ctrl);
+              return () => {
+                if (compSkipAborts.get(compId) === ctrl) {
+                  compSkipAborts.delete(compId);
+                }
+              };
+            },
           })
             .catch((err) => {
               this.config.logger?.error("Unhandled worker runner error", {
@@ -382,6 +416,8 @@ export class WorkflowEngine<
           this.activeRuns.set(snapshot.id, {
             promise: runPromise,
             abort: runAbort,
+            sigtermAbort: runSigtermAbort,
+            compSkipAborts,
           });
         }
       }
