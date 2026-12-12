@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type {
   Attempt,
   AttributeGetNowaitResult,
@@ -7,9 +7,7 @@ import type {
   CompensationBlockStatus,
   CompensationId,
   DeadLetterId,
-  DeadLetterPurgeOutcome,
   DeadLetterReason,
-  DeadLetterRetryOutcome,
   DeadLetterRow,
   EventCheckResult,
   HaltRecord,
@@ -61,18 +59,15 @@ import {
   type ChildWorkflowTerminateInput,
   type ChildWorkflowUpsertInput,
   type ClaimedChildWorkflowSnapshot,
-  type ClaimedQueueTask,
   type ClaimedRequestCompTask,
   type ClaimedRequestTask,
   type ClaimedScheduleTask,
   type ClaimedStepCompensationSnapshot,
   type ClaimedWorkflowSnapshot,
   type CompleteScheduleTickInput,
-  type DeadLetterRetrySpec,
   type FetchTopicRecordsInput,
   type FetchTopicRecordsResult,
   type PrimitivePlaneTarget,
-  type QueueAttemptFailureInput,
   type RequestAttemptFailureInput,
   type RequestCancelResult,
   type RequestCompAttemptFailureInput,
@@ -112,11 +107,16 @@ import {
   toDate,
   toDateOrNull,
 } from "./codec";
-import { QueueRuntime } from "./queue-runtime";
 import {
-  TableNaming,
+  createBackendContext,
+  type BackendContext,
+  type RequestChannelPrefix,
+} from "./context";
+import { queueMethods } from "./queues";
+import {
   quotePgIdentifier,
   type TableNameOverrides,
+  type TableNaming,
 } from "./table-names";
 import {
   ensurePostgresCatalogSchema,
@@ -537,86 +537,41 @@ const SCHED_ARCHIVE_STATUSES = new Set(["deleted"]);
 // POSTGRES STORAGE BACKEND IMPLEMENTATION
 // =============================================================================
 
-export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
+export class PostgresStorageBackend<TRaw> {
   private readonly transport: SqlTransport<TRaw>;
   private readonly schemaName: string;
   private readonly engineChannel: string;
   private readonly naming: TableNaming;
-  private readonly queues: QueueRuntime<TRaw>;
 
-  constructor(
-    transport: SqlTransport<TRaw>,
-    schemaName: string,
-    tableNames: TableNameOverrides = {},
-  ) {
-    this.transport = transport;
-    this.schemaName = schemaName;
-    this.naming = new TableNaming(tableNames);
-    this.queues = new QueueRuntime(transport, schemaName, this.naming);
-    const schemaHash = createHash("sha256")
-      .update(schemaName)
-      .digest("hex")
-      .slice(0, 8);
-    this.engineChannel = `nt_eng_${schemaHash}`;
+  constructor(private readonly ctx: BackendContext<TRaw>) {
+    this.transport = ctx.transport;
+    this.schemaName = ctx.schemaName;
+    this.naming = ctx.naming;
+    this.engineChannel = ctx.channels.engine;
   }
 
   private wfSettlementChannel(definitionName: string): string {
-    const schemaHash = createHash("sha256")
-      .update(this.schemaName)
-      .digest("hex")
-      .slice(0, 6);
-    return `nt_${schemaHash}_${this.naming.workflowTableNames(definitionName).base}`;
+    return this.ctx.channels.workflowSettlement(definitionName);
   }
 
   private wfWatchChannel(definitionName: string): string {
-    const schemaHash = createHash("sha256")
-      .update(this.schemaName)
-      .digest("hex")
-      .slice(0, 6);
-    return `ntw_${schemaHash}_${this.naming.workflowTableNames(definitionName).base}`;
+    return this.ctx.channels.workflowWatch(definitionName);
   }
 
   private wfChannelNotifyChannel(definitionName: string): string {
-    const schemaHash = createHash("sha256")
-      .update(this.schemaName)
-      .digest("hex")
-      .slice(0, 6);
-    return `ntc_${schemaHash}_${this.naming.workflowTableNames(definitionName).base}`;
+    return this.ctx.channels.workflowChannelMessage(definitionName);
   }
 
-  private reqChannel(
-    prefix: "ntr" | "ntrs" | "ntra" | "ntrc" | "ntrcs" | "ntrca",
-    requestName: string,
-  ): string {
-    const schemaHash = createHash("sha256")
-      .update(this.schemaName)
-      .digest("hex")
-      .slice(0, 6);
-    return `${prefix}_${schemaHash}_${this.naming.requestTableNames(requestName).base}`;
-  }
-
-  private queueChannel(queueName: string): string {
-    const schemaHash = createHash("sha256")
-      .update(this.schemaName)
-      .digest("hex")
-      .slice(0, 6);
-    return `ntq_${schemaHash}_${this.naming.queueTableNames(queueName).base}`;
+  private reqChannel(prefix: RequestChannelPrefix, requestName: string): string {
+    return this.ctx.channels.request(prefix, requestName);
   }
 
   private topicChannel(topicName: string): string {
-    const schemaHash = createHash("sha256")
-      .update(this.schemaName)
-      .digest("hex")
-      .slice(0, 6);
-    return `ntt_${schemaHash}_${this.naming.topicTableNames(topicName).base}`;
+    return this.ctx.channels.topic(topicName);
   }
 
   private scheduleChannel(scheduleName: string): string {
-    const schemaHash = createHash("sha256")
-      .update(this.schemaName)
-      .digest("hex")
-      .slice(0, 6);
-    return `nts_${schemaHash}_${this.naming.scheduleTableNames(scheduleName).base}`;
+    return this.ctx.channels.schedule(scheduleName);
   }
 
   private q(tableName: string): string {
@@ -3506,7 +3461,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
             ],
           );
           await tx.query("SELECT pg_notify($1::text, $2::text)", [
-            this.queueChannel(cmd.queueName),
+            this.ctx.channels.queue(cmd.queueName),
             msgId,
           ]);
           break;
@@ -6585,85 +6540,6 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   // ---------------------------------------------------------------------------
-  // QUEUE RUNTIME & DEAD-LETTER OPERATOR ACTIONS
-  // ---------------------------------------------------------------------------
-
-  expireOverdueQueueMessages(queueName: string): Promise<number> {
-    return this.queues.expireOverdueMessages(queueName);
-  }
-
-  claimEligibleQueueMessages(
-    queueName: string,
-    workerId: string,
-    leaseSeconds: number,
-    limit: number,
-  ): Promise<readonly ClaimedQueueTask[]> {
-    return this.queues.claimEligibleMessages(
-      queueName,
-      workerId,
-      leaseSeconds,
-      limit,
-    );
-  }
-
-  completeQueueMessageAttempt(
-    queueName: string,
-    messageId: string,
-    attemptNumber: number,
-  ): Promise<boolean> {
-    return this.queues.completeMessageAttempt(
-      queueName,
-      messageId,
-      attemptNumber,
-    );
-  }
-
-  recordQueueAttemptFailure(input: QueueAttemptFailureInput): Promise<boolean> {
-    return this.queues.recordAttemptFailure(input);
-  }
-
-  async retryDeadLetter(
-    raw: TRaw,
-    queueName: string,
-    deadLetterId: string,
-    spec?: DeadLetterRetrySpec,
-  ): Promise<DeadLetterRetryOutcome> {
-    const exec = this.execFor(raw);
-    const retried = await this.queues.retryDeadLetter(
-      exec,
-      queueName,
-      deadLetterId,
-      spec,
-    );
-    if (!retried) return { status: "not_found" };
-    await exec.query("SELECT pg_notify($1::text, $2::text)", [
-      this.queueChannel(queueName),
-      deadLetterId,
-    ]);
-    return { status: "retried" };
-  }
-
-  async purgeDeadLetter(
-    raw: TRaw,
-    queueName: string,
-    deadLetterId: string,
-  ): Promise<DeadLetterPurgeOutcome> {
-    const purged = await this.queues.purgeDeadLetter(
-      this.execFor(raw),
-      queueName,
-      deadLetterId,
-    );
-    return { status: purged ? "purged" : "not_found" };
-  }
-
-  async subscribeQueueNotify(
-    queueName: string,
-    callback: (payload: string) => void,
-  ): Promise<() => Promise<void>> {
-    return this.transport.listen(this.queueChannel(queueName), callback);
-  }
-
-  // ---------------------------------------------------------------------------
   // TOPIC RUNTIME & CONSUMER OPERATOR ACTIONS
   // ---------------------------------------------------------------------------
 
@@ -7335,7 +7211,11 @@ export function createSqlStorageDriver<TRaw>(
   schemaName = "workflows",
   tableNames: TableNameOverrides = {},
 ): BackendStorageDriver<TRaw> {
-  const backend = new PostgresStorageBackend(transport, schemaName, tableNames);
+  const ctx = createBackendContext(transport, schemaName, tableNames);
+  const backend: StorageBackend<TRaw> = Object.assign(
+    new PostgresStorageBackend(ctx),
+    queueMethods(ctx),
+  );
 
   return {
     [STORAGE_BACKEND_SYMBOL]: backend,
@@ -7374,7 +7254,7 @@ export function createSqlStorageDriver<TRaw>(
     },
 
     async close(): Promise<void> {
-      await backend.close();
+      await transport.close();
     },
   };
 }

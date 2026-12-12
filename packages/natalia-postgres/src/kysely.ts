@@ -12,8 +12,11 @@ import {
   type PluginTransformResultArgs,
   type QueryResult,
   type RootOperationNode,
+  type RawBuilder,
   type UnknownRow,
+  sql,
 } from "kysely";
+import { encodeJsonbParam } from "./codec";
 import type { SqlExecutor, SqlQueryResult } from "./sql-transport";
 
 /**
@@ -89,4 +92,39 @@ export function run<TRow>(
 ): Promise<SqlQueryResult<TRow>> {
   const compiled = query.compile();
   return exec.query<TRow>(compiled.sql, compiled.parameters);
+}
+
+/** The database clock; prefer it to a client-side `new Date()`. */
+export const now = sql<Date>`now()`;
+
+export function secondsFromNow(seconds: number): RawBuilder<Date> {
+  return sql<Date>`now() + make_interval(secs => ${seconds}::double precision)`;
+}
+
+/** A JSONB value; `undefined` is stored as SQL NULL. */
+export function jsonb(value: unknown): RawBuilder<string> {
+  return sql<string>`${encodeJsonbParam(value)}::jsonb`;
+}
+
+export function timestamptz<T extends Date | null>(value: T): RawBuilder<T> {
+  return sql<T>`${value === null ? null : value.toISOString()}::timestamptz`;
+}
+
+export async function notify(
+  exec: SqlExecutor,
+  channel: string,
+  payload: string,
+): Promise<void> {
+  await exec.query("SELECT pg_notify($1::text, $2::text)", [channel, payload]);
+}
+
+/** Hold a transaction-scoped advisory lock on `key` until commit or rollback. */
+export async function advisoryXactLock(
+  exec: SqlExecutor,
+  key: string,
+): Promise<void> {
+  await exec.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+    [key],
+  );
 }

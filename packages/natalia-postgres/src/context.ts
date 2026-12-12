@@ -1,0 +1,81 @@
+import { createHash } from "node:crypto";
+import type { SqlExecutor, SqlTransport } from "./sql-transport";
+import { TableNaming, type TableNameOverrides } from "./table-names";
+
+export type RequestChannelPrefix =
+  | "ntr"
+  | "ntrs"
+  | "ntra"
+  | "ntrc"
+  | "ntrcs"
+  | "ntrca";
+
+/** LISTEN/NOTIFY channel names, unique to one schema. */
+export class ChannelNames {
+  /** Announces newly started workflows to engines. */
+  readonly engine: string;
+  private readonly schemaTag: string;
+
+  constructor(
+    schemaName: string,
+    private readonly naming: TableNaming,
+  ) {
+    const hash = createHash("sha256").update(schemaName).digest("hex");
+    this.engine = `nt_eng_${hash.slice(0, 8)}`;
+    this.schemaTag = hash.slice(0, 6);
+  }
+
+  workflowSettlement(definitionName: string): string {
+    return `nt_${this.schemaTag}_${this.naming.workflowTableNames(definitionName).base}`;
+  }
+
+  workflowWatch(definitionName: string): string {
+    return `ntw_${this.schemaTag}_${this.naming.workflowTableNames(definitionName).base}`;
+  }
+
+  workflowChannelMessage(definitionName: string): string {
+    return `ntc_${this.schemaTag}_${this.naming.workflowTableNames(definitionName).base}`;
+  }
+
+  request(prefix: RequestChannelPrefix, requestName: string): string {
+    return `${prefix}_${this.schemaTag}_${this.naming.requestTableNames(requestName).base}`;
+  }
+
+  queue(queueName: string): string {
+    return `ntq_${this.schemaTag}_${this.naming.queueTableNames(queueName).base}`;
+  }
+
+  topic(topicName: string): string {
+    return `ntt_${this.schemaTag}_${this.naming.topicTableNames(topicName).base}`;
+  }
+
+  schedule(scheduleName: string): string {
+    return `nts_${this.schemaTag}_${this.naming.scheduleTableNames(scheduleName).base}`;
+  }
+}
+
+/** What every part of the backend needs to reach the database. */
+export interface BackendContext<TRaw> {
+  readonly transport: SqlTransport<TRaw>;
+  readonly schemaName: string;
+  readonly naming: TableNaming;
+  readonly channels: ChannelNames;
+  /** The executor of an operator session, or the pool when `raw` is absent. */
+  execFor(raw?: TRaw): SqlExecutor;
+}
+
+export function createBackendContext<TRaw>(
+  transport: SqlTransport<TRaw>,
+  schemaName: string,
+  tableNames: TableNameOverrides = {},
+): BackendContext<TRaw> {
+  const naming = new TableNaming(tableNames);
+  return {
+    transport,
+    schemaName,
+    naming,
+    channels: new ChannelNames(schemaName, naming),
+    execFor: (raw) =>
+      raw !== undefined ? transport.executorFromRaw(raw) : transport,
+  };
+}
