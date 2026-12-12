@@ -1,0 +1,116 @@
+import type { RuntimeClock } from "../internal/clock";
+import {
+  STORAGE_BACKEND_SYMBOL,
+  type BackendStorageDriver,
+  type StorageBackend,
+  type StorageSchemaCatalog,
+} from "../internal/storage-backend";
+import type { OperatorSession, SessionCapabilities } from "../types";
+import { createMessagingOps, sweepExpiredMessagingRows } from "./memory/messaging";
+import { createRequestOps, sweepExpiredRequestRows } from "./memory/requests";
+import { MemoryStore, type MemoryTransaction } from "./memory/store";
+import { createWorkflowOps, sweepExpiredWorkflowRows } from "./memory/workflows";
+
+export type { MemoryTransaction } from "./memory/store";
+
+export interface MemoryDriverConfig {
+  /**
+   * Time source for every timestamp, deadline, and eligibility check.
+   * Defaults to the system clock; pass a `VirtualClock` to control time.
+   */
+  readonly clock?: RuntimeClock;
+}
+
+export interface MemoryStorageDriver
+  extends BackendStorageDriver<MemoryTransaction> {
+  /**
+   * Run `fn` atomically. The `tx` handle is accepted by
+   * `client.adoptSession(tx)`; a throw rolls every change back.
+   */
+  transaction<R>(fn: (tx: MemoryTransaction) => Promise<R>): Promise<R>;
+}
+
+const MEMORY_CAPABILITIES: SessionCapabilities = {
+  atomic: true,
+  isolated: true,
+};
+
+export function createMemoryBackend(
+  store: MemoryStore,
+): StorageBackend<MemoryTransaction> {
+  return {
+    clock: store.clock,
+
+    async ensureSchema(catalog: StorageSchemaCatalog): Promise<void> {
+      store.catalog = catalog;
+    },
+
+    async runGarbageCollection(
+      catalog: StorageSchemaCatalog,
+      batchSize = 1000,
+    ): Promise<number> {
+      await store.enter();
+      return (
+        sweepExpiredWorkflowRows(store, catalog, batchSize) +
+        sweepExpiredRequestRows(store, catalog, batchSize) +
+        sweepExpiredMessagingRows(store, catalog, batchSize)
+      );
+    },
+
+    async close(): Promise<void> {
+      store.close();
+    },
+
+    ...createWorkflowOps(store),
+    ...createRequestOps(store),
+    ...createMessagingOps(store),
+  };
+}
+
+/**
+ * Create a storage driver that keeps all state in process memory.
+ *
+ * Intended for tests: it needs no database, starts instantly, and with a
+ * `VirtualClock` makes sleeps, deadlines, retries, and schedules deterministic.
+ * State is lost when the process exits.
+ */
+export function createMemoryDriver(
+  config: MemoryDriverConfig = {},
+): MemoryStorageDriver {
+  return createMemoryDriverFromStore(new MemoryStore(config.clock));
+}
+
+/** Build a driver over an existing store (test harnesses keep the store). */
+export function createMemoryDriverFromStore(
+  store: MemoryStore,
+): MemoryStorageDriver {
+  const backend = createMemoryBackend(store);
+
+  return {
+    [STORAGE_BACKEND_SYMBOL]: backend,
+
+    transaction: (fn) => store.transaction(fn),
+
+    session<R>(
+      fn: (session: OperatorSession<MemoryTransaction, "engine">) => Promise<R>,
+    ): Promise<R> {
+      return store.transaction((raw) =>
+        fn({ capabilities: MEMORY_CAPABILITIES, origin: "engine", raw }),
+      );
+    },
+
+    adoptSession(
+      raw: MemoryTransaction,
+    ): OperatorSession<MemoryTransaction, "adopted"> {
+      return { capabilities: MEMORY_CAPABILITIES, origin: "adopted", raw };
+    },
+
+    async ensureSchema(catalog: StorageSchemaCatalog): Promise<void> {
+      await backend.ensureSchema(catalog);
+    },
+
+    async close(): Promise<void> {
+      store.close();
+    },
+  };
+}

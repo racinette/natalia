@@ -22,3 +22,83 @@ export class SessionClosedError extends Error {
     this.name = "SessionClosedError";
   }
 }
+
+export type UnmockedDependencyKind =
+  | "step"
+  | "step_compensation"
+  | "request"
+  | "request_compensation"
+  | "child_workflow";
+
+/**
+ * Thrown by `natalia/testing` harnesses when the code under test invokes a
+ * step, step compensation, request, request compensation, or child workflow
+ * that was not mocked.
+ */
+export class UnmockedDependencyError extends Error {
+  readonly kind: UnmockedDependencyKind;
+  readonly slot: string;
+  readonly definitionName: string;
+
+  constructor(
+    kind: UnmockedDependencyKind,
+    slot: string,
+    definitionName: string,
+  ) {
+    super(
+      `Unmocked ${kind} "${slot}" (definition "${definitionName}") was invoked during a test`,
+    );
+    this.name = "UnmockedDependencyError";
+    this.kind = kind;
+    this.slot = slot;
+    this.definitionName = definitionName;
+  }
+}
+
+/** Thrown when an auto-advancing test clock exceeds `maxAutoAdvances`. */
+export class AutoClockLimitError extends Error {
+  readonly limit: number;
+
+  constructor(limit: number) {
+    super(
+      `Auto-advancing virtual clock exceeded maxAutoAdvances (${limit}). Check for an unbounded sleep/ticks loop or switch to manual clock mode.`,
+    );
+    this.name = "AutoClockLimitError";
+    this.limit = limit;
+  }
+}
+
+/**
+ * Thrown when a run on an auto-advancing clock is waiting on a channel or a
+ * manually resolved request and no timer is left to advance to.
+ */
+export class WorkflowIdleTimeoutError extends Error {
+  constructor(workflowName: string) {
+    super(
+      `Workflow "${workflowName}" is waiting on a channel or manual request with no pending timers. Use harness.start() to drive it interactively, or provide a mock.`,
+    );
+    this.name = "WorkflowIdleTimeoutError";
+  }
+}
+
+/** Thrown by a test run when the workflow (or one of its blocks) halts on an unhandled error. */
+export class WorkflowHaltedInTestError extends Error {
+  readonly errorType: string | null;
+  readonly errorMessage: string | null;
+  readonly errorStacktrace: string | null;
+
+  constructor(
+    what: string,
+    errorType: string | null,
+    errorMessage: string | null,
+    errorStacktrace: string | null,
+  ) {
+    super(
+      `${what} halted: ${errorType ?? "Error"}: ${errorMessage ?? "(no message)"}`,
+    );
+    this.name = "WorkflowHaltedInTestError";
+    this.errorType = errorType;
+    this.errorMessage = errorMessage;
+    this.errorStacktrace = errorStacktrace;
+  }
+}

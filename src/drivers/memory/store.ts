@@ -1,0 +1,370 @@
+import { randomUUID } from "node:crypto";
+import { SYSTEM_CLOCK, type RuntimeClock } from "../../internal/clock";
+import { SessionClosedError } from "../../internal/errors";
+import {
+  evaluatePredicateInMemory,
+  projectRowFields,
+  sortRowsInMemory,
+} from "../../internal/predicate-eval";
+import type {
+  BackendQuerySpec,
+  ScheduleCreateRecordInput,
+  ScheduleCreateRecordResult,
+  StorageSchemaCatalog,
+  WorkflowOutboundCommand,
+  WorkflowStartRecordInput,
+  WorkflowStartRecordResult,
+} from "../../internal/storage-backend";
+import type { Predicate, SearchSort, WhereTemplateRecord } from "../../types";
+
+// =============================================================================
+// MEMORY TRANSACTION — the adoptable raw session handle (`TRaw`)
+// =============================================================================
+
+/**
+ * Raw transaction handle of the in-memory driver. Obtained from
+ * `driver.transaction(async (tx) => ...)` and accepted by `client.adoptSession(tx)`.
+ */
+export interface MemoryTransaction {
+  readonly kind: "natalia.memoryTransaction";
+  readonly id: number;
+}
+
+interface OpenTransaction {
+  readonly handle: MemoryTransaction;
+  readonly snapshot: Map<string, unknown>;
+  readonly pendingNotifications: { channel: string; payload: string }[];
+  readonly done: Promise<void>;
+  readonly release: () => void;
+}
+
+// =============================================================================
+// CROSS-DOMAIN LINKS
+//
+// The backend is split into domain modules (workflows, requests, messaging).
+// Each module owns its tables privately and registers the few synchronous
+// operations other domains need here. A link must never await.
+// =============================================================================
+
+type OutboundOf<K extends WorkflowOutboundCommand["kind"]> = Extract<
+  WorkflowOutboundCommand,
+  { readonly kind: K }
+>;
+
+export interface MemoryLinks {
+  // --- owned by the workflows module ---
+  /** Idempotent root workflow start (same semantics as `startWorkflow`). */
+  startWorkflowRecord(input: WorkflowStartRecordInput): WorkflowStartRecordResult;
+  /**
+   * Make a parked root workflow claimable now (`wake_at = now` when it is
+   * `running` with no lease owner) and notify the engine wakeup channel with
+   * `payload`.
+   */
+  wakeWorkflow(definitionName: string, workflowId: string, payload: string): void;
+  /** Resolve a root workflow id (live or archived) from an id or idempotency key. */
+  resolveWorkflowId(
+    definitionName: string,
+    key: { readonly id?: string; readonly idempotencyKey?: string },
+  ): string | undefined;
+
+  // --- owned by the messaging module ---
+  enqueueQueueMessage(cmd: OutboundOf<"queue_enqueue">): void;
+  publishTopicRecord(cmd: OutboundOf<"topic_publish">): void;
+  createScheduleRecord(input: ScheduleCreateRecordInput): ScheduleCreateRecordResult;
+  pauseScheduleRecord(scheduleName: string, idempotencyKey: string): void;
+  resumeScheduleRecord(
+    scheduleName: string,
+    idempotencyKey: string,
+    nextTickAt?: Date | null,
+  ): void;
+  deleteScheduleRecord(scheduleName: string, idempotencyKey: string): void;
+}
+
+/** Timestamps at or beyond this are "parked forever" and never get a wake timer. */
+const FAR_FUTURE_THRESHOLD_MS = Date.UTC(9000, 0, 1);
+
+// =============================================================================
+// MEMORY STORE
+// =============================================================================
+
+/**
+ * Shared state container of the in-memory storage backend.
+ *
+ * - All table state lives in `state(key, init)` slots and must be plain,
+ *   structured-cloneable data (objects, arrays, `Map`, `Set`, `Date`,
+ *   primitives): transactions roll back by restoring a `structuredClone`.
+ * - Every backend method starts with `await store.enter(raw)` and then runs
+ *   synchronously to completion, which makes each method atomic.
+ * - Notifications mirror PostgreSQL `LISTEN`/`NOTIFY`: delivered asynchronously,
+ *   and only after the surrounding transaction commits.
+ */
+export class MemoryStore {
+  readonly clock: RuntimeClock;
+  catalog: StorageSchemaCatalog | null = null;
+  readonly links: Partial<MemoryLinks> = {};
+
+  private data = new Map<string, unknown>();
+  private readonly subscribers = new Map<string, Set<(payload: string) => void>>();
+  private openTx: OpenTransaction | null = null;
+  private nextTxId = 1;
+  private closed = false;
+  private activity = 0;
+
+  constructor(clock: RuntimeClock = SYSTEM_CLOCK) {
+    this.clock = clock;
+  }
+
+  // --- time & ids ------------------------------------------------------------
+
+  nowMs(): number {
+    return this.clock.now();
+  }
+
+  now(): Date {
+    return new Date(this.clock.now());
+  }
+
+  newId(): string {
+    return randomUUID();
+  }
+
+  /**
+   * Monotonic integer sequence scoped to `name` (rolls back with the
+   * surrounding transaction). First value is 1.
+   */
+  nextSeq(name: string): number {
+    const seqs = this.state("__sequences", () => new Map<string, number>())();
+    const next = (seqs.get(name) ?? 0) + 1;
+    seqs.set(name, next);
+    return next;
+  }
+
+  // --- table state -----------------------------------------------------------
+
+  /**
+   * Declare a state slot. Returns an accessor that must be called on every use
+   * (never cache its result across calls: a rollback replaces the object).
+   */
+  state<T>(key: string, init: () => T): () => T {
+    return () => {
+      let value = this.data.get(key) as T | undefined;
+      if (value === undefined) {
+        value = init();
+        this.data.set(key, value);
+      }
+      return value;
+    };
+  }
+
+  /** Link accessor that fails loudly when the owning module is not wired. */
+  link<K extends keyof MemoryLinks>(name: K): MemoryLinks[K] {
+    const fn = this.links[name];
+    if (!fn) {
+      throw new Error(`Memory backend link "${name}" is not registered`);
+    }
+    return fn as MemoryLinks[K];
+  }
+
+  // --- transactions ----------------------------------------------------------
+
+  /**
+   * Gate every backend method: resolves immediately unless another operator
+   * transaction is open, in which case it waits for that transaction to end.
+   * Pass the method's `raw` handle so calls made inside the transaction proceed.
+   */
+  async enter(raw?: MemoryTransaction): Promise<void> {
+    this.activity += 1;
+    if (raw !== undefined) {
+      if (this.openTx?.handle !== raw) {
+        throw new SessionClosedError();
+      }
+      return;
+    }
+    while (this.openTx) {
+      await this.openTx.done;
+    }
+  }
+
+  async transaction<R>(fn: (tx: MemoryTransaction) => Promise<R>): Promise<R> {
+    while (this.openTx) {
+      await this.openTx.done;
+    }
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tx: OpenTransaction = {
+      handle: { kind: "natalia.memoryTransaction", id: this.nextTxId++ },
+      snapshot: structuredClone(this.data),
+      pendingNotifications: [],
+      done,
+      release,
+    };
+    this.openTx = tx;
+    try {
+      const result = await fn(tx.handle);
+      this.openTx = null;
+      for (const n of tx.pendingNotifications) {
+        this.deliver(n.channel, n.payload);
+      }
+      return result;
+    } catch (err) {
+      this.data = tx.snapshot;
+      this.openTx = null;
+      throw err;
+    } finally {
+      tx.release();
+    }
+  }
+
+  // --- introspection for test harnesses ---------------------------------------
+
+  /** Counter that moves whenever a backend method runs or a notification fires. */
+  activityCount(): number {
+    return this.activity;
+  }
+
+  /** Deep copy of all table state. */
+  exportData(): Map<string, unknown> {
+    return structuredClone(this.data);
+  }
+
+  /** Replace all table state with a copy of `data` (from `exportData`). */
+  importData(data: Map<string, unknown>): void {
+    this.data = structuredClone(data);
+  }
+
+  // --- notifications ---------------------------------------------------------
+
+  async subscribe(
+    channel: string,
+    callback: (payload: string) => void,
+  ): Promise<() => Promise<void>> {
+    let subs = this.subscribers.get(channel);
+    if (!subs) {
+      subs = new Set();
+      this.subscribers.set(channel, subs);
+    }
+    subs.add(callback);
+    return async () => {
+      subs.delete(callback);
+    };
+  }
+
+  notify(channel: string, payload: string): void {
+    if (this.openTx) {
+      this.openTx.pendingNotifications.push({ channel, payload });
+      return;
+    }
+    this.deliver(channel, payload);
+  }
+
+  /**
+   * Notify `channel` once the clock reaches `when` (a row becoming eligible in
+   * the future: workflow `wake_at`, retry backoff, queue delay, schedule tick).
+   *
+   * Only virtual clocks get a timer; under the system clock the engine and
+   * workers poll, exactly as they do against PostgreSQL.
+   */
+  notifyAt(when: Date | null | undefined, channel: string, payload: string): void {
+    if (!when || !this.clock.isVirtual) return;
+    const atMs = when.getTime();
+    if (atMs >= FAR_FUTURE_THRESHOLD_MS) return;
+    this.clock.setTimeout(
+      () => {
+        if (!this.closed) this.deliver(channel, payload);
+      },
+      Math.max(0, atMs - this.clock.now()),
+    );
+  }
+
+  private deliver(channel: string, payload: string): void {
+    this.activity += 1;
+    queueMicrotask(() => {
+      if (this.closed) return;
+      this.activity += 1;
+      const subs = this.subscribers.get(channel);
+      if (!subs) return;
+      for (const cb of [...subs]) {
+        cb(payload);
+      }
+    });
+  }
+
+  close(): void {
+    this.closed = true;
+    this.subscribers.clear();
+  }
+}
+
+// =============================================================================
+// SHARED HELPERS FOR DOMAIN MODULES
+// =============================================================================
+
+/** Notification channel names shared across domain modules. */
+export const MEMORY_CHANNELS = {
+  engine: "engine",
+  workflowSettlement: (definitionName: string) => `wf_settled:${definitionName}`,
+  workflowWatch: (rootDefinitionName: string) => `wf_watch:${rootDefinitionName}`,
+  workflowChannel: (rootDefinitionName: string) => `wf_channel:${rootDefinitionName}`,
+  request: (requestName: string) => `req:${requestName}`,
+  requestSettlement: (requestName: string) => `req_settled:${requestName}`,
+  requestAbort: (requestName: string) => `req_abort:${requestName}`,
+  requestComp: (requestName: string) => `req_comp:${requestName}`,
+  requestCompSettlement: (requestName: string) => `req_comp_settled:${requestName}`,
+  requestCompAbort: (requestName: string) => `req_comp_abort:${requestName}`,
+  queue: (queueName: string) => `queue:${queueName}`,
+  topic: (topicName: string) => `topic:${topicName}`,
+  schedule: (scheduleName: string) => `schedule:${scheduleName}`,
+} as const;
+
+/**
+ * JSONB round-trip: what a value looks like after being stored in and read
+ * back from a `jsonb` column (`undefined` stays `undefined`, i.e. SQL NULL).
+ * Use for every user-supplied payload on write so stored rows never alias
+ * caller-owned objects.
+ */
+export function jsonClone<T>(value: T): T {
+  if (value === undefined) return value;
+  const encoded = JSON.stringify(value);
+  return encoded === undefined ? (undefined as T) : (JSON.parse(encoded) as T);
+}
+
+/** Apply `where` → `sort` → `limit` of a backend query to mapped public rows. */
+export function queryRows<TRow>(
+  rows: readonly TRow[],
+  spec: BackendQuerySpec,
+  defaultSort?: (a: TRow, b: TRow) => number,
+): TRow[] {
+  let out = rows.filter((row) => evaluatePredicateInMemory(row, spec.where));
+  if (spec.sort && spec.sort.length > 0) {
+    out = sortRowsInMemory(
+      out,
+      spec.sort as readonly SearchSort<WhereTemplateRecord>[],
+    );
+  } else if (defaultSort) {
+    out = [...out].sort(defaultSort);
+  }
+  if (spec.limit !== undefined) {
+    out = out.slice(0, Math.max(0, spec.limit));
+  }
+  return out;
+}
+
+export function countRows(
+  rows: readonly unknown[],
+  where?: Predicate | true,
+): number {
+  let n = 0;
+  for (const row of rows) {
+    if (evaluatePredicateInMemory(row, where)) n++;
+  }
+  return n;
+}
+
+export function projectRow<TRow extends object>(
+  row: TRow,
+  fields?: Readonly<Record<string, true | undefined>>,
+): Partial<TRow> {
+  return projectRowFields(row as TRow & Record<string, unknown>, fields);
+}

@@ -45,6 +45,7 @@ import type {
   WorkflowTerminationReason,
 } from "../types";
 import type { StandardSchemaV1 } from "../types/standard-schema";
+import type { RuntimeClock } from "./clock";
 
 // =============================================================================
 // SCHEMA CATALOG — extracted from registered workflows, schedules, and topics
@@ -865,6 +866,9 @@ export const STORAGE_BACKEND_SYMBOL: unique symbol = Symbol.for(
  * engine and client completely independent of any specific database client.
  */
 export interface StorageBackend<TRaw> {
+  /** Optional clock override (set by `createMemoryDriver({ clock })` for virtual time). */
+  readonly clock?: RuntimeClock;
+
   /** Idempotently provision tables, indexes, and optional retention policies for `catalog`. */
   ensureSchema(catalog: StorageSchemaCatalog, raw?: TRaw): Promise<void>;
 

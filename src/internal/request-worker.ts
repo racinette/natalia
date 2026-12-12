@@ -12,6 +12,7 @@ import type {
 import { RequestHandlerDeclaredError } from "../types/results";
 import { createWhereScopeProxy } from "../types/search-query";
 import type { StandardSchemaV1 } from "../types/standard-schema";
+import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
 import {
   validateStandardSchema,
   validateStandardSchemaSync,
@@ -224,8 +225,9 @@ export function startRequestHandlerWorker<TRaw>(params: {
 }): RunningRequestWorker {
   const { driver, backend, requestMeta, forwardHandler, options } = params;
   const workerId = `req-worker-${randomUUID().slice(0, 8)}`;
+  const clock = backend.clock ?? SYSTEM_CLOCK;
   const pollMs = params.pollIntervalMs ?? 100;
-  const leaseSeconds = params.leaseSeconds ?? 30;
+  const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds ?? 30);
   const maxConcurrent = options?.maxConcurrent ?? 10;
 
   let stopped = false;
@@ -237,7 +239,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
     string,
     { readonly abort: AbortController; readonly promise: Promise<void> }
   >();
-  const retryTimers = new Set<NodeJS.Timeout>();
+  const retryTimers = new Set<ClockTimerHandle>();
 
   let fwdPumpBusy = false;
   let fwdPumpQueued = false;
@@ -255,7 +257,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
 
   const scheduleDelayedPump = (delayMs: number, fn: () => void) => {
     if (stopped) return;
-    const timer = setTimeout(() => {
+    const timer = clock.setTimeout(() => {
       retryTimers.delete(timer);
       fn();
     }, Math.max(5, delayMs));
@@ -277,19 +279,19 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const totalTimeoutSeconds = policy.totalTimeoutSeconds;
 
     let timedOutPerAttempt = false;
-    const timers: NodeJS.Timeout[] = [];
+    const timers: ClockTimerHandle[] = [];
     if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
       timers.push(
-        setTimeout(() => {
+        clock.setTimeout(() => {
           timedOutPerAttempt = true;
           abortCtrl.abort();
         }, timeoutSeconds * 1000),
       );
     }
     if (task.deadlineAt) {
-      const rem = Math.max(0, task.deadlineAt.getTime() - Date.now());
+      const rem = Math.max(0, task.deadlineAt.getTime() - clock.now());
       timers.push(
-        setTimeout(() => {
+        clock.setTimeout(() => {
           abortCtrl.abort();
         }, rem),
       );
@@ -374,7 +376,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         maxAttempts !== null && task.attemptNumber >= maxAttempts;
       const exceededTotalTimeout =
         totalTimeoutSeconds !== undefined &&
-        Date.now() - task.createdAt.getTime() >= totalTimeoutSeconds * 1000;
+        clock.now() - task.createdAt.getTime() >= totalTimeoutSeconds * 1000;
       const escalateToManual =
         (isDeclared && err.manual) ||
         exhaustedAttempts ||
@@ -386,7 +388,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       );
       const nextEligibleAt = escalateToManual
         ? null
-        : new Date(Date.now() + Math.max(0, backoffSecs) * 1000);
+        : new Date(clock.now() + Math.max(0, backoffSecs) * 1000);
 
       await backend.recordRequestAttemptFailure({
         requestName: requestMeta.name,
@@ -402,12 +404,12 @@ export function startRequestHandlerWorker<TRaw>(params: {
 
       if (!escalateToManual && nextEligibleAt) {
         scheduleDelayedPump(
-          Math.max(10, nextEligibleAt.getTime() - Date.now()),
+          Math.max(10, nextEligibleAt.getTime() - clock.now()),
           scheduleForwardPump,
         );
       }
     } finally {
-      for (const t of timers) clearTimeout(t);
+      for (const t of timers) t.cancel();
     }
   };
 
@@ -470,10 +472,10 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const totalTimeoutSeconds = policy.totalTimeoutSeconds;
 
     let timedOutPerAttempt = false;
-    const timers: NodeJS.Timeout[] = [];
+    const timers: ClockTimerHandle[] = [];
     if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
       timers.push(
-        setTimeout(() => {
+        clock.setTimeout(() => {
           timedOutPerAttempt = true;
           abortCtrl.abort();
         }, timeoutSeconds * 1000),
@@ -594,7 +596,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         maxAttempts !== undefined && task.attemptNumber >= maxAttempts;
       const exceededTotalTimeout =
         totalTimeoutSeconds !== undefined &&
-        Date.now() - task.createdAt.getTime() >= totalTimeoutSeconds * 1000;
+        clock.now() - task.createdAt.getTime() >= totalTimeoutSeconds * 1000;
       const escalateToManual =
         (isDeclared && err.manual) ||
         exhaustedAttempts ||
@@ -606,7 +608,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       );
       const nextEligibleAt = escalateToManual
         ? null
-        : new Date(Date.now() + Math.max(0, backoffSecs) * 1000);
+        : new Date(clock.now() + Math.max(0, backoffSecs) * 1000);
 
       await backend.recordRequestCompAttemptFailure({
         requestName: requestMeta.name,
@@ -622,12 +624,12 @@ export function startRequestHandlerWorker<TRaw>(params: {
 
       if (!escalateToManual && nextEligibleAt) {
         scheduleDelayedPump(
-          Math.max(10, nextEligibleAt.getTime() - Date.now()),
+          Math.max(10, nextEligibleAt.getTime() - clock.now()),
           scheduleCompPump,
         );
       }
     } finally {
-      for (const t of timers) clearTimeout(t);
+      for (const t of timers) t.cancel();
     }
   };
 
@@ -704,11 +706,14 @@ export function startRequestHandlerWorker<TRaw>(params: {
     }
   })();
 
-  const pollInterval = setInterval(() => {
-    scheduleForwardPump();
-    if (compHandler) scheduleCompPump();
-  }, pollMs);
-  pollInterval.unref();
+  // A virtual clock never polls: the backend notifies when work becomes eligible.
+  const pollInterval = clock.isVirtual
+    ? null
+    : setInterval(() => {
+        scheduleForwardPump();
+        if (compHandler) scheduleCompPump();
+      }, pollMs);
+  pollInterval?.unref();
 
   scheduleForwardPump();
   if (compHandler) scheduleCompPump();
@@ -717,8 +722,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
-    clearInterval(pollInterval);
-    for (const t of retryTimers) clearTimeout(t);
+    if (pollInterval) clearInterval(pollInterval);
+    for (const t of retryTimers) t.cancel();
     retryTimers.clear();
     for (const a of activeForward.values()) a.abort.abort();
     for (const a of activeComp.values()) a.abort.abort();

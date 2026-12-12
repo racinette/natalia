@@ -163,7 +163,7 @@ export function evaluatePredicateInMemory(
   return evalNode(row, node);
 }
 
-function projectRowFields<TRow extends Record<string, unknown>>(
+export function projectRowFields<TRow extends Record<string, unknown>>(
   row: TRow,
   fields?: Readonly<Record<string, true | undefined>>,
 ): Partial<TRow> {
@@ -177,7 +177,7 @@ function projectRowFields<TRow extends Record<string, unknown>>(
   return out as Partial<TRow>;
 }
 
-function sortRowsInMemory<TRow>(
+export function sortRowsInMemory<TRow>(
   rows: TRow[],
   sort: readonly SearchSort<WhereTemplateRecord>[] | undefined,
 ): TRow[] {

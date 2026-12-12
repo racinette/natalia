@@ -1,0 +1,243 @@
+export interface ClockTimerHandle {
+  cancel(): void;
+  /** Let the process exit while this timer is pending (no-op for virtual timers). */
+  unref(): void;
+}
+
+/**
+ * Injectable time and timer interface used by the workflow runner and
+ * in-memory test driver. Production code defaults to `SYSTEM_CLOCK`.
+ */
+export interface RuntimeClock {
+  readonly isVirtual: boolean;
+  now(): number;
+  date(): Date;
+  setTimeout(callback: () => void, delayMs: number): ClockTimerHandle;
+}
+
+export const SYSTEM_CLOCK: RuntimeClock = {
+  isVirtual: false,
+  now(): number {
+    return Date.now();
+  },
+  date(): Date {
+    return new Date();
+  },
+  setTimeout(callback: () => void, delayMs: number): ClockTimerHandle {
+    const timer = globalThis.setTimeout(callback, Math.max(0, delayMs));
+    return {
+      cancel() {
+        globalThis.clearTimeout(timer);
+      },
+      unref() {
+        timer.unref();
+      },
+    };
+  },
+};
+
+/**
+ * Lease length used while a virtual clock is in control. Handlers run in real
+ * async time while virtual time may jump by days, so a normal lease would
+ * expire mid-run and the work would be claimed twice.
+ */
+const VIRTUAL_LEASE_SECONDS = 1000 * 365 * 24 * 3600;
+
+export function resolveLeaseSeconds(
+  clock: RuntimeClock,
+  configuredSeconds: number,
+): number {
+  return clock.isVirtual ? VIRTUAL_LEASE_SECONDS : configuredSeconds;
+}
+
+interface ScheduledVirtualTimer {
+  readonly id: number;
+  readonly fireAtMs: number;
+  readonly callback: () => void;
+  cancelled: boolean;
+}
+
+/**
+ * Deterministic virtual clock for unit and in-memory integration testing.
+ *
+ * Time never advances on its own unless `advance()`, `advanceTo()`, or
+ * `advanceToNextTimer()` is called (or driven automatically by a test harness
+ * running in `"auto"` clock mode).
+ */
+export class VirtualClock implements RuntimeClock {
+  readonly isVirtual = true;
+
+  private currentMs: number;
+  private nextTimerSeq = 1;
+  private readonly timers: ScheduledVirtualTimer[] = [];
+
+  constructor(initialTime: Date | number = new Date("2026-01-01T00:00:00.000Z")) {
+    this.currentMs =
+      initialTime instanceof Date ? initialTime.getTime() : initialTime;
+  }
+
+  now(): number {
+    return this.currentMs;
+  }
+
+  date(): Date {
+    return new Date(this.currentMs);
+  }
+
+  setTimeout(callback: () => void, delayMs: number): ClockTimerHandle {
+    const safeDelay = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 0;
+    const entry: ScheduledVirtualTimer = {
+      id: this.nextTimerSeq++,
+      fireAtMs: this.currentMs + safeDelay,
+      callback,
+      cancelled: false,
+    };
+
+    if (safeDelay === 0) {
+      queueMicrotask(() => {
+        if (!entry.cancelled) {
+          entry.cancelled = true;
+          entry.callback();
+        }
+      });
+      return {
+        cancel() {
+          entry.cancelled = true;
+        },
+        unref() {},
+      };
+    }
+
+    this.timers.push(entry);
+    return {
+      cancel() {
+        entry.cancelled = true;
+      },
+      unref() {},
+    };
+  }
+
+  private pruneCancelled(): void {
+    for (let i = this.timers.length - 1; i >= 0; i--) {
+      if (this.timers[i]!.cancelled) {
+        this.timers.splice(i, 1);
+      }
+    }
+  }
+
+  /** Number of active (non-cancelled) timers currently scheduled. */
+  pendingTimerCount(): number {
+    this.pruneCancelled();
+    return this.timers.length;
+  }
+
+  /** Timestamp of the earliest scheduled timer, or `null` if none are pending. */
+  nextTimerAt(): Date | null {
+    const ms = this.nextTimerAtMs();
+    return ms === null ? null : new Date(ms);
+  }
+
+  /** Millisecond timestamp of the earliest scheduled timer, or `null`. */
+  nextTimerAtMs(): number | null {
+    this.pruneCancelled();
+    if (this.timers.length === 0) return null;
+    let min = Number.POSITIVE_INFINITY;
+    for (const t of this.timers) {
+      if (!t.cancelled && t.fireAtMs < min) {
+        min = t.fireAtMs;
+      }
+    }
+    return min === Number.POSITIVE_INFINITY ? null : min;
+  }
+
+  /** Drain pending microtasks so async continuations reach their next park/settle point. */
+  async flushMicrotasks(rounds = 16): Promise<void> {
+    for (let i = 0; i < rounds; i++) {
+      await Promise.resolve();
+    }
+  }
+
+  /**
+   * Advance virtual time by `seconds`, firing all scheduled timers due on or
+   * before the new timestamp in exact chronological order.
+   */
+  async advance(seconds: number): Promise<void> {
+    if (seconds < 0) {
+      throw new RangeError(`VirtualClock.advance(seconds) requires non-negative seconds, got ${seconds}`);
+    }
+    await this.advanceTo(this.currentMs + seconds * 1000);
+  }
+
+  /**
+   * Advance virtual time to an exact future timestamp (`Date` or epoch ms),
+   * firing every timer along the way in chronological order.
+   */
+  async advanceTo(target: Date | number): Promise<void> {
+    const targetMs = target instanceof Date ? target.getTime() : target;
+    if (targetMs < this.currentMs) {
+      throw new RangeError(
+        `VirtualClock.advanceTo(${new Date(targetMs).toISOString()}) cannot move backwards from ${new Date(this.currentMs).toISOString()}`,
+      );
+    }
+
+    await this.flushMicrotasks();
+
+    for (;;) {
+      this.pruneCancelled();
+      let earliest: ScheduledVirtualTimer | null = null;
+      for (const t of this.timers) {
+        if (t.cancelled || t.fireAtMs > targetMs) continue;
+        if (
+          !earliest ||
+          t.fireAtMs < earliest.fireAtMs ||
+          (t.fireAtMs === earliest.fireAtMs && t.id < earliest.id)
+        ) {
+          earliest = t;
+        }
+      }
+
+      if (!earliest) {
+        this.currentMs = targetMs;
+        await this.flushMicrotasks();
+        // Re-check if flushing microtasks scheduled a timer <= targetMs
+        const nextMs = this.nextTimerAtMs();
+        if (nextMs !== null && nextMs <= targetMs) {
+          continue;
+        }
+        return;
+      }
+
+      if (earliest.fireAtMs > this.currentMs) {
+        this.currentMs = earliest.fireAtMs;
+      }
+
+      // Fire all timers scheduled at `earliest.fireAtMs` in FIFO registration order
+      const due = this.timers
+        .filter((t) => !t.cancelled && t.fireAtMs <= this.currentMs)
+        .sort((a, b) => a.fireAtMs - b.fireAtMs || a.id - b.id);
+
+      for (const t of due) {
+        if (t.cancelled) continue;
+        t.cancelled = true;
+        t.callback();
+      }
+      this.pruneCancelled();
+      await this.flushMicrotasks();
+    }
+  }
+
+  /**
+   * Jump directly to the nearest scheduled timer and fire it (plus any others
+   * at the same timestamp). Returns `true` if a timer fired, `false` if none
+   * were scheduled.
+   */
+  async advanceToNextTimer(): Promise<boolean> {
+    await this.flushMicrotasks();
+    const nextMs = this.nextTimerAtMs();
+    if (nextMs === null) {
+      return false;
+    }
+    await this.advanceTo(nextMs);
+    return true;
+  }
+}

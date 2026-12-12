@@ -6,6 +6,7 @@ import type {
   TopicDefinitions,
   TopLevelWorkflowDefinition,
 } from "./types";
+import { SYSTEM_CLOCK, resolveLeaseSeconds } from "./internal/clock";
 import { EngineShutdownError } from "./internal/errors";
 import {
   startScheduleDispatcher,
@@ -235,10 +236,12 @@ export class WorkflowEngine<
       });
 
       const pollMs = this.config.polling?.workflowPollIntervalMs ?? 200;
-      this.pumpInterval = setInterval(() => {
-        this.schedulePump();
-      }, pollMs);
-      this.pumpInterval.unref();
+      if (!backend.clock?.isVirtual) {
+        this.pumpInterval = setInterval(() => {
+          this.schedulePump();
+        }, pollMs);
+        this.pumpInterval.unref();
+      }
 
       this.scheduleDispatcher = startScheduleDispatcher({
         backend,
@@ -371,7 +374,10 @@ export class WorkflowEngine<
     }
 
     const maxConcurrent = this.config.maxConcurrentExecutions ?? 10;
-    const leaseSeconds = this.config.leaseSeconds ?? 30;
+    const leaseSeconds = resolveLeaseSeconds(
+      backend.clock ?? SYSTEM_CLOCK,
+      this.config.leaseSeconds ?? 30,
+    );
 
     try {
       for (const [wfName, wfDef] of this.definitionsByName.entries()) {
@@ -401,6 +407,7 @@ export class WorkflowEngine<
           const compSkipAborts = new Map<string, AbortController>();
           const runPromise = runClaimedWorkflow({
             backend,
+            clock: backend.clock,
             definition: wfDef,
             snapshot,
             executorId: this.resolvedExecutorId,

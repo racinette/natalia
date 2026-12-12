@@ -20,6 +20,10 @@
     "./pglite": {
       "types": "./dist/drivers/pglite.d.ts",
       "default": "./dist/drivers/pglite.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
     }
   },
   "scripts": {

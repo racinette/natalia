@@ -8,6 +8,7 @@
 - [Error model](./error-model.md) — declared failures, execution halts, and handler vocabularies
 - [Operator sessions](./operator-sessions.md) — one-shot `client.*` calls, transactional `client.session(fn)` / `adoptSession(raw)`, and watch IO
 - [Search and introspection](./search-and-introspection.md) — `QueryableNamespace` (`get`, `find`, `count`), `fetchRow` / `fields` projection, and `natalia/search` predicates
+- [Testing workflows](./testing.md) — `natalia/testing`: mocked unit harness with a virtual clock, compensation and schedule tests, and the in-memory driver
 
 ## Primitives
 

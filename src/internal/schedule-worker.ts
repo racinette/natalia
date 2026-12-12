@@ -1,4 +1,5 @@
 import type { ScheduleTick, TimeBoundary } from "../types";
+import { SYSTEM_CLOCK, resolveLeaseSeconds, type RuntimeClock } from "./clock";
 import { getNextCronTick } from "./cron";
 import { validateStandardSchema } from "./standard-schema";
 import type {
@@ -19,6 +20,7 @@ function resolveTimeBoundaryFromAnchor(
 }
 
 async function buildTargetWorkflowStartInput(
+  clock: RuntimeClock,
   wfMeta: RegisteredWorkflowMeta,
   startPayload: Record<string, unknown>,
 ): Promise<WorkflowStartRecordInput> {
@@ -60,7 +62,7 @@ async function buildTargetWorkflowStartInput(
   }
   const idempotencyKey = wfMeta.deriveIdempotencyKey(decodedIdentity);
 
-  const nowMs = Date.now();
+  const nowMs = clock.now();
   const scheduledAt = resolveTimeBoundaryFromAnchor(
     startPayload.delay as TimeBoundary | undefined,
     nowMs,
@@ -106,7 +108,9 @@ export function startScheduleDispatcher<TRaw>(params: {
     readonly error: (message: string, meta?: Record<string, unknown>) => void;
   };
 }): RunningScheduleDispatcher {
-  const { backend, schemaCatalog, executorId, leaseSeconds, logger } = params;
+  const { backend, schemaCatalog, executorId, logger } = params;
+  const clock = backend.clock ?? SYSTEM_CLOCK;
+  const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds);
   const pollMs = params.pollIntervalMs ?? 200;
 
   const runnableSchedules: RegisteredScheduleMeta[] = [];
@@ -187,6 +191,7 @@ export function startScheduleDispatcher<TRaw>(params: {
           });
 
           const targetWorkflowStart = await buildTargetWorkflowStartInput(
+            clock,
             targetWfMeta,
             startPayload,
           );
@@ -200,7 +205,7 @@ export function startScheduleDispatcher<TRaw>(params: {
             targetWorkflowStart,
           });
 
-          if (nextScheduledAt.getTime() <= Date.now()) {
+          if (nextScheduledAt.getTime() <= clock.now()) {
             anyCatchupRemaining = true;
           }
         } catch (err) {
@@ -260,8 +265,9 @@ export function startScheduleDispatcher<TRaw>(params: {
     }
   })();
 
+  // A virtual clock never polls: the backend notifies when a tick becomes due.
   const pollInterval =
-    runnableSchedules.length > 0
+    runnableSchedules.length > 0 && !clock.isVirtual
       ? setInterval(() => {
           triggerPump();
         }, pollMs)

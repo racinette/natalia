@@ -67,6 +67,7 @@ import {
   parseCronExpression,
   validateTimezone,
 } from "./internal/cron";
+import { SYSTEM_CLOCK } from "./internal/clock";
 import { SessionClosedError } from "./internal/errors";
 import { startQueueHandlerWorker } from "./internal/queue-worker";
 import {
@@ -84,6 +85,7 @@ import {
 } from "./internal/standard-schema";
 import {
   getStorageBackend,
+  tryGetStorageBackend,
   type BackendQuerySpec,
   type PrimitivePlaneTarget,
   type RegisteredChildWorkflowMeta,
@@ -1291,7 +1293,9 @@ export abstract class AbstractWorkflowClient<
         );
       }
       const idempotencyKey = wfMeta.deriveIdempotencyKey(decodedIdentity);
-      const nowMs = Date.now();
+      const nowMs = (
+        tryGetStorageBackend(this.driver)?.clock ?? SYSTEM_CLOCK
+      ).now();
       const scheduledAt = resolveTimeBoundaryFromAnchor(
         options?.delay as TimeBoundary | undefined,
         nowMs,
@@ -2887,7 +2891,11 @@ export abstract class AbstractWorkflowClient<
 
         const parsedExpr = parseCronExpression(expression);
         validateTimezone(timezone);
-        const nextTickAt = getNextCronTick(parsedExpr, timezone, new Date());
+        const nextTickAt = getNextCronTick(
+          parsedExpr,
+          timezone,
+          (tryGetStorageBackend(this.driver)?.clock ?? SYSTEM_CLOCK).date(),
+        );
 
         return runTx(async (backend, raw) => {
           const created = await backend.createSchedule(raw, {

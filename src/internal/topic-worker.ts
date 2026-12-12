@@ -11,6 +11,11 @@ import { TopicHandlerDeclaredError } from "../types/results";
 import { createWhereScopeProxy } from "../types/search-query";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import {
+  SYSTEM_CLOCK,
+  type ClockTimerHandle,
+  type RuntimeClock,
+} from "./clock";
+import {
   validateStandardSchema,
   validateStandardSchemaSync,
 } from "./standard-schema";
@@ -95,14 +100,18 @@ function predecessorCursor(rec: {
   return { xid: rec.xid, id: Math.max(0, rec.id - 1) };
 }
 
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+function sleepAbortable(
+  clock: RuntimeClock,
+  ms: number,
+  signal: AbortSignal,
+): Promise<void> {
   if (ms <= 0 || signal.aborted) return Promise.resolve();
   return new Promise<void>((resolve) => {
     const onAbort = () => {
-      clearTimeout(timer);
+      timer.cancel();
       resolve();
     };
-    const timer = setTimeout(() => {
+    const timer = clock.setTimeout(() => {
       signal.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
@@ -165,6 +174,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
   readonly pollIntervalMs?: number;
 }): RunningTopicWorker {
   const { backend, topicMeta, consumerName, mode, handler, options } = params;
+  const clock = backend.clock ?? SYSTEM_CLOCK;
   const pollMs = params.pollIntervalMs ?? 100;
   const maxRecords =
     mode === "batch" ? Math.max(1, options.batch?.maxRecords ?? 100) : 1;
@@ -198,7 +208,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
   let ghostId = 0;
   let buffer: TopicFetchedRecord[] = [];
   let bufferFirstAddedAtMs: number | null = null;
-  let batchFlushTimer: NodeJS.Timeout | null = null;
+  let batchFlushTimer: ClockTimerHandle | null = null;
 
   let tickBusy = false;
   let tickQueued = false;
@@ -206,7 +216,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
   const clearBatchTimer = () => {
     if (batchFlushTimer) {
-      clearTimeout(batchFlushTimer);
+      batchFlushTimer.cancel();
       batchFlushTimer = null;
     }
   };
@@ -290,7 +300,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         return;
       }
 
-      const startedAt = new Date();
+      const startedAt = clock.date();
       const attemptAbort = new AbortController();
       let timedOut = false;
       const onWorkerAbort = () => attemptAbort.abort();
@@ -298,9 +308,9 @@ export function startTopicConsumerWorker<TRaw>(params: {
         once: true,
       });
 
-      let timeoutTimer: NodeJS.Timeout | null = null;
+      let timeoutTimer: ClockTimerHandle | null = null;
       if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
-        timeoutTimer = setTimeout(() => {
+        timeoutTimer = clock.setTimeout(() => {
           timedOut = true;
           attemptAbort.abort();
         }, timeoutSeconds * 1000);
@@ -437,11 +447,12 @@ export function startTopicConsumerWorker<TRaw>(params: {
         );
         attemptNumber += 1;
         await sleepAbortable(
+          clock,
           Math.max(0, backoffSecs) * 1000,
           workerAbort.signal,
         );
       } finally {
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (timeoutTimer) timeoutTimer.cancel();
         workerAbort.signal.removeEventListener("abort", onWorkerAbort);
       }
     }
@@ -551,7 +562,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
       if (fetched.records.length > 0) {
         if (buffer.length === 0) {
-          bufferFirstAddedAtMs = Date.now();
+          bufferFirstAddedAtMs = clock.now();
         }
         buffer.push(...fetched.records);
       }
@@ -583,7 +594,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
     // 5. Evaluate batch flush triggers (size cap OR timer expiry)
     const elapsedMs =
-      bufferFirstAddedAtMs !== null ? Date.now() - bufferFirstAddedAtMs : 0;
+      bufferFirstAddedAtMs !== null ? clock.now() - bufferFirstAddedAtMs : 0;
     const shouldFlush =
       mode === "single" ||
       buffer.length >= maxRecords ||
@@ -592,7 +603,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
     if (!shouldFlush) {
       if (!batchFlushTimer) {
         const remainingMs = Math.max(5, batchIntervalMs - elapsedMs);
-        batchFlushTimer = setTimeout(() => {
+        batchFlushTimer = clock.setTimeout(() => {
           batchFlushTimer = null;
           scheduleTick();
         }, remainingMs);
@@ -603,7 +614,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
     clearBatchTimer();
     const batchToDeliver = buffer.splice(0, maxRecords);
-    bufferFirstAddedAtMs = buffer.length > 0 ? Date.now() : null;
+    bufferFirstAddedAtMs = buffer.length > 0 ? clock.now() : null;
 
     await deliverBatch(batchToDeliver);
 
@@ -650,10 +661,13 @@ export function startTopicConsumerWorker<TRaw>(params: {
     }
   })();
 
-  const pollInterval = setInterval(() => {
-    scheduleTick();
-  }, pollMs);
-  pollInterval.unref();
+  // A virtual clock never polls: the backend notifies when work becomes eligible.
+  const pollInterval = clock.isVirtual
+    ? null
+    : setInterval(() => {
+        scheduleTick();
+      }, pollMs);
+  pollInterval?.unref();
 
   scheduleTick();
 
@@ -661,7 +675,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
-    clearInterval(pollInterval);
+    if (pollInterval) clearInterval(pollInterval);
     clearBatchTimer();
     workerAbort.abort();
 

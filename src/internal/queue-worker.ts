@@ -5,6 +5,7 @@ import type {
 } from "../types";
 import { QueueHandlerDeclaredError } from "../types/results";
 import type { StandardSchemaV1 } from "../types/standard-schema";
+import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
 import {
   validateStandardSchema,
   validateStandardSchemaSync,
@@ -111,8 +112,9 @@ export function startQueueHandlerWorker<TRaw>(params: {
 }): RunningQueueWorker {
   const { backend, queueMeta, handler, options } = params;
   const workerId = `queue-worker-${randomUUID().slice(0, 8)}`;
+  const clock = backend.clock ?? SYSTEM_CLOCK;
   const pollMs = params.pollIntervalMs ?? 100;
-  const leaseSeconds = params.leaseSeconds ?? 30;
+  const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds ?? 30);
   const maxConcurrent = options.maxConcurrent ?? 10;
 
   let stopped = false;
@@ -120,7 +122,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
     string,
     { readonly abort: AbortController; readonly promise: Promise<void> }
   >();
-  const retryTimers = new Set<NodeJS.Timeout>();
+  const retryTimers = new Set<ClockTimerHandle>();
 
   let pumpBusy = false;
   let pumpQueued = false;
@@ -132,7 +134,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
 
   const scheduleDelayedPump = (delayMs: number) => {
     if (stopped) return;
-    const timer = setTimeout(() => {
+    const timer = clock.setTimeout(() => {
       retryTimers.delete(timer);
       schedulePump();
     }, Math.max(5, delayMs));
@@ -153,11 +155,11 @@ export function startQueueHandlerWorker<TRaw>(params: {
 
     let timedOutPerAttempt = false;
     let ttlExpired = false;
-    const timers: NodeJS.Timeout[] = [];
+    const timers: ClockTimerHandle[] = [];
 
     if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
       timers.push(
-        setTimeout(() => {
+        clock.setTimeout(() => {
           timedOutPerAttempt = true;
           abortCtrl.abort();
         }, timeoutSeconds * 1000),
@@ -165,9 +167,9 @@ export function startQueueHandlerWorker<TRaw>(params: {
     }
 
     if (task.expiresAt) {
-      const rem = Math.max(0, task.expiresAt.getTime() - Date.now());
+      const rem = Math.max(0, task.expiresAt.getTime() - clock.now());
       timers.push(
-        setTimeout(() => {
+        clock.setTimeout(() => {
           ttlExpired = true;
           abortCtrl.abort();
         }, rem),
@@ -185,7 +187,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
           )
         : task.payload;
     } catch (validationErr) {
-      for (const t of timers) clearTimeout(t);
+      for (const t of timers) t.cancel();
       const errMsg =
         validationErr instanceof Error
           ? validationErr.message
@@ -230,7 +232,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
         return;
       }
 
-      if (ttlExpired || (task.expiresAt && Date.now() >= task.expiresAt.getTime())) {
+      if (ttlExpired || (task.expiresAt && clock.now() >= task.expiresAt.getTime())) {
         await backend.recordQueueAttemptFailure({
           queueName: queueMeta.name,
           messageId: task.id,
@@ -287,7 +289,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
         maxAttempts !== null && task.cycleAttemptNumber >= maxAttempts;
       const pastTtl =
         ttlExpired ||
-        (task.expiresAt !== null && Date.now() >= task.expiresAt.getTime());
+        (task.expiresAt !== null && clock.now() >= task.expiresAt.getTime());
 
       let deadLetter = false;
       let deadLetterReason: DeadLetterReason | null = null;
@@ -309,7 +311,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
       );
       const nextEligibleAt = deadLetter
         ? null
-        : new Date(Date.now() + Math.max(0, backoffSecs) * 1000);
+        : new Date(clock.now() + Math.max(0, backoffSecs) * 1000);
 
       await backend.recordQueueAttemptFailure({
         queueName: queueMeta.name,
@@ -328,10 +330,10 @@ export function startQueueHandlerWorker<TRaw>(params: {
         const wakeAtMs = task.expiresAt
           ? Math.min(nextEligibleAt.getTime(), task.expiresAt.getTime())
           : nextEligibleAt.getTime();
-        scheduleDelayedPump(Math.max(10, wakeAtMs - Date.now()));
+        scheduleDelayedPump(Math.max(10, wakeAtMs - clock.now()));
       }
     } finally {
-      for (const t of timers) clearTimeout(t);
+      for (const t of timers) t.cancel();
     }
   };
 
@@ -393,10 +395,13 @@ export function startQueueHandlerWorker<TRaw>(params: {
     }
   })();
 
-  const pollInterval = setInterval(() => {
-    schedulePump();
-  }, pollMs);
-  pollInterval.unref();
+  // A virtual clock never polls: the backend notifies when work becomes eligible.
+  const pollInterval = clock.isVirtual
+    ? null
+    : setInterval(() => {
+        schedulePump();
+      }, pollMs);
+  pollInterval?.unref();
 
   schedulePump();
 
@@ -404,8 +409,8 @@ export function startQueueHandlerWorker<TRaw>(params: {
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
-    clearInterval(pollInterval);
-    for (const t of retryTimers) clearTimeout(t);
+    if (pollInterval) clearInterval(pollInterval);
+    for (const t of retryTimers) t.cancel();
     retryTimers.clear();
     for (const a of active.values()) a.abort.abort();
 

@@ -25,6 +25,11 @@ import {
   parseCronExpression,
   validateTimezone,
 } from "./cron";
+import {
+  SYSTEM_CLOCK,
+  type ClockTimerHandle,
+  type RuntimeClock,
+} from "./clock";
 import { buildRngAccessors } from "./deterministic-rng";
 import { createStepAttemptsReadNamespace } from "./predicate-eval";
 import {
@@ -196,6 +201,7 @@ function resolveTimeBoundaryMs(
 
 function sleepAbortable(
   ms: number,
+  clock: RuntimeClock,
   abortSignal: AbortSignal,
   sigtermSignal?: AbortSignal,
 ): Promise<void> {
@@ -208,7 +214,7 @@ function sleepAbortable(
   }
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
-      clearTimeout(timer);
+      timer.cancel();
       abortSignal.removeEventListener("abort", onAbort);
       sigtermSignal?.removeEventListener("abort", onSigterm);
     };
@@ -220,7 +226,7 @@ function sleepAbortable(
       cleanup();
       reject(new WorkflowSigtermSignal());
     };
-    const timer = setTimeout(() => {
+    const timer = clock.setTimeout(() => {
       cleanup();
       resolve();
     }, ms);
@@ -1196,6 +1202,7 @@ type ExecutionInstanceOutcome =
 
 interface ExecuteInstanceParams<TRaw> {
   readonly backend: StorageBackend<TRaw>;
+  readonly clock: RuntimeClock;
   readonly wfDef: RawRuntimeWorkflowDef;
   readonly definitionLookup: WorkflowDefinitionLookup;
   readonly adapter: ExecutionInstanceAdapter;
@@ -1220,6 +1227,7 @@ async function executeWorkflowInstance<TRaw>(
 ): Promise<ExecutionInstanceOutcome> {
   const {
     backend,
+    clock,
     wfDef,
     definitionLookup,
     adapter,
@@ -1400,7 +1408,7 @@ async function executeWorkflowInstance<TRaw>(
     if (allowSigterm && sigtermSignal?.aborted) {
       throw new WorkflowSigtermSignal();
     }
-    if (adapter.deadlineAt && Date.now() >= adapter.deadlineAt.getTime()) {
+    if (adapter.deadlineAt && clock.now() >= adapter.deadlineAt.getTime()) {
       await withCommitLock(async () => {
         const { events, commands } = drainBufferedToSequenced();
         await adapter.finalize({
@@ -1421,7 +1429,7 @@ async function executeWorkflowInstance<TRaw>(
     targetWakeMs: number,
     localAbort?: AbortSignal,
   ): Promise<void> => {
-    const remainingMs = targetWakeMs - Date.now();
+    const remainingMs = targetWakeMs - clock.now();
     if (remainingMs <= 0) return;
 
     if (
@@ -1445,13 +1453,15 @@ async function executeWorkflowInstance<TRaw>(
       });
     }
 
-    while (Date.now() < targetWakeMs) {
+    while (clock.now() < targetWakeMs) {
       await checkDeadlineOrAbort(localAbort);
-      const now = Date.now();
+      const now = clock.now();
       const deadlineRemaining = adapter.deadlineAt
         ? Math.max(0, adapter.deadlineAt.getTime() - now)
         : Number.POSITIVE_INFINITY;
-      const heartbeatMs = Math.max(250, (leaseSeconds * 1000) / 2);
+      const heartbeatMs = clock.isVirtual
+        ? Number.POSITIVE_INFINITY
+        : Math.max(250, (leaseSeconds * 1000) / 2);
       const chunkMs = Math.min(
         targetWakeMs - now,
         deadlineRemaining,
@@ -1464,8 +1474,8 @@ async function executeWorkflowInstance<TRaw>(
       const combined = localAbort
         ? AbortSignal.any([abortSignal, localAbort])
         : abortSignal;
-      await sleepAbortable(chunkMs, combined, sigtermSignal);
-      if (Date.now() < targetWakeMs) {
+      await sleepAbortable(chunkMs, clock, combined, sigtermSignal);
+      if (clock.now() < targetWakeMs) {
         await flushBatch({ wakeAt: null });
       }
     }
@@ -1685,6 +1695,7 @@ async function executeWorkflowInstance<TRaw>(
     try {
       const compOutcome = await executeWorkflowInstance({
         backend,
+        clock,
         wfDef: syntheticCompWfDef,
         definitionLookup,
         adapter: compAdapter,
@@ -1780,7 +1791,7 @@ async function executeWorkflowInstance<TRaw>(
       return;
     }
 
-    const waitStartedAtMs = Date.now();
+    const waitStartedAtMs = clock.now();
     let wakeResolve: (() => void) | null = null;
     const triggerWake = () => {
       if (wakeResolve) {
@@ -1822,7 +1833,7 @@ async function executeWorkflowInstance<TRaw>(
         if (
           effectiveEvictAfter !== undefined &&
           effectiveEvictAfter !== null &&
-          Date.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+          clock.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
         ) {
           if (isRoot) {
             await flushBatch({
@@ -1842,16 +1853,18 @@ async function executeWorkflowInstance<TRaw>(
         }
 
         await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => {
-            cleanup();
-            resolve();
-          }, Math.max(20, channelPollIntervalMs));
+          const timer: ClockTimerHandle | null = clock.isVirtual
+            ? null
+            : clock.setTimeout(() => {
+                cleanup();
+                resolve();
+              }, Math.max(20, channelPollIntervalMs));
           const onAbort = () => {
             cleanup();
             reject(new WorkflowYieldSignal("fenced_or_aborted"));
           };
           const cleanup = () => {
-            clearTimeout(timer);
+            timer?.cancel();
             abortSignal.removeEventListener("abort", onAbort);
             if (wakeResolve === onNotify) wakeResolve = null;
           };
@@ -2018,7 +2031,7 @@ async function executeWorkflowInstance<TRaw>(
   }
 
   // Wait until `scheduledAt` if delayed (e.g. attached child with `delay`)
-  if (adapter.scheduledAt && Date.now() < adapter.scheduledAt.getTime()) {
+  if (adapter.scheduledAt && clock.now() < adapter.scheduledAt.getTime()) {
     try {
       await maybePassivateForWait(adapter.scheduledAt.getTime());
     } catch (err) {
@@ -2041,7 +2054,7 @@ async function executeWorkflowInstance<TRaw>(
         return { kind: "terminated", reason: termReason };
       }
       if (err instanceof WorkflowYieldSignal) {
-        if (adapter.deadlineAt && Date.now() >= adapter.deadlineAt.getTime()) {
+        if (adapter.deadlineAt && clock.now() >= adapter.deadlineAt.getTime()) {
           return { kind: "terminated", reason: "deadline_exceeded" };
         }
         return {
@@ -2213,14 +2226,20 @@ async function executeWorkflowInstance<TRaw>(
       throw new WorkflowSigtermSignal();
     }
 
-    const now = Date.now();
+    const now = clock.now();
     const deadlineMs = adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY;
+    const pollStopMs = clock.isVirtual
+      ? Number.POSITIVE_INFINITY
+      : now + Math.max(20, channelPollIntervalMs);
     const stopMs = Math.min(
       waitUntilMs ?? Number.POSITIVE_INFINITY,
       deadlineMs,
-      now + Math.max(20, channelPollIntervalMs),
+      pollStopMs,
     );
-    const delayMs = Math.max(0, stopMs - now);
+    const delayMs =
+      stopMs === Number.POSITIVE_INFINITY
+        ? Number.POSITIVE_INFINITY
+        : Math.max(0, stopMs - now);
     if (delayMs === 0) return;
 
     await new Promise<void>((resolve, reject) => {
@@ -2230,7 +2249,7 @@ async function executeWorkflowInstance<TRaw>(
       const finish = (err?: unknown) => {
         if (done) return;
         done = true;
-        clearTimeout(timer);
+        timer?.cancel();
         combinedSignal.removeEventListener("abort", onAbort);
         sigtermSignal?.removeEventListener("abort", onSigterm);
         if (unsubHub) {
@@ -2244,7 +2263,10 @@ async function executeWorkflowInstance<TRaw>(
       const onAbort = () =>
         finish(new WorkflowYieldSignal("fenced_or_aborted"));
       const onSigterm = () => finish(new WorkflowSigtermSignal());
-      const timer = setTimeout(() => finish(), delayMs);
+      const timer: ClockTimerHandle | null =
+        delayMs === Number.POSITIVE_INFINITY
+          ? null
+          : clock.setTimeout(() => finish(), delayMs);
       combinedSignal.addEventListener("abort", onAbort, { once: true });
       sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
 
@@ -2344,7 +2366,7 @@ async function executeWorkflowInstance<TRaw>(
         throw new TicksCancelledError();
       }
 
-      const firedAtMs = Math.max(Date.now(), targetMs);
+      const firedAtMs = Math.max(clock.now(), targetMs);
       if (firedAtMs > currentTimestampMs) currentTimestampMs = firedAtMs;
       bufferEvent("timer_fired", null, { opId: opKey, atMs: firedAtMs });
       await flushBatch({ wakeAt: null });
@@ -2384,11 +2406,11 @@ async function executeWorkflowInstance<TRaw>(
       } else if (desc.hasDeadline && desc.deadline !== undefined) {
         deadlineMs = resolveTimeBoundaryMs(
           desc.deadline,
-          Math.max(currentTimestampMs, Date.now()),
+          Math.max(currentTimestampMs, clock.now()),
         );
       }
 
-      const waitStartedAtMs = Date.now();
+      const waitStartedAtMs = clock.now();
       let persistedWaitMarker = Boolean(existingWait);
 
       for (;;) {
@@ -2442,8 +2464,8 @@ async function executeWorkflowInstance<TRaw>(
             : rawMsg;
         }
 
-        if (deadlineMs !== null && Date.now() >= deadlineMs) {
-          const atMs = Math.max(Date.now(), deadlineMs);
+        if (deadlineMs !== null && clock.now() >= deadlineMs) {
+          const atMs = Math.max(clock.now(), deadlineMs);
           if (atMs > currentTimestampMs) currentTimestampMs = atMs;
           bufferEvent("channel_received", desc.channelName, {
             opId: opKey,
@@ -2469,7 +2491,7 @@ async function executeWorkflowInstance<TRaw>(
         if (
           effectiveEvictAfter !== undefined &&
           effectiveEvictAfter !== null &&
-          Date.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+          clock.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
         ) {
           const parkWakeAt =
             deadlineMs !== null ? new Date(deadlineMs) : FAR_FUTURE_WAKE_AT;
@@ -2836,7 +2858,7 @@ async function executeWorkflowInstance<TRaw>(
 
             const existingDispatch = indexed.stepDispatchedByOp.get(opKey);
             const dispatchAnchorMs =
-              existingDispatch?.dispatchedAtMs ?? Date.now();
+              existingDispatch?.dispatchedAtMs ?? clock.now();
             if (!existingDispatch) {
               bufferEvent("step_dispatched", slot, {
                 opId: opKey,
@@ -2893,9 +2915,9 @@ async function executeWorkflowInstance<TRaw>(
 
               if (
                 boundary.wallDeadlineMs !== undefined &&
-                Date.now() >= boundary.wallDeadlineMs
+                clock.now() >= boundary.wallDeadlineMs
               ) {
-                const atMs = Date.now();
+                const atMs = clock.now();
                 if (atMs > currentTimestampMs) currentTimestampMs = atMs;
                 bufferEvent("step_settled", slot, {
                   opId: opKey,
@@ -2913,7 +2935,7 @@ async function executeWorkflowInstance<TRaw>(
                 boundary.maxAttempts !== undefined &&
                 attemptNumber >= boundary.maxAttempts
               ) {
-                const atMs = Date.now();
+                const atMs = clock.now();
                 if (atMs > currentTimestampMs) currentTimestampMs = atMs;
                 bufferEvent("step_settled", slot, {
                   opId: opKey,
@@ -2928,7 +2950,7 @@ async function executeWorkflowInstance<TRaw>(
               }
 
               attemptNumber += 1;
-              const attemptStartedAtMs = Date.now();
+              const attemptStartedAtMs = clock.now();
               const currentAttemptObj: MutableStepAttempt = {
                 attemptNumber,
                 startedAtMs: attemptStartedAtMs,
@@ -2958,7 +2980,7 @@ async function executeWorkflowInstance<TRaw>(
               }
 
               const attemptAbort = new AbortController();
-              const timers: NodeJS.Timeout[] = [];
+              const timers: ClockTimerHandle[] = [];
               let abortedByWallDeadline = false;
               let abortedByAttemptTimeout = false;
               let abortedBySigterm = false;
@@ -2982,9 +3004,9 @@ async function executeWorkflowInstance<TRaw>(
               });
 
               if (boundary.wallDeadlineMs !== undefined) {
-                const rem = Math.max(0, boundary.wallDeadlineMs - Date.now());
+                const rem = Math.max(0, boundary.wallDeadlineMs - clock.now());
                 timers.push(
-                  setTimeout(() => {
+                  clock.setTimeout(() => {
                     abortedByWallDeadline = true;
                     attemptAbort.abort();
                   }, rem),
@@ -2996,7 +3018,7 @@ async function executeWorkflowInstance<TRaw>(
                 retryPolicy.timeoutSeconds > 0
               ) {
                 timers.push(
-                  setTimeout(() => {
+                  clock.setTimeout(() => {
                     abortedByAttemptTimeout = true;
                     attemptAbort.abort();
                   }, retryPolicy.timeoutSeconds * 1000),
@@ -3006,10 +3028,10 @@ async function executeWorkflowInstance<TRaw>(
               if (adapter.deadlineAt) {
                 const wfRem = Math.max(
                   0,
-                  adapter.deadlineAt.getTime() - Date.now(),
+                  adapter.deadlineAt.getTime() - clock.now(),
                 );
                 timers.push(
-                  setTimeout(() => {
+                  clock.setTimeout(() => {
                     attemptAbort.abort();
                   }, wfRem),
                 );
@@ -3076,9 +3098,9 @@ async function executeWorkflowInstance<TRaw>(
                 if (
                   abortedByWallDeadline ||
                   (boundary.wallDeadlineMs !== undefined &&
-                    Date.now() >= boundary.wallDeadlineMs)
+                    clock.now() >= boundary.wallDeadlineMs)
                 ) {
-                  const atMs = Date.now();
+                  const atMs = clock.now();
                   if (atMs > currentTimestampMs) currentTimestampMs = atMs;
                   bufferEvent("step_settled", slot, {
                     opId: opKey,
@@ -3097,7 +3119,7 @@ async function executeWorkflowInstance<TRaw>(
                   rawResult,
                   `${stepDef.name}.result`,
                 );
-                const atMs = Date.now();
+                const atMs = clock.now();
                 if (atMs > currentTimestampMs) currentTimestampMs = atMs;
 
                 if (cancelledByScope || entryAbort.signal.aborted) {
@@ -3133,7 +3155,7 @@ async function executeWorkflowInstance<TRaw>(
                 }
                 await checkDeadlineOrAbort(scopeAbortSignal);
 
-                const failedAtMs = Date.now();
+                const failedAtMs = clock.now();
                 const asAttemptErr = stepErr as Partial<AttemptError> & {
                   readonly name?: string;
                   readonly message?: string;
@@ -3209,7 +3231,7 @@ async function executeWorkflowInstance<TRaw>(
                     Math.pow(retryPolicy.backoffRate, attemptNumber - 1),
                 );
                 const nextRetryMs =
-                  Date.now() + Math.max(0, rawBackoffSecs) * 1000;
+                  clock.now() + Math.max(0, rawBackoffSecs) * 1000;
 
                 if (
                   boundary.wallDeadlineMs !== undefined &&
@@ -3226,7 +3248,7 @@ async function executeWorkflowInstance<TRaw>(
                     }
                     throw waitErr;
                   }
-                  const timeoutAtMs = Date.now();
+                  const timeoutAtMs = clock.now();
                   if (timeoutAtMs > currentTimestampMs) {
                     currentTimestampMs = timeoutAtMs;
                   }
@@ -3251,7 +3273,7 @@ async function executeWorkflowInstance<TRaw>(
                   throw waitErr;
                 }
               } finally {
-                for (const t of timers) clearTimeout(t);
+                for (const t of timers) t.cancel();
                 abortSignal.removeEventListener("abort", onAbortForward);
                 entryAbort.signal.removeEventListener("abort", onAbortForward);
                 scopeAbortSignal?.removeEventListener("abort", onAbortForward);
@@ -3312,7 +3334,7 @@ async function executeWorkflowInstance<TRaw>(
                 await execPromise.catch(() => undefined);
               }
               if (!indexed.stepSettledByOp.has(opKey)) {
-                const atMs = Date.now();
+                const atMs = clock.now();
                 bufferEvent("step_settled", slot, {
                   opId: opKey,
                   stepName: stepDef.name,
@@ -3460,7 +3482,7 @@ async function executeWorkflowInstance<TRaw>(
 
             const existingDispatch = indexed.requestDispatchedByOp.get(opKey);
             const dispatchAnchorMs =
-              existingDispatch?.dispatchedAtMs ?? Date.now();
+              existingDispatch?.dispatchedAtMs ?? clock.now();
             const deadlineMs = existingDispatch
               ? existingDispatch.deadlineMs
               : hasTimeout
@@ -3510,7 +3532,7 @@ async function executeWorkflowInstance<TRaw>(
                 rawResp,
                 `${reqDef.name}.response`,
               );
-              const atMs = Date.now();
+              const atMs = clock.now();
               if (atMs > currentTimestampMs) currentTimestampMs = atMs;
               if (reqSagaEntry) {
                 reqSagaEntry.status = "completed";
@@ -3535,7 +3557,7 @@ async function executeWorkflowInstance<TRaw>(
               return settleResolved(state.response, state.responseDefined);
             }
 
-            const waitStartedAtMs = Date.now();
+            const waitStartedAtMs = clock.now();
             let wakeResolve: (() => void) | null = null;
             const triggerWake = () => {
               if (wakeResolve) {
@@ -3571,7 +3593,7 @@ async function executeWorkflowInstance<TRaw>(
 
                 if (
                   state.status === "cancelled" ||
-                  (deadlineMs !== null && Date.now() >= deadlineMs)
+                  (deadlineMs !== null && clock.now() >= deadlineMs)
                 ) {
                   const cancelRes = await backend.cancelRequest(
                     reqDef.name,
@@ -3587,7 +3609,7 @@ async function executeWorkflowInstance<TRaw>(
                     );
                   }
 
-                  const atMs = Math.max(Date.now(), deadlineMs ?? Date.now());
+                  const atMs = Math.max(clock.now(), deadlineMs ?? clock.now());
                   if (atMs > currentTimestampMs) currentTimestampMs = atMs;
                   bufferEvent("request_settled", reqSlot, {
                     opId: opKey,
@@ -3621,7 +3643,7 @@ async function executeWorkflowInstance<TRaw>(
                   activeScopeDepth === 0 &&
                   effectiveEvictAfter !== undefined &&
                   effectiveEvictAfter !== null &&
-                  Date.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+                  clock.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
                 ) {
                   const parkWakeAt =
                     deadlineMs !== null
@@ -3644,13 +3666,19 @@ async function executeWorkflowInstance<TRaw>(
                   });
                 }
 
-                const now = Date.now();
+                const now = clock.now();
+                const pollStopMs = clock.isVirtual
+                  ? Number.POSITIVE_INFINITY
+                  : now + Math.max(20, channelPollIntervalMs);
                 const stopMs = Math.min(
                   deadlineMs ?? Number.POSITIVE_INFINITY,
                   adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY,
-                  now + Math.max(20, channelPollIntervalMs),
+                  pollStopMs,
                 );
-                const waitMs = Math.max(0, stopMs - now);
+                const waitMs =
+                  stopMs === Number.POSITIVE_INFINITY
+                    ? Number.POSITIVE_INFINITY
+                    : Math.max(0, stopMs - now);
 
                 await new Promise<void>((resolve, reject) => {
                   const combined = scopeAbortSignal
@@ -3662,7 +3690,7 @@ async function executeWorkflowInstance<TRaw>(
                     : AbortSignal.any([abortSignal, entryAbort.signal]);
 
                   const cleanup = () => {
-                    clearTimeout(timer);
+                    timer?.cancel();
                     combined.removeEventListener("abort", onAbort);
                     sigtermSignal?.removeEventListener("abort", onSigterm);
                     if (wakeResolve === onNotify) wakeResolve = null;
@@ -3683,10 +3711,13 @@ async function executeWorkflowInstance<TRaw>(
                     cleanup();
                     reject(new WorkflowSigtermSignal());
                   };
-                  const timer = setTimeout(() => {
-                    cleanup();
-                    resolve();
-                  }, waitMs);
+                  const timer: ClockTimerHandle | null =
+                    waitMs === Number.POSITIVE_INFINITY
+                      ? null
+                      : clock.setTimeout(() => {
+                          cleanup();
+                          resolve();
+                        }, waitMs);
 
                   wakeResolve = onNotify;
                   combined.addEventListener("abort", onAbort, { once: true });
@@ -3759,7 +3790,7 @@ async function executeWorkflowInstance<TRaw>(
               );
 
               if (!indexed.requestSettledByOp.has(opKey)) {
-                const atMs = Date.now();
+                const atMs = clock.now();
                 bufferEvent("request_settled", reqSlot, {
                   opId: opKey,
                   requestId,
@@ -3935,7 +3966,7 @@ async function executeWorkflowInstance<TRaw>(
 
             const existingDispatch = indexed.childDispatchedByOp.get(opKey);
             const dispatchAnchorMs =
-              existingDispatch?.dispatchedAtMs ?? Date.now();
+              existingDispatch?.dispatchedAtMs ?? clock.now();
             const scheduledMs = resolveTimeBoundaryMs(
               callOpts?.delay as TimeBoundary | undefined,
               dispatchAnchorMs,
@@ -4000,7 +4031,7 @@ async function executeWorkflowInstance<TRaw>(
                 childSnap.result,
                 `${childDef.name}.result`,
               );
-              const atMs = Date.now();
+              const atMs = clock.now();
               if (atMs > currentTimestampMs) currentTimestampMs = atMs;
               bufferEvent("child_settled", childSlot, {
                 opId: opKey,
@@ -4015,7 +4046,7 @@ async function executeWorkflowInstance<TRaw>(
             }
             if (childSnap.status === "failed") {
               const decodedErr = await decodeChildFailedError(childSnap.error);
-              const atMs = Date.now();
+              const atMs = clock.now();
               if (atMs > currentTimestampMs) currentTimestampMs = atMs;
               bufferEvent("child_settled", childSlot, {
                 opId: opKey,
@@ -4032,7 +4063,7 @@ async function executeWorkflowInstance<TRaw>(
               };
             }
             if (childSnap.status === "terminated") {
-              const atMs = Date.now();
+              const atMs = clock.now();
               if (atMs > currentTimestampMs) currentTimestampMs = atMs;
               const isTimeout =
                 childSnap.terminationReason === "deadline_exceeded";
@@ -4148,6 +4179,7 @@ async function executeWorkflowInstance<TRaw>(
 
             const childOutcome = await executeWorkflowInstance({
               backend,
+              clock,
               wfDef: childDef,
               definitionLookup,
               adapter: childAdapter,
@@ -4187,7 +4219,7 @@ async function executeWorkflowInstance<TRaw>(
               );
             }
 
-            const atMs = Date.now();
+            const atMs = clock.now();
             if (atMs > currentTimestampMs) currentTimestampMs = atMs;
 
             if (childOutcome.kind === "completed") {
@@ -4338,7 +4370,7 @@ async function executeWorkflowInstance<TRaw>(
                   childId,
                   reason: "terminated_by_parent",
                 });
-                const atMs = Date.now();
+                const atMs = clock.now();
                 bufferEvent("child_settled", childSlot, {
                   opId: opKey,
                   childId,
@@ -4821,7 +4853,7 @@ async function executeWorkflowInstance<TRaw>(
       const entryPromise = ctrl.start();
 
       if (ctrl.isSettled()) {
-        const atMs = Date.now();
+        const atMs = clock.now();
         if (atMs > currentTimestampMs) currentTimestampMs = atMs;
         bufferEvent("join_resolved", null, {
           opId: joinOpKey,
@@ -4838,7 +4870,7 @@ async function executeWorkflowInstance<TRaw>(
         existingStart?.deadlineMs ??
         resolveTimeBoundaryMs(
           joinOpts.timeout,
-          Math.max(currentTimestampMs, Date.now()),
+          Math.max(currentTimestampMs, clock.now()),
         )!;
       if (!existingStart) {
         bufferEvent("join_wait_started", null, {
@@ -4857,7 +4889,7 @@ async function executeWorkflowInstance<TRaw>(
         const finish = (entryWon: boolean, err?: unknown) => {
           if (done) return;
           done = true;
-          clearTimeout(timer);
+          timer.cancel();
           combined.removeEventListener("abort", onAbort);
           sigtermSignal?.removeEventListener("abort", onSigterm);
           unsubSettled();
@@ -4868,8 +4900,8 @@ async function executeWorkflowInstance<TRaw>(
         const onAbort = () =>
           finish(false, new WorkflowYieldSignal("fenced_or_aborted"));
         const onSigterm = () => finish(false, new WorkflowSigtermSignal());
-        const remMs = Math.max(0, deadlineMs - Date.now());
-        const timer = setTimeout(() => finish(false), remMs);
+        const remMs = Math.max(0, deadlineMs - clock.now());
+        const timer = clock.setTimeout(() => finish(false), remMs);
         combined.addEventListener("abort", onAbort, { once: true });
         sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
         const unsubSettled = ctrl.onSettled(() => finish(true));
@@ -4878,7 +4910,7 @@ async function executeWorkflowInstance<TRaw>(
       if (wonByEntry) {
         const errInfo = ctrl.getSettledError();
         if (errInfo.hasError) throw errInfo.error;
-        const atMs = Date.now();
+        const atMs = clock.now();
         if (atMs > currentTimestampMs) currentTimestampMs = atMs;
         bufferEvent("join_resolved", null, {
           opId: joinOpKey,
@@ -4890,7 +4922,7 @@ async function executeWorkflowInstance<TRaw>(
         return ctrl.getSettledValue();
       }
 
-      const atMs = Math.max(Date.now(), deadlineMs);
+      const atMs = Math.max(clock.now(), deadlineMs);
       if (atMs > currentTimestampMs) currentTimestampMs = atMs;
       bufferEvent("join_resolved", null, {
         opId: joinOpKey,
@@ -5050,7 +5082,7 @@ async function executeWorkflowInstance<TRaw>(
               }
             }
           } else {
-            const anchor = Math.max(currentTimestampMs, Date.now());
+            const anchor = Math.max(currentTimestampMs, clock.now());
             const deadlinesMap: Record<string, number | null> = {};
             for (const br of channelBranches) {
               if (br.oneShot && br.hasDeadline && br.deadline !== undefined) {
@@ -5149,7 +5181,7 @@ async function executeWorkflowInstance<TRaw>(
           }
 
           isLive = true;
-          const waitStartedAtMs = Date.now();
+          const waitStartedAtMs = clock.now();
 
           for (;;) {
             await checkDeadlineOrAbort(scopeAbortSignal);
@@ -5161,7 +5193,7 @@ async function executeWorkflowInstance<TRaw>(
               const errInfo = readyEntry.control.getSettledError();
               if (errInfo.hasError) throw errInfo.error;
               const result = readyEntry.control.getSettledValue();
-              const atMs = Date.now();
+              const atMs = clock.now();
               if (atMs > currentTimestampMs) currentTimestampMs = atMs;
               bufferEvent("select_yielded", readyEntry.key, {
                 opId: yieldOpKey,
@@ -5251,7 +5283,7 @@ async function executeWorkflowInstance<TRaw>(
                 };
               }
 
-              const nowMs = Date.now();
+              const nowMs = clock.now();
               const expiredOneShot = activeChannels.find(
                 (b) =>
                   b.oneShot && b.deadlineMs !== null && nowMs >= b.deadlineMs,
@@ -5287,7 +5319,7 @@ async function executeWorkflowInstance<TRaw>(
               activeChannels.length > 0 &&
               effectiveEvictAfter !== undefined &&
               effectiveEvictAfter !== null &&
-              Date.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+              clock.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
             ) {
               const earliestDeadline = activeChannels.reduce<number>(
                 (min, b) =>
@@ -5388,16 +5420,20 @@ async function executeWorkflowInstance<TRaw>(
             );
             const wfDeadlineMs =
               adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY;
-            const pollStopMs =
-              activeChannels.length > 0
-                ? Date.now() + Math.max(20, channelPollIntervalMs)
-                : Date.now() + Math.max(250, (leaseSeconds * 1000) / 2);
+            const pollStopMs = clock.isVirtual
+              ? Number.POSITIVE_INFINITY
+              : activeChannels.length > 0
+                ? clock.now() + Math.max(20, channelPollIntervalMs)
+                : clock.now() + Math.max(250, (leaseSeconds * 1000) / 2);
             const targetStopMs = Math.min(
               earliestDeadline,
               wfDeadlineMs,
               pollStopMs,
             );
-            const waitMs = Math.max(0, targetStopMs - Date.now());
+            const waitMs =
+              targetStopMs === Number.POSITIVE_INFINITY
+                ? Number.POSITIVE_INFINITY
+                : Math.max(0, targetStopMs - clock.now());
 
             await new Promise<void>((resolve, reject) => {
               let done = false;
@@ -5409,7 +5445,7 @@ async function executeWorkflowInstance<TRaw>(
               const finish = (err?: unknown) => {
                 if (done) return;
                 done = true;
-                clearTimeout(timer);
+                timer?.cancel();
                 combined.removeEventListener("abort", onAbort);
                 sigtermSignal?.removeEventListener("abort", onSigterm);
                 for (const u of unsubs) u();
@@ -5421,7 +5457,10 @@ async function executeWorkflowInstance<TRaw>(
               const onAbort = () =>
                 finish(new WorkflowYieldSignal("fenced_or_aborted"));
               const onSigterm = () => finish(new WorkflowSigtermSignal());
-              const timer = setTimeout(() => finish(), waitMs);
+              const timer: ClockTimerHandle | null =
+                waitMs === Number.POSITIVE_INFINITY
+                  ? null
+                  : clock.setTimeout(() => finish(), waitMs);
               combined.addEventListener("abort", onAbort, { once: true });
               sigtermSignal?.addEventListener("abort", onSigterm, {
                 once: true,
@@ -5931,7 +5970,7 @@ async function executeWorkflowInstance<TRaw>(
           wakeAt: caughtErr.wakeAt ?? FAR_FUTURE_WAKE_AT,
         }).catch(() => undefined);
       }
-      if (adapter.deadlineAt && Date.now() >= adapter.deadlineAt.getTime()) {
+      if (adapter.deadlineAt && clock.now() >= adapter.deadlineAt.getTime()) {
         return { kind: "terminated", reason: "deadline_exceeded" };
       }
       return {
@@ -6059,6 +6098,7 @@ async function executeWorkflowInstance<TRaw>(
 
 export interface RunClaimedWorkflowOptions<TRaw> {
   readonly backend: StorageBackend<TRaw>;
+  readonly clock?: RuntimeClock;
   readonly definition: TopLevelWorkflowDefinition;
   readonly snapshot: ClaimedWorkflowSnapshot;
   readonly executorId: string;
@@ -6079,6 +6119,7 @@ export async function runClaimedWorkflow<TRaw>(
 ): Promise<void> {
   const wfDef = opts.definition as unknown as RawRuntimeWorkflowDef;
   const { backend, snapshot } = opts;
+  const clock = opts.clock ?? backend.clock ?? SYSTEM_CLOCK;
   const channelHub = new ChannelNotificationHub(backend, wfDef.name);
   const definitionLookup = buildWorkflowDefinitionLookup(wfDef);
 
@@ -6175,6 +6216,7 @@ export async function runClaimedWorkflow<TRaw>(
   try {
     await executeWorkflowInstance({
       backend,
+      clock,
       wfDef,
       definitionLookup,
       adapter: rootAdapter,
