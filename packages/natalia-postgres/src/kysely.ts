@@ -1,0 +1,92 @@
+import {
+  DummyDriver,
+  Kysely,
+  OperationNodeTransformer,
+  PostgresAdapter,
+  PostgresIntrospector,
+  PostgresQueryCompiler,
+  SchemableIdentifierNode,
+  type Compilable,
+  type KyselyPlugin,
+  type PluginTransformQueryArgs,
+  type PluginTransformResultArgs,
+  type QueryResult,
+  type RootOperationNode,
+  type UnknownRow,
+} from "kysely";
+import type { SqlExecutor, SqlQueryResult } from "./sql-transport";
+
+/**
+ * Rewrites the logical table names a query is written against (`live`,
+ * `dead_letters`, ...) to the schema-qualified tables of one definition.
+ * Names outside the map — CTEs and aliases — pass through unchanged.
+ */
+class PhysicalTablesTransformer extends OperationNodeTransformer {
+  constructor(
+    private readonly schemaName: string,
+    private readonly tables: Readonly<Record<string, string>>,
+  ) {
+    super();
+  }
+
+  protected override transformSchemableIdentifier(
+    node: SchemableIdentifierNode,
+  ): SchemableIdentifierNode {
+    const physical = node.schema
+      ? undefined
+      : this.tables[node.identifier.name];
+    return physical === undefined
+      ? node
+      : SchemableIdentifierNode.createWithSchema(this.schemaName, physical);
+  }
+}
+
+class PhysicalTablesPlugin implements KyselyPlugin {
+  private readonly transformer: PhysicalTablesTransformer;
+
+  constructor(schemaName: string, tables: Readonly<Record<string, string>>) {
+    this.transformer = new PhysicalTablesTransformer(schemaName, tables);
+  }
+
+  transformQuery(args: PluginTransformQueryArgs): RootOperationNode {
+    return this.transformer.transformNode(args.node);
+  }
+
+  transformResult(
+    args: PluginTransformResultArgs,
+  ): Promise<QueryResult<UnknownRow>> {
+    return Promise.resolve(args.result);
+  }
+}
+
+const COMPILER = new Kysely<unknown>({
+  dialect: {
+    createAdapter: () => new PostgresAdapter(),
+    createDriver: () => new DummyDriver(),
+    createIntrospector: (db) => new PostgresIntrospector(db),
+    createQueryCompiler: () => new PostgresQueryCompiler(),
+  },
+});
+
+/**
+ * A query builder typed by `TDb`, whose keys are logical table names mapped
+ * to physical tables by `tables`. It only builds and compiles queries; run
+ * them with {@link run} on the driver's own connection.
+ */
+export function queryBuilder<TDb>(
+  schemaName: string,
+  tables: Readonly<Record<keyof TDb & string, string>>,
+): Kysely<TDb> {
+  return COMPILER.withPlugin(
+    new PhysicalTablesPlugin(schemaName, tables),
+  ) as Kysely<TDb>;
+}
+
+/** Compile `query` and run it on `exec`, with rows typed by the query. */
+export function run<TRow>(
+  exec: SqlExecutor,
+  query: Compilable<TRow>,
+): Promise<SqlQueryResult<TRow>> {
+  const compiled = query.compile();
+  return exec.query<TRow>(compiled.sql, compiled.parameters);
+}

@@ -106,6 +106,14 @@ import {
 } from "natalia/driver";
 import { deriveStableInt32 } from "natalia/driver";
 import {
+  decodeJsonbValue,
+  decodeSettledResult,
+  encodeJsonbParam,
+  toDate,
+  toDateOrNull,
+} from "./codec";
+import { QueueRuntime } from "./queue-runtime";
+import {
   TableNaming,
   quotePgIdentifier,
   type TableNameOverrides,
@@ -126,47 +134,6 @@ import type { SqlExecutor, SqlTransport } from "./sql-transport";
 // =============================================================================
 // VALUE ENCODING / DECODING HELPERS
 // =============================================================================
-
-function encodeJsonbParam(value: unknown): string | null {
-  if (value === undefined) {
-    return null;
-  }
-  return JSON.stringify(value);
-}
-
-function decodeJsonbValue(rawVal: unknown, isSqlNull: boolean): unknown {
-  if (isSqlNull) {
-    return undefined;
-  }
-  return rawVal;
-}
-
-function decodeSettledResult(
-  rawVal: unknown,
-  isSqlNull: boolean,
-  isDefined: boolean,
-): unknown {
-  if (!isDefined) {
-    return null;
-  }
-  if (isSqlNull) {
-    return undefined;
-  }
-  return rawVal;
-}
-
-function toDate(value: unknown): Date {
-  if (value instanceof Date) return value;
-  if (typeof value === "string" || typeof value === "number") {
-    return new Date(value);
-  }
-  throw new Error(`Expected timestamp value, got ${String(value)}`);
-}
-
-function toDateOrNull(value: unknown): Date | null {
-  if (value === null || value === undefined) return null;
-  return toDate(value);
-}
 
 function pickProjected<TRow extends object>(
   fullRow: TRow,
@@ -575,6 +542,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   private readonly schemaName: string;
   private readonly engineChannel: string;
   private readonly naming: TableNaming;
+  private readonly queues: QueueRuntime<TRaw>;
 
   constructor(
     transport: SqlTransport<TRaw>,
@@ -584,6 +552,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     this.transport = transport;
     this.schemaName = schemaName;
     this.naming = new TableNaming(tableNames);
+    this.queues = new QueueRuntime(transport, schemaName, this.naming);
     const schemaHash = createHash("sha256")
       .update(schemaName)
       .digest("hex")
@@ -6619,215 +6588,38 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   // QUEUE RUNTIME & DEAD-LETTER OPERATOR ACTIONS
   // ---------------------------------------------------------------------------
 
-  async expireOverdueQueueMessages(queueName: string): Promise<number> {
-    const t = this.naming.queueTableNames(queueName);
-    return this.transport.transaction(async (_raw, tx) => {
-      const res = await tx.query<{ cnt: number }>(
-        `WITH expired AS (
-           DELETE FROM ${this.q(t.live)}
-           WHERE expires_at IS NOT NULL
-             AND expires_at <= NOW()
-             AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
-           RETURNING *
-         ),
-         ins AS (
-           INSERT INTO ${this.q(t.deadLetters)} (
-             id, payload, reason, priority, attempt_count,
-             original_window_secs, dead_lettered_at, created_at
-           )
-           SELECT
-             id, payload, 'ttl_expired', priority, attempt_count,
-             original_window_secs, NOW(), created_at
-           FROM expired
-           ON CONFLICT (id) DO NOTHING
-           RETURNING id
-         )
-         SELECT COUNT(*)::int AS cnt FROM ins`,
-      );
-      return Number(res.rows[0]?.cnt ?? 0);
-    });
+  expireOverdueQueueMessages(queueName: string): Promise<number> {
+    return this.queues.expireOverdueMessages(queueName);
   }
 
-  async claimEligibleQueueMessages(
+  claimEligibleQueueMessages(
     queueName: string,
     workerId: string,
     leaseSeconds: number,
     limit: number,
   ): Promise<readonly ClaimedQueueTask[]> {
-    if (limit <= 0) return [];
-    const t = this.naming.queueTableNames(queueName);
-
-    return this.transport.transaction(async (_raw, tx) => {
-      const claimed = await tx.query<Record<string, unknown>>(
-        `WITH candidates AS (
-           SELECT id
-           FROM ${this.q(t.live)}
-           WHERE eligible_at <= NOW()
-             AND (expires_at IS NULL OR expires_at > NOW())
-             AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
-           ORDER BY priority DESC, eligible_at ASC, id ASC
-           LIMIT $3::int
-           FOR UPDATE SKIP LOCKED
-         )
-         UPDATE ${this.q(t.live)} AS m
-         SET attempt_count = m.attempt_count + 1,
-             cycle_attempts = m.cycle_attempts + 1,
-             lease_owner = $1::text,
-             lease_expires_at = NOW() + make_interval(secs => $2::double precision)
-         FROM candidates
-         WHERE m.id = candidates.id
-         RETURNING
-           m.id,
-           m.payload,
-           (m.payload IS NULL) AS payload_is_null,
-           m.priority,
-           m.attempt_count,
-           m.cycle_attempts,
-           m.created_at,
-           m.expires_at`,
-        [workerId, leaseSeconds, limit],
-      );
-
-      const tasks: ClaimedQueueTask[] = [];
-      for (const row of claimed.rows) {
-        const msgId = row.id as string;
-        const attemptNumber = Number(row.attempt_count);
-        // Write-ahead attempt row before handler executes
-        await tx.query(
-          `INSERT INTO ${this.q(t.attemptsLive)} (
-             message_id, attempt_number, dead_letter, started_at
-           ) VALUES ($1, $2::int, FALSE, NOW())`,
-          [msgId, attemptNumber],
-        );
-        tasks.push({
-          id: msgId,
-          queueName,
-          payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
-          priority: Number(row.priority),
-          attemptNumber,
-          cycleAttemptNumber: Number(row.cycle_attempts),
-          createdAt: toDate(row.created_at),
-          expiresAt: toDateOrNull(row.expires_at),
-        });
-      }
-      return tasks;
-    });
+    return this.queues.claimEligibleMessages(
+      queueName,
+      workerId,
+      leaseSeconds,
+      limit,
+    );
   }
 
-  async completeQueueMessageAttempt(
+  completeQueueMessageAttempt(
     queueName: string,
     messageId: string,
     attemptNumber: number,
   ): Promise<boolean> {
-    const t = this.naming.queueTableNames(queueName);
-    return this.transport.transaction(async (_raw, tx) => {
-      const finishedAtIso = new Date().toISOString();
-      const moved = await tx.query<{ id: string }>(
-        `WITH deleted AS (
-           DELETE FROM ${this.q(t.live)}
-           WHERE id = $1
-             AND attempt_count = $2::int
-           RETURNING *
-         )
-         INSERT INTO ${this.q(t.archive)} (
-           finished_at, id, payload, priority, attempt_count, created_at
-         )
-         SELECT
-           $3::timestamptz, id, payload, priority, attempt_count, created_at
-         FROM deleted
-         RETURNING id`,
-        [messageId, attemptNumber, finishedAtIso],
-      );
-      if (moved.rowCount === 0) return false;
-
-      // Delete the successful attempt row (which never failed) and archive prior failed attempts
-      await tx.query(
-        `DELETE FROM ${this.q(t.attemptsLive)}
-         WHERE message_id = $1 AND attempt_number = $2::int AND failed_at IS NULL`,
-        [messageId, attemptNumber],
-      );
-      await tx.query(
-        `WITH moved_att AS (
-           DELETE FROM ${this.q(t.attemptsLive)}
-           WHERE message_id = $1
-           RETURNING *
-         )
-         INSERT INTO ${this.q(t.attemptsArchive)} (
-           finished_at, message_id, attempt_number, dead_letter,
-           code, message, error_type, details, started_at, failed_at
-         )
-         SELECT
-           $2::timestamptz, message_id, attempt_number, dead_letter,
-           code, message, error_type, details, started_at, failed_at
-         FROM moved_att`,
-        [messageId, finishedAtIso],
-      );
-      return true;
-    });
+    return this.queues.completeMessageAttempt(
+      queueName,
+      messageId,
+      attemptNumber,
+    );
   }
 
-  async recordQueueAttemptFailure(
-    input: QueueAttemptFailureInput,
-  ): Promise<boolean> {
-    const t = this.naming.queueTableNames(input.queueName);
-    return this.transport.transaction(async (_raw, tx) => {
-      await tx.query(
-        `UPDATE ${this.q(t.attemptsLive)}
-         SET dead_letter = $3::boolean,
-             code = $4::text,
-             message = $5::text,
-             error_type = $6::text,
-             details = $7::jsonb,
-             failed_at = NOW()
-         WHERE message_id = $1 AND attempt_number = $2::int`,
-        [
-          input.messageId,
-          input.attemptNumber,
-          input.deadLetter,
-          input.code,
-          input.message,
-          input.errorType,
-          encodeJsonbParam(input.details),
-        ],
-      );
-
-      if (input.deadLetter) {
-        const reason = input.deadLetterReason ?? "max_attempts";
-        const moved = await tx.query<{ id: string }>(
-          `WITH deleted AS (
-             DELETE FROM ${this.q(t.live)}
-             WHERE id = $1 AND attempt_count = $2::int
-             RETURNING *
-           )
-           INSERT INTO ${this.q(t.deadLetters)} (
-             id, payload, reason, priority, attempt_count,
-             original_window_secs, dead_lettered_at, created_at
-           )
-           SELECT
-             id, payload, $3::text, priority, attempt_count,
-             original_window_secs, NOW(), created_at
-           FROM deleted
-           ON CONFLICT (id) DO NOTHING
-           RETURNING id`,
-          [input.messageId, input.attemptNumber, reason],
-        );
-        return moved.rowCount > 0;
-      }
-
-      const eligibleIso = input.nextEligibleAt
-        ? input.nextEligibleAt.toISOString()
-        : new Date().toISOString();
-      const updated = await tx.query<{ id: string }>(
-        `UPDATE ${this.q(t.live)}
-         SET lease_owner = NULL,
-             lease_expires_at = NULL,
-             eligible_at = $3::timestamptz
-         WHERE id = $1 AND attempt_count = $2::int
-         RETURNING id`,
-        [input.messageId, input.attemptNumber, eligibleIso],
-      );
-      return updated.rowCount > 0;
-    });
+  recordQueueAttemptFailure(input: QueueAttemptFailureInput): Promise<boolean> {
+    return this.queues.recordAttemptFailure(input);
   }
 
   async retryDeadLetter(
@@ -6837,71 +6629,13 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     spec?: DeadLetterRetrySpec,
   ): Promise<DeadLetterRetryOutcome> {
     const exec = this.execFor(raw);
-    const t = this.naming.queueTableNames(queueName);
-
-    const ttlSpecified = Boolean(spec?.ttlSpecified);
-    const ttlSeconds = spec?.ttlSeconds ?? null;
-    const expiresAtIso = spec?.expiresAt ? spec.expiresAt.toISOString() : null;
-
-    const moved = await exec.query<{ id: string }>(
-      `WITH deleted AS (
-         DELETE FROM ${this.q(t.deadLetters)}
-         WHERE id = $1
-         RETURNING *
-       ),
-       calc AS (
-         SELECT
-           d.id,
-           d.payload,
-           d.priority,
-           d.attempt_count,
-           d.created_at,
-           CASE
-             WHEN $2::boolean THEN
-               CASE
-                 WHEN $4::timestamptz IS NOT NULL THEN $4::timestamptz
-                 WHEN $3::double precision IS NOT NULL
-                   THEN NOW() + make_interval(secs => $3::double precision)
-                 ELSE NULL
-               END
-             ELSE
-               CASE
-                 WHEN d.original_window_secs IS NOT NULL
-                   THEN NOW() + make_interval(secs => d.original_window_secs)
-                 ELSE NULL
-               END
-           END AS new_expires_at,
-           CASE
-             WHEN $2::boolean THEN
-               CASE
-                 WHEN $4::timestamptz IS NOT NULL
-                   THEN GREATEST(0, EXTRACT(EPOCH FROM ($4::timestamptz - NOW())))
-                 WHEN $3::double precision IS NOT NULL
-                   THEN $3::double precision
-                 ELSE NULL
-               END
-             ELSE d.original_window_secs
-           END AS new_window_secs
-         FROM deleted d
-       )
-       INSERT INTO ${this.q(t.live)} (
-         id, payload, priority, attempt_count, cycle_attempts,
-         lease_owner, lease_expires_at, eligible_at, expires_at,
-         original_window_secs, created_at
-       )
-       SELECT
-         id, payload, priority, attempt_count, 0,
-         NULL, NULL, NOW(), new_expires_at,
-         new_window_secs, created_at
-       FROM calc
-       RETURNING id`,
-      [deadLetterId, ttlSpecified, ttlSeconds, expiresAtIso],
+    const retried = await this.queues.retryDeadLetter(
+      exec,
+      queueName,
+      deadLetterId,
+      spec,
     );
-
-    if (moved.rowCount === 0) {
-      return { status: "not_found" };
-    }
-
+    if (!retried) return { status: "not_found" };
     await exec.query("SELECT pg_notify($1::text, $2::text)", [
       this.queueChannel(queueName),
       deadLetterId,
@@ -6914,21 +6648,12 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     queueName: string,
     deadLetterId: string,
   ): Promise<DeadLetterPurgeOutcome> {
-    const exec = this.execFor(raw);
-    const t = this.naming.queueTableNames(queueName);
-
-    const deleted = await exec.query<{ id: string }>(
-      `DELETE FROM ${this.q(t.deadLetters)} WHERE id = $1 RETURNING id`,
-      [deadLetterId],
+    const purged = await this.queues.purgeDeadLetter(
+      this.execFor(raw),
+      queueName,
+      deadLetterId,
     );
-    if (deleted.rowCount === 0) {
-      return { status: "not_found" };
-    }
-    await exec.query(
-      `DELETE FROM ${this.q(t.attemptsLive)} WHERE message_id = $1`,
-      [deadLetterId],
-    );
-    return { status: "purged" };
+    return { status: purged ? "purged" : "not_found" };
   }
 
   async subscribeQueueNotify(

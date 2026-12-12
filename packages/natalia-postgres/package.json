@@ -27,9 +27,9 @@
   "author": "",
   "license": "ISC",
   "peerDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "natalia": "workspace:^",
-    "pg": "^8.17.2",
-    "@electric-sql/pglite": "^0.6.3"
+    "pg": "^8.17.2"
   },
   "peerDependenciesMeta": {
     "pg": {
@@ -40,10 +40,16 @@
     }
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@types/pg": "^8.16.0",
     "natalia": "workspace:*",
     "pg": "^8.17.2",
-    "@types/pg": "^8.16.0",
-    "@electric-sql/pglite": "^0.6.3",
     "zod": "^4.3.5"
+  },
+  "dependencies": {
+    "kysely": "^0.29.9"
+  },
+  "engines": {
+    "node": ">=22.12"
   }
 }
