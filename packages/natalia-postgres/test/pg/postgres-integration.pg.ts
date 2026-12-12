@@ -13,12 +13,13 @@ import {
   defineWorkflow,
 } from "natalia";
 import { createPostgresDriver } from "../../src";
-import {
-  queueTableNames,
-  scheduleTableNames,
-  topicTableNames,
-  workflowTableNames,
-} from "natalia/driver";
+import { TableNaming } from "../../src";
+
+const naming = new TableNaming();
+const queueTableNames = (name: string) => naming.queueTableNames(name);
+const scheduleTableNames = (name: string) => naming.scheduleTableNames(name);
+const topicTableNames = (name: string) => naming.topicTableNames(name);
+const workflowTableNames = (name: string) => naming.workflowTableNames(name);
 
 const CONNECTION_STRING =
   process.env.NATALIA_TEST_PG_URL ??

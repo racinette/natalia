@@ -16,11 +16,12 @@ import {
   getNextCronTick,
   parseCronExpression,
 } from "natalia/driver";
-import {
-  queueTableNames,
-  scheduleTableNames,
-  topicTableNames,
-} from "natalia/driver";
+import { TableNaming } from "../src";
+
+const naming = new TableNaming();
+const queueTableNames = (name: string) => naming.queueTableNames(name);
+const scheduleTableNames = (name: string) => naming.scheduleTableNames(name);
+const topicTableNames = (name: string) => naming.topicTableNames(name);
 
 async function waitForCondition(
   predicate: () => Promise<boolean> | boolean,

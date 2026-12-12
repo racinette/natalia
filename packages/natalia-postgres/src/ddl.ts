@@ -1,13 +1,6 @@
 import type { RetentionValue } from "natalia";
 import type { StorageSchemaCatalog } from "natalia/driver";
-import {
-  queueTableNames,
-  quotePgIdentifier,
-  requestTableNames,
-  scheduleTableNames,
-  topicTableNames,
-  workflowTableNames,
-} from "natalia/driver";
+import { quotePgIdentifier, type TableNaming } from "./table-names";
 import type { SqlExecutor } from "./sql-transport";
 
 function qualifiedTable(schemaName: string, tableName: string): string {
@@ -25,8 +18,8 @@ async function detectTimescaleDb(exec: SqlExecutor): Promise<boolean> {
   }
 }
 
-function buildWorkflowDdl(schemaName: string, wfName: string): string {
-  const t = workflowTableNames(wfName);
+function buildWorkflowDdl(schemaName: string, naming: TableNaming, wfName: string): string {
+  const t = naming.workflowTableNames(wfName);
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
 
   return `
@@ -278,8 +271,8 @@ CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.channelsLive}_target_idx`)} 
 `;
 }
 
-function buildRequestDdl(schemaName: string, reqName: string): string {
-  const t = requestTableNames(reqName);
+function buildRequestDdl(schemaName: string, naming: TableNaming, reqName: string): string {
+  const t = naming.requestTableNames(reqName);
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
 
   return `
@@ -432,8 +425,8 @@ CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compAttemptsArchive}_finishe
 `;
 }
 
-function buildQueueDdl(schemaName: string, queueName: string): string {
-  const t = queueTableNames(queueName);
+function buildQueueDdl(schemaName: string, naming: TableNaming, queueName: string): string {
+  const t = naming.queueTableNames(queueName);
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
 
   return `
@@ -503,8 +496,8 @@ CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsArchive}_finished_id
 `;
 }
 
-function buildTopicDdl(schemaName: string, topicName: string): string {
-  const t = topicTableNames(topicName);
+function buildTopicDdl(schemaName: string, naming: TableNaming, topicName: string): string {
+  const t = naming.topicTableNames(topicName);
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
 
   return `
@@ -555,8 +548,8 @@ CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attempts}_consumer_idx`)} ON
 `;
 }
 
-function buildScheduleDdl(schemaName: string, schedName: string): string {
-  const t = scheduleTableNames(schedName);
+function buildScheduleDdl(schemaName: string, naming: TableNaming, schedName: string): string {
+  const t = naming.scheduleTableNames(schedName);
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
 
   return `
@@ -626,6 +619,7 @@ async function attachTimescalePolicyIfApplicable(
 export async function ensurePostgresCatalogSchema(
   exec: SqlExecutor,
   schemaName: string,
+  naming: TableNaming,
   catalog: StorageSchemaCatalog,
 ): Promise<{ readonly timescaleDbEnabled: boolean }> {
   const statements: string[] = [
@@ -633,19 +627,19 @@ export async function ensurePostgresCatalogSchema(
   ];
 
   for (const wf of catalog.workflowsByName.values()) {
-    statements.push(buildWorkflowDdl(schemaName, wf.name));
+    statements.push(buildWorkflowDdl(schemaName, naming, wf.name));
   }
   for (const req of catalog.requestsByName.values()) {
-    statements.push(buildRequestDdl(schemaName, req.name));
+    statements.push(buildRequestDdl(schemaName, naming, req.name));
   }
   for (const q of catalog.queuesByName.values()) {
-    statements.push(buildQueueDdl(schemaName, q.name));
+    statements.push(buildQueueDdl(schemaName, naming, q.name));
   }
   for (const topic of catalog.topicsByName.values()) {
-    statements.push(buildTopicDdl(schemaName, topic.name));
+    statements.push(buildTopicDdl(schemaName, naming, topic.name));
   }
   for (const sched of catalog.schedulesByName.values()) {
-    statements.push(buildScheduleDdl(schemaName, sched.name));
+    statements.push(buildScheduleDdl(schemaName, naming, sched.name));
   }
 
   await exec.execMulti(statements.join("\n"));
@@ -653,7 +647,7 @@ export async function ensurePostgresCatalogSchema(
   const timescaleDbEnabled = await detectTimescaleDb(exec);
   if (timescaleDbEnabled) {
     for (const wf of catalog.workflowsByName.values()) {
-      const t = workflowTableNames(wf.name);
+      const t = naming.workflowTableNames(wf.name);
       for (const tbl of [
         t.archive,
         t.eventsArchive,
@@ -672,7 +666,7 @@ export async function ensurePostgresCatalogSchema(
       }
     }
     for (const req of catalog.requestsByName.values()) {
-      const t = requestTableNames(req.name);
+      const t = naming.requestTableNames(req.name);
       for (const tbl of [
         t.archive,
         t.attemptsArchive,
@@ -689,7 +683,7 @@ export async function ensurePostgresCatalogSchema(
       }
     }
     for (const q of catalog.queuesByName.values()) {
-      const t = queueTableNames(q.name);
+      const t = naming.queueTableNames(q.name);
       for (const tbl of [t.archive, t.attemptsArchive]) {
         await attachTimescalePolicyIfApplicable(
           exec,
@@ -701,7 +695,7 @@ export async function ensurePostgresCatalogSchema(
       }
     }
     for (const topic of catalog.topicsByName.values()) {
-      const t = topicTableNames(topic.name);
+      const t = naming.topicTableNames(topic.name);
       await attachTimescalePolicyIfApplicable(
         exec,
         schemaName,
@@ -711,7 +705,7 @@ export async function ensurePostgresCatalogSchema(
       );
     }
     for (const sched of catalog.schedulesByName.values()) {
-      const t = scheduleTableNames(sched.name);
+      const t = naming.scheduleTableNames(sched.name);
       await attachTimescalePolicyIfApplicable(
         exec,
         schemaName,
@@ -732,6 +726,7 @@ export async function ensurePostgresCatalogSchema(
 export async function sweepPostgresExpiredRows(
   exec: SqlExecutor,
   schemaName: string,
+  naming: TableNaming,
   catalog: StorageSchemaCatalog,
   batchSize = 1000,
 ): Promise<number> {
@@ -762,7 +757,7 @@ export async function sweepPostgresExpiredRows(
 
   if (!timescaleDbEnabled) {
     for (const wf of catalog.workflowsByName.values()) {
-      const t = workflowTableNames(wf.name);
+      const t = naming.workflowTableNames(wf.name);
       for (const tbl of [
         t.archive,
         t.eventsArchive,
@@ -775,7 +770,7 @@ export async function sweepPostgresExpiredRows(
       }
     }
     for (const req of catalog.requestsByName.values()) {
-      const t = requestTableNames(req.name);
+      const t = naming.requestTableNames(req.name);
       for (const tbl of [
         t.archive,
         t.attemptsArchive,
@@ -786,14 +781,14 @@ export async function sweepPostgresExpiredRows(
       }
     }
     for (const q of catalog.queuesByName.values()) {
-      const t = queueTableNames(q.name);
+      const t = naming.queueTableNames(q.name);
       for (const tbl of [t.archive, t.attemptsArchive]) {
         await sweepTable(tbl, "finished_at", q.retention);
       }
     }
     for (const topic of catalog.topicsByName.values()) {
       if (typeof topic.retention === "number" && topic.retention > 0) {
-        const t = topicTableNames(topic.name);
+        const t = naming.topicTableNames(topic.name);
         const qRecords = qualifiedTable(schemaName, t.records);
         const qMeta = qualifiedTable(schemaName, t.meta);
         const res = await exec.query<{ cnt: number }>(
@@ -823,7 +818,7 @@ export async function sweepPostgresExpiredRows(
       }
     }
     for (const sched of catalog.schedulesByName.values()) {
-      const t = scheduleTableNames(sched.name);
+      const t = naming.scheduleTableNames(sched.name);
       await sweepTable(t.archive, "finished_at", sched.retention);
     }
   }
@@ -834,7 +829,7 @@ export async function sweepPostgresExpiredRows(
       typeof q.deadLetterRetention === "number" &&
       q.deadLetterRetention > 0
     ) {
-      const t = queueTableNames(q.name);
+      const t = naming.queueTableNames(q.name);
       const qDl = qualifiedTable(schemaName, t.deadLetters);
       const qAtt = qualifiedTable(schemaName, t.attemptsLive);
       const res = await exec.query<{ cnt: number }>(

@@ -5,6 +5,13 @@ import {
   type PgliteTransactionLike,
 } from "./sql-transport";
 import { createSqlStorageDriver } from "./postgres-backend";
+import type { TableNameOverrides } from "./table-names";
+
+export {
+  InvalidTableNameError,
+  TableNaming,
+  type TableNameOverrides,
+} from "./table-names";
 
 export type {
   PgliteDatabaseLike,
@@ -19,6 +26,8 @@ export interface PgliteDriverConfig<
   readonly db: PgliteDatabaseLike<TTx>;
   /** Target PostgreSQL schema for Natalia tables (default: `"workflows"`). */
   readonly schemaName?: string;
+  /** Table names for definitions whose own name cannot be used as one. */
+  readonly tableNames?: TableNameOverrides;
 }
 
 export type PgliteStorageDriver<
@@ -34,5 +43,9 @@ export function createPgliteDriver<
   TTx extends PgliteTransactionLike = PgliteTransactionLike,
 >(config: PgliteDriverConfig<TTx>): PgliteStorageDriver<TTx> {
   const transport = createPgliteTransport(config.db);
-  return createSqlStorageDriver(transport, config.schemaName ?? "workflows");
+  return createSqlStorageDriver(
+    transport,
+    config.schemaName ?? "workflows",
+    config.tableNames,
+  );
 }

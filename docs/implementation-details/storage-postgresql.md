@@ -24,6 +24,29 @@ Physical table layout, write paths, HOT-update discipline, fencing, and retentio
 | **Topic (`<topic>`)** | `topic_<topic>_consumers` (`fillfactor = 50`), `topic_<topic>_attempts` | `topic_<topic>` (append-only record log) |
 | **Schedule (`<sched>`)** | `sched_<sched>_live` (`active` / `paused`) | `sched_<sched>_archive` (`deleted`) |
 
+### Table names
+
+Each definition's tables are named after the definition: the name is lower-cased and every run of characters other than letters and digits becomes `_`. A workflow named `ship-order` uses `wf_ship_order_live`, `wf_ship_order_archive`, and so on.
+
+The driver checks names when it provisions the schema and throws `InvalidTableNameError` when:
+
+- two definitions of the same kind map to the same table name (for example `ship-order` and `ship_order`), or
+- a table name would exceed PostgreSQL's 63-byte identifier limit.
+
+Give such a definition its own table name through the driver's `tableNames` option. The value replaces the name part and must be lower-case letters, digits, and `_`, starting with a letter:
+
+```typescript
+const driver = createPostgresDriver({
+  pool,
+  tableNames: {
+    workflows: { ship_order: "ship_order_v2" }, // -> wf_ship_order_v2_live, ...
+    queues: { "customer-notification-delivery-retries-eu-west": "notify_retries_eu" },
+  },
+});
+```
+
+`tableNames` accepts `workflows`, `requests`, `queues`, `topics`, and `schedules`, each keyed by definition name.
+
 ### Why step entries group by workflow definition
 
 - **Single-scan replay:** Replaying a workflow instance reads `SELECT * FROM wf_<wf>_events_live WHERE workflow_id = $1 ORDER BY seq ASC`. Splitting by step definition would scatter one workflow's history across $N$ step tables and require an $N$-way `UNION` on every wake.

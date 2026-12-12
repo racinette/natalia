@@ -39,13 +39,14 @@ import {
   some,
   whereTrue,
 } from "natalia/search";
-import {
-  queueTableNames,
-  requestTableNames,
-  scheduleTableNames,
-  topicTableNames,
-  workflowTableNames,
-} from "natalia/driver";
+import { TableNaming } from "../src";
+
+const naming = new TableNaming();
+const queueTableNames = (name: string) => naming.queueTableNames(name);
+const requestTableNames = (name: string) => naming.requestTableNames(name);
+const scheduleTableNames = (name: string) => naming.scheduleTableNames(name);
+const topicTableNames = (name: string) => naming.topicTableNames(name);
+const workflowTableNames = (name: string) => naming.workflowTableNames(name);
 
 // =============================================================================
 // TEST DOMAIN DEFINITIONS

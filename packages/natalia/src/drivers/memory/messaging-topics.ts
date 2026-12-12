@@ -6,7 +6,7 @@ import type {
   TopicFetchedRecord,
   WorkflowOutboundCommand,
 } from "../../internal/storage-backend";
-import { deriveStableInt32 } from "../../internal/table-names";
+import { deriveStableInt32 } from "../../internal/stable-hash";
 import type {
   Attempt,
   TopicConsumerRow,

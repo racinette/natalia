@@ -3,11 +3,11 @@
  *
  * A storage driver implements `StorageBackend` and exposes it through
  * `BackendStorageDriver`. This entry point also carries the helpers a backend
- * shares with the engine: table naming, cron math, predicate evaluation, and
+ * shares with the engine: cron math, predicate evaluation, and
  * the runtime clock.
  */
 export * from "./internal/storage-backend";
-export * from "./internal/table-names";
+export { deriveStableInt32 } from "./internal/stable-hash";
 export { buildStorageSchemaCatalog } from "./internal/schema-catalog";
 export {
   getNextCronTick,

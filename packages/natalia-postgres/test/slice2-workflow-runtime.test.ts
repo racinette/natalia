@@ -10,7 +10,10 @@ import {
 } from "natalia";
 import { createPgliteDriver } from "../src/pglite";
 import { eq } from "natalia/search";
-import { workflowTableNames } from "natalia/driver";
+import { TableNaming } from "../src";
+
+const naming = new TableNaming();
+const workflowTableNames = (name: string) => naming.workflowTableNames(name);
 
 describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passivation, and signals", () => {
   let db: PGlite;

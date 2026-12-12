@@ -104,15 +104,12 @@ import {
   type WorkflowStartRecordResult,
   type WorkflowWaitSnapshot,
 } from "natalia/driver";
+import { deriveStableInt32 } from "natalia/driver";
 import {
-  deriveStableInt32,
-  queueTableNames,
+  TableNaming,
   quotePgIdentifier,
-  requestTableNames,
-  scheduleTableNames,
-  topicTableNames,
-  workflowTableNames,
-} from "natalia/driver";
+  type TableNameOverrides,
+} from "./table-names";
 import {
   ensurePostgresCatalogSchema,
   sweepPostgresExpiredRows,
@@ -577,10 +574,16 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   private readonly transport: SqlTransport<TRaw>;
   private readonly schemaName: string;
   private readonly engineChannel: string;
+  private readonly naming: TableNaming;
 
-  constructor(transport: SqlTransport<TRaw>, schemaName: string) {
+  constructor(
+    transport: SqlTransport<TRaw>,
+    schemaName: string,
+    tableNames: TableNameOverrides = {},
+  ) {
     this.transport = transport;
     this.schemaName = schemaName;
+    this.naming = new TableNaming(tableNames);
     const schemaHash = createHash("sha256")
       .update(schemaName)
       .digest("hex")
@@ -593,7 +596,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       .update(this.schemaName)
       .digest("hex")
       .slice(0, 6);
-    return `nt_${schemaHash}_${workflowTableNames(definitionName).base}`;
+    return `nt_${schemaHash}_${this.naming.workflowTableNames(definitionName).base}`;
   }
 
   private wfWatchChannel(definitionName: string): string {
@@ -601,7 +604,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       .update(this.schemaName)
       .digest("hex")
       .slice(0, 6);
-    return `ntw_${schemaHash}_${workflowTableNames(definitionName).base}`;
+    return `ntw_${schemaHash}_${this.naming.workflowTableNames(definitionName).base}`;
   }
 
   private wfChannelNotifyChannel(definitionName: string): string {
@@ -609,7 +612,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       .update(this.schemaName)
       .digest("hex")
       .slice(0, 6);
-    return `ntc_${schemaHash}_${workflowTableNames(definitionName).base}`;
+    return `ntc_${schemaHash}_${this.naming.workflowTableNames(definitionName).base}`;
   }
 
   private reqChannel(
@@ -620,7 +623,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       .update(this.schemaName)
       .digest("hex")
       .slice(0, 6);
-    return `${prefix}_${schemaHash}_${requestTableNames(requestName).base}`;
+    return `${prefix}_${schemaHash}_${this.naming.requestTableNames(requestName).base}`;
   }
 
   private queueChannel(queueName: string): string {
@@ -628,7 +631,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       .update(this.schemaName)
       .digest("hex")
       .slice(0, 6);
-    return `ntq_${schemaHash}_${queueTableNames(queueName).base}`;
+    return `ntq_${schemaHash}_${this.naming.queueTableNames(queueName).base}`;
   }
 
   private topicChannel(topicName: string): string {
@@ -636,7 +639,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       .update(this.schemaName)
       .digest("hex")
       .slice(0, 6);
-    return `ntt_${schemaHash}_${topicTableNames(topicName).base}`;
+    return `ntt_${schemaHash}_${this.naming.topicTableNames(topicName).base}`;
   }
 
   private scheduleChannel(scheduleName: string): string {
@@ -644,7 +647,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       .update(this.schemaName)
       .digest("hex")
       .slice(0, 6);
-    return `nts_${schemaHash}_${scheduleTableNames(scheduleName).base}`;
+    return `nts_${schemaHash}_${this.naming.scheduleTableNames(scheduleName).base}`;
   }
 
   private q(tableName: string): string {
@@ -658,9 +661,11 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   async ensureSchema(catalog: StorageSchemaCatalog, raw?: TRaw): Promise<void> {
+    this.naming.validateCatalog(catalog);
     await ensurePostgresCatalogSchema(
       this.execFor(raw),
       this.schemaName,
+      this.naming,
       catalog,
     );
   }
@@ -672,6 +677,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     return sweepPostgresExpiredRows(
       this.transport,
       this.schemaName,
+      this.naming,
       catalog,
       batchSize,
     );
@@ -690,7 +696,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     branch: "live_only" | "archive_only" | "both",
     params: SqlParamCollector,
   ): string {
-    const t = workflowTableNames(definitionName);
+    const t = this.naming.workflowTableNames(definitionName);
     const defParam = params.add(definitionName);
 
     const liveBranch = `
@@ -860,7 +866,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     exec: SqlExecutor,
     input: WorkflowStartRecordInput,
   ): Promise<WorkflowStartRecordResult> {
-    const t = workflowTableNames(input.definitionName);
+    const t = this.naming.workflowTableNames(input.definitionName);
 
     await exec.query(
       "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
@@ -1083,7 +1089,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   ): Promise<string | null> {
     if (ref.workflowId) return ref.workflowId;
     if (!ref.idempotencyKey) return null;
-    const t = workflowTableNames(definitionName);
+    const t = this.naming.workflowTableNames(definitionName);
     const live = await exec.query<{ id: string }>(
       `SELECT id FROM ${this.q(t.live)} WHERE idempotency_key = $1 LIMIT 1`,
       [ref.idempotencyKey],
@@ -1100,7 +1106,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     parentDefinitionName: string,
     branch: "live_only" | "archive_only" | "both",
   ): string {
-    const t = workflowTableNames(parentDefinitionName);
+    const t = this.naming.workflowTableNames(parentDefinitionName);
     const selectList = `
       id,
       parent_id,
@@ -1284,7 +1290,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     });
     if (!callerId) return [];
 
-    const callerTables = workflowTableNames(callerDefinitionName);
+    const callerTables = this.naming.workflowTableNames(callerDefinitionName);
     const params = new SqlParamCollector();
     const branch = selectLiveArchiveBranch(
       query.where,
@@ -1360,7 +1366,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     });
     if (!callerId) return 0;
 
-    const callerTables = workflowTableNames(callerDefinitionName);
+    const callerTables = this.naming.workflowTableNames(callerDefinitionName);
     const params = new SqlParamCollector();
     const branch = selectLiveArchiveBranch(
       where,
@@ -1424,7 +1430,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   private buildHaltUnionSql(workflowDefinitionName: string): string {
-    const t = workflowTableNames(workflowDefinitionName);
+    const t = this.naming.workflowTableNames(workflowDefinitionName);
     const cols = `id, workflow_id, comp_id, after_step_id, status, error_type, error_message, error_stacktrace, error_details, (error_details IS NULL) AS details_is_null, created_at, updated_at`;
     return `SELECT ${cols} FROM ${this.q(t.haltsLive)} UNION ALL SELECT ${cols} FROM ${this.q(t.haltsArchive)}`;
   }
@@ -1556,7 +1562,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   ): string {
     const branches: string[] = [];
     for (const wfName of workflowDefinitionNames) {
-      const t = workflowTableNames(wfName);
+      const t = this.naming.workflowTableNames(wfName);
       const pWf = params.add(wfName);
       const cols = `id, ${pWf}::text AS wf_def_name, workflow_id, step_name, status, args, (args IS NULL) AS args_is_null, result, (result IS NULL) AS result_is_null, result_defined, info, created_at, started_at, completed_at, halted_at, skipped_at`;
       if (branch !== "archive_only") {
@@ -1770,7 +1776,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     branch: "live_only" | "archive_only" | "both",
     params: SqlParamCollector,
   ): string {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
     const pReq = params.add(requestName);
     const cols = `id, ${pReq}::text AS request_name, workflow_id, workflow_definition, status, priority, payload, (payload IS NULL) AS payload_is_null, response, (response IS NULL) AS response_is_null, response_defined, cancelled_reason, created_at, claimed_at, resolved_at, manual_at, cancelled_at, deadline_at`;
     const liveSql = `SELECT ${cols} FROM ${this.q(t.live)}`;
@@ -1888,7 +1894,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     branch: "live_only" | "archive_only" | "both",
     params: SqlParamCollector,
   ): string {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
     const pReq = params.add(requestName);
     const cols = `id, request_id, ${pReq}::text AS request_name, workflow_id, workflow_definition, status, payload, (payload IS NULL) AS payload_is_null, result, (result IS NULL) AS result_is_null, result_defined, created_at, started_at, completed_at, manual_at, skipped_at`;
     const liveSql = `SELECT ${cols} FROM ${this.q(t.compLive)}`;
@@ -2082,7 +2088,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     },
     params: SqlParamCollector,
   ): { readonly unionSql: string; readonly ownerWhere: string } {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
     if (owner.requestId !== undefined) {
       const cols = `request_id, attempt_number, manual, code, message, error_type, details, (details IS NULL) AS details_is_null`;
       const pReq = params.add(owner.requestId);
@@ -2237,7 +2243,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<DeadLetterRow> | undefined> {
     const exec = this.execFor(raw);
-    const t = queueTableNames(queueName);
+    const t = this.naming.queueTableNames(queueName);
     const res = await exec.query(
       `SELECT id, $1::text AS queue_name, payload, (payload IS NULL) AS payload_is_null, reason, priority, attempt_count, dead_lettered_at, created_at
        FROM ${this.q(t.deadLetters)}
@@ -2254,7 +2260,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: string; readonly row: Partial<DeadLetterRow> }[]> {
     const exec = this.execFor(raw);
-    const t = queueTableNames(queueName);
+    const t = this.naming.queueTableNames(queueName);
     const params = new SqlParamCollector();
     const pQueue = params.add(queueName);
     const baseSql = `SELECT id, ${pQueue}::text AS queue_name, payload, (payload IS NULL) AS payload_is_null, reason, priority, attempt_count, dead_lettered_at, created_at FROM ${this.q(t.deadLetters)}`;
@@ -2290,7 +2296,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     where?: Predicate | true,
   ): Promise<number> {
     const exec = this.execFor(raw);
-    const t = queueTableNames(queueName);
+    const t = this.naming.queueTableNames(queueName);
     const params = new SqlParamCollector();
     const pQueue = params.add(queueName);
     const baseSql = `SELECT id, ${pQueue}::text AS queue_name, payload, reason, priority, attempt_count, dead_lettered_at, created_at FROM ${this.q(t.deadLetters)}`;
@@ -2331,7 +2337,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   private buildQueueAttemptsUnionSql(queueName: string): string {
-    const t = queueTableNames(queueName);
+    const t = this.naming.queueTableNames(queueName);
     const cols = `message_id, attempt_number, dead_letter, code, message, error_type, details, (details IS NULL) AS details_is_null`;
     return `SELECT ${cols} FROM ${this.q(t.attemptsLive)} UNION ALL SELECT ${cols} FROM ${this.q(t.attemptsArchive)}`;
   }
@@ -2435,7 +2441,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<TopicConsumerRow> | undefined> {
     const exec = this.execFor(raw);
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     const res = await exec.query(
       `SELECT $1::text AS topic_name, name, status, last_id, last_error, updated_at
        FROM ${this.q(t.consumers)}
@@ -2456,7 +2462,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     readonly { readonly name: string; readonly row: Partial<TopicConsumerRow> }[]
   > {
     const exec = this.execFor(raw);
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     const params = new SqlParamCollector();
     const pTopic = params.add(topicName);
     const baseSql = `SELECT ${pTopic}::text AS topic_name, name, status, last_id, last_error, updated_at FROM ${this.q(t.consumers)}`;
@@ -2491,7 +2497,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     where?: Predicate | true,
   ): Promise<number> {
     const exec = this.execFor(raw);
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     const params = new SqlParamCollector();
     const pTopic = params.add(topicName);
     const baseSql = `SELECT ${pTopic}::text AS topic_name, name, status, last_id, last_error, updated_at FROM ${this.q(t.consumers)}`;
@@ -2533,7 +2539,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<Attempt> | undefined> {
     const exec = this.execFor(raw);
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     const res = await exec.query(
       `SELECT attempt_number, started_at, failed_at, error_message, error_type, error_details, (error_details IS NULL) AS details_is_null
        FROM ${this.q(t.attempts)}
@@ -2554,7 +2560,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: number; readonly row: Partial<Attempt> }[]> {
     const exec = this.execFor(raw);
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     const params = new SqlParamCollector();
     const pName = params.add(consumerName);
     const baseSql = `SELECT attempt_number, started_at, failed_at, error_message, error_type, error_details, (error_details IS NULL) AS details_is_null FROM ${this.q(t.attempts)} WHERE consumer_name = ${pName}`;
@@ -2590,7 +2596,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     where?: Predicate | true,
   ): Promise<number> {
     const exec = this.execFor(raw);
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     const params = new SqlParamCollector();
     const pName = params.add(consumerName);
     const baseSql = `SELECT attempt_number, started_at, failed_at, error_message, error_type, error_details FROM ${this.q(t.attempts)} WHERE consumer_name = ${pName}`;
@@ -2615,7 +2621,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     branch: "live_only" | "archive_only" | "both",
     params: SqlParamCollector,
   ): string {
-    const t = scheduleTableNames(scheduleName);
+    const t = this.naming.scheduleTableNames(scheduleName);
     const pSched = params.add(scheduleName);
     const liveCols = `id, ${pSched}::text AS schedule_name, idempotency_key, status, params, (params IS NULL) AS params_is_null, metadata, (metadata IS NULL) AS metadata_is_null, expression, timezone, last_tick_at, next_tick_at, created_at, NULL::timestamptz AS deleted_at`;
     const archCols = `id, ${pSched}::text AS schedule_name, idempotency_key, status, params, (params IS NULL) AS params_is_null, metadata, (metadata IS NULL) AS metadata_is_null, expression, timezone, last_tick_at, next_tick_at, created_at, deleted_at`;
@@ -2654,7 +2660,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     exec: SqlExecutor,
     input: ScheduleCreateRecordInput,
   ): Promise<ScheduleCreateRecordResult> {
-    const t = scheduleTableNames(input.scheduleName);
+    const t = this.naming.scheduleTableNames(input.scheduleName);
 
     await exec.query(
       "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
@@ -2818,7 +2824,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     | { readonly status: "already_terminal"; readonly current: "deleted" }
     | { readonly status: "not_found" }
   > {
-    const t = scheduleTableNames(scheduleName);
+    const t = this.naming.scheduleTableNames(scheduleName);
     const updated = await exec.query(
       `UPDATE ${this.q(t.live)} SET status = 'paused' WHERE idempotency_key = $1 RETURNING id`,
       [idempotencyKey],
@@ -2862,7 +2868,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     | { readonly status: "already_terminal"; readonly current: "deleted" }
     | { readonly status: "not_found" }
   > {
-    const t = scheduleTableNames(scheduleName);
+    const t = this.naming.scheduleTableNames(scheduleName);
     const liveRes = await exec.query<{
       id: string;
       expression: string;
@@ -2935,7 +2941,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     | { readonly status: "already_terminal"; readonly current: "deleted" }
     | { readonly status: "not_found" }
   > {
-    const t = scheduleTableNames(scheduleName);
+    const t = this.naming.scheduleTableNames(scheduleName);
     const moved = await exec.query(
       `WITH deleted AS (
          DELETE FROM ${this.q(t.live)}
@@ -3005,7 +3011,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   async requeueHaltedWorkflows(definitionName: string): Promise<number> {
-    const t = workflowTableNames(definitionName);
+    const t = this.naming.workflowTableNames(definitionName);
     await this.transport.query(
       `UPDATE ${this.q(t.childrenLive)}
        SET status = 'running'
@@ -3035,7 +3041,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     finishedAtIso: string,
     haltDisposition: "resolved" | "abandoned",
   ): Promise<void> {
-    const t = workflowTableNames(definitionName);
+    const t = this.naming.workflowTableNames(definitionName);
 
     const compIdsRes = await tx.query<{ id: string }>(
       `SELECT id FROM ${this.q(t.compLive)} WHERE workflow_id = $1`,
@@ -3234,7 +3240,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async expireOverdueWorkflows(
     definitionName: string,
   ): Promise<readonly string[]> {
-    const t = workflowTableNames(definitionName);
+    const t = this.naming.workflowTableNames(definitionName);
     const settlementChannel = this.wfSettlementChannel(definitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
@@ -3290,7 +3296,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     limit: number,
   ): Promise<readonly ClaimedWorkflowSnapshot[]> {
     if (limit <= 0) return [];
-    const t = workflowTableNames(definitionName);
+    const t = this.naming.workflowTableNames(definitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const claimed = await tx.query<Record<string, unknown>>(
@@ -3418,7 +3424,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
             deadlineAt: cmd.deadlineAt,
             seed: cmd.seed,
           });
-          const callerTables = workflowTableNames(cmd.callerRootDefinitionName);
+          const callerTables = this.naming.workflowTableNames(cmd.callerRootDefinitionName);
           await tx.query(
             `INSERT INTO ${this.q(callerTables.linksLive)} (
                workflow_id, slot, target_definition_name,
@@ -3448,7 +3454,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
           break;
         }
         case "channel_send_child": {
-          const t = workflowTableNames(cmd.rootDefinitionName);
+          const t = this.naming.workflowTableNames(cmd.rootDefinitionName);
           // Check if the child already reached a terminal status; otherwise enqueue
           // directly into `_channels_live` even if the child's `upsertChildWorkflow`
           // hasn't committed yet (parent-to-child sends inside `ctx.scope` may race
@@ -3484,7 +3490,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
           break;
         }
         case "queue_enqueue": {
-          const t = queueTableNames(cmd.queueName);
+          const t = this.naming.queueTableNames(cmd.queueName);
           const msgId = randomUUID();
           await tx.query(
             `WITH base AS (
@@ -3537,7 +3543,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
           break;
         }
         case "topic_publish": {
-          const t = topicTableNames(cmd.topicName);
+          const t = this.naming.topicTableNames(cmd.topicName);
           await tx.query(
             `INSERT INTO ${this.q(t.records)} (record, metadata)
              VALUES ($1::jsonb, $2::jsonb)`,
@@ -3590,7 +3596,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   async commitWorkflowBatch(input: WorkflowBatchCommitInput): Promise<boolean> {
-    const t = workflowTableNames(input.definitionName);
+    const t = this.naming.workflowTableNames(input.definitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const leaseExpiresIso =
@@ -3657,7 +3663,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   async haltWorkflow(input: WorkflowHaltInput): Promise<boolean> {
-    const t = workflowTableNames(input.definitionName);
+    const t = this.naming.workflowTableNames(input.definitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const updated = await tx.query<{ id: string }>(
@@ -3734,7 +3740,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   async finalizeWorkflow(input: WorkflowFinalizeInput): Promise<boolean> {
-    const t = workflowTableNames(input.definitionName);
+    const t = this.naming.workflowTableNames(input.definitionName);
     const settlementChannel = this.wfSettlementChannel(input.definitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
@@ -3837,7 +3843,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     signalKind: "sigkill" | "sigterm",
   ): Promise<SigkillOutcome> {
     const exec = this.execFor(raw);
-    const t = workflowTableNames(definitionName);
+    const t = this.naming.workflowTableNames(definitionName);
     const settlementChannel = this.wfSettlementChannel(definitionName);
     const finishedAtIso = new Date().toISOString();
 
@@ -3961,7 +3967,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     target: { readonly id?: string; readonly idempotencyKey?: string },
   ): Promise<WorkflowWaitSnapshot> {
     const exec = this.execFor(raw);
-    const t = workflowTableNames(definitionName);
+    const t = this.naming.workflowTableNames(definitionName);
     const whereClause = target.id
       ? { sql: "id = $1", param: target.id }
       : { sql: "idempotency_key = $1", param: target.idempotencyKey ?? "" };
@@ -4031,7 +4037,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     rootDefinitionName: string,
     childId: string,
   ): Promise<string | null> {
-    const t = workflowTableNames(rootDefinitionName);
+    const t = this.naming.workflowTableNames(rootDefinitionName);
     const res = await exec.query<{ parent_id: string }>(
       `WITH RECURSIVE ancestors AS (
          SELECT id, parent_id
@@ -4069,7 +4075,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       }
   > {
     if (target.kind === "workflow") {
-      const t = workflowTableNames(target.definitionName);
+      const t = this.naming.workflowTableNames(target.definitionName);
       const whereClause = target.id
         ? { sql: "id = $1", param: target.id }
         : { sql: "idempotency_key = $1", param: target.idempotencyKey ?? "" };
@@ -4116,7 +4122,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     }
 
     if (target.kind === "child") {
-      const t = workflowTableNames(target.parentDefinitionName);
+      const t = this.naming.workflowTableNames(target.parentDefinitionName);
       let parentId: string | null = null;
       const filterByParent =
         target.childSlot !== "" &&
@@ -4201,7 +4207,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     }
 
     // `kind === "comp"`
-    const t = workflowTableNames(target.workflowDefinitionName);
+    const t = this.naming.workflowTableNames(target.workflowDefinitionName);
     const live = await exec.query<Record<string, unknown>>(
       `SELECT id, workflow_id, status, attributes, events
        FROM ${this.q(t.compLive)}
@@ -4264,7 +4270,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       return { ok: true, status: "sent" };
     }
 
-    const t = workflowTableNames(resolved.rootDefinitionName);
+    const t = this.naming.workflowTableNames(resolved.rootDefinitionName);
     await exec.query(
       `INSERT INTO ${this.q(t.channelsLive)} (target_id, channel, payload)
        VALUES ($1, $2, $3::jsonb)`,
@@ -4322,7 +4328,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
       return { ok: false, status: "not_found" };
     }
 
-    const t = workflowTableNames(resolved.rootDefinitionName);
+    const t = this.naming.workflowTableNames(resolved.rootDefinitionName);
     let evRes = await exec.query<{ payload: Record<string, unknown> | null }>(
       `SELECT payload
        FROM ${this.q(t.eventsLive)}
@@ -4459,7 +4465,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
           ? input.target.childId
           : input.target.compId;
 
-    const t = workflowTableNames(rootDefName);
+    const t = this.naming.workflowTableNames(rootDefName);
 
     return this.transport.transaction(async (_raw, tx) => {
       // Lock and fence on root workflow's lease_epoch FIRST.
@@ -4691,7 +4697,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async upsertChildWorkflow(
     input: ChildWorkflowUpsertInput,
   ): Promise<ClaimedChildWorkflowSnapshot | null> {
-    const t = workflowTableNames(input.rootDefinitionName);
+    const t = this.naming.workflowTableNames(input.rootDefinitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const fenced = await tx.query<{ id: string }>(
@@ -4801,7 +4807,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async commitChildWorkflowBatch(
     input: ChildWorkflowBatchCommitInput,
   ): Promise<boolean> {
-    const t = workflowTableNames(input.rootDefinitionName);
+    const t = this.naming.workflowTableNames(input.rootDefinitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const fenced = await tx.query<{ id: string }>(
@@ -4864,7 +4870,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   async haltChildWorkflow(input: ChildWorkflowHaltInput): Promise<boolean> {
-    const t = workflowTableNames(input.rootDefinitionName);
+    const t = this.naming.workflowTableNames(input.rootDefinitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const fenced = await tx.query<{ id: string }>(
@@ -4940,7 +4946,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async finalizeChildWorkflow(
     input: ChildWorkflowFinalizeInput,
   ): Promise<boolean> {
-    const t = workflowTableNames(input.rootDefinitionName);
+    const t = this.naming.workflowTableNames(input.rootDefinitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const fenced = await tx.query<{ id: string }>(
@@ -5027,7 +5033,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async terminateChildWorkflow(
     input: ChildWorkflowTerminateInput,
   ): Promise<boolean> {
-    const t = workflowTableNames(input.rootDefinitionName);
+    const t = this.naming.workflowTableNames(input.rootDefinitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const fenced = await tx.query<{ id: string }>(
@@ -5095,7 +5101,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async upsertStepCompensation(
     input: StepCompensationUpsertInput,
   ): Promise<ClaimedStepCompensationSnapshot | null> {
-    const t = workflowTableNames(input.rootDefinitionName);
+    const t = this.naming.workflowTableNames(input.rootDefinitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const fenced = await tx.query<{ id: string }>(
@@ -5181,7 +5187,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async commitStepCompensationBatch(
     input: StepCompensationBatchCommitInput,
   ): Promise<boolean> {
-    const t = workflowTableNames(input.rootDefinitionName);
+    const t = this.naming.workflowTableNames(input.rootDefinitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const fenced = await tx.query<{ id: string }>(
@@ -5245,7 +5251,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async haltStepCompensation(
     input: StepCompensationHaltInput,
   ): Promise<boolean> {
-    const t = workflowTableNames(input.rootDefinitionName);
+    const t = this.naming.workflowTableNames(input.rootDefinitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const fenced = await tx.query<{ id: string }>(
@@ -5329,7 +5335,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async finalizeStepCompensation(
     input: StepCompensationFinalizeInput,
   ): Promise<boolean> {
-    const t = workflowTableNames(input.rootDefinitionName);
+    const t = this.naming.workflowTableNames(input.rootDefinitionName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const fenced = await tx.query<{ id: string }>(
@@ -5405,7 +5411,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     const exec = this.execFor(raw);
 
     for (const wfName of workflowDefinitionNames) {
-      const t = workflowTableNames(wfName);
+      const t = this.naming.workflowTableNames(wfName);
 
       const skipped = await exec.query<{ workflow_id: string }>(
         `UPDATE ${this.q(t.compLive)}
@@ -5509,7 +5515,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     workflowId: string | null,
   ): Promise<void> {
     if (!workflowDefinitionName || !workflowId) return;
-    const wt = workflowTableNames(workflowDefinitionName);
+    const wt = this.naming.workflowTableNames(workflowDefinitionName);
     await tx.query(
       `UPDATE ${this.q(wt.live)}
        SET wake_at = NOW()
@@ -5543,7 +5549,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   async upsertRequest(input: RequestUpsertInput): Promise<RequestStateSnapshot> {
-    const t = requestTableNames(input.requestName);
+    const t = this.naming.requestTableNames(input.requestName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const arch = await tx.query<Record<string, unknown>>(
@@ -5614,7 +5620,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     requestName: string,
     requestId: string,
   ): Promise<RequestStateSnapshot | null> {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
     const live = await this.transport.query<Record<string, unknown>>(
       `SELECT id, status, attempt_count, response, (response IS NULL) AS response_is_null, response_defined, cancelled_reason
        FROM ${this.q(t.live)}
@@ -5643,7 +5649,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     limit: number,
   ): Promise<readonly ClaimedRequestTask[]> {
     if (limit <= 0) return [];
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const claimed = await tx.query<Record<string, unknown>>(
@@ -5714,7 +5720,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     requestId: string,
     finishedAtIso: string,
   ): Promise<void> {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
     await tx.query(
       `WITH moved AS (
          DELETE FROM ${this.q(t.attemptsLive)}
@@ -5740,7 +5746,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     response: unknown,
     responseDefined: boolean,
   ): Promise<boolean> {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const finishedAtIso = new Date().toISOString();
@@ -5802,7 +5808,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async recordRequestAttemptFailure(
     input: RequestAttemptFailureInput,
   ): Promise<boolean> {
-    const t = requestTableNames(input.requestName);
+    const t = this.naming.requestTableNames(input.requestName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const nextStatus = input.escalateToManual ? "manual" : "pending";
@@ -5858,7 +5864,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     requestId: string,
     reason: RequestCancellationReason,
   ): Promise<RequestCancelResult> {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const finishedAtIso = new Date().toISOString();
@@ -5943,7 +5949,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     responseDefined: boolean,
   ): Promise<RequestResolveOutcome> {
     const exec = this.execFor(raw);
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
     const finishedAtIso = new Date().toISOString();
 
     const moved = await exec.query<{
@@ -6014,7 +6020,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     escalation: RequestManualEscalationRecord,
   ): Promise<RequestEscalateToManualOutcome> {
     const exec = this.execFor(raw);
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
 
     const updated = await exec.query<{ attempt_count: number }>(
       `UPDATE ${this.q(t.live)}
@@ -6120,7 +6126,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async upsertRequestCompensation(
     input: RequestCompUpsertInput,
   ): Promise<RequestCompStateSnapshot> {
-    const t = requestTableNames(input.requestName);
+    const t = this.naming.requestTableNames(input.requestName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const arch = await tx.query<Record<string, unknown>>(
@@ -6193,7 +6199,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     requestName: string,
     compId: string,
   ): Promise<RequestCompStateSnapshot | null> {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
     const live = await this.transport.query<Record<string, unknown>>(
       `SELECT id, request_id, status, result, (result IS NULL) AS result_is_null, result_defined
        FROM ${this.q(t.compLive)}
@@ -6222,7 +6228,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     limit: number,
   ): Promise<readonly ClaimedRequestCompTask[]> {
     if (limit <= 0) return [];
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const claimed = await tx.query<Record<string, unknown>>(
@@ -6294,7 +6300,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     compId: string,
     finishedAtIso: string,
   ): Promise<void> {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
     await tx.query(
       `WITH moved AS (
          DELETE FROM ${this.q(t.compAttemptsLive)}
@@ -6320,7 +6326,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     result: unknown,
     resultDefined: boolean,
   ): Promise<boolean> {
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const finishedAtIso = new Date().toISOString();
@@ -6382,7 +6388,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async recordRequestCompAttemptFailure(
     input: RequestCompAttemptFailureInput,
   ): Promise<boolean> {
-    const t = requestTableNames(input.requestName);
+    const t = this.naming.requestTableNames(input.requestName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const nextStatus = input.escalateToManual ? "manual" : "pending";
@@ -6441,7 +6447,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     resultDefined: boolean,
   ): Promise<SkipOutcome<RequestCompensationTerminalStatus>> {
     const exec = this.execFor(raw);
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
     const finishedAtIso = new Date().toISOString();
 
     const where = lookup.compId
@@ -6517,7 +6523,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     escalation: RequestManualEscalationRecord,
   ): Promise<RequestCompensationEscalateToManualOutcome> {
     const exec = this.execFor(raw);
-    const t = requestTableNames(requestName);
+    const t = this.naming.requestTableNames(requestName);
 
     const where = lookup.compId
       ? { sql: "id = $1", param: lookup.compId }
@@ -6614,7 +6620,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   // ---------------------------------------------------------------------------
 
   async expireOverdueQueueMessages(queueName: string): Promise<number> {
-    const t = queueTableNames(queueName);
+    const t = this.naming.queueTableNames(queueName);
     return this.transport.transaction(async (_raw, tx) => {
       const res = await tx.query<{ cnt: number }>(
         `WITH expired AS (
@@ -6649,7 +6655,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     limit: number,
   ): Promise<readonly ClaimedQueueTask[]> {
     if (limit <= 0) return [];
-    const t = queueTableNames(queueName);
+    const t = this.naming.queueTableNames(queueName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const claimed = await tx.query<Record<string, unknown>>(
@@ -6713,7 +6719,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     messageId: string,
     attemptNumber: number,
   ): Promise<boolean> {
-    const t = queueTableNames(queueName);
+    const t = this.naming.queueTableNames(queueName);
     return this.transport.transaction(async (_raw, tx) => {
       const finishedAtIso = new Date().toISOString();
       const moved = await tx.query<{ id: string }>(
@@ -6763,7 +6769,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async recordQueueAttemptFailure(
     input: QueueAttemptFailureInput,
   ): Promise<boolean> {
-    const t = queueTableNames(input.queueName);
+    const t = this.naming.queueTableNames(input.queueName);
     return this.transport.transaction(async (_raw, tx) => {
       await tx.query(
         `UPDATE ${this.q(t.attemptsLive)}
@@ -6831,7 +6837,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     spec?: DeadLetterRetrySpec,
   ): Promise<DeadLetterRetryOutcome> {
     const exec = this.execFor(raw);
-    const t = queueTableNames(queueName);
+    const t = this.naming.queueTableNames(queueName);
 
     const ttlSpecified = Boolean(spec?.ttlSpecified);
     const ttlSeconds = spec?.ttlSeconds ?? null;
@@ -6909,7 +6915,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     deadLetterId: string,
   ): Promise<DeadLetterPurgeOutcome> {
     const exec = this.execFor(raw);
-    const t = queueTableNames(queueName);
+    const t = this.naming.queueTableNames(queueName);
 
     const deleted = await exec.query<{ id: string }>(
       `DELETE FROM ${this.q(t.deadLetters)} WHERE id = $1 RETURNING id`,
@@ -6940,7 +6946,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     topicName: string,
     consumerName: string,
   ): Promise<TopicConsumerState> {
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     const lockId = deriveStableInt32(
       `${this.schemaName}:${topicName}:${consumerName}`,
     );
@@ -6976,7 +6982,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     topicName: string,
     consumerName: string,
   ): Promise<TopicConsumerState | null> {
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     const res = await this.transport.query<Record<string, unknown>>(
       `SELECT name, lock_id, status, last_xid::text AS last_xid, last_id, updated_at
        FROM ${this.q(t.consumers)}
@@ -7007,7 +7013,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     readonly lastXid: string;
     readonly lastId: number;
   } | null> {
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     return this.transport.transaction(async (_raw, tx) => {
       const cRes = await tx.query<Record<string, unknown>>(
         `SELECT status, last_xid::text AS last_xid, last_id, updated_at
@@ -7150,7 +7156,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async fetchNextTopicRecords(
     input: FetchTopicRecordsInput,
   ): Promise<FetchTopicRecordsResult> {
-    const t = topicTableNames(input.topicName);
+    const t = this.naming.topicTableNames(input.topicName);
     const params = new SqlParamCollector();
     const pAfterXid = params.add(input.afterXid);
     const pAfterId = params.add(input.afterId);
@@ -7244,7 +7250,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     xid: string,
     id: number,
   ): Promise<boolean> {
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
     const res = await this.transport.query(
       `UPDATE ${this.q(t.consumers)}
        SET last_xid = $2::xid8,
@@ -7262,7 +7268,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   async recordTopicConsumerAttemptFailure(
     input: TopicAttemptFailureInput,
   ): Promise<boolean> {
-    const t = topicTableNames(input.topicName);
+    const t = this.naming.topicTableNames(input.topicName);
     return this.transport.transaction(async (_raw, tx) => {
       const exists = await tx.query<{ name: string }>(
         `SELECT name FROM ${this.q(t.consumers)} WHERE name = $1 FOR UPDATE`,
@@ -7339,7 +7345,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     consumerName: string,
   ): Promise<TopicConsumerSkipOutcome> {
     const exec = this.execFor(raw);
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
 
     const cRes = await exec.query<{
       status: string;
@@ -7434,7 +7440,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     consumerName: string,
   ): Promise<TopicConsumerDeleteOutcome> {
     const exec = this.execFor(raw);
-    const t = topicTableNames(topicName);
+    const t = this.naming.topicTableNames(topicName);
 
     const deleted = await exec.query<{ name: string }>(
       `DELETE FROM ${this.q(t.consumers)} WHERE name = $1 RETURNING name`,
@@ -7472,7 +7478,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     limit: number,
   ): Promise<readonly ClaimedScheduleTask[]> {
     if (limit <= 0) return [];
-    const t = scheduleTableNames(scheduleName);
+    const t = this.naming.scheduleTableNames(scheduleName);
 
     return this.transport.transaction(async (_raw, tx) => {
       const claimed = await tx.query<Record<string, unknown>>(
@@ -7521,7 +7527,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
   }
 
   async completeScheduleTick(input: CompleteScheduleTickInput): Promise<boolean> {
-    const t = scheduleTableNames(input.scheduleName);
+    const t = this.naming.scheduleTableNames(input.scheduleName);
     return this.transport.transaction(async (_raw, tx) => {
       const updated = await tx.query<{ id: string }>(
         `UPDATE ${this.q(t.live)}
@@ -7555,7 +7561,7 @@ export class PostgresStorageBackend<TRaw> implements StorageBackend<TRaw> {
     scheduleId: string,
     workerId: string,
   ): Promise<void> {
-    const t = scheduleTableNames(scheduleName);
+    const t = this.naming.scheduleTableNames(scheduleName);
     await this.transport.query(
       `UPDATE ${this.q(t.live)}
        SET lease_owner = NULL,
@@ -7602,8 +7608,9 @@ function createGuardedOperatorSession<TRaw, TOrigin extends "engine" | "adopted"
 export function createSqlStorageDriver<TRaw>(
   transport: SqlTransport<TRaw>,
   schemaName = "workflows",
+  tableNames: TableNameOverrides = {},
 ): BackendStorageDriver<TRaw> {
-  const backend = new PostgresStorageBackend(transport, schemaName);
+  const backend = new PostgresStorageBackend(transport, schemaName, tableNames);
 
   return {
     [STORAGE_BACKEND_SYMBOL]: backend,
