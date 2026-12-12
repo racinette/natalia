@@ -1,16 +1,16 @@
-import type { BackendStorageDriver } from "../internal/storage-backend";
+import type { BackendStorageDriver } from "natalia/driver";
 import {
   createPgliteTransport,
   type PgliteDatabaseLike,
   type PgliteTransactionLike,
-} from "./postgres/sql-transport";
-import { createSqlStorageDriver } from "./postgres/postgres-backend";
+} from "./sql-transport";
+import { createSqlStorageDriver } from "./postgres-backend";
 
 export type {
   PgliteDatabaseLike,
   PgliteQueryResultLike,
   PgliteTransactionLike,
-} from "./postgres/sql-transport";
+} from "./sql-transport";
 
 export interface PgliteDriverConfig<
   TTx extends PgliteTransactionLike = PgliteTransactionLike,

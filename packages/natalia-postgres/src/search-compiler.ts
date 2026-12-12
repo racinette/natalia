@@ -1,5 +1,5 @@
-import type { Predicate } from "../../types";
-import type { BackendSortSpec } from "../../internal/storage-backend";
+import type { Predicate } from "natalia";
+import type { BackendSortSpec } from "natalia/driver";
 
 // =============================================================================
 // INTERNAL PREDICATE AST MIRROR (matches `src/types/search-query.ts`)

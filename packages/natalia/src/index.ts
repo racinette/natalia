@@ -1,10 +1,10 @@
 /**
  * Natalia — Durable Workflow Engine
  *
- * A type-safe, PostgreSQL-backed durable execution engine.
+ * A type-safe durable execution engine. Storage drivers ship separately
+ * (`natalia-postgres`); `natalia/testing` includes an in-memory driver.
  *
- * See `docs/README.md` for primitive guides and `docs/implementation-details/`
- * for PostgreSQL storage and architectural decisions.
+ * See `docs/README.md` for primitive guides.
  */
 
 // Public API - Types
@@ -30,19 +30,6 @@ export { WorkflowEngine, type WorkflowEngineConfig } from "./engine";
 export { createWorkflowClient, ensureClientSchema } from "./client";
 
 // Public API - Storage drivers & backend protocol
-export {
-  createPostgresDriver,
-  type PostgresDriverConfig,
-  type PostgresStorageDriver,
-} from "./drivers/postgres";
-export {
-  createPgliteDriver,
-  type PgliteDatabaseLike,
-  type PgliteDriverConfig,
-  type PgliteQueryResultLike,
-  type PgliteStorageDriver,
-  type PgliteTransactionLike,
-} from "./drivers/pglite";
 export {
   STORAGE_BACKEND_SYMBOL,
   type BackendQuerySpec,

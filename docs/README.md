@@ -1,5 +1,25 @@
 # Natalia documentation
 
+## Packages
+
+| Package | Contents |
+| --- | --- |
+| `natalia` | Definitions, engine, client, `natalia/search` predicates, `natalia/testing`, and the `natalia/driver` storage protocol for driver authors. |
+| `natalia-postgres` | PostgreSQL storage: `createPostgresDriver` for a `pg` pool, and `createPgliteDriver` from `natalia-postgres/pglite` for in-process PGlite. |
+
+```bash
+pnpm add natalia natalia-postgres pg
+```
+
+```typescript
+import { Pool } from "pg";
+import { WorkflowEngine } from "natalia";
+import { createPostgresDriver } from "natalia-postgres";
+
+const driver = createPostgresDriver({ pool: new Pool({ connectionString }) });
+const engine = new WorkflowEngine({ driver, workflows: { checkout } });
+```
+
 ## Start here
 
 - [Workflow identity](./primitives/workflow-identity.md) — identity block, child-only workflows, start options, and `.get` lookup

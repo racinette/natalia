@@ -5,12 +5,12 @@ import { z } from "zod";
 import {
   AttemptError,
   WorkflowEngine,
-  createPgliteDriver,
   defineStep,
   defineWorkflow,
-} from "../src";
-import { eq } from "../src/search";
-import { workflowTableNames } from "../src/internal/table-names";
+} from "natalia";
+import { createPgliteDriver } from "../src/pglite";
+import { eq } from "natalia/search";
+import { workflowTableNames } from "natalia/driver";
 
 describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passivation, and signals", () => {
   let db: PGlite;

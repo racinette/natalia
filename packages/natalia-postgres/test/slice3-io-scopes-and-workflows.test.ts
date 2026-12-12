@@ -4,12 +4,12 @@ import { PGlite } from "@electric-sql/pglite";
 import { z } from "zod";
 import {
   WorkflowEngine,
-  createPgliteDriver,
   defineStep,
   defineWorkflow,
-} from "../src";
-import { eq } from "../src/search";
-import { workflowTableNames } from "../src/internal/table-names";
+} from "natalia";
+import { createPgliteDriver } from "../src/pglite";
+import { eq } from "natalia/search";
+import { workflowTableNames } from "natalia/driver";
 
 async function waitUntil(
   predicate: () => Promise<boolean> | boolean,

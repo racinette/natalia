@@ -1,5 +1,5 @@
-import type { RetentionValue } from "../../types";
-import type { StorageSchemaCatalog } from "../../internal/storage-backend";
+import type { RetentionValue } from "natalia";
+import type { StorageSchemaCatalog } from "natalia/driver";
 import {
   queueTableNames,
   quotePgIdentifier,
@@ -7,7 +7,7 @@ import {
   scheduleTableNames,
   topicTableNames,
   workflowTableNames,
-} from "../../internal/table-names";
+} from "natalia/driver";
 import type { SqlExecutor } from "./sql-transport";
 
 function qualifiedTable(schemaName: string, tableName: string): string {

@@ -1,54 +1,20 @@
 {
-  "name": "natalia",
-  "version": "1.0.0",
-  "description": "Type-safe, PostgreSQL-backed durable workflow engine",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
-    },
-    "./search": {
-      "types": "./dist/search.d.ts",
-      "default": "./dist/search.js"
-    },
-    "./postgres": {
-      "types": "./dist/drivers/postgres.d.ts",
-      "default": "./dist/drivers/postgres.js"
-    },
-    "./pglite": {
-      "types": "./dist/drivers/pglite.d.ts",
-      "default": "./dist/drivers/pglite.js"
-    },
-    "./testing": {
-      "types": "./dist/testing.d.ts",
-      "default": "./dist/testing.js"
-    }
-  },
+  "name": "natalia-monorepo",
+  "private": true,
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "test": "node --import tsx --test \"test/**/*.test.ts\"",
-    "test:pg": "node --import tsx --test \"test/pg/**/*.pg.ts\"",
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "test:pg": "pnpm --filter natalia-postgres test:pg",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "pnpm -r typecheck"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
   "packageManager": "pnpm@10.12.4",
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.3",
     "@eslint/js": "10.0.1",
     "@types/node": "^25.0.10",
-    "@types/pg": "^8.16.0",
     "eslint": "10.12.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
     "typescript-eslint": "8.59.4"
-  },
-  "dependencies": {
-    "pg": "^8.17.2",
-    "zod": "^4.3.5"
   }
 }

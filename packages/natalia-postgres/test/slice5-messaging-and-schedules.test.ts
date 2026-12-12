@@ -9,18 +9,18 @@ import {
   defineStep,
   defineTopic,
   defineWorkflow,
-} from "../src/index";
-import { createPgliteDriver } from "../src/drivers/pglite";
-import { and, eq } from "../src/search";
+} from "natalia";
+import { createPgliteDriver } from "../src/pglite";
+import { and, eq } from "natalia/search";
 import {
   getNextCronTick,
   parseCronExpression,
-} from "../src/internal/cron";
+} from "natalia/driver";
 import {
   queueTableNames,
   scheduleTableNames,
   topicTableNames,
-} from "../src/internal/table-names";
+} from "natalia/driver";
 
 async function waitForCondition(
   predicate: () => Promise<boolean> | boolean,

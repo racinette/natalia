@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from "pg";
-import type { BackendStorageDriver } from "../internal/storage-backend";
-import { createPgPoolTransport } from "./postgres/sql-transport";
-import { createSqlStorageDriver } from "./postgres/postgres-backend";
+import type { BackendStorageDriver } from "natalia/driver";
+import { createPgPoolTransport } from "./sql-transport";
+import { createSqlStorageDriver } from "./postgres-backend";
 
 export interface PostgresDriverConfig {
   /** Node-postgres (`pg`) connection pool. */

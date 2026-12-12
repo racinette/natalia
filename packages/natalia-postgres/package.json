@@ -1,0 +1,49 @@
+{
+  "name": "natalia-postgres",
+  "version": "1.0.0",
+  "description": "PostgreSQL and PGlite storage drivers for Natalia",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./pglite": {
+      "types": "./dist/pglite.d.ts",
+      "default": "./dist/pglite.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node --import tsx --test \"test/**/*.test.ts\"",
+    "test:pg": "node --import tsx --test \"test/pg/**/*.pg.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "peerDependencies": {
+    "natalia": "workspace:^",
+    "pg": "^8.17.2",
+    "@electric-sql/pglite": "^0.6.3"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    },
+    "@electric-sql/pglite": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "natalia": "workspace:*",
+    "pg": "^8.17.2",
+    "@types/pg": "^8.16.0",
+    "@electric-sql/pglite": "^0.6.3",
+    "zod": "^4.3.5"
+  }
+}

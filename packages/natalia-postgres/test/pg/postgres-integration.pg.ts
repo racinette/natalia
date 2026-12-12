@@ -11,14 +11,14 @@ import {
   defineStep,
   defineTopic,
   defineWorkflow,
-} from "../../src/index";
-import { createPostgresDriver } from "../../src/drivers/postgres";
+} from "natalia";
+import { createPostgresDriver } from "../../src";
 import {
   queueTableNames,
   scheduleTableNames,
   topicTableNames,
   workflowTableNames,
-} from "../../src/internal/table-names";
+} from "natalia/driver";
 
 const CONNECTION_STRING =
   process.env.NATALIA_TEST_PG_URL ??

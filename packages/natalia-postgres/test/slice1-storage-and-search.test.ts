@@ -6,7 +6,6 @@ import {
   SchemaValidationError,
   SessionClosedError,
   WorkflowEngine,
-  createPgliteDriver,
   createWorkflowClient,
   defineQueue,
   defineRequest,
@@ -16,7 +15,8 @@ import {
   defineWorkflow,
   defineWorkflowHeader,
   ensureClientSchema,
-} from "../src";
+} from "natalia";
+import { createPgliteDriver } from "../src/pglite";
 import {
   and,
   asc,
@@ -38,14 +38,14 @@ import {
   or,
   some,
   whereTrue,
-} from "../src/search";
+} from "natalia/search";
 import {
   queueTableNames,
   requestTableNames,
   scheduleTableNames,
   topicTableNames,
   workflowTableNames,
-} from "../src/internal/table-names";
+} from "natalia/driver";
 
 // =============================================================================
 // TEST DOMAIN DEFINITIONS

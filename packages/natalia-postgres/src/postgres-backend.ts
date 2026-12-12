@@ -48,9 +48,9 @@ import type {
   WorkflowStatus,
   WorkflowTerminalStatus,
   WorkflowTerminationReason,
-} from "../../types";
-import { getNextCronTick } from "../../internal/cron";
-import { SessionClosedError } from "../../internal/errors";
+} from "natalia";
+import { getNextCronTick } from "natalia/driver";
+import { SessionClosedError } from "natalia/driver";
 import {
   STORAGE_BACKEND_SYMBOL,
   type BackendQuerySpec,
@@ -103,7 +103,7 @@ import {
   type WorkflowStartRecordInput,
   type WorkflowStartRecordResult,
   type WorkflowWaitSnapshot,
-} from "../../internal/storage-backend";
+} from "natalia/driver";
 import {
   deriveStableInt32,
   queueTableNames,
@@ -112,7 +112,7 @@ import {
   scheduleTableNames,
   topicTableNames,
   workflowTableNames,
-} from "../../internal/table-names";
+} from "natalia/driver";
 import {
   ensurePostgresCatalogSchema,
   sweepPostgresExpiredRows,
