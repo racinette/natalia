@@ -786,7 +786,7 @@ export class PostgresStorageBackend<TRaw> {
     return pickProjected(full as unknown as WorkflowRow, fields);
   }
 
-  private async startWorkflowWithExecutor(
+  async startWorkflowWithExecutor(
     exec: SqlExecutor,
     input: WorkflowStartRecordInput,
   ): Promise<WorkflowStartRecordResult> {
@@ -1006,7 +1006,7 @@ export class PostgresStorageBackend<TRaw> {
   // ATTACHED CHILD WORKFLOWS
   // ---------------------------------------------------------------------------
 
-  private async resolveWorkflowId(
+  async resolveWorkflowId(
     exec: SqlExecutor,
     definitionName: string,
     ref: { readonly workflowId?: string; readonly idempotencyKey?: string },
