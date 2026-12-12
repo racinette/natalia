@@ -2958,7 +2958,7 @@ export class PostgresStorageBackend<TRaw> {
     return res.rowCount;
   }
 
-  private async moveLiveWorkflowChildrenToArchive(
+  async moveLiveWorkflowChildrenToArchive(
     tx: SqlExecutor,
     definitionName: string,
     workflowId: string,
@@ -3133,7 +3133,7 @@ export class PostgresStorageBackend<TRaw> {
     }
   }
 
-  private async insertWorkflowEvents(
+  async insertWorkflowEvents(
     tx: SqlExecutor,
     eventsLiveTable: string,
     workflowId: string,
@@ -3315,7 +3315,7 @@ export class PostgresStorageBackend<TRaw> {
     });
   }
 
-  private hasWatchRelevantEvents(
+  hasWatchRelevantEvents(
     newEvents: readonly WorkflowNewEventInput[],
   ): boolean {
     for (const ev of newEvents) {
@@ -3330,7 +3330,7 @@ export class PostgresStorageBackend<TRaw> {
     return false;
   }
 
-  private async executeOutboundCommands(
+  async executeOutboundCommands(
     tx: SqlExecutor,
     commands: readonly WorkflowOutboundCommand[] | undefined,
   ): Promise<void> {
@@ -3983,7 +3983,7 @@ export class PostgresStorageBackend<TRaw> {
     return res.rows[0]?.parent_id ?? null;
   }
 
-  private async resolvePrimitiveTarget(
+  async resolvePrimitiveTarget(
     exec: SqlExecutor,
     target: PrimitivePlaneTarget,
   ): Promise<
@@ -4178,7 +4178,7 @@ export class PostgresStorageBackend<TRaw> {
     return { found: false };
   }
 
-  private async sendChannelMessageWithExecutor(
+  async sendChannelMessageWithExecutor(
     exec: SqlExecutor,
     target: PrimitivePlaneTarget,
     channel: string,
