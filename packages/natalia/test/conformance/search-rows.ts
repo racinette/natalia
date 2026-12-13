@@ -19,7 +19,6 @@ import { scenarios, type ConformanceTarget } from "./harness";
 import {
   idRef,
   keySetWhere,
-  onPostgres,
   keysWhere,
   withCatalog,
   withOutcomes,
@@ -93,11 +92,6 @@ export function searchRowScenarios(target: ConformanceTarget): void {
         assert.ok(!(await keySetWhere(engine, (w) => lt(w.createdAt, createdAt))).includes("b"));
         assert.ok(!(await keySetWhere(engine, (w) => ne(w.createdAt, createdAt))).includes("b"));
       });
-    }, {
-      knownFailures: {
-        postgres:
-          "timestamptz columns keep microseconds; the Date read back has only milliseconds",
-      },
     });
 
     scenario("range comparisons on createdAt bound rows by time", async (driver) => {
@@ -236,10 +230,6 @@ export function searchRowScenarios(target: ConformanceTarget): void {
           isNull(w.result as unknown as FieldRef<CatalogRow["result"]>);
         assert.deepEqual(await keySetWhere(engine, where), ["failed", "halted", "waiting"]);
       });
-    }, {
-      knownFailures: onPostgres(
-        "an unset JSONB column is SQL NULL, which the compiler does not treat as null",
-      ),
     });
 
     scenario("isNull on error matches workflows that did not fail", async (driver) => {
@@ -249,10 +239,6 @@ export function searchRowScenarios(target: ConformanceTarget): void {
         assert.deepEqual(await keySetWhere(engine, where), ["done1", "done2", "halted", "waiting"]);
         assert.deepEqual(await keySetWhere(engine, (w) => eq(w.error.message, "rejected")), ["failed"]);
       });
-    }, {
-      knownFailures: onPostgres(
-        "an unset JSONB column is SQL NULL, which the compiler does not treat as null",
-      ),
     });
 
     scenario("lifecycle timestamps are set only for the matching outcome", async (driver) => {

@@ -3,7 +3,7 @@ import type {
   CompensationBlockStatus,
   CompensationId,
 } from "natalia";
-import type { BackendQuerySpec, StorageBackend } from "natalia/driver";
+import type { StorageBackend } from "natalia/driver";
 import {
   decodeJsonbValue,
   decodeSettledResult,
@@ -16,8 +16,6 @@ import type { BackendContext } from "./context";
 import { queryBuilder, run } from "./kysely";
 import {
   compilePredicate,
-  selectLiveArchiveBranch,
-  type TableBranchSelection,
   type TableColumnMap,
 } from "./predicate-compiler";
 import type { StepCompensationArchiveTable } from "./schema";
@@ -34,8 +32,12 @@ const COMP_BLOCK_COLUMNS: TableColumnMap = {
   },
   status: { kind: "scalar", column: "r.status", scalarType: "text" },
   args: { kind: "jsonb", column: "r.args" },
-  result: { kind: "jsonb", column: "r.result" },
-  info: { kind: "jsonb", column: "r.info" },
+  result: {
+    kind: "jsonb",
+    column: "r.result",
+    unset: { definedColumn: "r.result_defined" },
+  },
+  info: { kind: "jsonb", column: "r.info", unset: "null" },
   createdAt: {
     kind: "scalar",
     column: "r.created_at",
@@ -62,9 +64,6 @@ const COMP_BLOCK_COLUMNS: TableColumnMap = {
     scalarType: "timestamptz",
   },
 };
-
-const COMP_LIVE_STATUSES = new Set(["pending", "running", "halted"]);
-const COMP_ARCHIVE_STATUSES = new Set(["completed", "skipped"]);
 
 function mapCompBlockRow(
   rawRow: Record<string, unknown>,
@@ -104,17 +103,12 @@ interface ParentFilter {
   readonly idempotencyKey?: string;
 }
 
-function compBranch(where: BackendQuerySpec["where"]): TableBranchSelection {
-  return selectLiveArchiveBranch(
-    where,
-    COMP_LIVE_STATUSES,
-    COMP_ARCHIVE_STATUSES,
-  );
-}
-
 /**
  * The compensation blocks of step `stepName` across `workflowDefinitionNames`
  * as the row source `r`, each row tagged with the definition it belongs to.
+ * Both tables are always read: a settled block stays live until its workflow
+ * settles, and an unsettled one is archived as it is when the workflow is
+ * killed.
  * `parentFilter` narrows to one workflow and applies only when a single
  * definition is searched; `null` when that workflow reference matches nothing.
  */
@@ -123,18 +117,13 @@ async function stepCompensationsOf<TRaw>(
   exec: SqlExecutor,
   workflowDefinitionNames: readonly string[],
   stepName: string,
-  branch: TableBranchSelection,
   parentFilter: ParentFilter | undefined,
 ) {
   const tables = workflowDefinitionNames.flatMap((definitionName) => {
     const t = ctx.naming.workflowTableNames(definitionName);
     return [
-      ...(branch !== "archive_only"
-        ? [{ definitionName, physical: t.compLive }]
-        : []),
-      ...(branch !== "live_only"
-        ? [{ definitionName, physical: t.compArchive }]
-        : []),
+      { definitionName, physical: t.compLive },
+      { definitionName, physical: t.compArchive },
     ];
   });
   const logicalName = (index: number) => `blocks_${index}` as const;
@@ -209,7 +198,6 @@ export function stepCompensationQueryMethods<TRaw>(
         exec,
         workflowDefinitionNames,
         stepName,
-        "both",
         parentFilter,
       );
       if (!blocks) return undefined;
@@ -240,7 +228,6 @@ export function stepCompensationQueryMethods<TRaw>(
         exec,
         workflowDefinitionNames,
         stepName,
-        compBranch(query.where),
         parentFilter,
       );
       if (!blocks) return [];
@@ -271,7 +258,6 @@ export function stepCompensationQueryMethods<TRaw>(
         exec,
         workflowDefinitionNames,
         stepName,
-        compBranch(where),
         parentFilter,
       );
       if (!blocks) return 0;

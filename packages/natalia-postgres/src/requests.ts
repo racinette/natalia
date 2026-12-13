@@ -65,7 +65,11 @@ const REQUEST_COLUMNS: TableColumnMap = {
   status: { kind: "scalar", column: "r.status", scalarType: "text" },
   priority: { kind: "scalar", column: "r.priority", scalarType: "int" },
   payload: { kind: "jsonb", column: "r.payload" },
-  response: { kind: "jsonb", column: "r.response" },
+  response: {
+    kind: "jsonb",
+    column: "r.response",
+    unset: { definedColumn: "r.response_defined" },
+  },
   cancelledReason: {
     kind: "scalar",
     column: "r.cancelled_reason",

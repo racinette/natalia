@@ -39,7 +39,7 @@ const TOPIC_CONSUMER_COLUMNS: TableColumnMap = {
   name: { kind: "scalar", column: "r.name", scalarType: "text" },
   status: { kind: "scalar", column: "r.status", scalarType: "text" },
   lastId: { kind: "scalar", column: "r.last_id", scalarType: "bigint" },
-  lastError: { kind: "jsonb", column: "r.last_error" },
+  lastError: { kind: "jsonb", column: "r.last_error", unset: "null" },
   updatedAt: {
     kind: "scalar",
     column: "r.updated_at",

@@ -65,9 +65,13 @@ const WORKFLOW_COLUMNS: TableColumnMap = {
   },
   status: { kind: "scalar", column: "r.status", scalarType: "text" },
   args: { kind: "jsonb", column: "r.args" },
-  result: { kind: "jsonb", column: "r.result" },
+  result: {
+    kind: "jsonb",
+    column: "r.result",
+    unset: { definedColumn: "r.result_defined" },
+  },
   metadata: { kind: "jsonb", column: "r.metadata" },
-  error: { kind: "jsonb", column: "r.error" },
+  error: { kind: "jsonb", column: "r.error", unset: "null" },
   attached: { kind: "scalar", column: "r.attached", scalarType: "boolean" },
   isCompensation: {
     kind: "scalar",
@@ -572,6 +576,18 @@ function workflowBranch(where: BackendQuerySpec["where"]): TableBranchSelection 
   );
 }
 
+/**
+ * A settled child stays in the live table until its root settles, so only
+ * unsettled statuses rule out a table.
+ */
+function childBranch(where: BackendQuerySpec["where"]): TableBranchSelection {
+  return selectLiveArchiveBranch(
+    where,
+    new Set([...WORKFLOW_LIVE_STATUSES, ...WORKFLOW_ARCHIVE_STATUSES]),
+    WORKFLOW_ARCHIVE_STATUSES,
+  );
+}
+
 type WorkflowQueryMethods<TRaw> = Pick<
   StorageBackend<TRaw>,
   | "startWorkflow"
@@ -698,7 +714,7 @@ export function workflowQueryMethods<TRaw>(
         ctx,
         parentDefinitionName,
         { parentId, parentIsComp, childSlot },
-        workflowBranch(query.where),
+        childBranch(query.where),
       ).select(workflowSelection(query.fields ?? {}));
       const res = await run(
         ctx.execFor(raw),
@@ -726,7 +742,7 @@ export function workflowQueryMethods<TRaw>(
           ctx,
           parentDefinitionName,
           { parentId, parentIsComp, childSlot },
-          workflowBranch(where),
+          childBranch(where),
         )
           .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
           .where(compilePredicate(where, WORKFLOW_COLUMNS)),

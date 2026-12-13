@@ -68,6 +68,13 @@ export type ColumnDescriptor =
   | {
       readonly kind: "jsonb";
       readonly column: string;
+      /**
+       * What the row reports when the column is SQL NULL: `undefined` by
+       * default, `null` with `"null"`, and for a settled result `null` unless
+       * `definedColumn` records that one was set (then SQL NULL is a result
+       * of `undefined`). Predicates see the value the row reports.
+       */
+      readonly unset?: "null" | { readonly definedColumn: string };
     };
 
 export type TableColumnMap = Readonly<Record<string, ColumnDescriptor>>;
@@ -214,8 +221,20 @@ function resolvePathTarget(
 
   return {
     kind: "jsonb",
-    expr: jsonbPath(sql.ref(descriptor.column), segments.slice(1)),
+    expr: jsonbPath(jsonbRowValue(descriptor), segments.slice(1)),
   };
+}
+
+/** A JSONB column as the value its row reports; SQL NULL means `undefined`. */
+function jsonbRowValue(
+  descriptor: Extract<ColumnDescriptor, { kind: "jsonb" }>,
+): SqlExpr {
+  const column = sql.ref(descriptor.column);
+  if (descriptor.unset === undefined) return column;
+  if (descriptor.unset === "null") {
+    return sql`coalesce(${column}, 'null'::jsonb)`;
+  }
+  return sql`(case when ${sql.ref(descriptor.unset.definedColumn)} then ${column} else 'null'::jsonb end)`;
 }
 
 // =============================================================================
@@ -259,12 +278,72 @@ function normalizeScalarParam(value: unknown, scalarType: ScalarColumnType): unk
   return value;
 }
 
+/**
+ * A timestamp comparison as rows see it. Columns keep microseconds but a row
+ * reads them back as a millisecond `Date`, so a value stands for the whole
+ * millisecond `[value, value + 1ms)`; the bounds keep the column indexable.
+ */
+function compileTimestampComparison(
+  col: SqlExpr,
+  kind: InternalComparisonKind,
+  value: unknown,
+): RawBuilder<SqlBool> {
+  const bounds = (v: unknown) => {
+    const ms =
+      v instanceof Date ? v.getTime() : typeof v === "number" ? v : Date.parse(String(v));
+    return {
+      from: sql`${new Date(ms).toISOString()}::timestamptz`,
+      to: sql`${new Date(ms + 1).toISOString()}::timestamptz`,
+    };
+  };
+  const within = (v: unknown) => {
+    const { from, to } = bounds(v);
+    return sql<SqlBool>`(${col} is not null and ${col} >= ${from} and ${col} < ${to})`;
+  };
+  const nullish = (v: unknown) => v === null || v === undefined;
+  const range = (op: RawBuilder<unknown>, bound: RawBuilder<unknown>) =>
+    nullish(value) ? FALSE : sql<SqlBool>`(${col} is not null and ${col} ${op} ${bound})`;
+
+  switch (kind) {
+    case "eq":
+      return nullish(value) ? sql`(${col} is null)` : within(value);
+    case "ne":
+      return nullish(value)
+        ? sql`(${col} is not null)`
+        : sql`(not ${within(value)})`;
+    case "in":
+    case "notIn": {
+      const list = Array.isArray(value) ? value : [];
+      const alternatives = [
+        ...(list.some(nullish) ? [sql<SqlBool>`(${col} is null)`] : []),
+        ...list.filter((v) => !nullish(v)).map(within),
+      ];
+      if (alternatives.length === 0) return kind === "in" ? FALSE : TRUE;
+      const any = sql<SqlBool>`(${sql.join(alternatives, sql` or `)})`;
+      return kind === "in" ? any : sql`(not ${any})`;
+    }
+    case "gt":
+      return range(RANGE_OPERATORS.gte, bounds(value).to);
+    case "gte":
+      return range(RANGE_OPERATORS.gte, bounds(value).from);
+    case "lt":
+      return range(RANGE_OPERATORS.lt, bounds(value).from);
+    case "lte":
+      return range(RANGE_OPERATORS.lt, bounds(value).to);
+    default:
+      throw new Error(`Unsupported operator "${kind}" on a timestamp column`);
+  }
+}
+
 function compileScalarComparison(
   col: SqlExpr,
   scalarType: ScalarColumnType,
   kind: InternalComparisonKind,
   value: unknown,
 ): RawBuilder<SqlBool> {
+  if (scalarType === "timestamptz") {
+    return compileTimestampComparison(col, kind, value);
+  }
   const type = SCALAR_CASTS[scalarType];
 
   if (kind === "eq") {

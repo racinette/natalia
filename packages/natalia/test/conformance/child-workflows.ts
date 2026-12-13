@@ -128,9 +128,6 @@ const keyed = defineWorkflow({
   },
 });
 
-const TERMINAL_STATUS_READS_ARCHIVE_ONLY =
-  "a terminal-status predicate reads only the archive, missing settled children of a live parent";
-
 export function childWorkflowScenarios(target: ConformanceTarget): void {
   scenarios(target, "Child workflows: outcomes", (scenario) => {
     scenario("returns an attached child's result to its parent", async (driver) => {
@@ -625,11 +622,6 @@ export function childWorkflowScenarios(target: ConformanceTarget): void {
           );
         },
       );
-    }, {
-      knownFailures: {
-        pglite: TERMINAL_STATUS_READS_ARCHIVE_ONLY,
-        postgres: TERMINAL_STATUS_READS_ARCHIVE_ONLY,
-      },
     });
 
     scenario("counts the completed children of a running parent", async (driver) => {
@@ -648,11 +640,6 @@ export function childWorkflowScenarios(target: ConformanceTarget): void {
           assert.equal(await tasks.count(({ status }) => eq(status, "completed")), 2);
         },
       );
-    }, {
-      knownFailures: {
-        pglite: TERMINAL_STATUS_READS_ARCHIVE_ONLY,
-        postgres: TERMINAL_STATUS_READS_ARCHIVE_ONLY,
-      },
     });
 
     scenario("finds the failed children of a running parent", async (driver) => {
@@ -677,11 +664,6 @@ export function childWorkflowScenarios(target: ConformanceTarget): void {
           );
         },
       );
-    }, {
-      knownFailures: {
-        pglite: TERMINAL_STATUS_READS_ARCHIVE_ONLY,
-        postgres: TERMINAL_STATUS_READS_ARCHIVE_ONLY,
-      },
     });
 
     scenario("finds running and settled children together with one predicate", async (driver) => {

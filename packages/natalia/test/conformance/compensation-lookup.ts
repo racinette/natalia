@@ -4,9 +4,6 @@ import { eq } from "../../src/search";
 import { engineOptions, operatorSaga } from "./compensation-fixtures";
 import { eventually, scenarios, type ConformanceTarget } from "./harness";
 
-const STATUS_PICKS_ONE_TABLE =
-  "a status predicate reads only the live or only the archive table, by where that status usually is";
-
 export function compensationLookupScenarios(target: ConformanceTarget): void {
   scenarios(target, "Step compensation: operator lookup", (scenario) => {
     scenario("fetches a settled compensation with its args, forward outcome, result and timestamps", async (driver) => {
@@ -197,11 +194,6 @@ export function compensationLookupScenarios(target: ConformanceTarget): void {
       } finally {
         await engine.shutdown();
       }
-    }, {
-      knownFailures: {
-        pglite: STATUS_PICKS_ONE_TABLE,
-        postgres: STATUS_PICKS_ONE_TABLE,
-      },
     });
 
     scenario("finds a skipped compensation by status while its workflow is still unwinding", async (driver) => {
@@ -252,11 +244,6 @@ export function compensationLookupScenarios(target: ConformanceTarget): void {
       } finally {
         await engine.shutdown();
       }
-    }, {
-      knownFailures: {
-        pglite: STATUS_PICKS_ONE_TABLE,
-        postgres: STATUS_PICKS_ONE_TABLE,
-      },
     });
 
     scenario("finds a halted compensation by status after its workflow was killed", async (driver) => {
@@ -291,11 +278,6 @@ export function compensationLookupScenarios(target: ConformanceTarget): void {
       } finally {
         await engine.shutdown();
       }
-    }, {
-      knownFailures: {
-        pglite: STATUS_PICKS_ONE_TABLE,
-        postgres: STATUS_PICKS_ONE_TABLE,
-      },
     });
 
     scenario("skipping a completed compensation of a running workflow reports it as already completed", async (driver) => {

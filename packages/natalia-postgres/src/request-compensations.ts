@@ -69,7 +69,11 @@ const REQUEST_COMP_COLUMNS: TableColumnMap = {
   },
   status: { kind: "scalar", column: "r.status", scalarType: "text" },
   payload: { kind: "jsonb", column: "r.payload" },
-  result: { kind: "jsonb", column: "r.result" },
+  result: {
+    kind: "jsonb",
+    column: "r.result",
+    unset: { definedColumn: "r.result_defined" },
+  },
   createdAt: {
     kind: "scalar",
     column: "r.created_at",
