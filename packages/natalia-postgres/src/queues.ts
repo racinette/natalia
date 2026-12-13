@@ -1,9 +1,150 @@
-import { sql } from "kysely";
+import { sql, type InferResult, type Kysely } from "kysely";
+import type {
+  DeadLetterId,
+  DeadLetterReason,
+  DeadLetterRow,
+  QueueHandlerAttempt,
+} from "natalia";
 import type { StorageBackend } from "natalia/driver";
-import { decodeJsonbValue, toDate, toDateOrNull } from "./codec";
+import {
+  decodeJsonbValue,
+  pickProjected,
+  toDate,
+  toDateOrNull,
+} from "./codec";
 import type { BackendContext } from "./context";
 import { jsonb, notify, now, run, secondsFromNow, timestamptz } from "./kysely";
-import { queueDb } from "./schema";
+import {
+  compilePredicate,
+  compileSort,
+  type TableColumnMap,
+} from "./predicate-compiler";
+import { queueDb, type QueueTables } from "./schema";
+
+type Fields = Readonly<Record<string, true | undefined>>;
+
+const DEAD_LETTER_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", column: "r.id", scalarType: "text" },
+  queueName: { kind: "scalar", column: "r.queue_name", scalarType: "text" },
+  payload: { kind: "jsonb", column: "r.payload" },
+  reason: { kind: "scalar", column: "r.reason", scalarType: "text" },
+  priority: { kind: "scalar", column: "r.priority", scalarType: "int" },
+  attemptCount: {
+    kind: "scalar",
+    column: "r.attempt_count",
+    scalarType: "int",
+  },
+  deadLetteredAt: {
+    kind: "scalar",
+    column: "r.dead_lettered_at",
+    scalarType: "timestamptz",
+  },
+  createdAt: {
+    kind: "scalar",
+    column: "r.created_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const QUEUE_ATTEMPT_COLUMNS: TableColumnMap = {
+  attemptNumber: {
+    kind: "scalar",
+    column: "r.attempt_number",
+    scalarType: "int",
+  },
+  deadLetter: {
+    kind: "scalar",
+    column: "r.dead_letter",
+    scalarType: "boolean",
+  },
+  code: { kind: "scalar", column: "r.code", scalarType: "text" },
+  message: { kind: "scalar", column: "r.message", scalarType: "text" },
+  type: { kind: "scalar", column: "r.error_type", scalarType: "text" },
+  details: { kind: "jsonb", column: "r.details" },
+};
+
+/** The dead letters of a queue, each carrying the queue's name. */
+function deadLetterRows(db: Kysely<QueueTables>, queueName: string) {
+  return db
+    .selectFrom("dead_letters")
+    .select((eb) => [
+      "id",
+      eb.cast<string>(eb.val(queueName), "text").as("queue_name"),
+      "payload",
+      eb("payload", "is", null).as("payload_is_null"),
+      "reason",
+      "priority",
+      "attempt_count",
+      "dead_lettered_at",
+      "created_at",
+    ]);
+}
+
+function mapDeadLetterRow(
+  row: InferResult<ReturnType<typeof deadLetterRows>>[number],
+  fields?: Fields,
+): Partial<DeadLetterRow> {
+  const full: DeadLetterRow = {
+    id: row.id as DeadLetterId,
+    queueName: row.queue_name,
+    payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
+    reason: row.reason as DeadLetterReason,
+    priority: Number(row.priority),
+    attemptCount: Number(row.attempt_count),
+    deadLetteredAt: toDate(row.dead_lettered_at),
+    createdAt: toDate(row.created_at),
+  };
+  return pickProjected(full, fields);
+}
+
+const QUEUE_ATTEMPT_ROW = [
+  "message_id",
+  "attempt_number",
+  "dead_letter",
+  "code",
+  "message",
+  "error_type",
+  "details",
+] as const;
+
+/** Every recorded attempt of a queue, for pending and finished messages alike. */
+function queueAttemptRows(db: Kysely<QueueTables>) {
+  return db
+    .selectFrom("attempts_live")
+    .select(QUEUE_ATTEMPT_ROW)
+    .select((eb) => eb("details", "is", null).as("details_is_null"))
+    .unionAll(
+      db
+        .selectFrom("attempts_archive")
+        .select(QUEUE_ATTEMPT_ROW)
+        .select((eb) => eb("details", "is", null).as("details_is_null")),
+    );
+}
+
+function mapQueueAttemptRow(
+  row: InferResult<ReturnType<typeof queueAttemptRows>>[number],
+  fields?: Fields,
+): Partial<QueueHandlerAttempt> {
+  const full =
+    row.code === null
+      ? {
+          attemptNumber: Number(row.attempt_number),
+          deadLetter: Boolean(row.dead_letter),
+          code: null,
+          message: row.message,
+          type: row.error_type,
+          details: { status: "unspecified" as const },
+        }
+      : {
+          attemptNumber: Number(row.attempt_number),
+          deadLetter: Boolean(row.dead_letter),
+          code: row.code,
+          message: row.message ?? "",
+          details: decodeJsonbValue(row.details, Boolean(row.details_is_null)),
+        };
+  // The shape of `details` depends on the queue's declared errors.
+  return pickProjected(full as QueueHandlerAttempt, fields);
+}
 
 type QueueMethods<TRaw> = Pick<
   StorageBackend<TRaw>,
@@ -14,6 +155,12 @@ type QueueMethods<TRaw> = Pick<
   | "retryDeadLetter"
   | "purgeDeadLetter"
   | "subscribeQueueNotify"
+  | "fetchDeadLetterRow"
+  | "findDeadLetters"
+  | "countDeadLetters"
+  | "fetchQueueAttemptRow"
+  | "findQueueAttempts"
+  | "countQueueAttempts"
 >;
 
 /** Message delivery and dead-letter handling for queue workers and operators. */
@@ -425,6 +572,98 @@ export function queueMethods<TRaw>(
 
     subscribeQueueNotify(queueName, callback) {
       return ctx.transport.listen(ctx.channels.queue(queueName), callback);
+    },
+
+    async fetchDeadLetterRow(raw, queueName, deadLetterId, fields) {
+      const res = await run(
+        ctx.execFor(raw),
+        deadLetterRows(queueDb(ctx, queueName), queueName)
+          .where("id", "=", deadLetterId)
+          .limit(1),
+      );
+      return res.rows[0] ? mapDeadLetterRow(res.rows[0], fields) : undefined;
+    },
+
+    /** Dead letters matching `query`, most recently dead-lettered first by default. */
+    async findDeadLetters(raw, queueName, query) {
+      const db = queueDb(ctx, queueName);
+      const order = compileSort(query.sort, DEAD_LETTER_COLUMNS);
+      let select = db
+        .selectFrom(deadLetterRows(db, queueName).as("r"))
+        .selectAll("r")
+        .where(compilePredicate(query.where, DEAD_LETTER_COLUMNS));
+      select =
+        order.length > 0
+          ? order.reduce((qb, item) => qb.orderBy(item), select)
+          : select.orderBy("r.dead_lettered_at", "desc").orderBy("r.id", "asc");
+      if (typeof query.limit === "number") select = select.limit(query.limit);
+
+      const res = await run(ctx.execFor(raw), select);
+      return res.rows.map((row) => ({
+        id: row.id,
+        row: query.fields ? mapDeadLetterRow(row, query.fields) : {},
+      }));
+    },
+
+    async countDeadLetters(raw, queueName, where) {
+      const db = queueDb(ctx, queueName);
+      const res = await run(
+        ctx.execFor(raw),
+        db
+          .selectFrom(deadLetterRows(db, queueName).as("r"))
+          .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
+          .where(compilePredicate(where, DEAD_LETTER_COLUMNS)),
+      );
+      return Number(res.rows[0]?.cnt ?? 0);
+    },
+
+    async fetchQueueAttemptRow(raw, queueName, messageId, attemptNumber, fields) {
+      const db = queueDb(ctx, queueName);
+      const res = await run(
+        ctx.execFor(raw),
+        db
+          .selectFrom(queueAttemptRows(db).as("r"))
+          .selectAll("r")
+          .where("r.message_id", "=", messageId)
+          .where("r.attempt_number", "=", attemptNumber)
+          .limit(1),
+      );
+      return res.rows[0] ? mapQueueAttemptRow(res.rows[0], fields) : undefined;
+    },
+
+    /** Attempts of one message matching `query`, oldest first by default. */
+    async findQueueAttempts(raw, queueName, messageId, query) {
+      const db = queueDb(ctx, queueName);
+      const order = compileSort(query.sort, QUEUE_ATTEMPT_COLUMNS);
+      let select = db
+        .selectFrom(queueAttemptRows(db).as("r"))
+        .selectAll("r")
+        .where("r.message_id", "=", messageId)
+        .where(compilePredicate(query.where, QUEUE_ATTEMPT_COLUMNS));
+      select =
+        order.length > 0
+          ? order.reduce((qb, item) => qb.orderBy(item), select)
+          : select.orderBy("r.attempt_number", "asc");
+      if (typeof query.limit === "number") select = select.limit(query.limit);
+
+      const res = await run(ctx.execFor(raw), select);
+      return res.rows.map((row) => ({
+        id: Number(row.attempt_number),
+        row: query.fields ? mapQueueAttemptRow(row, query.fields) : {},
+      }));
+    },
+
+    async countQueueAttempts(raw, queueName, messageId, where) {
+      const db = queueDb(ctx, queueName);
+      const res = await run(
+        ctx.execFor(raw),
+        db
+          .selectFrom(queueAttemptRows(db).as("r"))
+          .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
+          .where("r.message_id", "=", messageId)
+          .where(compilePredicate(where, QUEUE_ATTEMPT_COLUMNS)),
+      );
+      return Number(res.rows[0]?.cnt ?? 0);
     },
   };
 }
