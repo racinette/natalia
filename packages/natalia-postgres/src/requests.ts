@@ -25,6 +25,7 @@ import {
 } from "./predicate-compiler";
 import { requestDb, type RequestTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
+import { quotePgIdentifier } from "./table-names";
 import { wakeWorkflow } from "./workflow-wake";
 
 type RequestMethods<TRaw> = Pick<
@@ -493,6 +494,53 @@ function moveRequestAttemptsToArchive(
           "failed_at",
         ]),
     );
+}
+
+/**
+ * Cancel every live request owned by the root workflow `workflowId` as
+ * `workflow_ended` and tell its handler to abort. Only request tables that exist are searched:
+ * a client may register definitions no engine has provisioned yet.
+ */
+export async function cancelRequestsOwnedBy<TRaw>(
+  ctx: BackendContext<TRaw>,
+  tx: SqlExecutor,
+  workflowId: string,
+  finishedAt: Date,
+): Promise<void> {
+  if (ctx.requestNames.size === 0) return;
+  const byTable = new Map<string, string>();
+  for (const requestName of ctx.requestNames) {
+    const live = ctx.naming.requestTableNames(requestName).live;
+    byTable.set(
+      `${quotePgIdentifier(ctx.schemaName)}.${quotePgIdentifier(live)}`,
+      requestName,
+    );
+  }
+  const existing = await tx.query<{ table_name: string }>(
+    "SELECT table_name FROM unnest($1::text[]) AS table_name WHERE to_regclass(table_name) IS NOT NULL",
+    [[...byTable.keys()]],
+  );
+
+  for (const { table_name } of existing.rows) {
+    const requestName = byTable.get(table_name)!;
+    const db = requestDb(ctx, requestName);
+    const owned = await run(
+      tx,
+      db.selectFrom("live").select("id").where("workflow_id", "=", workflowId),
+    );
+    for (const { id } of owned.rows) {
+      await run(
+        tx,
+        archiveRequest(db, id, null, finishedAt, {
+          status: "cancelled",
+          reason: "workflow_ended",
+        }),
+      );
+      await run(tx, moveRequestAttemptsToArchive(db, id, finishedAt));
+      await notify(tx, ctx.channels.request("ntra", requestName), id);
+      await notify(tx, ctx.channels.request("ntrs", requestName), id);
+    }
+  }
 }
 
 /** Request records, their attempts, and their handling by workers and operators. */

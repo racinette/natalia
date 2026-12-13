@@ -605,7 +605,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
     definitionName: string,
     workflowId: string,
     finishedAt: Date,
-    haltDisposition: "resolved" | "abandoned",
+    terminated: boolean,
   ): void {
     const t = tables(definitionName);
     const withFinishedAt = <T extends object>(row: T): Archived<T> => ({
@@ -636,9 +636,12 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
     setPendingHalts(
       t,
       (h) => allIds.has(h.workflowId) && h.compId === null,
-      haltDisposition,
+      terminated ? "abandoned" : "resolved",
       finishedAt,
     );
+    if (terminated) {
+      store.link("cancelRequestsOwnedBy")(workflowId, finishedAt);
+    }
 
     for (const id of allIds) {
       const events = t.eventsLive.get(id);
@@ -1323,7 +1326,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
           error: null,
           terminationReason: "deadline_exceeded",
         });
-        archiveWorkflowSubtree(definitionName, row.id, finishedAt, "abandoned");
+        archiveWorkflowSubtree(definitionName, row.id, finishedAt, true);
         store.notify(
           MEMORY_CHANNELS.workflowSettlement(definitionName),
           row.idempotencyKey,
@@ -1463,7 +1466,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         input.definitionName,
         input.workflowId,
         finishedAt,
-        input.status === "terminated" ? "abandoned" : "resolved",
+        input.status === "terminated",
       );
       store.notify(
         MEMORY_CHANNELS.workflowSettlement(input.definitionName),
@@ -1498,7 +1501,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
           error: null,
           terminationReason: "terminated_by_signal",
         });
-        archiveWorkflowSubtree(definitionName, live.id, finishedAt, "abandoned");
+        archiveWorkflowSubtree(definitionName, live.id, finishedAt, true);
         store.notify(
           MEMORY_CHANNELS.workflowSettlement(definitionName),
           live.idempotencyKey,

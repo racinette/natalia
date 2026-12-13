@@ -103,6 +103,8 @@ if (!bounded.ok) {
 
 When a call-time `timeout` elapses (or an enclosing `ctx.scope` exits without consuming the request), the request transitions to `status: "cancelled"` (`cancelledReason: "timeout" | "scope_exit"`), any in-flight handler attempt is aborted, and archive retention (`retention` on `defineRequest`) applies.
 
+When the workflow that issued a request ends while the request is still open (a declared failure or `sigterm` unwinds it, `sigkill` or its `deadline` terminates it), the request is cancelled with `cancelledReason: "workflow_ended"` and any in-flight handler attempt is aborted. This includes requests issued by its child workflows, and a child that outlives its own `deadline` cancels its open requests the same way.
+
 ## Handling and manual resolution
 
 Forward handlers receive `{ payload, signal, errors }`:

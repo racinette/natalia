@@ -67,6 +67,13 @@ export interface MemoryLinks {
     key: { readonly id?: string; readonly idempotencyKey?: string },
   ): string | undefined;
 
+  // --- owned by the requests module ---
+  /**
+   * Cancel every live request owned by the root workflow `workflowId` as
+   * `workflow_ended` and notify its handler to abort.
+   */
+  cancelRequestsOwnedBy(workflowId: string, finishedAt: Date): void;
+
   // --- owned by the messaging module ---
   enqueueQueueMessage(cmd: OutboundOf<"queue_enqueue">): void;
   publishTopicRecord(cmd: OutboundOf<"topic_publish">): void;

@@ -41,6 +41,9 @@ export function createMemoryBackend(
   return {
     clock: store.clock,
 
+    // Every request table of the store is reachable without registration.
+    registerDefinitions(): void {},
+
     async ensureSchema(catalog: StorageSchemaCatalog): Promise<void> {
       store.catalog = catalog;
     },

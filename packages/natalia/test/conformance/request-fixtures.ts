@@ -34,7 +34,7 @@ const approvalResult = z.object({
 });
 
 /** Issues one request, optionally with a priority and a call-time timeout. */
-const approvalWorkflow = defineWorkflow({
+export const approvalWorkflow = defineWorkflow({
   name: "conf-requests-approval",
   args: z.object({
     key: z.string(),
@@ -62,6 +62,43 @@ const approvalWorkflow = defineWorkflow({
     }
     const response = await ctx.requests.approve(payload, { priority });
     return { outcome: "resolved" as const, code: response.code };
+  },
+});
+
+/** Child-only workflow that issues one `approve` request. */
+const approvalChild = defineWorkflow({
+  name: "conf-requests-approval-child",
+  args: z.object({ key: z.string() }),
+  metadata: z.undefined(),
+  result: approvalResult,
+  requests: { approve },
+  async execute(ctx) {
+    const response = await ctx.requests.approve({ key: ctx.args.key });
+    return { outcome: "resolved" as const, code: response.code };
+  },
+});
+
+/** Awaits an `approvalChild`, optionally under a child deadline. */
+const childApprovalWorkflow = defineWorkflow({
+  name: "conf-requests-child-approval",
+  args: z.object({ key: z.string(), childDeadline: z.number().optional() }),
+  metadata: z.undefined(),
+  result: z.object({ status: z.string() }),
+  identity: {
+    ...identity,
+    deriveIdempotencyKey: ({ key }) => `conf-requests-child-approval:${key}`,
+  },
+  childWorkflows: { approval: approvalChild },
+  async execute(ctx) {
+    const args = { key: ctx.args.key };
+    const outcome =
+      ctx.args.childDeadline === undefined
+        ? await ctx.childWorkflows.approval(args, { metadata: undefined })
+        : await ctx.childWorkflows.approval(args, {
+            metadata: undefined,
+            deadline: ctx.args.childDeadline,
+          });
+    return { status: outcome.ok ? "completed" : outcome.status };
   },
 });
 
@@ -157,6 +194,7 @@ function createEngine(driver: ConformanceDriver) {
       twoApprovalsWorkflow,
       scopedWorkflow,
       badPayloadWorkflow,
+      childApprovalWorkflow,
     },
     gcIntervalSeconds: null,
     polling: FAST_POLLING,

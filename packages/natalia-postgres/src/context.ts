@@ -60,6 +60,8 @@ export interface BackendContext<TRaw> {
   readonly schemaName: string;
   readonly naming: TableNaming;
   readonly channels: ChannelNames;
+  /** Request definitions registered by the clients and engines of this backend. */
+  readonly requestNames: Set<string>;
   /** The executor of an operator session, or the pool when `raw` is absent. */
   execFor(raw?: TRaw): SqlExecutor;
 }
@@ -75,6 +77,7 @@ export function createBackendContext<TRaw>(
     schemaName,
     naming,
     channels: new ChannelNames(schemaName, naming),
+    requestNames: new Set(),
     execFor: (raw) =>
       raw !== undefined ? transport.executorFromRaw(raw) : transport,
   };

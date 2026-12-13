@@ -1409,6 +1409,9 @@ async function executeWorkflowInstance<TRaw>(
       throw new WorkflowSigtermSignal();
     }
     if (adapter.deadlineAt && clock.now() >= adapter.deadlineAt.getTime()) {
+      // Requests are owned by the root workflow, so a child past its deadline
+      // cancels its own; a deadline runs no compensation.
+      await cancelAllLiveRequestsForWorkflowEnd();
       await withCommitLock(async () => {
         const { events, commands } = drainBufferedToSequenced();
         await adapter.finalize({

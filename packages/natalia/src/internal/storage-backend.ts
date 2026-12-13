@@ -869,6 +869,13 @@ export interface StorageBackend<TRaw> {
   /** Optional clock override (set by `createMemoryDriver({ clock })` for virtual time). */
   readonly clock?: RuntimeClock;
 
+  /**
+   * Record the definitions of a client or engine using this backend, so that
+   * terminating a workflow can reach the requests it owns. Synchronous; does
+   * no I/O.
+   */
+  registerDefinitions(catalog: StorageSchemaCatalog): void;
+
   /** Idempotently provision tables, indexes, and optional retention policies for `catalog`. */
   ensureSchema(catalog: StorageSchemaCatalog, raw?: TRaw): Promise<void>;
 

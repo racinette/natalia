@@ -9,6 +9,7 @@ import {
 import type { WorkflowTerminationReason } from "natalia";
 import type { BackendContext } from "./context";
 import { notify, run, timestamptz } from "./kysely";
+import { cancelRequestsOwnedBy } from "./requests";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 
@@ -23,8 +24,10 @@ function anyOf(ids: readonly string[]): RawBuilder<string> {
  * Archive everything a settled root workflow leaves behind in the live tables:
  * its attached children (those still running become terminated by parent),
  * events, halts, external links, step compensations and undelivered channel
- * messages. Pending halts are closed as `haltDisposition` first. Watchers of
- * the workflow and of each child are notified.
+ * messages. Pending halts are closed as `abandoned` when the workflow was
+ * terminated and as `resolved` otherwise; the live requests of a terminated
+ * workflow, which include those its children issued, are cancelled as
+ * `workflow_ended`. Watchers of the workflow and of each child are notified.
  */
 export async function moveLiveWorkflowChildrenToArchive<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -32,7 +35,7 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
   definitionName: string,
   workflowId: string,
   finishedAt: Date,
-  haltDisposition: "resolved" | "abandoned",
+  terminated: boolean,
 ): Promise<void> {
   const db = workflowDb(ctx, definitionName);
   const finished = timestamptz(finishedAt);
@@ -63,6 +66,10 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
   );
   const childIds = descendants.rows.map((r) => r.id);
   const allIds = [workflowId, ...compIds, ...childIds];
+
+  if (terminated) {
+    await cancelRequestsOwnedBy(ctx, tx, workflowId, finishedAt);
+  }
 
   if (childIds.length > 0) {
     await run(
@@ -157,7 +164,7 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
     tx,
     db
       .updateTable("halts_live")
-      .set({ status: haltDisposition, updated_at: finished })
+      .set({ status: terminated ? "abandoned" : "resolved", updated_at: finished })
       .where("workflow_id", "=", anyOf(allIds))
       .where("comp_id", "is", null)
       .where("status", "=", "pending"),

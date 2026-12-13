@@ -68,6 +68,12 @@ function createBackend<TRaw>(ctx: BackendContext<TRaw>): StorageBackend<TRaw> {
   };
 
   return {
+    registerDefinitions(catalog) {
+      for (const requestName of catalog.requestsByName.keys()) {
+        ctx.requestNames.add(requestName);
+      }
+    },
+
     async ensureSchema(catalog, raw) {
       ctx.naming.validateCatalog(catalog);
       await ensurePostgresCatalogSchema(

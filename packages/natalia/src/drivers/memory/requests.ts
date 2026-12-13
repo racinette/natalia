@@ -170,8 +170,12 @@ interface AttemptView {
   details: unknown;
 }
 
+function allRequestTables(store: MemoryStore): Map<string, RequestTables> {
+  return store.state("req:tables", () => new Map<string, RequestTables>())();
+}
+
 function tablesOf(store: MemoryStore, requestName: string): RequestTables {
-  const all = store.state("req:tables", () => new Map<string, RequestTables>())();
+  const all = allRequestTables(store);
   let t = all.get(requestName);
   if (!t) {
     t = {
@@ -527,6 +531,20 @@ function wakeOwningWorkflow(
 export function createRequestOps(
   store: MemoryStore,
 ): Pick<StorageBackend<MemoryTransaction>, RequestOpName> {
+  store.links.cancelRequestsOwnedBy = (workflowId, finishedAt) => {
+    for (const [requestName, t] of allRequestTables(store)) {
+      for (const r of [...t.live.values()]) {
+        if (r.workflowId !== workflowId) continue;
+        archiveRequest(t, r, finishedAt.getTime(), {
+          status: "cancelled",
+          reason: "workflow_ended",
+        });
+        store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
+        store.notify(MEMORY_CHANNELS.requestSettlement(requestName), r.id);
+      }
+    }
+  };
+
   return {
     // --- Operator reads: requests -------------------------------------------
 

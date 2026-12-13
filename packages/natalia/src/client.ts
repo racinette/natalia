@@ -578,6 +578,7 @@ export abstract class AbstractWorkflowClient<
     this.driver = driver;
     this.rawWorkflowDefs = workflows;
     this.schemaCatalog = buildStorageSchemaCatalog(workflows, options);
+    tryGetStorageBackend(driver)?.registerDefinitions(this.schemaCatalog);
 
     const visitedRawWfs = new Set<object>();
     const registerRawWfTree = (raw: RawPrimitiveMapsLike | undefined): void => {

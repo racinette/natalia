@@ -138,7 +138,7 @@ export function workflowRuntimeMethods<TRaw>(
             definitionName,
             row.id,
             finishedAt,
-            "abandoned",
+            true,
           );
           await notify(tx, settlementChannel, row.idempotency_key);
         }
@@ -543,7 +543,7 @@ export function workflowRuntimeMethods<TRaw>(
           input.definitionName,
           input.workflowId,
           finishedAt,
-          input.status === "terminated" ? "abandoned" : "resolved",
+          input.status === "terminated",
         );
         await notify(
           tx,
@@ -611,7 +611,7 @@ export function workflowRuntimeMethods<TRaw>(
           definitionName,
           terminated.id,
           finishedAt,
-          "abandoned",
+          true,
         );
         await notify(
           exec,

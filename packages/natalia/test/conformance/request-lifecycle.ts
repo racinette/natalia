@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { createWorkflowClient } from "../../src";
 import { and, eq, in_ } from "../../src/search";
 import { eventually, scenarios, type ConformanceTarget } from "./harness";
 import {
   APPROVE,
   NO_METADATA,
+  approvalWorkflow,
   approveRequest,
   approveRequestInStatus,
   delay,
@@ -164,6 +166,60 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("cancels a claimed request and aborts its handler when a client sigkills the workflow", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        let aborted = false;
+        engine.requests[APPROVE].registerHandler(async (ctx) => {
+          ctx.signal.addEventListener("abort", () => {
+            aborted = true;
+          });
+          return untilAborted(ctx.signal);
+        });
+        await engine.workflows.approvalWorkflow.start({ key: "killed" }, NO_METADATA);
+        const request = await approveRequestInStatus(engine, "killed", "claimed");
+
+        // A client that never provisioned the schema still reaches the request.
+        const client = createWorkflowClient({ approvalWorkflow }, driver);
+        const handle = client.workflows.approvalWorkflow.get({ key: "killed" });
+        await handle.sigkill();
+
+        const row = await request.fetchRow();
+        assert.equal(row?.status, "cancelled");
+        assert.equal(row?.cancelledReason, "workflow_ended");
+        await eventually(() => (aborted ? true : undefined));
+      });
+    });
+
+    scenario("cancels the requests of a child when its parent is sigkilled", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        const { handle } = await engine.workflows.childApprovalWorkflow.start(
+          { key: "orphaned" },
+          NO_METADATA,
+        );
+        const request = await approveRequest(engine, "orphaned");
+
+        await handle.sigkill();
+
+        const row = await request.fetchRow();
+        assert.equal(row?.status, "cancelled");
+        assert.equal(row?.cancelledReason, "workflow_ended");
+      });
+    });
+
+    scenario("cancels the requests of a child that exceeds its deadline", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        const result = await engine.workflows.childApprovalWorkflow.execute(
+          { key: "slow-child", childDeadline: 0.1 },
+          NO_METADATA,
+        );
+        assert.deepEqual(result, { ok: true, status: "completed", data: { status: "timeout" } });
+
+        const row = await (await approveRequest(engine, "slow-child")).fetchRow();
+        assert.equal(row?.status, "cancelled");
+        assert.equal(row?.cancelledReason, "workflow_ended");
+      });
+    });
+
     scenario(
       "cancels a pending request with reason workflow_ended when its workflow exceeds its deadline",
       async (driver) => {
@@ -188,13 +244,6 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
           );
           assert.equal(row.cancelledReason, "workflow_ended");
         });
-      },
-      {
-        knownFailures: {
-          memory: "deadline termination archives the workflow without cancelling its live requests",
-          pglite: "deadline termination archives the workflow without cancelling its live requests",
-          postgres: "deadline termination archives the workflow without cancelling its live requests",
-        },
       },
     );
 
