@@ -25,10 +25,10 @@ describe("Driver conformance", () => {
 
   runDriverConformance({
     name: "postgres",
-    createDriver: async () => {
+    createDriver: async (options) => {
       const schemaName = `conformance_${runId}_${schemas.length + 1}`;
       schemas.push(schemaName);
-      return createPostgresDriver({ pool, schemaName });
+      return createPostgresDriver({ pool, schemaName, clock: options?.clock });
     },
   });
 });

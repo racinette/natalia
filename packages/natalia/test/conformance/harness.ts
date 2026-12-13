@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import type { StorageDriver } from "../../src";
+import type { RuntimeClock } from "../../src/internal/clock";
 
 /** A driver under test; `close` releases whatever storage it opened. */
 export type ConformanceDriver = StorageDriver<unknown> & {
@@ -10,8 +11,11 @@ export type ConformanceDriver = StorageDriver<unknown> & {
 export interface ConformanceTarget {
   /** Short name shown in test output, e.g. `memory` or `pglite`. */
   readonly name: string;
-  /** A driver over fresh, empty storage. Each scenario gets its own. */
-  createDriver(): Promise<ConformanceDriver>;
+  /**
+   * A driver over fresh, empty storage. Each scenario gets its own. With
+   * `clock`, the driver keeps time by it rather than by the system clock.
+   */
+  createDriver(options?: { readonly clock?: RuntimeClock }): Promise<ConformanceDriver>;
 }
 
 /** Engine polling fast enough that scenarios finish in milliseconds. */

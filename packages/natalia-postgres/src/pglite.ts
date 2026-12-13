@@ -1,4 +1,4 @@
-import type { BackendStorageDriver } from "natalia/driver";
+import type { BackendStorageDriver, RuntimeClock } from "natalia/driver";
 import {
   createPgliteTransport,
   type PgliteDatabaseLike,
@@ -28,6 +28,13 @@ export interface PgliteDriverConfig<
   readonly schemaName?: string;
   /** Table names for definitions whose own name cannot be used as one. */
   readonly tableNames?: TableNameOverrides;
+  /**
+   * For tests: a `VirtualClock` (from `natalia/testing`) to run storage on
+   * instead of the database clock, so moving the clock moves every stored and
+   * compared time (sleeps, retries, leases, deadlines, schedule ticks,
+   * retention). Default: the database clock.
+   */
+  readonly clock?: RuntimeClock;
 }
 
 export type PgliteStorageDriver<
@@ -47,5 +54,6 @@ export function createPgliteDriver<
     transport,
     config.schemaName ?? "workflows",
     config.tableNames,
+    config.clock,
   );
 }

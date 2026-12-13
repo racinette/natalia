@@ -442,6 +442,7 @@ export async function startWorkflowRecord<TRaw>(
     workflowDb(ctx, input.definitionName)
       .insertInto("live")
       .values({
+        created_at: now,
         id,
         idempotency_key: input.idempotencyKey,
         status: "pending",

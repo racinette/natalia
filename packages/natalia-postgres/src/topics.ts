@@ -362,7 +362,7 @@ export function topicMethods<TRaw>(
         ctx.transport,
         topicDb(ctx, topicName)
           .insertInto("consumers")
-          .values({ name: consumerName, lock_id: lockId })
+          .values({ name: consumerName, lock_id: lockId, updated_at: now })
           // A no-op update, so that RETURNING yields the existing row too.
           .onConflict((oc) =>
             oc

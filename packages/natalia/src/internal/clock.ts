@@ -131,6 +131,12 @@ export class VirtualClock implements RuntimeClock {
     return this.timers.length;
   }
 
+  /** Whether a timer is scheduled to fire at exactly `at`. */
+  hasTimerAt(at: Date | number): boolean {
+    const atMs = at instanceof Date ? at.getTime() : at;
+    return this.timers.some((t) => !t.cancelled && t.fireAtMs === atMs);
+  }
+
   /** Timestamp of the earliest scheduled timer, or `null` if none are pending. */
   nextTimerAt(): Date | null {
     const ms = this.nextTimerAtMs();

@@ -11,11 +11,11 @@ export type Jsonb = ColumnType<unknown, string | null | undefined, string | null
 /** JSONB NOT NULL with a default. */
 export type JsonbObject = ColumnType<unknown, string | undefined, string>;
 export type Timestamp = ColumnType<Date, Date | string, Date | string>;
-export type TimestampDefaultNow = ColumnType<
-  Date,
-  Date | string | undefined,
-  Date | string
->;
+/**
+ * A timestamp column with a database default. Inserts still set it, from the
+ * driver's clock (`now`), so that a virtual clock governs every stored time.
+ */
+export type TimestampDefaultNow = ColumnType<Date, Date | string, Date | string>;
 export type NullableTimestamp = ColumnType<
   Date | null,
   Date | string | null | undefined,

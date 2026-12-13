@@ -299,6 +299,7 @@ export async function sendChannelMessage<TRaw>(
   await run(
     exec,
     db.insertInto("channels_live").values({
+      created_at: now,
       target_id: resolved.instanceId,
       channel,
       payload: jsonb(payload),

@@ -10,6 +10,10 @@ after(() => db.close());
 
 runDriverConformance({
   name: "pglite",
-  createDriver: async () =>
-    createPgliteDriver({ db, schemaName: `conformance_${++schemaCount}` }),
+  createDriver: async (options) =>
+    createPgliteDriver({
+      db,
+      schemaName: `conformance_${++schemaCount}`,
+      clock: options?.clock,
+    }),
 });

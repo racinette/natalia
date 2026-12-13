@@ -92,6 +92,7 @@ export function childWorkflowRuntimeMethods<TRaw>(
           db
             .insertInto("children_live")
             .values({
+              created_at: now,
               id: input.childId,
               parent_id: input.parentId,
               parent_is_comp: input.parentIsComp,

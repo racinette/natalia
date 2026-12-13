@@ -70,6 +70,8 @@ export async function recordPendingHalt<TRaw>(
   await run(
     tx,
     db.insertInto("halts_live").values({
+      created_at: now,
+      updated_at: now,
       id: Number(next.rows[0]?.next_id ?? 1),
       workflow_id: owner.workflowId,
       comp_id: owner.compId,

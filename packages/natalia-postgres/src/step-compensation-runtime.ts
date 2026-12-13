@@ -71,6 +71,7 @@ export function stepCompensationRuntimeMethods<TRaw>(
           db
             .insertInto("comp_live")
             .values({
+              created_at: now,
               id: input.compId,
               workflow_id: input.rootWorkflowId,
               step_name: input.stepName,

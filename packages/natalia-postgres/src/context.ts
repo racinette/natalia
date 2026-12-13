@@ -52,6 +52,19 @@ export class ChannelNames {
   schedule(scheduleName: string): string {
     return `nts_${this.schemaTag}_${this.naming.scheduleTableNames(scheduleName).base}`;
   }
+
+  /**
+   * Whether `channel` wakes a pump that claims eligible work (engine, queue,
+   * request, request compensation, schedule or topic), whatever its payload.
+   */
+  isWorkChannel(channel: string): boolean {
+    if (channel === this.engine) return true;
+    const prefix = channel.split("_", 1)[0];
+    return (
+      ["ntq", "ntr", "ntrc", "nts", "ntt"].includes(prefix ?? "") &&
+      channel.startsWith(`${prefix}_${this.schemaTag}_`)
+    );
+  }
 }
 
 /** What every part of the backend needs to reach the database. */

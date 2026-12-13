@@ -451,6 +451,8 @@ export function requestCompensationMethods<TRaw>(
       const insert = db
         .insertInto("comp_live")
         .values({
+          created_at: now,
+          eligible_at: now,
           id: input.compId,
           request_id: input.requestId,
           workflow_id: input.workflowId,

@@ -84,6 +84,7 @@ export async function insertWorkflowEvents<TRaw>(
     tx,
     db.insertInto("events_live").values(
       newEvents.map((ev) => ({
+        created_at: now,
         workflow_id: workflowId,
         seq: ev.seq,
         kind: ev.kind,
@@ -157,6 +158,7 @@ async function enqueueQueueMessage<TRaw>(
         "eligible_at",
         "expires_at",
         "original_window_secs",
+        "created_at",
       ])
       .expression((eb) =>
         eb
@@ -168,6 +170,7 @@ async function enqueueQueueMessage<TRaw>(
             "base.eligible_at",
             expiry.expiresAt.as("expires_at"),
             expiry.windowSecs.as("original_window_secs"),
+            now.as("created_at"),
           ]),
       ),
   );
@@ -221,6 +224,7 @@ async function sendChannelMessageToChild<TRaw>(
   await run(
     tx,
     db.insertInto("channels_live").values({
+      created_at: now,
       target_id: cmd.childId,
       channel: cmd.channel,
       payload: jsonb(cmd.payload),
@@ -263,6 +267,7 @@ export async function executeOutboundCommands<TRaw>(
           workflowDb(ctx, cmd.callerRootDefinitionName)
             .insertInto("links_live")
             .values({
+              created_at: now,
               workflow_id: cmd.callerWorkflowId,
               slot: cmd.slot,
               target_definition_name: cmd.targetDefinitionName,
@@ -299,6 +304,7 @@ export async function executeOutboundCommands<TRaw>(
           topicDb(ctx, cmd.topicName)
             .insertInto("records")
             .values({
+              created_at: now,
               record: jsonb(cmd.record),
               metadata: jsonb(cmd.metadata),
             }),

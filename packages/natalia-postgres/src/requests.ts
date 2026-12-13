@@ -676,6 +676,8 @@ export function requestMethods<TRaw>(
       const insert = db
         .insertInto("live")
         .values({
+          created_at: now,
+          eligible_at: now,
           id: input.requestId,
           workflow_id: input.workflowId,
           workflow_definition: input.workflowDefinitionName,

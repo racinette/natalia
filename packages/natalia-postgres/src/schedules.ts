@@ -268,6 +268,7 @@ export async function createSchedule<TRaw>(
   await run(
     exec,
     db.insertInto("live").values({
+      created_at: now,
       id,
       idempotency_key: input.idempotencyKey,
       status: "active",

@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from "pg";
-import type { BackendStorageDriver } from "natalia/driver";
+import type { BackendStorageDriver, RuntimeClock } from "natalia/driver";
 import { createPgPoolTransport } from "./sql-transport";
 import { createSqlStorageDriver } from "./postgres-backend";
 import type { TableNameOverrides } from "./table-names";
@@ -17,6 +17,13 @@ export interface PostgresDriverConfig {
   readonly schemaName?: string;
   /** Table names for definitions whose own name cannot be used as one. */
   readonly tableNames?: TableNameOverrides;
+  /**
+   * For tests: a `VirtualClock` (from `natalia/testing`) to run storage on
+   * instead of the database clock, so moving the clock moves every stored and
+   * compared time (sleeps, retries, leases, deadlines, schedule ticks,
+   * retention). Default: the database clock.
+   */
+  readonly clock?: RuntimeClock;
 }
 
 export type PostgresStorageDriver = BackendStorageDriver<PoolClient>;
@@ -34,5 +41,6 @@ export function createPostgresDriver(
     transport,
     config.schemaName ?? "workflows",
     config.tableNames,
+    config.clock,
   );
 }

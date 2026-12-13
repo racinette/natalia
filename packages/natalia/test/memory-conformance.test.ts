@@ -3,5 +3,5 @@ import { runDriverConformance } from "./conformance";
 
 runDriverConformance({
   name: "memory",
-  createDriver: async () => createMemoryDriver(),
+  createDriver: async (options) => createMemoryDriver({ clock: options?.clock }),
 });

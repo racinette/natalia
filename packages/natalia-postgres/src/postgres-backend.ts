@@ -1,13 +1,19 @@
 import type { OperatorSession, SessionCapabilities } from "natalia";
 import {
   STORAGE_BACKEND_SYMBOL,
+  SYSTEM_CLOCK,
   SessionClosedError,
   type BackendStorageDriver,
+  type RuntimeClock,
   type StorageBackend,
   type StorageSchemaCatalog,
 } from "natalia/driver";
 import { childWorkflowRuntimeMethods } from "./child-workflow-runtime";
-import { createBackendContext, type BackendContext } from "./context";
+import {
+  ChannelNames,
+  createBackendContext,
+  type BackendContext,
+} from "./context";
 import { ensurePostgresCatalogSchema, sweepPostgresExpiredRows } from "./ddl";
 import { haltMethods } from "./halts";
 import { advisoryXactLock } from "./kysely";
@@ -36,7 +42,8 @@ import {
 import type { SqlTransport } from "./sql-transport";
 import { stepCompensationQueryMethods } from "./step-compensation-queries";
 import { stepCompensationRuntimeMethods } from "./step-compensation-runtime";
-import type { TableNameOverrides } from "./table-names";
+import { TableNaming, type TableNameOverrides } from "./table-names";
+import { onVirtualTime } from "./virtual-time";
 import { topicMethods } from "./topics";
 import {
   resolveWorkflowId,
@@ -46,7 +53,10 @@ import {
 import { workflowRuntimeMethods } from "./workflow-runtime";
 
 /** The storage backend, assembled from the parts that each own a set of tables. */
-function createBackend<TRaw>(ctx: BackendContext<TRaw>): StorageBackend<TRaw> {
+function createBackend<TRaw>(
+  ctx: BackendContext<TRaw>,
+  clock: RuntimeClock,
+): StorageBackend<TRaw> {
   // Outbound commands send channel messages, and delivering a channel message
   // can commit further outbound commands, so the two refer to each other.
   const outbound: OutboundCommandDeps = {
@@ -70,6 +80,9 @@ function createBackend<TRaw>(ctx: BackendContext<TRaw>): StorageBackend<TRaw> {
   };
 
   return {
+    // Only a virtual clock is passed on: the engine's default is system time.
+    ...(clock.isVirtual ? { clock } : {}),
+
     registerDefinitions(catalog) {
       for (const requestName of catalog.requestsByName.keys()) {
         ctx.requestNames.add(requestName);
@@ -142,12 +155,19 @@ function createGuardedOperatorSession<TRaw, TOrigin extends "engine" | "adopted"
 }
 
 export function createSqlStorageDriver<TRaw>(
-  transport: SqlTransport<TRaw>,
+  baseTransport: SqlTransport<TRaw>,
   schemaName = "workflows",
   tableNames: TableNameOverrides = {},
+  clock: RuntimeClock = SYSTEM_CLOCK,
 ): BackendStorageDriver<TRaw> {
+  const channels = new ChannelNames(schemaName, new TableNaming(tableNames));
+  const transport = clock.isVirtual
+    ? onVirtualTime(baseTransport, clock, schemaName, (channel) =>
+        channels.isWorkChannel(channel),
+      )
+    : baseTransport;
   const ctx = createBackendContext(transport, schemaName, tableNames);
-  const backend = createBackend(ctx);
+  const backend = createBackend(ctx, clock);
 
   return {
     [STORAGE_BACKEND_SYMBOL]: backend,
