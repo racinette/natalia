@@ -6,6 +6,8 @@
 // (`row` / `args` / `metadata`), and no builder object.
 // =============================================================================
 
+import { appendFieldPathSegment } from "../internal/field-path";
+
 export type WhereTemplateRecord = object;
 
 // -----------------------------------------------------------------------------
@@ -348,8 +350,7 @@ export const createWhereScopeProxy = (basePath = ""): unknown =>
         if (typeof prop !== "string") {
           return undefined;
         }
-        const nextPath = basePath.length === 0 ? prop : `${basePath}.${prop}`;
-        return createWhereScopeProxy(nextPath);
+        return createWhereScopeProxy(appendFieldPathSegment(basePath, prop));
       },
     },
   );

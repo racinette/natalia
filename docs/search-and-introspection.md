@@ -210,6 +210,8 @@ const matching = await client.requests.approveRefund.find((r) =>
 | Top-level or nested dotted scalar (`string`, `number`, `bigint`, `Date`, nullable/optional) | Yes (for example `"createdAt"`, `"metadata.priority"`, `"payload.amountCents"`). |
 | Boolean, array, object container, heterogeneous union (`string \| number`), or path traversing through array elements | No — rejected at compile time by `ComparablePath<TRow>`. |
 
+Field refs address every key as one segment, including a key that contains a dot (`w.args["unit.price"]`). In a `path` string, keys are joined with `.`, and a `.` or `\` inside a key is escaped with `\` (`"args.unit\\.price"` in a JavaScript string literal); `asc(field)` and `desc(field)` produce the escaped form.
+
 ### Queryable namespaces across Natalia
 
 | Namespace path | Grounding key for `.get(key)` | Row type (`fetchRow` / `fields`) |

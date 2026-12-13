@@ -10,6 +10,7 @@ import type {
   WhereTemplateRecord,
 } from "../types";
 import { createWhereScopeProxy } from "../types/search-query";
+import { splitFieldPath } from "./field-path";
 
 type InternalComparisonKind =
   | "eq"
@@ -38,9 +39,8 @@ type InternalPredicateNode =
     };
 
 function resolvePathValue(root: unknown, path: string): unknown {
-  if (path === "") return root;
   let cur: unknown = root;
-  for (const seg of path.split(".")) {
+  for (const seg of splitFieldPath(path)) {
     if (cur === null || cur === undefined || typeof cur !== "object") {
       return undefined;
     }
@@ -66,9 +66,36 @@ function valuesEqual(a: unknown, b: unknown): boolean {
     typeof a === "object" &&
     typeof b === "object"
   ) {
-    return JSON.stringify(a) === JSON.stringify(b);
+    return jsonValuesEqual(a, b);
   }
   return false;
+}
+
+/**
+ * Structural equality of JSON values, as PostgreSQL compares `jsonb`: arrays
+ * element by element in order, objects by their keys in any order.
+ */
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, i) => jsonValuesEqual(item, b[i]))
+    );
+  }
+  const aRecord = a as Record<string, unknown>;
+  const bRecord = b as Record<string, unknown>;
+  const keys = Object.keys(aRecord).filter((k) => aRecord[k] !== undefined);
+  return (
+    keys.length ===
+      Object.keys(bRecord).filter((k) => bRecord[k] !== undefined).length &&
+    keys.every((k) => Object.hasOwn(bRecord, k) && jsonValuesEqual(aRecord[k], bRecord[k]))
+  );
 }
 
 function compareOrdered(a: unknown, b: unknown): number | null {

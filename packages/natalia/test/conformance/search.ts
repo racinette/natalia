@@ -25,8 +25,6 @@ import {
   NEVER_DUE,
   createSearchEngine,
   keySetWhere,
-  onEveryDriver,
-  onPostgres,
   withCatalog,
   type CatalogWhere,
 } from "./search-fixtures";
@@ -323,10 +321,6 @@ export function searchScenarios(target: ConformanceTarget): void {
           ["a"],
         );
       });
-    }, {
-      knownFailures: {
-        memory: "object elements are compared by JSON.stringify, which is key-order sensitive",
-      },
     });
 
     scenario("contains does not match an object element that only partly equals the value", async (driver) => {
@@ -343,10 +337,6 @@ export function searchScenarios(target: ConformanceTarget): void {
           ["d"],
         );
       });
-    }, {
-      knownFailures: onPostgres(
-        "contains compiles to jsonb @>, which matches a superset object",
-      ),
     });
 
     scenario("some matches when at least one element satisfies the predicate", async (driver) => {
@@ -500,11 +490,6 @@ export function searchScenarios(target: ConformanceTarget): void {
             ["b", "c", "d"],
           );
         });
-      },
-      {
-        knownFailures: onEveryDriver(
-          "field paths are joined and split on \".\", so the key is read as unit -> price",
-        ),
       },
     );
   });

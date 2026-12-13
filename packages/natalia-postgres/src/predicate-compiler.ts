@@ -1,6 +1,6 @@
 import { sql, type RawBuilder, type SqlBool } from "kysely";
 import type { Predicate } from "natalia";
-import type { BackendSortSpec } from "natalia/driver";
+import { splitFieldPath, type BackendSortSpec } from "natalia/driver";
 
 // =============================================================================
 // INTERNAL PREDICATE AST MIRROR (matches `src/types/search-query.ts`)
@@ -189,7 +189,7 @@ function resolvePathTarget(
   element: SqlExpr | null,
 ): ResolvedFieldTarget {
   if (element !== null) {
-    const segments = path.length === 0 ? [] : path.split(".");
+    const segments = splitFieldPath(path);
     return { kind: "jsonb", expr: jsonbPath(element, segments) };
   }
 
@@ -197,7 +197,7 @@ function resolvePathTarget(
     throw new Error(`Cannot resolve path "${path}" without a column map`);
   }
 
-  const segments = path.split(".");
+  const segments = splitFieldPath(path);
   const rootKey = segments[0]!;
   const descriptor = Object.hasOwn(columns, rootKey)
     ? columns[rootKey]
@@ -445,10 +445,14 @@ function compileJsonbComparison(
   }
 
   if (kind === "contains") {
-    const serialized = JSON.stringify([
-      value instanceof Date ? value.toISOString() : value,
-    ]);
-    return sql`(${j} is not null and jsonb_typeof(${j}) = 'array' and ${j} @> ${serialized}::jsonb)`;
+    const element = value instanceof Date ? value.toISOString() : value;
+    const serialized = JSON.stringify([element]);
+    const containment = sql<SqlBool>`(${j} is not null and jsonb_typeof(${j}) = 'array' and ${j} @> ${serialized}::jsonb)`;
+    if (element === null || typeof element !== "object") return containment;
+    // `@>` also matches an element that merely contains the value (an object
+    // with extra keys); an element must equal it. `@>` stays as an indexable
+    // prefilter.
+    return sql`(${containment} and exists (select 1 from jsonb_array_elements(${j}) as element where element = ${JSON.stringify(element)}::jsonb))`;
   }
 
   if (isRangeKind(kind)) {
