@@ -21,6 +21,7 @@ import type {
   WorkflowOutboundCommand,
   WorkflowReplayEvent,
   WorkflowStartRecordInput,
+  WorkflowStartTime,
   WorkflowStartRecordResult,
 } from "../../internal/storage-backend";
 import {
@@ -477,6 +478,14 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
 
     const id = store.newId();
     const now = store.now();
+    const at = (time: WorkflowStartTime | null): Date | null =>
+      time === null
+        ? null
+        : time instanceof Date
+          ? new Date(time)
+          : new Date(now.getTime() + time.secondsFromNow * 1000);
+    const scheduledAt = at(input.scheduledAt);
+    const deadlineAt = at(input.deadlineAt);
     t.live.set(id, {
       id,
       idempotencyKey: input.idempotencyKey,
@@ -485,7 +494,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       leaseOwner: null,
       leaseEpoch: 0,
       leaseExpiresAt: null,
-      wakeAt: input.scheduledAt ? new Date(input.scheduledAt) : new Date(now),
+      wakeAt: scheduledAt ? new Date(scheduledAt) : new Date(now),
       wakeRequested: false,
       lastSeq: 0,
       seed: input.seed,
@@ -496,18 +505,18 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       patches: {},
       createdAt: now,
       startedAt: null,
-      scheduledAt: copyDate(input.scheduledAt),
-      deadlineAt: copyDate(input.deadlineAt),
+      scheduledAt,
+      deadlineAt,
     });
     t.idByKey.set(input.idempotencyKey, id);
 
     const startPayload = `start:${input.definitionName}:${id}`;
     notifyEngine(startPayload);
-    if (input.scheduledAt && input.scheduledAt.getTime() > now.getTime()) {
-      store.notifyAt(input.scheduledAt, MEMORY_CHANNELS.engine, startPayload);
+    if (scheduledAt && scheduledAt.getTime() > now.getTime()) {
+      store.notifyAt(scheduledAt, MEMORY_CHANNELS.engine, startPayload);
     }
     store.notifyAt(
-      input.deadlineAt,
+      deadlineAt,
       MEMORY_CHANNELS.engine,
       `deadline:${input.definitionName}:${id}`,
     );

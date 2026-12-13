@@ -93,6 +93,7 @@ import {
   type RequestManualEscalationRecord,
   type StorageBackend,
   type StorageSchemaCatalog,
+  type WorkflowStartTime,
 } from "./internal/storage-backend";
 
 // =============================================================================
@@ -103,13 +104,36 @@ type TxRunner<TRaw> = <R>(
   fn: (backend: StorageBackend<TRaw>, raw: TRaw) => Promise<R>,
 ) => Promise<R>;
 
-function resolveTimeBoundaryFromAnchor(
-  boundary: TimeBoundary | undefined,
-  anchorMs: number,
-): Date | null {
-  if (boundary === undefined) return null;
-  if (boundary instanceof Date) return boundary;
-  return new Date(anchorMs + boundary * 1000);
+/**
+ * The start delay and deadline of a new workflow. Relative values are left
+ * for the backend to anchor when it records the start; a numeric deadline
+ * counts from the end of the delay.
+ */
+function resolveStartTiming(
+  delay: TimeBoundary | undefined,
+  deadline: TimeBoundary | undefined,
+): {
+  readonly scheduledAt: WorkflowStartTime | null;
+  readonly deadlineAt: WorkflowStartTime | null;
+} {
+  const scheduledAt =
+    delay === undefined
+      ? null
+      : delay instanceof Date
+        ? delay
+        : { secondsFromNow: delay };
+  if (deadline === undefined) return { scheduledAt, deadlineAt: null };
+  if (deadline instanceof Date) return { scheduledAt, deadlineAt: deadline };
+  if (delay instanceof Date) {
+    return {
+      scheduledAt,
+      deadlineAt: new Date(delay.getTime() + deadline * 1000),
+    };
+  }
+  return {
+    scheduledAt,
+    deadlineAt: { secondsFromNow: (delay ?? 0) + deadline },
+  };
 }
 
 function parseFindArguments<TWhere extends WhereTemplateRecord>(
@@ -1294,17 +1318,9 @@ export abstract class AbstractWorkflowClient<
         );
       }
       const idempotencyKey = wfMeta.deriveIdempotencyKey(decodedIdentity);
-      const nowMs = (
-        tryGetStorageBackend(this.driver)?.clock ?? SYSTEM_CLOCK
-      ).now();
-      const scheduledAt = resolveTimeBoundaryFromAnchor(
+      const { scheduledAt, deadlineAt } = resolveStartTiming(
         options?.delay as TimeBoundary | undefined,
-        nowMs,
-      );
-      const eligibilityAnchor = scheduledAt ? scheduledAt.getTime() : nowMs;
-      const deadlineAt = resolveTimeBoundaryFromAnchor(
         options?.deadline as TimeBoundary | undefined,
-        eligibilityAnchor,
       );
       const seed =
         typeof options?.seed === "string" ? options.seed : null;

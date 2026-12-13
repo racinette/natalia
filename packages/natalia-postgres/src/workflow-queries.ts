@@ -11,6 +11,7 @@ import type {
   StorageBackend,
   WorkflowStartRecordInput,
   WorkflowStartRecordResult,
+  WorkflowStartTime,
 } from "natalia/driver";
 import {
   decodeJsonbValue,
@@ -26,8 +27,10 @@ import {
   advisoryXactLock,
   jsonb,
   notify,
+  now,
   queryBuilder,
   run,
+  secondsFromNow,
   timestamptz,
 } from "./kysely";
 import {
@@ -393,6 +396,13 @@ export async function resolveWorkflowId<TRaw>(
   return id ?? null;
 }
 
+/** A start time on the database clock. */
+function startTime(time: WorkflowStartTime) {
+  return time instanceof Date
+    ? timestamptz(time)
+    : secondsFromNow(time.secondsFromNow);
+}
+
 /**
  * Start a workflow on `exec`, or return the existing one with the same
  * idempotency key. Starts with the same key are serialized until the
@@ -431,12 +441,12 @@ export async function startWorkflowRecord<TRaw>(
         id,
         idempotency_key: input.idempotencyKey,
         status: "pending",
-        wake_at: timestamptz(input.scheduledAt ?? new Date()),
+        wake_at: input.scheduledAt ? startTime(input.scheduledAt) : now,
         seed: input.seed,
         args: jsonb(input.args),
         metadata: jsonb(input.metadata),
-        scheduled_at: timestamptz(input.scheduledAt),
-        deadline_at: timestamptz(input.deadlineAt),
+        scheduled_at: input.scheduledAt ? startTime(input.scheduledAt) : null,
+        deadline_at: input.deadlineAt ? startTime(input.deadlineAt) : null,
       }),
   );
 

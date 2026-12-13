@@ -44,9 +44,6 @@ const sumWorkflow = defineWorkflow({
   },
 });
 
-const START_TIMES_USE_PROCESS_CLOCK =
-  "scheduledAt is anchored on the engine process clock before the insert, createdAt on the database clock";
-
 export function workflowScenarios(target: ConformanceTarget): void {
   workflowStepScenarios(target);
   workflowReplayScenarios(target);
@@ -271,12 +268,6 @@ export function workflowScenarios(target: ConformanceTarget): void {
           const delayMs = row.scheduledAt.getTime() - row.createdAt.getTime();
           assert.ok(delayMs >= 300, `scheduled ${delayMs}ms after creation`);
         });
-      },
-      {
-        knownFailures: {
-          pglite: START_TIMES_USE_PROCESS_CLOCK,
-          postgres: START_TIMES_USE_PROCESS_CLOCK,
-        },
       },
     );
 

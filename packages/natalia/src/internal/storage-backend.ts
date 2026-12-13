@@ -162,13 +162,19 @@ export interface BackendQuerySpec {
   readonly fields?: Readonly<Record<string, true | undefined>>;
 }
 
+/**
+ * A point in time for a new workflow: absolute, or relative to the moment the
+ * backend records the start, on the clock that stamps its `createdAt`.
+ */
+export type WorkflowStartTime = Date | { readonly secondsFromNow: number };
+
 export interface WorkflowStartRecordInput {
   readonly definitionName: string;
   readonly idempotencyKey: string;
   readonly args: unknown;
   readonly metadata: unknown;
-  readonly scheduledAt: Date | null;
-  readonly deadlineAt: Date | null;
+  readonly scheduledAt: WorkflowStartTime | null;
+  readonly deadlineAt: WorkflowStartTime | null;
   readonly seed: string | null;
 }
 
