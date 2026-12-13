@@ -338,8 +338,6 @@ export function childWorkflowRuntimeMethods<TRaw>(
           return false;
         }
 
-        const nowIso = new Date().toISOString();
-
         const updated = await run(
           tx,
           db
@@ -353,9 +351,9 @@ export function childWorkflowRuntimeMethods<TRaw>(
               attributes: jsonb(input.attributes),
               events: jsonb(input.events),
               patches: jsonb(input.patches),
-              completed_at: input.status === "completed" ? nowIso : null,
-              failed_at: input.status === "failed" ? nowIso : null,
-              terminated_at: input.status === "terminated" ? nowIso : null,
+              completed_at: input.status === "completed" ? now : null,
+              failed_at: input.status === "failed" ? now : null,
+              terminated_at: input.status === "terminated" ? now : null,
             })
             .where("id", "=", input.childId)
             .where("status", "not in", TERMINAL_STATUSES)
@@ -434,7 +432,6 @@ export function childWorkflowRuntimeMethods<TRaw>(
         }
         const idList = sql<string[]>`${ids}::text[]`;
 
-        const nowIso = new Date().toISOString();
         await run(
           tx,
           db
@@ -442,7 +439,7 @@ export function childWorkflowRuntimeMethods<TRaw>(
             .set({
               status: "terminated",
               termination_reason: input.reason,
-              terminated_at: nowIso,
+              terminated_at: now,
             })
             .where((eb) => eb("id", "=", eb.fn.any(idList)))
             .where("status", "not in", TERMINAL_STATUSES),
@@ -452,7 +449,7 @@ export function childWorkflowRuntimeMethods<TRaw>(
           tx,
           db
             .updateTable("halts_live")
-            .set({ status: "abandoned", updated_at: nowIso })
+            .set({ status: "abandoned", updated_at: now })
             .where((eb) => eb("workflow_id", "=", eb.fn.any(idList)))
             .where("comp_id", "is", null)
             .where("status", "=", "pending"),

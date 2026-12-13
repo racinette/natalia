@@ -8,7 +8,7 @@ import {
 } from "kysely";
 import type { WorkflowTerminationReason } from "natalia";
 import type { BackendContext } from "./context";
-import { notify, run, timestamptz } from "./kysely";
+import { notify, run } from "./kysely";
 import { cancelRequestsOwnedBy } from "./requests";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
@@ -34,11 +34,11 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
   tx: SqlExecutor,
   definitionName: string,
   workflowId: string,
-  finishedAt: Date,
+  finishedAt: RawBuilder<Date>,
   terminated: boolean,
 ): Promise<void> {
   const db = workflowDb(ctx, definitionName);
-  const finished = timestamptz(finishedAt);
+  const finished = finishedAt;
 
   const comps = await run(
     tx,
@@ -357,9 +357,9 @@ export function archiveAsTerminated(
   db: Kysely<WorkflowTables>,
   filter: (eb: ExpressionBuilder<WorkflowTables, "live">) => Expression<SqlBool>,
   reason: WorkflowTerminationReason,
-  finishedAt: Date,
+  finishedAt: RawBuilder<Date>,
 ) {
-  const finished = timestamptz(finishedAt);
+  const finished = finishedAt;
   return db
     .with("deleted_wf", (qb) =>
       qb.deleteFrom("live").where(filter).returningAll(),

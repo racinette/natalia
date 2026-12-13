@@ -9,7 +9,7 @@ import type {
 import type { ChannelSendResult } from "natalia";
 import { decodeJsonbValue } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, secondsFromNow, timestamptz } from "./kysely";
+import { databaseNow, jsonb, notify, now, run, secondsFromNow, timestamptz } from "./kysely";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { wakeWorkflow } from "./workflow-wake";
@@ -587,7 +587,8 @@ export function primitiveMethods<TRaw>(
               ).rows[0]
             : undefined;
 
-        const atMs = Date.now();
+        // Event times come from the database clock, as every other stamp does.
+        const atMs = (await databaseNow(tx)).getTime();
         const finalEvents: WorkflowNewEventInput[] = [...input.precedingEvents];
         let newLastSeq = input.currentSeq;
 

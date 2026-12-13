@@ -1,4 +1,4 @@
-import { sql, type Kysely } from "kysely";
+import { sql, type Kysely, type RawBuilder } from "kysely";
 import type {
   RequestCompensationInstanceId,
   RequestCompensationRow,
@@ -19,7 +19,7 @@ import {
   toDateOrNull,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, secondsFromNow, timestamptz } from "./kysely";
+import { jsonb, notify, now, run, secondsFromNow, timestampOrNull, timestamptz } from "./kysely";
 import {
   compilePredicate,
   compileSort,
@@ -231,7 +231,7 @@ function archiveRequestComp(
   db: Kysely<RequestTables>,
   lookup: CompensationLookup,
   runningAttempt: number | null,
-  finishedAt: Date,
+  finishedAt: RawBuilder<Date>,
   status: RequestCompensationTerminalStatus,
   result: unknown,
   resultDefined: boolean,
@@ -271,7 +271,7 @@ function archiveRequestComp(
       eb
         .selectFrom("deleted_comp")
         .select([
-          timestamptz(finishedAt).as("finished_at"),
+          finishedAt.as("finished_at"),
           "id",
           "request_id",
           "workflow_id",
@@ -284,11 +284,11 @@ function archiveRequestComp(
           sql<boolean>`${resultDefined}::boolean`.as("result_defined"),
           "created_at",
           "started_at",
-          timestamptz(status === "completed" ? finishedAt : null).as(
+          timestampOrNull(status === "completed" ? finishedAt : null).as(
             "completed_at",
           ),
           "manual_at",
-          timestamptz(status === "skipped" ? finishedAt : null).as("skipped_at"),
+          timestampOrNull(status === "skipped" ? finishedAt : null).as("skipped_at"),
         ]),
     )
     .returning(["id", "workflow_id", "workflow_definition"]);
@@ -297,7 +297,7 @@ function archiveRequestComp(
 function moveRequestCompAttemptsToArchive(
   db: Kysely<RequestTables>,
   compId: string,
-  finishedAt: Date,
+  finishedAt: RawBuilder<Date>,
 ) {
   return db
     .with("moved", (qb) =>
@@ -324,7 +324,7 @@ function moveRequestCompAttemptsToArchive(
       eb
         .selectFrom("moved")
         .select([
-          timestamptz(finishedAt).as("finished_at"),
+          finishedAt.as("finished_at"),
           "comp_id",
           "request_id",
           "attempt_number",
@@ -667,7 +667,7 @@ export function requestCompensationMethods<TRaw>(
       const db = requestDb(ctx, requestName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const finishedAt = new Date();
+        const finishedAt = now;
         const moved = await run(
           tx,
           archiveRequestComp(
@@ -754,7 +754,7 @@ export function requestCompensationMethods<TRaw>(
     async skipRequestComp(raw, requestName, lookup, result, resultDefined) {
       const exec = ctx.execFor(raw);
       const db = requestDb(ctx, requestName);
-      const finishedAt = new Date();
+      const finishedAt = now;
 
       const moved = await run(
         exec,

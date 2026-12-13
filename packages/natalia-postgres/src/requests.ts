@@ -1,4 +1,4 @@
-import { sql, type AliasedSelectQueryBuilder, type Kysely } from "kysely";
+import { sql, type AliasedSelectQueryBuilder, type Kysely, type RawBuilder } from "kysely";
 import type {
   RequestCancellationReason,
   RequestHandlerAttempt,
@@ -16,7 +16,7 @@ import {
   toDateOrNull,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, secondsFromNow, timestamptz } from "./kysely";
+import { jsonb, notify, now, run, secondsFromNow, timestampOrNull, timestamptz } from "./kysely";
 import {
   compilePredicate,
   compileSort,
@@ -382,7 +382,7 @@ function archiveRequest(
   db: Kysely<RequestTables>,
   requestId: string,
   claimedAttempt: number | null,
-  finishedAt: Date,
+  finishedAt: RawBuilder<Date>,
   outcome: RequestOutcome,
 ) {
   const settled =
@@ -437,7 +437,7 @@ function archiveRequest(
       eb
         .selectFrom("deleted_req")
         .select([
-          timestamptz(finishedAt).as("finished_at"),
+          finishedAt.as("finished_at"),
           "id",
           "workflow_id",
           "workflow_definition",
@@ -450,9 +450,9 @@ function archiveRequest(
           text(settled.cancelledReason).as("cancelled_reason"),
           "created_at",
           "claimed_at",
-          timestamptz(settled.resolvedAt).as("resolved_at"),
+          timestampOrNull(settled.resolvedAt).as("resolved_at"),
           "manual_at",
-          timestamptz(settled.cancelledAt).as("cancelled_at"),
+          timestampOrNull(settled.cancelledAt).as("cancelled_at"),
           "deadline_at",
         ]),
     )
@@ -462,7 +462,7 @@ function archiveRequest(
 function moveRequestAttemptsToArchive(
   db: Kysely<RequestTables>,
   requestId: string,
-  finishedAt: Date,
+  finishedAt: RawBuilder<Date>,
 ) {
   return db
     .with("moved", (qb) =>
@@ -488,7 +488,7 @@ function moveRequestAttemptsToArchive(
       eb
         .selectFrom("moved")
         .select([
-          timestamptz(finishedAt).as("finished_at"),
+          finishedAt.as("finished_at"),
           "request_id",
           "attempt_number",
           "manual",
@@ -511,7 +511,7 @@ export async function cancelRequestsOwnedBy<TRaw>(
   ctx: BackendContext<TRaw>,
   tx: SqlExecutor,
   workflowId: string,
-  finishedAt: Date,
+  finishedAt: RawBuilder<Date>,
 ): Promise<void> {
   if (ctx.requestNames.size === 0) return;
   const byTable = new Map<string, string>();
@@ -851,7 +851,7 @@ export function requestMethods<TRaw>(
       const db = requestDb(ctx, requestName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const finishedAt = new Date();
+        const finishedAt = now;
         const moved = await run(
           tx,
           archiveRequest(db, requestId, attemptNumber, finishedAt, {
@@ -947,7 +947,7 @@ export function requestMethods<TRaw>(
       const db = requestDb(ctx, requestName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const finishedAt = new Date();
+        const finishedAt = now;
         const moved = await run(
           tx,
           archiveRequest(db, requestId, null, finishedAt, {
@@ -995,7 +995,7 @@ export function requestMethods<TRaw>(
     async resolveRequest(raw, requestName, requestId, response, responseDefined) {
       const exec = ctx.execFor(raw);
       const db = requestDb(ctx, requestName);
-      const finishedAt = new Date();
+      const finishedAt = now;
 
       const moved = await run(
         exec,

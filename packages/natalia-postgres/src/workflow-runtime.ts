@@ -12,7 +12,7 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import { recordPendingHalt } from "./halts";
-import { jsonb, notify, now, run, secondsFromNow, timestamptz } from "./kysely";
+import { jsonb, notify, now, run, secondsFromNow, timestampOrNull, timestamptz } from "./kysely";
 import {
   executeOutboundCommands,
   hasWatchRelevantEvents,
@@ -116,7 +116,7 @@ export function workflowRuntimeMethods<TRaw>(
       const settlementChannel = ctx.channels.workflowSettlement(definitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const finishedAt = new Date();
+        const finishedAt = now;
         const overdue = await run(
           tx,
           archiveAsTerminated(
@@ -463,10 +463,10 @@ export function workflowRuntimeMethods<TRaw>(
       const t = ctx.naming.workflowTableNames(input.definitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const finishedAt = new Date();
-        const finished = timestamptz(finishedAt);
+        const finished = now;
+        const finishedAt = now;
         const settledAt = (status: WorkflowTerminalStatus) =>
-          timestamptz(input.status === status ? finishedAt : null);
+          timestampOrNull(input.status === status ? finishedAt : null);
 
         // The lease epoch is checked by the move itself, before anything else
         // is written, so a worker that lost its lease adds no events or
@@ -580,7 +580,7 @@ export function workflowRuntimeMethods<TRaw>(
     async signalWorkflowTerminate(raw, definitionName, target, signalKind) {
       const exec = ctx.execFor(raw);
       const db = workflowDb(ctx, definitionName);
-      const finishedAt = new Date();
+      const finishedAt = now;
       const { column, value } = targetFilter(target);
 
       if (signalKind === "sigterm") {

@@ -338,7 +338,7 @@ export function queueMethods<TRaw>(
 
     async completeQueueMessageAttempt(queueName, messageId, attemptNumber) {
       const db = queueDb(ctx, queueName);
-      const finishedAt = new Date();
+      const finishedAt = now;
 
       const archiveMessage = db
         .with("deleted", (qb) =>
@@ -361,7 +361,7 @@ export function queueMethods<TRaw>(
           eb
             .selectFrom("deleted")
             .select([
-              timestamptz(finishedAt).as("finished_at"),
+              finishedAt.as("finished_at"),
               "id",
               "payload",
               "priority",
@@ -402,7 +402,7 @@ export function queueMethods<TRaw>(
           eb
             .selectFrom("moved")
             .select([
-              timestamptz(finishedAt).as("finished_at"),
+              finishedAt.as("finished_at"),
               "message_id",
               "attempt_number",
               "dead_letter",

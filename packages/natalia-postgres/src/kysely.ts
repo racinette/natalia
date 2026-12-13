@@ -97,6 +97,16 @@ export function run<TRow>(
 /** The database clock; prefer it to a client-side `new Date()`. */
 export const now = sql<Date>`now()`;
 
+/**
+ * Read the database clock, for a time that is needed as a value rather than
+ * written by a statement. Inside a transaction this is the same instant every
+ * `now` in that transaction stands for.
+ */
+export async function databaseNow(exec: SqlExecutor): Promise<Date> {
+  const res = await exec.query<{ now: Date | string }>("SELECT now() AS now");
+  return new Date(res.rows[0]!.now);
+}
+
 export function secondsFromNow(seconds: number): RawBuilder<Date> {
   return sql<Date>`now() + make_interval(secs => ${seconds}::double precision)`;
 }
@@ -108,6 +118,13 @@ export function jsonb(value: unknown): RawBuilder<string> {
 
 export function timestamptz<T extends Date | null>(value: T): RawBuilder<T> {
   return sql<T>`${value === null ? null : value.toISOString()}::timestamptz`;
+}
+
+/** A timestamp expression, or SQL NULL. */
+export function timestampOrNull(
+  value: RawBuilder<Date> | null,
+): RawBuilder<Date | null> {
+  return value ?? timestamptz(null);
 }
 
 export async function notify(

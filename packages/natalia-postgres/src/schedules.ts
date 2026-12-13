@@ -18,6 +18,7 @@ import {
 import type { BackendContext } from "./context";
 import {
   advisoryXactLock,
+  databaseNow,
   jsonb,
   notify,
   now,
@@ -262,7 +263,7 @@ export async function createSchedule<TRaw>(
   const id = randomUUID();
   const nextTickAt =
     input.nextTickAt ??
-    getNextCronTick(input.expression, input.timezone, new Date());
+    getNextCronTick(input.expression, input.timezone, await databaseNow(exec));
 
   await run(
     exec,
@@ -332,10 +333,12 @@ export async function resumeSchedule<TRaw>(
     let resolvedNext: Date | null;
     if (nextTickAt !== undefined) {
       resolvedNext = nextTickAt;
-    } else if (existingNext && existingNext.getTime() > Date.now()) {
-      resolvedNext = existingNext;
     } else {
-      resolvedNext = getNextCronTick(row.expression, row.timezone, new Date());
+      const current = await databaseNow(exec);
+      resolvedNext =
+        existingNext && existingNext.getTime() > current.getTime()
+          ? existingNext
+          : getNextCronTick(row.expression, row.timezone, current);
     }
     await run(
       exec,
