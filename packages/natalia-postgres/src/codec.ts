@@ -40,3 +40,20 @@ export function toDateOrNull(value: unknown): Date | null {
   if (value === null || value === undefined) return null;
   return toDate(value);
 }
+
+/** Keep only the properties of `fullRow` enabled in `fields`; all of them when `fields` is absent. */
+export function pickProjected<TRow extends object>(
+  fullRow: TRow,
+  fields?: Readonly<Record<string, true | undefined>>,
+): Partial<TRow> {
+  if (!fields) {
+    return fullRow;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, enabled] of Object.entries(fields)) {
+    if (enabled === true && k in fullRow) {
+      out[k] = (fullRow as Record<string, unknown>)[k];
+    }
+  }
+  return out as Partial<TRow>;
+}
