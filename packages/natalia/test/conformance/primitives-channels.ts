@@ -523,11 +523,6 @@ export function channelScenarios(target: ConformanceTarget): void {
       } finally {
         await engine.shutdown();
       }
-    }, {
-      knownFailures: {
-        postgres:
-          "lost wakeup: the send's wake_at update skips the still-leased row and the park does not see the uncommitted message",
-      },
     });
   });
 }

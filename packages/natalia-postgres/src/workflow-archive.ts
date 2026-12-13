@@ -333,6 +333,7 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
     tx,
     db.deleteFrom("channels_live").where("target_id", "=", anyOf(allIds)),
   );
+  await run(tx, db.deleteFrom("wakes").where("workflow_id", "=", workflowId));
 
   const watchChannel = ctx.channels.workflowWatch(definitionName);
   await notify(tx, watchChannel, workflowId);

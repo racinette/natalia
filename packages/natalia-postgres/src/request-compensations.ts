@@ -475,6 +475,16 @@ export function requestCompensationMethods<TRaw>(
 
         const inserted = await run(tx, insert);
         if (inserted.rowCount > 0) {
+          // The insert waits for a transaction that is settling the same
+          // compensation and then succeeds, because the live row is gone.
+          const settled = await run(tx, archivedByRequest);
+          if (settled.rows[0]) {
+            await run(
+              tx,
+              db.deleteFrom("comp_live").where("request_id", "=", input.requestId),
+            );
+            return mapRequestCompStateSnapshot(settled.rows[0]);
+          }
           await notify(
             tx,
             ctx.channels.request("ntrc", input.requestName),

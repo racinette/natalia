@@ -485,6 +485,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       leaseEpoch: 0,
       leaseExpiresAt: null,
       wakeAt: input.scheduledAt ? new Date(input.scheduledAt) : new Date(now),
+      wakeRequested: false,
       lastSeq: 0,
       seed: input.seed,
       args: jsonClone(input.args),
@@ -519,8 +520,9 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
     payload: string,
   ): void {
     const row = tables(definitionName).live.get(workflowId);
-    if (row && row.status === "running" && row.leaseOwner === null) {
-      row.wakeAt = store.now();
+    if (row && row.status === "running") {
+      if (row.leaseOwner === null) row.wakeAt = store.now();
+      row.wakeRequested = row.leaseOwner !== null;
     }
     notifyEngine(payload);
   }
@@ -1354,6 +1356,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       return candidates.map((row): ClaimedWorkflowSnapshot => {
         row.status = "running";
         row.leaseOwner = executorId;
+        row.wakeRequested = false;
         row.leaseEpoch += 1;
         row.leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000);
         const startedAt = row.startedAt ?? new Date(nowMs);
@@ -1394,6 +1397,10 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
           ? new Date(now.getTime() + input.leaseSeconds * 1000)
           : null;
       row.wakeAt = copyDate(input.wakeAt);
+      if (input.leaseOwner === null) {
+        if (row.wakeRequested) row.wakeAt = now;
+        row.wakeRequested = false;
+      }
       applyState(row, input);
 
       insertEvents(t, input.workflowId, input.newEvents);
@@ -1665,6 +1672,10 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
           : null;
       if (!msg) {
         root.wakeAt = park ? new Date(park.wakeAt) : null;
+        if (park) {
+          if (root.wakeRequested) root.wakeAt = new Date(atMs);
+          root.wakeRequested = false;
+        }
       } else if (target.kind === "workflow") {
         root.wakeAt = null;
       }

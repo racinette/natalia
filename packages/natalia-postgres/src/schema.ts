@@ -214,6 +214,11 @@ export interface ChannelMessageTable {
   created_at: TimestampDefaultNow;
 }
 
+/** A wake that reached a root workflow while it was not parked. */
+export interface WorkflowWakeTable {
+  workflow_id: string;
+}
+
 /** Tables of one workflow definition, by the names queries refer to them. */
 export interface WorkflowTables {
   live: WorkflowLiveTable;
@@ -229,6 +234,7 @@ export interface WorkflowTables {
   halts_live: HaltLiveTable;
   halts_archive: HaltArchiveTable;
   channels_live: ChannelMessageTable;
+  wakes: WorkflowWakeTable;
 }
 
 export function workflowDb<TRaw>(
@@ -250,6 +256,7 @@ export function workflowDb<TRaw>(
     halts_live: t.haltsLive,
     halts_archive: t.haltsArchive,
     channels_live: t.channelsLive,
+    wakes: t.wakes,
   });
 }
 

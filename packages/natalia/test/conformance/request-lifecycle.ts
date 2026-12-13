@@ -266,12 +266,6 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
           );
         });
       },
-      {
-        knownFailures: {
-          postgres:
-            "a response committed while the workflow releases its lease to passivate never wakes it",
-        },
-      },
     );
 
     scenario("does not issue a request again when the workflow replays after passivation", async (driver) => {

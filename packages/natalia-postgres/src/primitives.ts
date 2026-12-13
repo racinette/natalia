@@ -12,6 +12,7 @@ import type { BackendContext } from "./context";
 import { jsonb, notify, now, run } from "./kysely";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
+import { wakeWorkflow } from "./workflow-wake";
 
 /** Operations of other backend parts that the instance I/O plane relies on. */
 export interface PrimitiveDeps {
@@ -307,14 +308,11 @@ export async function sendChannelMessage<TRaw>(
   if (resolved.rootWorkflowId) {
     // A root workflow running in memory is woken by the channel notification
     // below; a passivated one has to be made claimable again.
-    await run(
+    await wakeWorkflow(
+      ctx,
       exec,
-      db
-        .updateTable("live")
-        .set({ wake_at: now })
-        .where("id", "=", resolved.rootWorkflowId)
-        .where("status", "=", "running")
-        .where("lease_owner", "is", null),
+      resolved.rootDefinitionName,
+      resolved.rootWorkflowId,
     );
     await notify(
       exec,

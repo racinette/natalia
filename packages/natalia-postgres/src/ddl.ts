@@ -259,6 +259,11 @@ CREATE TABLE IF NOT EXISTS ${q(t.haltsArchive)} (
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsArchive}_wf_idx`)} ON ${q(t.haltsArchive)} (workflow_id, id);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsArchive}_finished_idx`)} ON ${q(t.haltsArchive)} (finished_at);
 
+CREATE TABLE IF NOT EXISTS ${q(t.wakes)} (
+  workflow_id       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.wakes}_wf_idx`)} ON ${q(t.wakes)} (workflow_id);
+
 CREATE TABLE IF NOT EXISTS ${q(t.channelsLive)} (
   seq          BIGSERIAL PRIMARY KEY,
   target_id    TEXT NOT NULL,

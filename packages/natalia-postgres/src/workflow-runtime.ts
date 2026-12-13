@@ -161,7 +161,16 @@ export function workflowRuntimeMethods<TRaw>(
             .select("id")
             .where("status", "in", ["pending", "running"])
             .where((eb) =>
-              eb.or([eb("wake_at", "is", null), eb("wake_at", "<=", now)]),
+              eb.or([
+                eb("wake_at", "is", null),
+                eb("wake_at", "<=", now),
+                eb.exists(
+                  eb
+                    .selectFrom("wakes")
+                    .select("wakes.workflow_id")
+                    .whereRef("wakes.workflow_id", "=", "live.id"),
+                ),
+              ]),
             )
             .where((eb) =>
               eb.or([
@@ -177,6 +186,13 @@ export function workflowRuntimeMethods<TRaw>(
             .limit(limit)
             .forUpdate()
             .skipLocked(),
+        )
+        .with("delivered_wakes", (qb) =>
+          qb
+            .deleteFrom("wakes")
+            .where("workflow_id", "in", (eb) =>
+              eb.selectFrom("candidates").select("candidates.id"),
+            ),
         )
         .updateTable("live as w")
         .from("candidates")

@@ -70,6 +70,7 @@ export interface WorkflowTableNames {
   readonly haltsLive: string;
   readonly haltsArchive: string;
   readonly channelsLive: string;
+  readonly wakes: string;
 }
 
 export interface QueueTableNames {
@@ -216,6 +217,7 @@ export class TableNaming {
       haltsLive: `${base}_halts_live`,
       haltsArchive: `${base}_halts_archive`,
       channelsLive: `${base}_channels_live`,
+      wakes: `${base}_wakes`,
     };
   }
 

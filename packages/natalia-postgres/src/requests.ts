@@ -23,8 +23,9 @@ import {
   type TableBranchSelection,
   type TableColumnMap,
 } from "./predicate-compiler";
-import { requestDb, workflowDb, type RequestTables } from "./schema";
+import { requestDb, type RequestTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
+import { wakeWorkflow } from "./workflow-wake";
 
 type RequestMethods<TRaw> = Pick<
   StorageBackend<TRaw>,
@@ -141,15 +142,7 @@ export async function wakeOwningWorkflowForRequest<TRaw>(
   workflowId: string | null,
 ): Promise<void> {
   if (!workflowDefinitionName || !workflowId) return;
-  await run(
-    exec,
-    workflowDb(ctx, workflowDefinitionName)
-      .updateTable("live")
-      .set({ wake_at: now })
-      .where("id", "=", workflowId)
-      .where("status", "=", "running")
-      .where("lease_owner", "is", null),
-  );
+  await wakeWorkflow(ctx, exec, workflowDefinitionName, workflowId);
   await notify(
     exec,
     ctx.channels.engine,
@@ -646,6 +639,16 @@ export function requestMethods<TRaw>(
 
         const inserted = await run(tx, insert);
         if (inserted.rowCount > 0) {
+          // The insert waits for a transaction that is settling the same
+          // request and then succeeds, because the live row is gone by then.
+          const settled = await run(tx, archived);
+          if (settled.rows[0]) {
+            await run(
+              tx,
+              db.deleteFrom("live").where("id", "=", input.requestId),
+            );
+            return mapRequestStateSnapshot(settled.rows[0]);
+          }
           await notify(
             tx,
             ctx.channels.request("ntr", input.requestName),
