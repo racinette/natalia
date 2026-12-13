@@ -113,6 +113,7 @@ Forward handlers receive `{ payload, signal, errors }`:
 - `throw ctx.errors.X(..., { manual: true })` parks the invocation at `status: "manual"` with structured escalation metadata.
 - `throw ctx.errors.X(..., { manual: false })` or an unhandled throw records a failed attempt and retries per `retryPolicy`. When `maxAttempts` is exhausted, the request moves to `status: "manual"`.
 - When the engine shuts down, a running handler's `signal` aborts and its attempt is recorded as failed with `type: "WorkerShutdown"`. The request (or request compensation) goes back to `pending`, eligible at once, for the next engine; a shutdown never moves it to `manual`. The attempt still counts as started for compensation eligibility.
+- A claimed request (or request compensation) is leased to its engine for the engine's `leaseSeconds` (default 30), and the engine renews the lease while the handler runs, so a handler may take longer than the lease. If its engine stops renewing (the process crashed), another engine claims it once the lease runs out; the abandoned attempt is then recorded as failed with `type: "LeaseExpired"`, and it counts toward `maxAttempts`. A handler must therefore tolerate running again for the same request.
 
 Manual requests can be queried and resolved on `client.requests.<definitionName>` (or `s.requests.<definitionName>` inside a session):
 

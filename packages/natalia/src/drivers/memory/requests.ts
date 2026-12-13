@@ -1,3 +1,4 @@
+import { LEASE_EXPIRED_FAILURE } from "../../internal/abandoned-attempts";
 import type {
   BackendQuerySpec,
   ClaimedRequestCompTask,
@@ -44,6 +45,7 @@ type RequestOpName =
   | "fetchRequestState"
   | "claimEligibleRequests"
   | "completeRequestAttempt"
+  | "renewRequestClaim"
   | "recordRequestAttemptFailure"
   | "cancelRequest"
   | "resolveRequest"
@@ -55,6 +57,7 @@ type RequestOpName =
   | "fetchRequestCompState"
   | "claimEligibleRequestComps"
   | "completeRequestCompAttempt"
+  | "renewRequestCompClaim"
   | "recordRequestCompAttemptFailure"
   | "skipRequestComp"
   | "escalateRequestCompToManual"
@@ -417,6 +420,26 @@ function recordAttemptFailure(
   }
 }
 
+/**
+ * Close the attempts a worker left open: ones it started and never recorded
+ * an outcome for, because its lease ran out first.
+ */
+function closeAbandonedAttempts(
+  table: AttemptTable,
+  ownerId: string,
+  now: number,
+): void {
+  for (const attempt of table.get(ownerId) ?? []) {
+    if (attempt.failedAt !== null) continue;
+    attempt.manual = false;
+    attempt.code = LEASE_EXPIRED_FAILURE.code;
+    attempt.message = LEASE_EXPIRED_FAILURE.message;
+    attempt.errorType = LEASE_EXPIRED_FAILURE.errorType;
+    attempt.details = jsonClone(LEASE_EXPIRED_FAILURE.details);
+    attempt.failedAt = now;
+  }
+}
+
 /** Append the operator's manual-escalation attempt (`MAX(attempt_number) + 1`). */
 function recordManualEscalation(
   table: AttemptTable,
@@ -698,6 +721,7 @@ export function createRequestOps(
 
       const tasks: ClaimedRequestTask[] = [];
       for (const r of candidates) {
+        closeAbandonedAttempts(t.attemptsLive, r.id, now);
         r.status = "claimed";
         r.attemptCount += 1;
         r.leaseOwner = workerId;
@@ -756,6 +780,21 @@ export function createRequestOps(
       });
       wakeOwningWorkflow(store, r.workflowDefinition, r.workflowId);
       store.notify(MEMORY_CHANNELS.requestSettlement(requestName), requestId);
+      return true;
+    },
+
+    async renewRequestClaim(requestName, requestId, attemptNumber, leaseSeconds) {
+      await store.enter();
+      const r = tablesOf(store, requestName).live.get(requestId);
+      if (!r || r.status !== "claimed" || r.attemptCount !== attemptNumber) {
+        return false;
+      }
+      r.leaseExpiresAt = store.nowMs() + leaseSeconds * 1000;
+      store.notifyAt(
+        new Date(r.leaseExpiresAt),
+        MEMORY_CHANNELS.request(requestName),
+        r.id,
+      );
       return true;
     },
 
@@ -942,6 +981,7 @@ export function createRequestOps(
 
       const tasks: ClaimedRequestCompTask[] = [];
       for (const c of candidates) {
+        closeAbandonedAttempts(t.compAttemptsLive, c.id, now);
         c.status = "running";
         c.attemptCount += 1;
         c.leaseOwner = workerId;
@@ -977,6 +1017,21 @@ export function createRequestOps(
         });
       }
       return tasks;
+    },
+
+    async renewRequestCompClaim(requestName, compId, attemptNumber, leaseSeconds) {
+      await store.enter();
+      const c = tablesOf(store, requestName).compLive.get(compId);
+      if (!c || c.status !== "running" || c.attemptCount !== attemptNumber) {
+        return false;
+      }
+      c.leaseExpiresAt = store.nowMs() + leaseSeconds * 1000;
+      store.notifyAt(
+        new Date(c.leaseExpiresAt),
+        MEMORY_CHANNELS.requestComp(requestName),
+        c.id,
+      );
+      return true;
     },
 
     async completeRequestCompAttempt(

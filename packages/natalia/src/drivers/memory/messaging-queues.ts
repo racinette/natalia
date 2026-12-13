@@ -1,3 +1,4 @@
+import { LEASE_EXPIRED_FAILURE } from "../../internal/abandoned-attempts";
 import type {
   ClaimedQueueTask,
   StorageBackend,
@@ -273,6 +274,7 @@ type QueueOps = Pick<
   | "claimEligibleQueueMessages"
   | "completeQueueMessageAttempt"
   | "recordQueueAttemptFailure"
+  | "renewQueueClaim"
   | "retryDeadLetter"
   | "purgeDeadLetter"
   | "subscribeQueueNotify"
@@ -381,6 +383,15 @@ export function createQueueOps(store: MemoryStore): QueueOps {
 
       const tasks: ClaimedQueueTask[] = [];
       for (const msg of candidates) {
+        // An attempt still open here was abandoned: its lease ran out.
+        for (const att of t.attemptsLive) {
+          if (att.messageId !== msg.id || att.failedAt !== null) continue;
+          att.code = LEASE_EXPIRED_FAILURE.code;
+          att.message = LEASE_EXPIRED_FAILURE.message;
+          att.errorType = LEASE_EXPIRED_FAILURE.errorType;
+          att.details = jsonClone(LEASE_EXPIRED_FAILURE.details);
+          att.failedAt = now;
+        }
         msg.attemptCount += 1;
         msg.cycleAttempts += 1;
         msg.leaseOwner = workerId;
@@ -441,6 +452,17 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         }
       }
       t.attemptsLive = remaining;
+      return true;
+    },
+
+    async renewQueueClaim(queueName, messageId, attemptNumber, leaseSeconds) {
+      await store.enter();
+      const msg = queueTables(store, queueName).live.get(messageId);
+      if (!msg || msg.attemptCount !== attemptNumber || msg.leaseOwner === null) {
+        return false;
+      }
+      msg.leaseExpiresAt = store.nowMs() + leaseSeconds * 1000;
+      wakeAt(store, MEMORY_CHANNELS.queue(queueName), msg.id, msg.leaseExpiresAt);
       return true;
     },
 

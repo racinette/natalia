@@ -6,6 +6,7 @@ import type {
   QueueHandlerAttempt,
 } from "natalia";
 import type { StorageBackend } from "natalia/driver";
+import { LEASE_EXPIRED_FAILURE } from "natalia/driver";
 import {
   decodeJsonbValue,
   pickProjected,
@@ -152,6 +153,7 @@ type QueueMethods<TRaw> = Pick<
   | "claimEligibleQueueMessages"
   | "completeQueueMessageAttempt"
   | "recordQueueAttemptFailure"
+  | "renewQueueClaim"
   | "retryDeadLetter"
   | "purgeDeadLetter"
   | "subscribeQueueNotify"
@@ -275,6 +277,22 @@ export function queueMethods<TRaw>(
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
+        // An attempt still open on a claimed row was abandoned: its lease ran out.
+        await run(
+          tx,
+          db
+            .updateTable("attempts_live")
+            .set({
+              code: LEASE_EXPIRED_FAILURE.code,
+              message: LEASE_EXPIRED_FAILURE.message,
+              error_type: LEASE_EXPIRED_FAILURE.errorType,
+              details: jsonb(LEASE_EXPIRED_FAILURE.details),
+              failed_at: now,
+            })
+            .where("message_id", "in", claimed.rows.map((row) => row.id))
+            .where("failed_at", "is", null),
+        );
+
         await run(
           tx,
           db.insertInto("attempts_live").values(
@@ -305,6 +323,19 @@ export function queueMethods<TRaw>(
      * with its earlier failed attempts. Returns `false` if the message is no
      * longer on that attempt.
      */
+    async renewQueueClaim(queueName, messageId, attemptNumber, leaseSeconds) {
+      const renewed = await run(
+        ctx.transport,
+        queueDb(ctx, queueName)
+          .updateTable("live")
+          .set({ lease_expires_at: secondsFromNow(leaseSeconds) })
+          .where("id", "=", messageId)
+          .where("attempt_count", "=", attemptNumber)
+          .where("lease_owner", "is not", null),
+      );
+      return renewed.rowCount > 0;
+    },
+
     async completeQueueMessageAttempt(queueName, messageId, attemptNumber) {
       const db = queueDb(ctx, queueName);
       const finishedAt = new Date();

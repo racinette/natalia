@@ -9,6 +9,7 @@
 export * from "./internal/storage-backend";
 export { deriveStableInt32 } from "./internal/stable-hash";
 export { splitFieldPath } from "./internal/field-path";
+export { LEASE_EXPIRED_FAILURE } from "./internal/abandoned-attempts";
 export { buildStorageSchemaCatalog } from "./internal/schema-catalog";
 export {
   getNextCronTick,

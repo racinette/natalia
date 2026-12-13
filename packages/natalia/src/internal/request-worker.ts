@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { WORKER_SHUTDOWN_FAILURE } from "./worker-shutdown";
+import { WORKER_SHUTDOWN_FAILURE } from "./abandoned-attempts";
 import type {
   HandlerAttemptFindOptions,
   HandlerAttemptsReadNamespace,
@@ -14,6 +14,7 @@ import { RequestHandlerDeclaredError } from "../types/results";
 import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
+import { keepLeaseAlive } from "./lease-keeper";
 import {
   validateStandardSchema,
   validateStandardSchemaSync,
@@ -458,9 +459,24 @@ export function startRequestHandlerWorker<TRaw>(params: {
             return;
           }
           const abortCtrl = new AbortController();
+          // A handler that outlasts the lease keeps the request; one whose
+          // claim was taken over stops.
+          const stopRenewing = keepLeaseAlive({
+            clock,
+            leaseSeconds,
+            renew: () =>
+              backend.renewRequestClaim(
+                requestMeta.name,
+                task.id,
+                task.attemptNumber,
+                leaseSeconds,
+              ),
+            onLost: () => abortCtrl.abort(),
+          });
           const promise = executeForwardTask(task, abortCtrl)
             .catch(() => undefined)
             .finally(() => {
+              stopRenewing();
               activeForward.delete(task.id);
               scheduleForwardPump();
             });
@@ -699,9 +715,22 @@ export function startRequestHandlerWorker<TRaw>(params: {
             return;
           }
           const abortCtrl = new AbortController();
+          const stopRenewing = keepLeaseAlive({
+            clock,
+            leaseSeconds,
+            renew: () =>
+              backend.renewRequestCompClaim(
+                requestMeta.name,
+                task.id,
+                task.attemptNumber,
+                leaseSeconds,
+              ),
+            onLost: () => abortCtrl.abort(),
+          });
           const promise = executeCompTask(task, abortCtrl)
             .catch(() => undefined)
             .finally(() => {
+              stopRenewing();
               activeComp.delete(task.id);
               scheduleCompPump();
             });

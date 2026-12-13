@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { WORKER_SHUTDOWN_FAILURE } from "./worker-shutdown";
+import { WORKER_SHUTDOWN_FAILURE } from "./abandoned-attempts";
 import type {
   DeadLetterReason,
   QueueHandlerRegistrationOptions,
@@ -7,6 +7,7 @@ import type {
 import { QueueHandlerDeclaredError } from "../types/results";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
+import { keepLeaseAlive } from "./lease-keeper";
 import {
   validateStandardSchema,
   validateStandardSchemaSync,
@@ -385,9 +386,24 @@ export function startQueueHandlerWorker<TRaw>(params: {
             return;
           }
           const abortCtrl = new AbortController();
+          // A handler that outlasts the lease keeps the message; one whose
+          // claim was taken over stops.
+          const stopRenewing = keepLeaseAlive({
+            clock,
+            leaseSeconds,
+            renew: () =>
+              backend.renewQueueClaim(
+                queueMeta.name,
+                task.id,
+                task.attemptNumber,
+                leaseSeconds,
+              ),
+            onLost: () => abortCtrl.abort(),
+          });
           const promise = executeTask(task, abortCtrl)
             .catch(() => undefined)
             .finally(() => {
+              stopRenewing();
               active.delete(task.id);
               schedulePump();
             });

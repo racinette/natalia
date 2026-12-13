@@ -30,6 +30,7 @@ import {
   type ClockTimerHandle,
   type RuntimeClock,
 } from "./clock";
+import { keepLeaseAlive } from "./lease-keeper";
 import { buildRngAccessors } from "./deterministic-rng";
 import { createStepAttemptsReadNamespace } from "./predicate-eval";
 import {
@@ -6218,6 +6219,22 @@ export async function runClaimedWorkflow<TRaw>(
       }),
   };
 
+  // Keep the lease while the run lasts, however long a step takes. Once
+  // another engine holds it, stop: every further commit would be refused.
+  const leaseLost = new AbortController();
+  const stopRenewing = keepLeaseAlive({
+    clock,
+    leaseSeconds: opts.leaseSeconds,
+    renew: () =>
+      backend.renewWorkflowLease(
+        wfDef.name,
+        snapshot.id,
+        snapshot.leaseEpoch,
+        opts.leaseSeconds,
+      ),
+    onLost: () => leaseLost.abort(),
+  });
+
   try {
     await executeWorkflowInstance({
       backend,
@@ -6231,11 +6248,12 @@ export async function runClaimedWorkflow<TRaw>(
       channelPollIntervalMs: opts.channelPollIntervalMs ?? 200,
       defaultEvictAfterSeconds: opts.defaultEvictAfterSeconds,
       logger: opts.logger,
-      abortSignal: opts.abortSignal,
+      abortSignal: AbortSignal.any([opts.abortSignal, leaseLost.signal]),
       sigtermSignal: opts.sigtermSignal,
       registerCompSkipAbort: opts.registerCompSkipAbort,
     });
   } finally {
+    stopRenewing();
     await channelHub.close();
     // An engine shutting down aborts its runs; handing the lease back lets
     // another engine resume the workflow without waiting for it to expire.

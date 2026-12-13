@@ -74,7 +74,10 @@ export interface WorkflowEngineConfig<
   maxConcurrentExecutions?: number;
 
   /**
-   * Worker lease duration in seconds for active workflow runs.
+   * How long, in seconds, a claim by this engine lasts without renewal: on a
+   * workflow run, a queue message, a request or a request compensation. Work
+   * held by an engine that stops renewing (a crashed process) becomes
+   * claimable again once its lease runs out.
    * @default 30
    */
   leaseSeconds?: number;
@@ -347,6 +350,10 @@ export class WorkflowEngine<
 
   protected override getWorkflowWatchPollMs(): number {
     return this.config.polling?.workflowPollIntervalMs ?? 150;
+  }
+
+  protected override getWorkerLeaseSeconds(): number | undefined {
+    return this.config.leaseSeconds;
   }
 
   private schedulePump(): void {

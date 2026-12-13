@@ -1268,6 +1268,18 @@ export interface StorageBackend<TRaw> {
     expectedLeaseEpoch: number,
   ): Promise<void>;
 
+  /**
+   * Push out the lease of a root workflow this executor is running, to
+   * `leaseSeconds` from now. Resolves `false`, changing nothing, when the
+   * lease taken at `expectedLeaseEpoch` is no longer held.
+   */
+  renewWorkflowLease(
+    definitionName: string,
+    workflowId: string,
+    expectedLeaseEpoch: number,
+    leaseSeconds: number,
+  ): Promise<boolean>;
+
   haltWorkflow(input: WorkflowHaltInput): Promise<boolean>;
 
   finalizeWorkflow(input: WorkflowFinalizeInput): Promise<boolean>;
@@ -1393,6 +1405,18 @@ export interface StorageBackend<TRaw> {
     input: RequestAttemptFailureInput,
   ): Promise<boolean>;
 
+  /**
+   * Push out the lease of a claimed request to `leaseSeconds` from now.
+   * Resolves `false`, changing nothing, unless `attemptNumber` is still the
+   * request's current, unsettled attempt.
+   */
+  renewRequestClaim(
+    requestName: string,
+    requestId: string,
+    attemptNumber: number,
+    leaseSeconds: number,
+  ): Promise<boolean>;
+
   cancelRequest(
     requestName: string,
     requestId: string,
@@ -1458,6 +1482,18 @@ export interface StorageBackend<TRaw> {
     input: RequestCompAttemptFailureInput,
   ): Promise<boolean>;
 
+  /**
+   * Push out the lease of a claimed request compensation to `leaseSeconds`
+   * from now. Resolves `false`, changing nothing, unless `attemptNumber` is
+   * still the compensation's current, unsettled attempt.
+   */
+  renewRequestCompClaim(
+    requestName: string,
+    compId: string,
+    attemptNumber: number,
+    leaseSeconds: number,
+  ): Promise<boolean>;
+
   skipRequestComp(
     raw: TRaw,
     requestName: string,
@@ -1505,6 +1541,18 @@ export interface StorageBackend<TRaw> {
   ): Promise<boolean>;
 
   recordQueueAttemptFailure(input: QueueAttemptFailureInput): Promise<boolean>;
+
+  /**
+   * Push out the lease of a claimed queue message to `leaseSeconds` from
+   * now. Resolves `false`, changing nothing, unless `attemptNumber` is still
+   * the message's current, unsettled attempt.
+   */
+  renewQueueClaim(
+    queueName: string,
+    messageId: string,
+    attemptNumber: number,
+    leaseSeconds: number,
+  ): Promise<boolean>;
 
   retryDeadLetter(
     raw: TRaw,

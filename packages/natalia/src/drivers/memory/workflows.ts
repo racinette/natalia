@@ -80,6 +80,7 @@ type WorkflowOpName =
   | "claimEligibleWorkflows"
   | "commitWorkflowBatch"
   | "releaseWorkflowLease"
+  | "renewWorkflowLease"
   | "haltWorkflow"
   | "finalizeWorkflow"
   | "signalWorkflowTerminate"
@@ -1424,6 +1425,14 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       row.wakeAt = store.now();
       row.wakeRequested = false;
       notifyEngine(`release:${definitionName}:${workflowId}`);
+    },
+
+    async renewWorkflowLease(definitionName, workflowId, expectedLeaseEpoch, leaseSeconds) {
+      await store.enter();
+      const row = leasedRoot(tables(definitionName), workflowId, expectedLeaseEpoch);
+      if (!row) return false;
+      row.leaseExpiresAt = new Date(store.nowMs() + leaseSeconds * 1000);
+      return true;
     },
 
     async commitWorkflowBatch(input) {

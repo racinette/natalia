@@ -70,6 +70,8 @@ if (!reservation.ok) {
 
 Before invoking `execute`, the worker durably records the **attempt start** (write-ahead). An attempt counts as started even if the worker crashes mid-flight before writing a completion or error. Forward `execute` implementations must therefore be idempotent (for example passing a deterministic idempotency key to downstream APIs).
 
+A running workflow is leased to its engine for the engine's `leaseSeconds` (default 30), and the engine renews the lease for as long as the run lasts, so a step may take longer than the lease. If the engine stops renewing (the process crashed), another engine claims the workflow once the lease runs out and replays it: steps that finished are not run again, and the step that was in flight runs again.
+
 A step becomes **compensable** by declaring `compensation: { result, undo, ... }` on `defineStep`.
 
 ### When `undo` runs

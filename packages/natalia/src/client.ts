@@ -795,6 +795,11 @@ export abstract class AbstractWorkflowClient<
     return 150;
   }
 
+  /** Lease length for handler claims; `undefined` keeps the worker default. */
+  protected getWorkerLeaseSeconds(): number | undefined {
+    return undefined;
+  }
+
   protected async stopAllRegisteredWorkers(): Promise<void> {
     const workers = [...this.registeredWorkers];
     this.registeredWorkers.clear();
@@ -2404,6 +2409,7 @@ export abstract class AbstractWorkflowClient<
           forwardHandler: handler,
           options,
           pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+          leaseSeconds: this.getWorkerLeaseSeconds(),
         });
         this.registeredWorkers.add(worker);
         return () => {
@@ -2596,6 +2602,7 @@ export abstract class AbstractWorkflowClient<
           handler,
           options,
           pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+          leaseSeconds: this.getWorkerLeaseSeconds(),
         });
         this.registeredWorkers.add(worker);
         return () => {

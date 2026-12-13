@@ -119,6 +119,19 @@ COMMIT;
 
 Because `UPDATE wf_order_live` acquires the row lock and validates `lease_epoch`, two transactions can never concurrently append events for the same `workflow_id`. No `UNIQUE (workflow_id, seq)` constraint is needed on either `_events_live` or `_events_archive`.
 
+Between commits (a long step, a wait) the worker renews its lease every third of `leaseSeconds` with the same fence:
+
+```sql
+UPDATE wf_order_live
+SET lease_expires_at = NOW() + $lease_duration
+WHERE id = $workflow_id
+  AND lease_epoch = $expected_epoch
+  AND lease_owner IS NOT NULL;
+-- If 0 rows updated: another worker holds the run; abort it locally.
+```
+
+Queue messages, requests and request compensations are renewed the same way, fenced on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose lease ran out first closes the attempt left open on it as failed with `error_type = 'LeaseExpired'`.
+
 ---
 
 ## HOT Update Discipline

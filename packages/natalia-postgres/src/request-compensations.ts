@@ -10,6 +10,7 @@ import type {
   RequestCompStateSnapshot,
   StorageBackend,
 } from "natalia/driver";
+import { LEASE_EXPIRED_FAILURE } from "natalia/driver";
 import {
   decodeJsonbValue,
   decodeSettledResult,
@@ -44,6 +45,7 @@ type RequestCompensationMethods<TRaw> = Pick<
   | "claimEligibleRequestComps"
   | "completeRequestCompAttempt"
   | "recordRequestCompAttemptFailure"
+  | "renewRequestCompClaim"
   | "skipRequestComp"
   | "escalateRequestCompToManual"
   | "subscribeRequestCompNotify"
@@ -593,6 +595,23 @@ export function requestCompensationMethods<TRaw>(
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
+        // An attempt still open on a claimed row was abandoned: its lease ran out.
+        await run(
+          tx,
+          db
+            .updateTable("comp_attempts_live")
+            .set({
+              manual: false,
+              code: LEASE_EXPIRED_FAILURE.code,
+              message: LEASE_EXPIRED_FAILURE.message,
+              error_type: LEASE_EXPIRED_FAILURE.errorType,
+              details: jsonb(LEASE_EXPIRED_FAILURE.details),
+              failed_at: now,
+            })
+            .where("comp_id", "in", claimed.rows.map((row) => row.id))
+            .where("failed_at", "is", null),
+        );
+
         await run(
           tx,
           db.insertInto("comp_attempts_live").values(
@@ -625,6 +644,19 @@ export function requestCompensationMethods<TRaw>(
      * wake the workflow waiting on it. Returns `false` if the compensation is
      * no longer running on that attempt.
      */
+    async renewRequestCompClaim(requestName, compId, attemptNumber, leaseSeconds) {
+      const renewed = await run(
+        ctx.transport,
+        requestDb(ctx, requestName)
+          .updateTable("comp_live")
+          .set({ lease_expires_at: secondsFromNow(leaseSeconds) })
+          .where("id", "=", compId)
+          .where("status", "=", "running")
+          .where("attempt_count", "=", attemptNumber),
+      );
+      return renewed.rowCount > 0;
+    },
+
     async completeRequestCompAttempt(
       requestName,
       compId,

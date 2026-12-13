@@ -7,6 +7,7 @@ import type {
   RequestStatus,
 } from "natalia";
 import type { RequestStateSnapshot, StorageBackend } from "natalia/driver";
+import { LEASE_EXPIRED_FAILURE } from "natalia/driver";
 import {
   decodeJsonbValue,
   decodeSettledResult,
@@ -41,6 +42,7 @@ type RequestMethods<TRaw> = Pick<
   | "claimEligibleRequests"
   | "completeRequestAttempt"
   | "recordRequestAttemptFailure"
+  | "renewRequestClaim"
   | "cancelRequest"
   | "resolveRequest"
   | "escalateRequestToManual"
@@ -792,6 +794,23 @@ export function requestMethods<TRaw>(
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
+        // An attempt still open on a claimed row was abandoned: its lease ran out.
+        await run(
+          tx,
+          db
+            .updateTable("attempts_live")
+            .set({
+              manual: false,
+              code: LEASE_EXPIRED_FAILURE.code,
+              message: LEASE_EXPIRED_FAILURE.message,
+              error_type: LEASE_EXPIRED_FAILURE.errorType,
+              details: jsonb(LEASE_EXPIRED_FAILURE.details),
+              failed_at: now,
+            })
+            .where("request_id", "in", claimed.rows.map((row) => row.id))
+            .where("failed_at", "is", null),
+        );
+
         await run(
           tx,
           db.insertInto("attempts_live").values(
@@ -854,6 +873,19 @@ export function requestMethods<TRaw>(
         await notify(tx, ctx.channels.request("ntrs", requestName), requestId);
         return true;
       });
+    },
+
+    async renewRequestClaim(requestName, requestId, attemptNumber, leaseSeconds) {
+      const renewed = await run(
+        ctx.transport,
+        requestDb(ctx, requestName)
+          .updateTable("live")
+          .set({ lease_expires_at: secondsFromNow(leaseSeconds) })
+          .where("id", "=", requestId)
+          .where("status", "=", "claimed")
+          .where("attempt_count", "=", attemptNumber),
+      );
+      return renewed.rowCount > 0;
     },
 
     /**

@@ -10,3 +10,16 @@ export const WORKER_SHUTDOWN_FAILURE = {
   details: { status: "unspecified" as const },
   nextEligibleAt: null,
 } as const;
+
+/**
+ * How storage closes the open attempt of a queue message, request or request
+ * compensation when another worker claims it after its lease ran out: the
+ * worker that held it stopped renewing (a crashed process) without recording
+ * an outcome.
+ */
+export const LEASE_EXPIRED_FAILURE = {
+  code: null,
+  message: "The worker's lease ran out during this attempt",
+  errorType: "LeaseExpired",
+  details: { status: "unspecified" as const },
+} as const;
