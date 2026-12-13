@@ -10,6 +10,8 @@ import { childWorkflowRuntimeMethods } from "./child-workflow-runtime";
 import { createBackendContext, type BackendContext } from "./context";
 import { ensurePostgresCatalogSchema, sweepPostgresExpiredRows } from "./ddl";
 import { haltMethods } from "./halts";
+import { advisoryXactLock } from "./kysely";
+import type { SqlExecutor } from "./sql-transport";
 import {
   executeOutboundCommands,
   hasWatchRelevantEvents,
@@ -76,12 +78,18 @@ function createBackend<TRaw>(ctx: BackendContext<TRaw>): StorageBackend<TRaw> {
 
     async ensureSchema(catalog, raw) {
       ctx.naming.validateCatalog(catalog);
-      await ensurePostgresCatalogSchema(
-        ctx.execFor(raw),
-        ctx.schemaName,
-        ctx.naming,
-        catalog,
-      );
+      // Engines starting together on a fresh database would race on
+      // `CREATE ... IF NOT EXISTS`, which is not safe under concurrency:
+      // provision under a lock, one engine at a time.
+      const provision = async (exec: SqlExecutor) => {
+        await advisoryXactLock(exec, `natalia:ddl:${ctx.schemaName}`);
+        await ensurePostgresCatalogSchema(exec, ctx.schemaName, ctx.naming, catalog);
+      };
+      if (raw === undefined) {
+        await ctx.transport.transaction((_raw, tx) => provision(tx));
+      } else {
+        await provision(ctx.execFor(raw));
+      }
     },
 
     runGarbageCollection(catalog, batchSize = 1000) {

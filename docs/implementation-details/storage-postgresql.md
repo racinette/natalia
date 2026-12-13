@@ -28,6 +28,8 @@ Physical table layout, write paths, HOT-update discipline, fencing, and retentio
 
 Each definition's tables are named after the definition: the name is lower-cased and every run of characters other than letters and digits becomes `_`. A workflow named `ship-order` uses `wf_ship_order_live`, `wf_ship_order_archive`, and so on.
 
+Provisioning runs in one transaction under an advisory lock on the schema name, so engines that start together on an empty database create the schema and tables one at a time.
+
 The driver checks names when it provisions the schema and throws `InvalidTableNameError` when:
 
 - two definitions of the same kind map to the same table name (for example `ship-order` and `ship_order`), or
