@@ -533,7 +533,6 @@ export function startTopicConsumerWorker<TRaw>(params: {
       topicMeta.name,
       consumerName,
       onOffsetExpired,
-      topicMeta.retention,
     );
     if (!expCheck) {
       deleted = true;
@@ -649,8 +648,10 @@ export function startTopicConsumerWorker<TRaw>(params: {
       unlisteners.push(
         await backend.subscribeTopicNotify(topicMeta.name, (payload) => {
           if (payload === `deleted:${consumerName}`) {
+            // Stopping releases the singleton lock, so the name can be
+            // registered again.
             deleted = true;
-            workerAbort.abort();
+            void stop();
             return;
           }
           scheduleTick();
