@@ -221,3 +221,7 @@ Every definition carries a flat declarative `retention?: number | null` (seconds
 
 - Index `(finished_at)` on `_archive` tables (and `(created_at)` on `topic_<name>` tables).
 - A background sweeper periodically deletes expired batches (`DELETE FROM <table_name> WHERE ctid IN (SELECT ctid FROM <table_name> WHERE finished_at < NOW() - make_interval(secs => $retention) LIMIT 5000)`).
+
+### Leftover wakes (both modes)
+
+A wake for a workflow that is still running is stored as a row in `wf_<wf>_wakes`, consumed when the workflow is next claimed. A wake that races with the workflow settling can outlive it; the sweeper deletes `wf_<wf>_wakes` rows whose workflow is no longer in `wf_<wf>_live`.

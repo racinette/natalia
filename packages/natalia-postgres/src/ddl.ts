@@ -800,6 +800,24 @@ export async function sweepPostgresExpiredRows(
     }
   }
 
+  // A wake that raced with its workflow settling can outlive the workflow;
+  // such rows are never read again.
+  for (const wf of catalog.workflowsByName.values()) {
+    const t = naming.workflowTableNames(wf.name);
+    const qWakes = qualifiedTable(schemaName, t.wakes);
+    const qLive = qualifiedTable(schemaName, t.live);
+    const res = await exec.query(
+      `DELETE FROM ${qWakes}
+       WHERE ctid IN (
+         SELECT w.ctid FROM ${qWakes} w
+         WHERE NOT EXISTS (SELECT 1 FROM ${qLive} l WHERE l.id = w.workflow_id)
+         LIMIT $1::int
+       )`,
+      [batchSize],
+    );
+    totalDeleted += res.rowCount;
+  }
+
   // Topic records are always swept here, even on TimescaleDB: the sweep
   // advances the purge watermark that offset-expiry detection relies on.
   for (const topic of catalog.topicsByName.values()) {
