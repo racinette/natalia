@@ -1,0 +1,340 @@
+import { randomUUID } from "node:crypto";
+import { sql } from "kysely";
+import type { ChannelSendResult } from "natalia";
+import type {
+  PrimitivePlaneTarget,
+  ScheduleCreateRecordInput,
+  WorkflowNewEventInput,
+  WorkflowOutboundCommand,
+  WorkflowStartRecordInput,
+  WorkflowStartRecordResult,
+} from "natalia/driver";
+import type { BackendContext } from "./context";
+import {
+  jsonb,
+  notify,
+  now,
+  queryBuilder,
+  run,
+  secondsFromNow,
+  timestamptz,
+} from "./kysely";
+import {
+  queueDb,
+  topicDb,
+  workflowDb,
+  type WorkflowEventLiveTable,
+} from "./schema";
+import type { SqlExecutor } from "./sql-transport";
+
+/**
+ * Operations of other parts of the backend that outbound commands are applied
+ * through. Each runs on the executor of the transaction applying the command.
+ */
+export interface OutboundCommandDeps {
+  startWorkflow(
+    exec: SqlExecutor,
+    input: WorkflowStartRecordInput,
+  ): Promise<WorkflowStartRecordResult>;
+  sendChannelMessage(
+    exec: SqlExecutor,
+    target: PrimitivePlaneTarget,
+    channel: string,
+    payload: unknown,
+  ): Promise<ChannelSendResult>;
+  createSchedule(
+    exec: SqlExecutor,
+    input: ScheduleCreateRecordInput,
+  ): Promise<unknown>;
+  pauseSchedule(
+    exec: SqlExecutor,
+    scheduleName: string,
+    idempotencyKey: string,
+  ): Promise<unknown>;
+  resumeSchedule(
+    exec: SqlExecutor,
+    scheduleName: string,
+    idempotencyKey: string,
+    nextTickAt?: Date | null,
+  ): Promise<unknown>;
+  deleteSchedule(
+    exec: SqlExecutor,
+    scheduleName: string,
+    idempotencyKey: string,
+  ): Promise<unknown>;
+}
+
+/**
+ * Append `newEvents` to the history of `workflowId` in the events table
+ * `eventsLiveTable` (a physical table name).
+ */
+export async function insertWorkflowEvents<TRaw>(
+  ctx: BackendContext<TRaw>,
+  tx: SqlExecutor,
+  eventsLiveTable: string,
+  workflowId: string,
+  newEvents: readonly WorkflowNewEventInput[],
+): Promise<void> {
+  if (newEvents.length === 0) return;
+  const db = queryBuilder<{ events_live: WorkflowEventLiveTable }>(
+    ctx.schemaName,
+    { events_live: eventsLiveTable },
+  );
+  await run(
+    tx,
+    db.insertInto("events_live").values(
+      newEvents.map((ev) => ({
+        workflow_id: workflowId,
+        seq: ev.seq,
+        kind: ev.kind,
+        slot: ev.slot ?? null,
+        payload: jsonb(ev.payload),
+      })),
+    ),
+  );
+}
+
+/** Whether any of `newEvents` changes what watchers of the instance observe. */
+export function hasWatchRelevantEvents(
+  newEvents: readonly WorkflowNewEventInput[],
+): boolean {
+  return newEvents.some(
+    (ev) =>
+      ev.kind === "stream_written" ||
+      ev.kind === "event_set" ||
+      ev.kind === "attribute_set",
+  );
+}
+
+type QueueEnqueueCommand = Extract<
+  WorkflowOutboundCommand,
+  { kind: "queue_enqueue" }
+>;
+
+async function enqueueQueueMessage<TRaw>(
+  ctx: BackendContext<TRaw>,
+  tx: SqlExecutor,
+  cmd: QueueEnqueueCommand,
+): Promise<void> {
+  const messageId = randomUUID();
+  const { delaySeconds, ttlSeconds, expiresAt } = cmd;
+
+  // An absolute time wins over a relative one, for both eligibility and expiry.
+  const eligibleAt = cmd.eligibleAt
+    ? timestamptz(cmd.eligibleAt)
+    : delaySeconds != null && delaySeconds > 0
+      ? secondsFromNow(delaySeconds)
+      : now;
+  const baseEligibleAt = sql.ref<Date>("base.eligible_at");
+
+  // The TTL window runs from the moment the message becomes eligible.
+  const expiry = expiresAt
+    ? {
+        expiresAt: timestamptz<Date | null>(expiresAt),
+        windowSecs: sql<
+          number | null
+        >`greatest(0, extract(epoch from (${timestamptz(expiresAt)} - ${baseEligibleAt})))`,
+      }
+    : ttlSeconds != null
+      ? {
+          expiresAt: sql<Date | null>`${baseEligibleAt} + make_interval(secs => ${ttlSeconds}::double precision)`,
+          windowSecs: sql<number | null>`${ttlSeconds}::double precision`,
+        }
+      : {
+          expiresAt: sql<Date | null>`null::timestamptz`,
+          windowSecs: sql<number | null>`null::double precision`,
+        };
+
+  await run(
+    tx,
+    queueDb(ctx, cmd.queueName)
+      .with("base", (qb) => qb.selectNoFrom(eligibleAt.as("eligible_at")))
+      .insertInto("live")
+      .columns([
+        "id",
+        "payload",
+        "priority",
+        "eligible_at",
+        "expires_at",
+        "original_window_secs",
+      ])
+      .expression((eb) =>
+        eb
+          .selectFrom("base")
+          .select([
+            eb.val(messageId).as("id"),
+            jsonb(cmd.payload).as("payload"),
+            eb.cast<number>(eb.val(cmd.priority), "integer").as("priority"),
+            "base.eligible_at",
+            expiry.expiresAt.as("expires_at"),
+            expiry.windowSecs.as("original_window_secs"),
+          ]),
+      ),
+  );
+  await notify(tx, ctx.channels.queue(cmd.queueName), messageId);
+}
+
+type ChannelSendChildCommand = Extract<
+  WorkflowOutboundCommand,
+  { kind: "channel_send_child" }
+>;
+
+async function sendChannelMessageToChild<TRaw>(
+  ctx: BackendContext<TRaw>,
+  tx: SqlExecutor,
+  cmd: ChannelSendChildCommand,
+): Promise<void> {
+  const db = workflowDb(ctx, cmd.rootDefinitionName);
+
+  // A send to a child that already settled is dropped. Otherwise the message
+  // is enqueued even when the child has no row yet: a parent-to-child send
+  // inside `ctx.scope` may race ahead of the child's initial insert.
+  const liveChild = await run(
+    tx,
+    db
+      .selectFrom("children_live")
+      .select("status")
+      .where("id", "=", cmd.childId)
+      .limit(1),
+  );
+  const live = liveChild.rows[0];
+  if (live) {
+    if (
+      live.status === "completed" ||
+      live.status === "failed" ||
+      live.status === "terminated"
+    ) {
+      return;
+    }
+  } else {
+    const archivedChild = await run(
+      tx,
+      db
+        .selectFrom("children_archive")
+        .select((eb) => eb.lit(1).as("one"))
+        .where("id", "=", cmd.childId)
+        .limit(1),
+    );
+    if (archivedChild.rowCount > 0) return;
+  }
+
+  await run(
+    tx,
+    db.insertInto("channels_live").values({
+      target_id: cmd.childId,
+      channel: cmd.channel,
+      payload: jsonb(cmd.payload),
+    }),
+  );
+  await notify(
+    tx,
+    ctx.channels.workflowChannelMessage(cmd.rootDefinitionName),
+    cmd.childId,
+  );
+}
+
+/**
+ * Apply the side effects a workflow instance recorded for other instances,
+ * queues, topics and schedules, in order, inside the transaction `tx` that
+ * commits the instance's own progress.
+ */
+export async function executeOutboundCommands<TRaw>(
+  ctx: BackendContext<TRaw>,
+  deps: OutboundCommandDeps,
+  tx: SqlExecutor,
+  commands: readonly WorkflowOutboundCommand[] | undefined,
+): Promise<void> {
+  if (!commands || commands.length === 0) return;
+
+  for (const cmd of commands) {
+    switch (cmd.kind) {
+      case "start_external": {
+        const started = await deps.startWorkflow(tx, {
+          definitionName: cmd.targetDefinitionName,
+          idempotencyKey: cmd.idempotencyKey,
+          args: cmd.args,
+          metadata: cmd.metadata,
+          scheduledAt: cmd.scheduledAt,
+          deadlineAt: cmd.deadlineAt,
+          seed: cmd.seed,
+        });
+        await run(
+          tx,
+          workflowDb(ctx, cmd.callerRootDefinitionName)
+            .insertInto("links_live")
+            .values({
+              workflow_id: cmd.callerWorkflowId,
+              slot: cmd.slot,
+              target_definition_name: cmd.targetDefinitionName,
+              target_idempotency_key: cmd.idempotencyKey,
+              target_workflow_id: started.id,
+            }),
+        );
+        break;
+      }
+      case "channel_send_external": {
+        await deps.sendChannelMessage(
+          tx,
+          {
+            kind: "workflow",
+            definitionName: cmd.targetDefinitionName,
+            idempotencyKey: cmd.targetIdempotencyKey,
+          },
+          cmd.channel,
+          cmd.payload,
+        );
+        break;
+      }
+      case "channel_send_child": {
+        await sendChannelMessageToChild(ctx, tx, cmd);
+        break;
+      }
+      case "queue_enqueue": {
+        await enqueueQueueMessage(ctx, tx, cmd);
+        break;
+      }
+      case "topic_publish": {
+        await run(
+          tx,
+          topicDb(ctx, cmd.topicName)
+            .insertInto("records")
+            .values({
+              record: jsonb(cmd.record),
+              metadata: jsonb(cmd.metadata),
+            }),
+        );
+        await notify(tx, ctx.channels.topic(cmd.topicName), "published");
+        break;
+      }
+      case "schedule_create": {
+        await deps.createSchedule(tx, {
+          scheduleName: cmd.scheduleName,
+          idempotencyKey: cmd.idempotencyKey,
+          params: cmd.params,
+          metadata: cmd.metadata,
+          expression: cmd.expression,
+          timezone: cmd.timezone,
+          nextTickAt: cmd.nextTickAt,
+        });
+        break;
+      }
+      case "schedule_pause": {
+        await deps.pauseSchedule(tx, cmd.scheduleName, cmd.idempotencyKey);
+        break;
+      }
+      case "schedule_resume": {
+        await deps.resumeSchedule(
+          tx,
+          cmd.scheduleName,
+          cmd.idempotencyKey,
+          cmd.nextTickAt,
+        );
+        break;
+      }
+      case "schedule_delete": {
+        await deps.deleteSchedule(tx, cmd.scheduleName, cmd.idempotencyKey);
+        break;
+      }
+    }
+  }
+}
