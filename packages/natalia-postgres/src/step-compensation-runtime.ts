@@ -1,4 +1,4 @@
-import { sql, type Kysely } from "kysely";
+import { sql } from "kysely";
 import type {
   CompensationBlockStatus,
   StepCompensationTerminalStatus,
@@ -11,9 +11,10 @@ import type {
   WorkflowReplayEvent,
 } from "natalia/driver";
 import { decodeJsonbValue, decodeSettledResult, toDate } from "./codec";
+import { rootLeaseIsCurrent } from "./child-workflow-runtime";
 import type { BackendContext } from "./context";
 import { jsonb, notify, now, run } from "./kysely";
-import { workflowDb, type WorkflowTables } from "./schema";
+import { workflowDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 
 /** Operations of other backend parts that compensation commits rely on. */
@@ -41,26 +42,6 @@ type StepCompensationRuntimeMethods<TRaw> = Pick<
 >;
 
 const TERMINAL_STATUSES = ["completed", "skipped"] as const;
-
-/** Whether the root workflow is still on the lease epoch the caller holds. */
-async function rootLeaseIsCurrent(
-  tx: SqlExecutor,
-  db: Kysely<WorkflowTables>,
-  root: {
-    readonly rootWorkflowId: string;
-    readonly rootExpectedLeaseEpoch: number;
-  },
-): Promise<boolean> {
-  const fenced = await run(
-    tx,
-    db
-      .selectFrom("live")
-      .select("id")
-      .where("id", "=", root.rootWorkflowId)
-      .where("lease_epoch", "=", root.rootExpectedLeaseEpoch),
-  );
-  return fenced.rowCount > 0;
-}
 
 /**
  * Step compensation blocks as driven by the executor of their root workflow,

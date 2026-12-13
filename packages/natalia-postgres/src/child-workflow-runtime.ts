@@ -45,7 +45,7 @@ type ChildWorkflowRuntimeMethods<TRaw> = Pick<
 const TERMINAL_STATUSES = ["completed", "failed", "terminated"] as const;
 
 /** Whether the root workflow is still on the lease epoch the caller holds. */
-async function rootLeaseIsCurrent(
+export async function rootLeaseIsCurrent(
   tx: SqlExecutor,
   db: Kysely<WorkflowTables>,
   root: {
