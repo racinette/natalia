@@ -18,7 +18,10 @@ import { createPostgresDriver } from "natalia-postgres";
 
 const driver = createPostgresDriver({ pool: new Pool({ connectionString }) });
 const engine = new WorkflowEngine({ driver, workflows: { checkout } });
+await engine.start(); // provisions the tables, then runs workflows and handlers
 ```
+
+Storage is provisioned explicitly: `engine.start()` creates the schema and tables its definitions need, and a process that only uses a client calls `ensureClientSchema(workflows, driver, options)` instead. Using storage that was never provisioned throws `SchemaNotProvisionedError`.
 
 ## Start here
 

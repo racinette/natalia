@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import { Pool } from "pg";
 import { z } from "zod";
 import {
+  SchemaNotProvisionedError,
   WorkflowEngine,
   defineQueue,
   defineRequest,
@@ -613,6 +614,37 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     } finally {
       await engine.shutdown();
       await driver.close();
+      await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+      await pool.end();
+    }
+  });
+
+  it("5. Reports storage that was never provisioned as SchemaNotProvisionedError", async () => {
+    const schemaName = uniqueSchema("unprov");
+    const pool = new Pool({ connectionString: CONNECTION_STRING });
+    const unprovisioned = defineWorkflow({
+      name: "pg-unprovisioned",
+      args: z.object({ id: z.string() }),
+      metadata: z.undefined(),
+      result: z.void(),
+      identity: {
+        schema: z.object({ id: z.string() }),
+        deriveIdentity: ({ args }) => ({ id: args.id }),
+        deriveIdempotencyKey: ({ id }) => id,
+      },
+      async execute() {},
+    });
+    try {
+      const engine = new WorkflowEngine({
+        driver: createPostgresDriver({ pool, schemaName }),
+        workflows: { unprovisioned },
+        gcIntervalSeconds: null,
+      });
+      await assert.rejects(
+        engine.workflows.unprovisioned.start({ id: "a" }, { metadata: undefined }),
+        SchemaNotProvisionedError,
+      );
+    } finally {
       await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
       await pool.end();
     }

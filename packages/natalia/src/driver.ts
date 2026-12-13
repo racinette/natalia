@@ -24,4 +24,4 @@ export {
   type RuntimeClock,
 } from "./internal/clock";
 export * from "./internal/predicate-eval";
-export { SessionClosedError } from "./internal/errors";
+export { SchemaNotProvisionedError, SessionClosedError } from "./internal/errors";

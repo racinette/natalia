@@ -23,6 +23,21 @@ export class SessionClosedError extends Error {
   }
 }
 
+/**
+ * A storage operation needed a table that does not exist: the schema for
+ * these definitions was never provisioned. Storage is provisioned explicitly,
+ * by `engine.start()` or by `ensureClientSchema(...)` for a process that only
+ * uses a client.
+ */
+export class SchemaNotProvisionedError extends Error {
+  constructor(detail: string) {
+    super(
+      `Storage is not provisioned (${detail}). Call engine.start(), or ensureClientSchema(...) for a client-only process, before using it.`,
+    );
+    this.name = "SchemaNotProvisionedError";
+  }
+}
+
 export type UnmockedDependencyKind =
   | "step"
   | "step_compensation"

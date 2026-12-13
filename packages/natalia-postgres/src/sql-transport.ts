@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg";
+import { SchemaNotProvisionedError } from "natalia/driver";
 
 export interface SqlQueryResult<TRow = Record<string, unknown>> {
   readonly rows: readonly TRow[];
@@ -31,6 +32,24 @@ export interface SqlTransport<TRaw> extends SqlExecutor {
 // NODE-POSTGRES (`pg.Pool` / `pg.PoolClient`) TRANSPORT
 // =============================================================================
 
+/** SQLSTATE `undefined_table`. */
+const UNDEFINED_TABLE = "42P01";
+
+/**
+ * Run a statement, reporting a missing table as storage that was never
+ * provisioned rather than as a raw SQL error.
+ */
+async function reportingMissingSchema<T>(statement: () => Promise<T>): Promise<T> {
+  try {
+    return await statement();
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === UNDEFINED_TABLE) {
+      throw new SchemaNotProvisionedError((err as Error).message);
+    }
+    throw err;
+  }
+}
+
 function wrapPgQueryable(client: {
   query(text: string, values?: unknown[]): Promise<{ rows: unknown[]; rowCount: number | null }>;
 }): SqlExecutor {
@@ -39,9 +58,11 @@ function wrapPgQueryable(client: {
       sql: string,
       params?: readonly unknown[],
     ): Promise<SqlQueryResult<TRow>> {
-      const res = params && params.length > 0
-        ? await client.query(sql, [...params])
-        : await client.query(sql);
+      const res = await reportingMissingSchema(() =>
+        params && params.length > 0
+          ? client.query(sql, [...params])
+          : client.query(sql),
+      );
       return {
         rows: res.rows as TRow[],
         rowCount: res.rowCount ?? res.rows.length,
@@ -258,9 +279,11 @@ function wrapPgliteQueryable(target: PgliteTransactionLike): SqlExecutor {
       sql: string,
       params?: readonly unknown[],
     ): Promise<SqlQueryResult<TRow>> {
-      const res = params && params.length > 0
-        ? await target.query<TRow>(sql, [...params])
-        : await target.query<TRow>(sql);
+      const res = await reportingMissingSchema(() =>
+        params && params.length > 0
+          ? target.query<TRow>(sql, [...params])
+          : target.query<TRow>(sql),
+      );
       return {
         rows: res.rows,
         rowCount:
