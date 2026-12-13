@@ -1,3 +1,4 @@
+import { childWorkflowScenarios } from "./child-workflows";
 import type { ConformanceTarget } from "./harness";
 import { searchScenarios } from "./search";
 import { sessionScenarios } from "./sessions";
@@ -10,4 +11,5 @@ export function runDriverConformance(target: ConformanceTarget): void {
   workflowScenarios(target);
   searchScenarios(target);
   sessionScenarios(target);
+  childWorkflowScenarios(target);
 }
