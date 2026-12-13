@@ -1,4 +1,6 @@
 import type { ConformanceTarget } from "./harness";
+import { searchScenarios } from "./search";
+import { sessionScenarios } from "./sessions";
 import { workflowScenarios } from "./workflows";
 
 export type { ConformanceDriver, ConformanceTarget } from "./harness";
@@ -6,4 +8,6 @@ export type { ConformanceDriver, ConformanceTarget } from "./harness";
 /** Declare every conformance scenario for `target` with `node:test`. */
 export function runDriverConformance(target: ConformanceTarget): void {
   workflowScenarios(target);
+  searchScenarios(target);
+  sessionScenarios(target);
 }
