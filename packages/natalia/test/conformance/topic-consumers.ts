@@ -399,15 +399,6 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
           2,
         );
       });
-    }, {
-      knownFailures: {
-        memory:
-          "attempt handles are keyed by attempt number, which repeats for every record",
-        pglite:
-          "attempt handles are keyed by attempt number, which repeats for every record",
-        postgres:
-          "attempt handles are keyed by attempt number, which repeats for every record",
-      },
     });
 
     scenario("fast-forwards a returning consumer past expired records by default", async (driver) => {

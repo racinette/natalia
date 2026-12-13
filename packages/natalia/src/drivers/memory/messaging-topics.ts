@@ -243,24 +243,29 @@ export function createTopicOps(store: MemoryStore): TopicOps {
 
     // --- consumer attempts (operator reads) ---------------------------------
 
-    async fetchTopicAttemptRow(raw, topicName, consumerName, attemptNumber, fields) {
+    async fetchTopicAttemptRow(raw, topicName, consumerName, attemptId, fields) {
       await store.enter(raw);
-      // Latest row wins when an attempt number repeats (`ORDER BY id DESC`).
-      const row = topicTables(store, topicName).attempts.findLast(
-        (r) => r.consumerName === consumerName && r.attemptNumber === attemptNumber,
+      const row = topicTables(store, topicName).attempts.find(
+        (r) => r.consumerName === consumerName && r.id === attemptId,
       );
       return row ? projectRow(mapAttemptRow(row), fields) : undefined;
     },
 
     async findTopicAttempts(raw, topicName, consumerName, query) {
       await store.enter(raw);
+      const idOf = new Map<Attempt, number>();
+      for (const stored of topicTables(store, topicName).attempts) {
+        if (stored.consumerName === consumerName) {
+          idOf.set(mapAttemptRow(stored), stored.id);
+        }
+      }
       const rows = queryRows(
-        mappedAttempts(store, topicName, consumerName),
+        [...idOf.keys()],
         query,
-        (a, b) => a.attemptNumber - b.attemptNumber,
+        (a, b) => a.attemptNumber - b.attemptNumber || idOf.get(a)! - idOf.get(b)!,
       );
       return rows.map((row) => ({
-        id: row.attemptNumber,
+        id: idOf.get(row)!,
         row: query.fields ? projectRow(row, query.fields) : {},
       }));
     },

@@ -120,6 +120,7 @@ function attemptRows(db: TopicDb, consumerName: string) {
   return db
     .selectFrom("attempts")
     .select((eb) => [
+      "id",
       "attempt_number",
       "started_at",
       "failed_at",
@@ -309,14 +310,10 @@ export function topicMethods<TRaw>(
       return Number(res.rows[0]?.cnt ?? 0);
     },
 
-    /** The latest recorded failure of `attemptNumber` for a consumer. */
-    async fetchTopicAttemptRow(raw, topicName, consumerName, attemptNumber, fields) {
+    async fetchTopicAttemptRow(raw, topicName, consumerName, attemptId, fields) {
       const res = await run(
         ctx.execFor(raw),
-        attemptRows(topicDb(ctx, topicName), consumerName)
-          .where("attempt_number", "=", attemptNumber)
-          .orderBy("id", "desc")
-          .limit(1),
+        attemptRows(topicDb(ctx, topicName), consumerName).where("id", "=", attemptId),
       );
       return res.rows[0] ? mapTopicAttemptRow(res.rows[0], fields) : undefined;
     },
@@ -332,12 +329,12 @@ export function topicMethods<TRaw>(
       select =
         order.length > 0
           ? order.reduce((qb, item) => qb.orderBy(item), select)
-          : select.orderBy("r.attempt_number", "asc");
+          : select.orderBy("r.attempt_number", "asc").orderBy("r.id", "asc");
       if (typeof query.limit === "number") select = select.limit(query.limit);
 
       const res = await run(ctx.execFor(raw), select);
       return res.rows.map((row) => ({
-        id: Number(row.attempt_number),
+        id: Number(row.id),
         row: query.fields ? mapTopicAttemptRow(row, query.fields) : {},
       }));
     },

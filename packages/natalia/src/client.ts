@@ -2615,15 +2615,15 @@ export abstract class AbstractWorkflowClient<
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
   ): OperatorAttemptsNamespaceExternal<Attempt> {
-    const makeHandle = (attemptNumber: number): AttemptHandle<Attempt> => ({
-      id: attemptNumber,
+    const makeHandle = (attemptId: number): AttemptHandle<Attempt> => ({
+      id: attemptId,
       fetchRow: (async (opts?: FetchRowOptions<Attempt>) => {
         return runTx((backend, raw) =>
           backend.fetchTopicAttemptRow(
             raw,
             topicName,
             consumerName,
-            attemptNumber,
+            attemptId,
             opts?.fields,
           ),
         );

@@ -1167,11 +1167,12 @@ export interface StorageBackend<TRaw> {
     where?: Predicate | true,
   ): Promise<number>;
 
+  /** One recorded attempt of a consumer, by the id `findTopicAttempts` returns. */
   fetchTopicAttemptRow(
     raw: TRaw,
     topicName: string,
     consumerName: string,
-    attemptNumber: number,
+    attemptId: number,
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<Attempt> | undefined>;
 
