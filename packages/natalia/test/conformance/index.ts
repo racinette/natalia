@@ -7,6 +7,8 @@ import { requestScenarios } from "./requests";
 import { queueScenarios } from "./queues";
 import { scheduleScenarios } from "./schedules";
 import { topicScenarios } from "./topics";
+import { primitiveScenarios } from "./primitives";
+import { scopeScenarios } from "./scopes";
 import { workflowScenarios } from "./workflows";
 
 export type { ConformanceDriver, ConformanceTarget } from "./harness";
@@ -22,4 +24,6 @@ export function runDriverConformance(target: ConformanceTarget): void {
   queueScenarios(target);
   topicScenarios(target);
   scheduleScenarios(target);
+  primitiveScenarios(target);
+  scopeScenarios(target);
 }
