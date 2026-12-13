@@ -3,6 +3,7 @@ import { compensationScenarios } from "./compensation";
 import type { ConformanceTarget } from "./harness";
 import { searchScenarios } from "./search";
 import { sessionScenarios } from "./sessions";
+import { requestScenarios } from "./requests";
 import { workflowScenarios } from "./workflows";
 
 export type { ConformanceDriver, ConformanceTarget } from "./harness";
@@ -14,4 +15,5 @@ export function runDriverConformance(target: ConformanceTarget): void {
   sessionScenarios(target);
   childWorkflowScenarios(target);
   compensationScenarios(target);
+  requestScenarios(target);
 }
