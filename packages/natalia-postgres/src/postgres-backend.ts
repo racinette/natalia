@@ -114,6 +114,13 @@ import {
 } from "./context";
 import { queueMethods } from "./queues";
 import {
+  createSchedule,
+  deleteSchedule,
+  pauseSchedule,
+  resumeSchedule,
+  scheduleMethods,
+} from "./schedules";
+import {
   quotePgIdentifier,
   type TableNameOverrides,
   type TableNaming,
@@ -475,45 +482,6 @@ const TOPIC_ATTEMPT_COLUMNS: TableColumnMap = {
   details: { kind: "jsonb", sqlExpr: "r.error_details" },
 };
 
-const SCHEDULE_COLUMNS: TableColumnMap = {
-  id: { kind: "scalar", sqlExpr: "r.id", scalarType: "text" },
-  scheduleName: {
-    kind: "scalar",
-    sqlExpr: "r.schedule_name",
-    scalarType: "text",
-  },
-  idempotencyKey: {
-    kind: "scalar",
-    sqlExpr: "r.idempotency_key",
-    scalarType: "text",
-  },
-  status: { kind: "scalar", sqlExpr: "r.status", scalarType: "text" },
-  params: { kind: "jsonb", sqlExpr: "r.params" },
-  metadata: { kind: "jsonb", sqlExpr: "r.metadata" },
-  expression: { kind: "scalar", sqlExpr: "r.expression", scalarType: "text" },
-  timezone: { kind: "scalar", sqlExpr: "r.timezone", scalarType: "text" },
-  lastTickAt: {
-    kind: "scalar",
-    sqlExpr: "r.last_tick_at",
-    scalarType: "timestamptz",
-  },
-  nextTickAt: {
-    kind: "scalar",
-    sqlExpr: "r.next_tick_at",
-    scalarType: "timestamptz",
-  },
-  createdAt: {
-    kind: "scalar",
-    sqlExpr: "r.created_at",
-    scalarType: "timestamptz",
-  },
-  deletedAt: {
-    kind: "scalar",
-    sqlExpr: "r.deleted_at",
-    scalarType: "timestamptz",
-  },
-};
-
 const WORKFLOW_LIVE_STATUSES = new Set(["pending", "running", "halted"]);
 const WORKFLOW_ARCHIVE_STATUSES = new Set([
   "completed",
@@ -529,9 +497,6 @@ const REQ_ARCHIVE_STATUSES = new Set(["resolved", "cancelled"]);
 
 const REQ_COMP_LIVE_STATUSES = new Set(["pending", "running", "manual"]);
 const REQ_COMP_ARCHIVE_STATUSES = new Set(["completed", "skipped"]);
-
-const SCHED_LIVE_STATUSES = new Set(["active", "paused"]);
-const SCHED_ARCHIVE_STATUSES = new Set(["deleted"]);
 
 // =============================================================================
 // POSTGRES STORAGE BACKEND IMPLEMENTATION
@@ -2540,378 +2505,36 @@ export class PostgresStorageBackend<TRaw> {
   // SCHEDULES
   // ---------------------------------------------------------------------------
 
-  private buildScheduleUnionSql(
-    scheduleName: string,
-    branch: "live_only" | "archive_only" | "both",
-    params: SqlParamCollector,
-  ): string {
-    const t = this.naming.scheduleTableNames(scheduleName);
-    const pSched = params.add(scheduleName);
-    const liveCols = `id, ${pSched}::text AS schedule_name, idempotency_key, status, params, (params IS NULL) AS params_is_null, metadata, (metadata IS NULL) AS metadata_is_null, expression, timezone, last_tick_at, next_tick_at, created_at, NULL::timestamptz AS deleted_at`;
-    const archCols = `id, ${pSched}::text AS schedule_name, idempotency_key, status, params, (params IS NULL) AS params_is_null, metadata, (metadata IS NULL) AS metadata_is_null, expression, timezone, last_tick_at, next_tick_at, created_at, deleted_at`;
-    const liveSql = `SELECT ${liveCols} FROM ${this.q(t.live)}`;
-    const archSql = `SELECT ${archCols} FROM ${this.q(t.archive)}`;
-    if (branch === "live_only") return liveSql;
-    if (branch === "archive_only") return archSql;
-    return `${liveSql} UNION ALL ${archSql}`;
-  }
-
-  private mapScheduleRow(
-    rawRow: Record<string, unknown>,
-    fields?: Readonly<Record<string, true | undefined>>,
-  ): Partial<ScheduleRow> {
-    const full: ScheduleRow = {
-      id: rawRow.id as ScheduleId,
-      scheduleName: rawRow.schedule_name as string,
-      idempotencyKey: rawRow.idempotency_key as string,
-      status: rawRow.status as ScheduleStatus,
-      params: decodeJsonbValue(rawRow.params, Boolean(rawRow.params_is_null)),
-      metadata: decodeJsonbValue(
-        rawRow.metadata,
-        Boolean(rawRow.metadata_is_null),
-      ),
-      expression: rawRow.expression as string,
-      timezone: rawRow.timezone as string,
-      lastTickAt: toDateOrNull(rawRow.last_tick_at),
-      nextTickAt: toDateOrNull(rawRow.next_tick_at),
-      createdAt: toDate(rawRow.created_at),
-      deletedAt: toDateOrNull(rawRow.deleted_at),
-    };
-    return pickProjected(full, fields);
-  }
-
-  private async createScheduleWithExecutor(
+  private createScheduleWithExecutor(
     exec: SqlExecutor,
     input: ScheduleCreateRecordInput,
   ): Promise<ScheduleCreateRecordResult> {
-    const t = this.naming.scheduleTableNames(input.scheduleName);
-
-    await exec.query(
-      "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
-      [`sched:${input.scheduleName}:${input.idempotencyKey}`],
-    );
-
-    const existingLive = await exec.query<{ id: string }>(
-      `SELECT id FROM ${this.q(t.live)} WHERE idempotency_key = $1 LIMIT 1`,
-      [input.idempotencyKey],
-    );
-    if (existingLive.rows[0]) {
-      return {
-        id: existingLive.rows[0].id,
-        idempotencyKey: input.idempotencyKey,
-        created: false,
-      };
-    }
-
-    const existingArch = await exec.query<{ id: string }>(
-      `SELECT id FROM ${this.q(t.archive)} WHERE idempotency_key = $1 ORDER BY finished_at DESC LIMIT 1`,
-      [input.idempotencyKey],
-    );
-    if (existingArch.rows[0]) {
-      return {
-        id: existingArch.rows[0].id,
-        idempotencyKey: input.idempotencyKey,
-        created: false,
-      };
-    }
-
-    const id = randomUUID();
-    const resolvedNextTick =
-      input.nextTickAt ??
-      getNextCronTick(input.expression, input.timezone, new Date());
-
-    await exec.query(
-      `INSERT INTO ${this.q(t.live)} (
-        id, idempotency_key, status, params, metadata, expression, timezone, next_tick_at
-      ) VALUES (
-        $1, $2, 'active', $3::jsonb, $4::jsonb, $5, $6, $7::timestamptz
-      )`,
-      [
-        id,
-        input.idempotencyKey,
-        encodeJsonbParam(input.params),
-        encodeJsonbParam(input.metadata),
-        input.expression,
-        input.timezone,
-        resolvedNextTick.toISOString(),
-      ],
-    );
-
-    await exec.query("SELECT pg_notify($1::text, $2::text)", [
-      this.scheduleChannel(input.scheduleName),
-      id,
-    ]);
-
-    return {
-      id,
-      idempotencyKey: input.idempotencyKey,
-      created: true,
-    };
+    return createSchedule(this.ctx, exec, input);
   }
 
-  async createSchedule(
-    raw: TRaw,
-    input: ScheduleCreateRecordInput,
-  ): Promise<ScheduleCreateRecordResult> {
-    return this.createScheduleWithExecutor(this.execFor(raw), input);
-  }
-
-  async fetchScheduleRowByKey(
-    raw: TRaw,
-    scheduleName: string,
-    idempotencyKey: string,
-    fields?: Readonly<Record<string, true | undefined>>,
-  ): Promise<Partial<ScheduleRow> | undefined> {
-    const exec = this.execFor(raw);
-    const params = new SqlParamCollector();
-    const unionSql = this.buildScheduleUnionSql(scheduleName, "both", params);
-    const pKey = params.add(idempotencyKey);
-    const res = await exec.query(
-      `SELECT * FROM (${unionSql}) AS r WHERE r.idempotency_key = ${pKey} ORDER BY r.created_at DESC LIMIT 1`,
-      params.params,
-    );
-    return res.rows[0] ? this.mapScheduleRow(res.rows[0], fields) : undefined;
-  }
-
-  async findSchedules(
-    raw: TRaw,
-    scheduleName: string,
-    query: BackendQuerySpec,
-  ): Promise<
-    readonly {
-      readonly id: string;
-      readonly idempotencyKey: string;
-      readonly row: Partial<ScheduleRow>;
-    }[]
-  > {
-    const exec = this.execFor(raw);
-    const params = new SqlParamCollector();
-    const branch = selectLiveArchiveBranch(
-      query.where,
-      SCHED_LIVE_STATUSES,
-      SCHED_ARCHIVE_STATUSES,
-    );
-    const unionSql = this.buildScheduleUnionSql(scheduleName, branch, params);
-    const predSql = compilePredicateToSql(
-      query.where,
-      SCHEDULE_COLUMNS,
-      params,
-    );
-    const orderSql = compileSortToSql(
-      query.sort,
-      SCHEDULE_COLUMNS,
-      params,
-      "r.created_at DESC, r.id ASC",
-    );
-    const limitSql =
-      typeof query.limit === "number"
-        ? `LIMIT ${params.add(query.limit)}::int`
-        : "";
-    const res = await exec.query(
-      `SELECT * FROM (${unionSql}) AS r WHERE ${predSql} ${orderSql} ${limitSql}`,
-      params.params,
-    );
-    return res.rows.map((r) => ({
-      id: r.id as string,
-      idempotencyKey: r.idempotency_key as string,
-      row: query.fields ? this.mapScheduleRow(r, query.fields) : {},
-    }));
-  }
-
-  async countSchedules(
-    raw: TRaw,
-    scheduleName: string,
-    where?: Predicate | true,
-  ): Promise<number> {
-    const exec = this.execFor(raw);
-    const params = new SqlParamCollector();
-    const branch = selectLiveArchiveBranch(
-      where,
-      SCHED_LIVE_STATUSES,
-      SCHED_ARCHIVE_STATUSES,
-    );
-    const unionSql = this.buildScheduleUnionSql(scheduleName, branch, params);
-    const predSql = compilePredicateToSql(where, SCHEDULE_COLUMNS, params);
-    const res = await exec.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM (${unionSql}) AS r WHERE ${predSql}`,
-      params.params,
-    );
-    return Number(res.rows[0]?.cnt ?? 0);
-  }
-
-  private async pauseScheduleWithExecutor(
+  private pauseScheduleWithExecutor(
     exec: SqlExecutor,
     scheduleName: string,
     idempotencyKey: string,
-  ): Promise<
-    | { readonly status: "paused" }
-    | { readonly status: "already_terminal"; readonly current: "deleted" }
-    | { readonly status: "not_found" }
-  > {
-    const t = this.naming.scheduleTableNames(scheduleName);
-    const updated = await exec.query(
-      `UPDATE ${this.q(t.live)} SET status = 'paused' WHERE idempotency_key = $1 RETURNING id`,
-      [idempotencyKey],
-    );
-    if (updated.rowCount > 0) {
-      return { status: "paused" };
-    }
-    const archived = await exec.query(
-      `SELECT 1 FROM ${this.q(t.archive)} WHERE idempotency_key = $1 LIMIT 1`,
-      [idempotencyKey],
-    );
-    if (archived.rowCount > 0) {
-      return { status: "already_terminal", current: "deleted" };
-    }
-    return { status: "not_found" };
+  ) {
+    return pauseSchedule(this.ctx, exec, scheduleName, idempotencyKey);
   }
 
-  async pauseSchedule(
-    raw: TRaw,
-    scheduleName: string,
-    idempotencyKey: string,
-  ): Promise<
-    | { readonly status: "paused" }
-    | { readonly status: "already_terminal"; readonly current: "deleted" }
-    | { readonly status: "not_found" }
-  > {
-    return this.pauseScheduleWithExecutor(
-      this.execFor(raw),
-      scheduleName,
-      idempotencyKey,
-    );
-  }
-
-  private async resumeScheduleWithExecutor(
+  private resumeScheduleWithExecutor(
     exec: SqlExecutor,
     scheduleName: string,
     idempotencyKey: string,
     nextTickAt?: Date | null,
-  ): Promise<
-    | { readonly status: "active" }
-    | { readonly status: "already_terminal"; readonly current: "deleted" }
-    | { readonly status: "not_found" }
-  > {
-    const t = this.naming.scheduleTableNames(scheduleName);
-    const liveRes = await exec.query<{
-      id: string;
-      expression: string;
-      timezone: string;
-      next_tick_at: unknown;
-    }>(
-      `SELECT id, expression, timezone, next_tick_at
-       FROM ${this.q(t.live)}
-       WHERE idempotency_key = $1
-       FOR UPDATE`,
-      [idempotencyKey],
-    );
-    if (liveRes.rows[0]) {
-      const row = liveRes.rows[0];
-      const existingNext = toDateOrNull(row.next_tick_at);
-      let resolvedNext: Date | null;
-      if (nextTickAt !== undefined) {
-        resolvedNext = nextTickAt;
-      } else if (existingNext && existingNext.getTime() > Date.now()) {
-        resolvedNext = existingNext;
-      } else {
-        resolvedNext = getNextCronTick(row.expression, row.timezone, new Date());
-      }
-      await exec.query(
-        `UPDATE ${this.q(t.live)}
-         SET status = 'active', next_tick_at = $2::timestamptz
-         WHERE id = $1`,
-        [row.id, resolvedNext ? resolvedNext.toISOString() : null],
-      );
-      await exec.query("SELECT pg_notify($1::text, $2::text)", [
-        this.scheduleChannel(scheduleName),
-        row.id,
-      ]);
-      return { status: "active" };
-    }
-    const archived = await exec.query(
-      `SELECT 1 FROM ${this.q(t.archive)} WHERE idempotency_key = $1 LIMIT 1`,
-      [idempotencyKey],
-    );
-    if (archived.rowCount > 0) {
-      return { status: "already_terminal", current: "deleted" };
-    }
-    return { status: "not_found" };
+  ) {
+    return resumeSchedule(this.ctx, exec, scheduleName, idempotencyKey, nextTickAt);
   }
 
-  async resumeSchedule(
-    raw: TRaw,
-    scheduleName: string,
-    idempotencyKey: string,
-    nextTickAt?: Date | null,
-  ): Promise<
-    | { readonly status: "active" }
-    | { readonly status: "already_terminal"; readonly current: "deleted" }
-    | { readonly status: "not_found" }
-  > {
-    return this.resumeScheduleWithExecutor(
-      this.execFor(raw),
-      scheduleName,
-      idempotencyKey,
-      nextTickAt,
-    );
-  }
-
-  private async deleteScheduleWithExecutor(
+  private deleteScheduleWithExecutor(
     exec: SqlExecutor,
     scheduleName: string,
     idempotencyKey: string,
-  ): Promise<
-    | { readonly status: "deleted" }
-    | { readonly status: "already_terminal"; readonly current: "deleted" }
-    | { readonly status: "not_found" }
-  > {
-    const t = this.naming.scheduleTableNames(scheduleName);
-    const moved = await exec.query(
-      `WITH deleted AS (
-         DELETE FROM ${this.q(t.live)}
-         WHERE idempotency_key = $1
-         RETURNING *
-       )
-       INSERT INTO ${this.q(t.archive)} (
-         finished_at, id, idempotency_key, status, params, metadata,
-         expression, timezone, tick_index, last_tick_at, next_tick_at,
-         created_at, deleted_at
-       )
-       SELECT
-         NOW(), id, idempotency_key, 'deleted', params, metadata,
-         expression, timezone, tick_index, last_tick_at, NULL,
-         created_at, NOW()
-       FROM deleted
-       RETURNING id`,
-      [idempotencyKey],
-    );
-    if (moved.rowCount > 0) {
-      return { status: "deleted" };
-    }
-    const archived = await exec.query(
-      `SELECT 1 FROM ${this.q(t.archive)} WHERE idempotency_key = $1 LIMIT 1`,
-      [idempotencyKey],
-    );
-    if (archived.rowCount > 0) {
-      return { status: "already_terminal", current: "deleted" };
-    }
-    return { status: "not_found" };
-  }
-
-  async deleteSchedule(
-    raw: TRaw,
-    scheduleName: string,
-    idempotencyKey: string,
-  ): Promise<
-    | { readonly status: "deleted" }
-    | { readonly status: "already_terminal"; readonly current: "deleted" }
-    | { readonly status: "not_found" }
-  > {
-    return this.deleteScheduleWithExecutor(
-      this.execFor(raw),
-      scheduleName,
-      idempotencyKey,
-    );
+  ) {
+    return deleteSchedule(this.ctx, exec, scheduleName, idempotencyKey);
   }
 
   // ---------------------------------------------------------------------------
@@ -7067,117 +6690,6 @@ export class PostgresStorageBackend<TRaw> {
   ): Promise<() => Promise<void>> {
     return this.transport.listen(this.topicChannel(topicName), callback);
   }
-
-  // ---------------------------------------------------------------------------
-  // SCHEDULE RUNTIME WORKER ACTIONS
-  // ---------------------------------------------------------------------------
-
-  async claimDueSchedules(
-    scheduleName: string,
-    workerId: string,
-    leaseSeconds: number,
-    limit: number,
-  ): Promise<readonly ClaimedScheduleTask[]> {
-    if (limit <= 0) return [];
-    const t = this.naming.scheduleTableNames(scheduleName);
-
-    return this.transport.transaction(async (_raw, tx) => {
-      const claimed = await tx.query<Record<string, unknown>>(
-        `WITH candidates AS (
-           SELECT id
-           FROM ${this.q(t.live)}
-           WHERE status = 'active'
-             AND next_tick_at IS NOT NULL
-             AND next_tick_at <= NOW()
-             AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
-           ORDER BY next_tick_at ASC, id ASC
-           LIMIT $3::int
-           FOR UPDATE SKIP LOCKED
-         )
-         UPDATE ${this.q(t.live)} AS s
-         SET lease_owner = $1::text,
-             lease_expires_at = NOW() + make_interval(secs => $2::double precision)
-         FROM candidates
-         WHERE s.id = candidates.id
-         RETURNING
-           s.id,
-           s.idempotency_key,
-           s.params,
-           (s.params IS NULL) AS params_is_null,
-           s.metadata,
-           (s.metadata IS NULL) AS metadata_is_null,
-           s.expression,
-           s.timezone,
-           s.tick_index,
-           s.next_tick_at`,
-        [workerId, leaseSeconds, limit],
-      );
-
-      return claimed.rows.map((r) => ({
-        id: r.id as string,
-        scheduleName,
-        idempotencyKey: r.idempotency_key as string,
-        params: decodeJsonbValue(r.params, Boolean(r.params_is_null)),
-        metadata: decodeJsonbValue(r.metadata, Boolean(r.metadata_is_null)),
-        expression: r.expression as string,
-        timezone: r.timezone as string,
-        tickIndex: Number(r.tick_index ?? 0),
-        scheduledAt: toDate(r.next_tick_at),
-      }));
-    });
-  }
-
-  async completeScheduleTick(input: CompleteScheduleTickInput): Promise<boolean> {
-    const t = this.naming.scheduleTableNames(input.scheduleName);
-    return this.transport.transaction(async (_raw, tx) => {
-      const updated = await tx.query<{ id: string }>(
-        `UPDATE ${this.q(t.live)}
-         SET last_tick_at = $3::timestamptz,
-             next_tick_at = $4::timestamptz,
-             tick_index = tick_index + 1,
-             lease_owner = NULL,
-             lease_expires_at = NULL
-         WHERE id = $1
-           AND lease_owner = $2::text
-           AND status = 'active'
-         RETURNING id`,
-        [
-          input.scheduleId,
-          input.workerId,
-          input.scheduledAt.toISOString(),
-          input.nextScheduledAt.toISOString(),
-        ],
-      );
-      if (updated.rowCount === 0) {
-        return false;
-      }
-
-      await this.startWorkflowWithExecutor(tx, input.targetWorkflowStart);
-      return true;
-    });
-  }
-
-  async releaseScheduleLease(
-    scheduleName: string,
-    scheduleId: string,
-    workerId: string,
-  ): Promise<void> {
-    const t = this.naming.scheduleTableNames(scheduleName);
-    await this.transport.query(
-      `UPDATE ${this.q(t.live)}
-       SET lease_owner = NULL,
-           lease_expires_at = NULL
-       WHERE id = $1 AND lease_owner = $2::text`,
-      [scheduleId, workerId],
-    );
-  }
-
-  async subscribeScheduleNotify(
-    scheduleName: string,
-    callback: (payload: string) => void,
-  ): Promise<() => Promise<void>> {
-    return this.transport.listen(this.scheduleChannel(scheduleName), callback);
-  }
 }
 
 // =============================================================================
@@ -7212,9 +6724,14 @@ export function createSqlStorageDriver<TRaw>(
   tableNames: TableNameOverrides = {},
 ): BackendStorageDriver<TRaw> {
   const ctx = createBackendContext(transport, schemaName, tableNames);
+  const legacy = new PostgresStorageBackend(ctx);
   const backend: StorageBackend<TRaw> = Object.assign(
-    new PostgresStorageBackend(ctx),
+    legacy,
     queueMethods(ctx),
+    scheduleMethods(ctx, {
+      startWorkflow: (exec, input) =>
+        legacy.startWorkflowWithExecutor(exec, input),
+    }),
   );
 
   return {

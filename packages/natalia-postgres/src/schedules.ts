@@ -1,0 +1,612 @@
+import { randomUUID } from "node:crypto";
+import { sql } from "kysely";
+import type { ScheduleId, ScheduleRow, ScheduleStatus } from "natalia";
+import {
+  getNextCronTick,
+  type ScheduleCreateRecordInput,
+  type ScheduleCreateRecordResult,
+  type StorageBackend,
+  type WorkflowStartRecordInput,
+  type WorkflowStartRecordResult,
+} from "natalia/driver";
+import {
+  decodeJsonbValue,
+  pickProjected,
+  toDate,
+  toDateOrNull,
+} from "./codec";
+import type { BackendContext } from "./context";
+import {
+  advisoryXactLock,
+  jsonb,
+  notify,
+  now,
+  run,
+  secondsFromNow,
+  timestamptz,
+} from "./kysely";
+import {
+  compilePredicate,
+  compileSort,
+  selectLiveArchiveBranch,
+  type TableBranchSelection,
+  type TableColumnMap,
+} from "./predicate-compiler";
+import { scheduleDb } from "./schema";
+import type { SqlExecutor } from "./sql-transport";
+
+const SCHEDULE_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", column: "r.id", scalarType: "text" },
+  scheduleName: {
+    kind: "scalar",
+    column: "r.schedule_name",
+    scalarType: "text",
+  },
+  idempotencyKey: {
+    kind: "scalar",
+    column: "r.idempotency_key",
+    scalarType: "text",
+  },
+  status: { kind: "scalar", column: "r.status", scalarType: "text" },
+  params: { kind: "jsonb", column: "r.params" },
+  metadata: { kind: "jsonb", column: "r.metadata" },
+  expression: { kind: "scalar", column: "r.expression", scalarType: "text" },
+  timezone: { kind: "scalar", column: "r.timezone", scalarType: "text" },
+  lastTickAt: {
+    kind: "scalar",
+    column: "r.last_tick_at",
+    scalarType: "timestamptz",
+  },
+  nextTickAt: {
+    kind: "scalar",
+    column: "r.next_tick_at",
+    scalarType: "timestamptz",
+  },
+  createdAt: {
+    kind: "scalar",
+    column: "r.created_at",
+    scalarType: "timestamptz",
+  },
+  deletedAt: {
+    kind: "scalar",
+    column: "r.deleted_at",
+    scalarType: "timestamptz",
+  },
+};
+
+const SCHED_LIVE_STATUSES = new Set(["active", "paused"]);
+const SCHED_ARCHIVE_STATUSES = new Set(["deleted"]);
+
+type ScheduleMethods<TRaw> = Pick<
+  StorageBackend<TRaw>,
+  | "createSchedule"
+  | "fetchScheduleRowByKey"
+  | "findSchedules"
+  | "countSchedules"
+  | "pauseSchedule"
+  | "resumeSchedule"
+  | "deleteSchedule"
+  | "claimDueSchedules"
+  | "completeScheduleTick"
+  | "releaseScheduleLease"
+  | "subscribeScheduleNotify"
+>;
+
+type PauseScheduleResult = Awaited<
+  ReturnType<StorageBackend<unknown>["pauseSchedule"]>
+>;
+type ResumeScheduleResult = Awaited<
+  ReturnType<StorageBackend<unknown>["resumeSchedule"]>
+>;
+type DeleteScheduleResult = Awaited<
+  ReturnType<StorageBackend<unknown>["deleteSchedule"]>
+>;
+
+export interface ScheduleDeps {
+  /** Start the workflow a tick targets, inside the tick's transaction. */
+  startWorkflow(
+    exec: SqlExecutor,
+    input: WorkflowStartRecordInput,
+  ): Promise<WorkflowStartRecordResult>;
+}
+
+/**
+ * Live and deleted schedules of one definition as a single row set, aliased
+ * `r`; `branch` leaves out the side a status filter cannot match.
+ */
+function scheduleRows<TRaw>(
+  ctx: BackendContext<TRaw>,
+  scheduleName: string,
+  branch: TableBranchSelection,
+) {
+  const db = scheduleDb(ctx, scheduleName);
+  const name = sql<string>`${scheduleName}::text`;
+
+  const live = db
+    .selectFrom("live")
+    .select((eb) => [
+      "id",
+      name.as("schedule_name"),
+      "idempotency_key",
+      "status",
+      "params",
+      eb("params", "is", null).as("params_is_null"),
+      "metadata",
+      eb("metadata", "is", null).as("metadata_is_null"),
+      "expression",
+      "timezone",
+      "last_tick_at",
+      "next_tick_at",
+      "created_at",
+      sql<Date | null>`null::timestamptz`.as("deleted_at"),
+    ]);
+  const archive = db
+    .selectFrom("archive")
+    .select((eb) => [
+      "id",
+      name.as("schedule_name"),
+      "idempotency_key",
+      "status",
+      "params",
+      eb("params", "is", null).as("params_is_null"),
+      "metadata",
+      eb("metadata", "is", null).as("metadata_is_null"),
+      "expression",
+      "timezone",
+      "last_tick_at",
+      "next_tick_at",
+      "created_at",
+      eb.ref("deleted_at").$castTo<Date | null>().as("deleted_at"),
+    ]);
+
+  const rows =
+    branch === "live_only"
+      ? live
+      : branch === "archive_only"
+        ? archive
+        : live.unionAll(archive);
+  return db.selectFrom(rows.as("r"));
+}
+
+function mapScheduleRow(
+  rawRow: Record<string, unknown>,
+  fields?: Readonly<Record<string, true | undefined>>,
+): Partial<ScheduleRow> {
+  const full: ScheduleRow = {
+    id: rawRow.id as ScheduleId,
+    scheduleName: rawRow.schedule_name as string,
+    idempotencyKey: rawRow.idempotency_key as string,
+    status: rawRow.status as ScheduleStatus,
+    params: decodeJsonbValue(rawRow.params, Boolean(rawRow.params_is_null)),
+    metadata: decodeJsonbValue(
+      rawRow.metadata,
+      Boolean(rawRow.metadata_is_null),
+    ),
+    expression: rawRow.expression as string,
+    timezone: rawRow.timezone as string,
+    lastTickAt: toDateOrNull(rawRow.last_tick_at),
+    nextTickAt: toDateOrNull(rawRow.next_tick_at),
+    createdAt: toDate(rawRow.created_at),
+    deletedAt: toDateOrNull(rawRow.deleted_at),
+  };
+  return pickProjected(full, fields);
+}
+
+/** Whether a schedule with this key has been deleted. */
+async function isScheduleArchived<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  scheduleName: string,
+  idempotencyKey: string,
+): Promise<boolean> {
+  const archived = await run(
+    exec,
+    scheduleDb(ctx, scheduleName)
+      .selectFrom("archive")
+      .select((eb) => eb.lit(1).as("found"))
+      .where("idempotency_key", "=", idempotencyKey)
+      .limit(1),
+  );
+  return archived.rowCount > 0;
+}
+
+/**
+ * Create an active schedule unless one with the same idempotency key exists,
+ * live or deleted; concurrent creators of one key are serialized.
+ */
+export async function createSchedule<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  input: ScheduleCreateRecordInput,
+): Promise<ScheduleCreateRecordResult> {
+  const db = scheduleDb(ctx, input.scheduleName);
+
+  await advisoryXactLock(
+    exec,
+    `sched:${input.scheduleName}:${input.idempotencyKey}`,
+  );
+
+  const existingLive = await run(
+    exec,
+    db
+      .selectFrom("live")
+      .select("id")
+      .where("idempotency_key", "=", input.idempotencyKey)
+      .limit(1),
+  );
+  if (existingLive.rows[0]) {
+    return {
+      id: existingLive.rows[0].id,
+      idempotencyKey: input.idempotencyKey,
+      created: false,
+    };
+  }
+
+  const existingArchived = await run(
+    exec,
+    db
+      .selectFrom("archive")
+      .select("id")
+      .where("idempotency_key", "=", input.idempotencyKey)
+      .orderBy("finished_at", "desc")
+      .limit(1),
+  );
+  if (existingArchived.rows[0]) {
+    return {
+      id: existingArchived.rows[0].id,
+      idempotencyKey: input.idempotencyKey,
+      created: false,
+    };
+  }
+
+  const id = randomUUID();
+  const nextTickAt =
+    input.nextTickAt ??
+    getNextCronTick(input.expression, input.timezone, new Date());
+
+  await run(
+    exec,
+    db.insertInto("live").values({
+      id,
+      idempotency_key: input.idempotencyKey,
+      status: "active",
+      params: jsonb(input.params),
+      metadata: jsonb(input.metadata),
+      expression: input.expression,
+      timezone: input.timezone,
+      next_tick_at: timestamptz(nextTickAt),
+    }),
+  );
+  await notify(exec, ctx.channels.schedule(input.scheduleName), id);
+
+  return { id, idempotencyKey: input.idempotencyKey, created: true };
+}
+
+export async function pauseSchedule<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  scheduleName: string,
+  idempotencyKey: string,
+): Promise<PauseScheduleResult> {
+  const updated = await run(
+    exec,
+    scheduleDb(ctx, scheduleName)
+      .updateTable("live")
+      .set({ status: "paused" })
+      .where("idempotency_key", "=", idempotencyKey)
+      .returning("id"),
+  );
+  if (updated.rowCount > 0) {
+    return { status: "paused" };
+  }
+  if (await isScheduleArchived(ctx, exec, scheduleName, idempotencyKey)) {
+    return { status: "already_terminal", current: "deleted" };
+  }
+  return { status: "not_found" };
+}
+
+/**
+ * Reactivate a schedule. Its next tick is `nextTickAt` when given (`null`
+ * leaves it without one), otherwise the tick it already had if that is still
+ * ahead, otherwise the next one of its cron expression.
+ */
+export async function resumeSchedule<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  scheduleName: string,
+  idempotencyKey: string,
+  nextTickAt?: Date | null,
+): Promise<ResumeScheduleResult> {
+  const db = scheduleDb(ctx, scheduleName);
+  const live = await run(
+    exec,
+    db
+      .selectFrom("live")
+      .select(["id", "expression", "timezone", "next_tick_at"])
+      .where("idempotency_key", "=", idempotencyKey)
+      .forUpdate(),
+  );
+  const row = live.rows[0];
+  if (row) {
+    const existingNext = toDateOrNull(row.next_tick_at);
+    let resolvedNext: Date | null;
+    if (nextTickAt !== undefined) {
+      resolvedNext = nextTickAt;
+    } else if (existingNext && existingNext.getTime() > Date.now()) {
+      resolvedNext = existingNext;
+    } else {
+      resolvedNext = getNextCronTick(row.expression, row.timezone, new Date());
+    }
+    await run(
+      exec,
+      db
+        .updateTable("live")
+        .set({ status: "active", next_tick_at: timestamptz(resolvedNext) })
+        .where("id", "=", row.id),
+    );
+    await notify(exec, ctx.channels.schedule(scheduleName), row.id);
+    return { status: "active" };
+  }
+  if (await isScheduleArchived(ctx, exec, scheduleName, idempotencyKey)) {
+    return { status: "already_terminal", current: "deleted" };
+  }
+  return { status: "not_found" };
+}
+
+/** Move a schedule to the archive as deleted, with no next tick. */
+export async function deleteSchedule<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  scheduleName: string,
+  idempotencyKey: string,
+): Promise<DeleteScheduleResult> {
+  const moved = await run(
+    exec,
+    scheduleDb(ctx, scheduleName)
+      .with("deleted", (qb) =>
+        qb
+          .deleteFrom("live")
+          .where("idempotency_key", "=", idempotencyKey)
+          .returningAll(),
+      )
+      .insertInto("archive")
+      .columns([
+        "finished_at",
+        "id",
+        "idempotency_key",
+        "status",
+        "params",
+        "metadata",
+        "expression",
+        "timezone",
+        "tick_index",
+        "last_tick_at",
+        "next_tick_at",
+        "created_at",
+        "deleted_at",
+      ])
+      .expression((eb) =>
+        eb
+          .selectFrom("deleted")
+          .select([
+            now.as("finished_at"),
+            "id",
+            "idempotency_key",
+            sql<string>`'deleted'`.as("status"),
+            "params",
+            "metadata",
+            "expression",
+            "timezone",
+            "tick_index",
+            "last_tick_at",
+            eb.lit(null).as("next_tick_at"),
+            "created_at",
+            now.as("deleted_at"),
+          ]),
+      )
+      .returning("id"),
+  );
+  if (moved.rowCount > 0) {
+    return { status: "deleted" };
+  }
+  if (await isScheduleArchived(ctx, exec, scheduleName, idempotencyKey)) {
+    return { status: "already_terminal", current: "deleted" };
+  }
+  return { status: "not_found" };
+}
+
+/** Schedule records for operators, and tick claiming for schedule workers. */
+export function scheduleMethods<TRaw>(
+  ctx: BackendContext<TRaw>,
+  deps: ScheduleDeps,
+): ScheduleMethods<TRaw> {
+  return {
+    createSchedule(raw, input) {
+      return createSchedule(ctx, ctx.execFor(raw), input);
+    },
+
+    /** The schedule with this key, preferring the most recently created. */
+    async fetchScheduleRowByKey(raw, scheduleName, idempotencyKey, fields) {
+      const res = await run(
+        ctx.execFor(raw),
+        scheduleRows(ctx, scheduleName, "both")
+          .selectAll()
+          .where("r.idempotency_key", "=", idempotencyKey)
+          .orderBy("r.created_at", "desc")
+          .limit(1),
+      );
+      return res.rows[0] ? mapScheduleRow(res.rows[0], fields) : undefined;
+    },
+
+    /** Schedules matching `query`, newest first unless it sorts otherwise. */
+    async findSchedules(raw, scheduleName, query) {
+      const branch = selectLiveArchiveBranch(
+        query.where,
+        SCHED_LIVE_STATUSES,
+        SCHED_ARCHIVE_STATUSES,
+      );
+      let select = scheduleRows(ctx, scheduleName, branch)
+        .selectAll()
+        .where(compilePredicate(query.where, SCHEDULE_COLUMNS));
+
+      const order = compileSort(query.sort, SCHEDULE_COLUMNS);
+      if (order.length === 0) {
+        select = select.orderBy("r.created_at", "desc").orderBy("r.id", "asc");
+      }
+      for (const item of order) {
+        select = select.orderBy(item);
+      }
+      if (typeof query.limit === "number") {
+        select = select.limit(query.limit);
+      }
+
+      const res = await run(ctx.execFor(raw), select);
+      return res.rows.map((r) => ({
+        id: r.id,
+        idempotencyKey: r.idempotency_key,
+        row: query.fields ? mapScheduleRow(r, query.fields) : {},
+      }));
+    },
+
+    async countSchedules(raw, scheduleName, where) {
+      const branch = selectLiveArchiveBranch(
+        where,
+        SCHED_LIVE_STATUSES,
+        SCHED_ARCHIVE_STATUSES,
+      );
+      const res = await run(
+        ctx.execFor(raw),
+        scheduleRows(ctx, scheduleName, branch)
+          .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
+          .where(compilePredicate(where, SCHEDULE_COLUMNS)),
+      );
+      return Number(res.rows[0]?.cnt ?? 0);
+    },
+
+    pauseSchedule(raw, scheduleName, idempotencyKey) {
+      return pauseSchedule(ctx, ctx.execFor(raw), scheduleName, idempotencyKey);
+    },
+
+    resumeSchedule(raw, scheduleName, idempotencyKey, nextTickAt) {
+      return resumeSchedule(
+        ctx,
+        ctx.execFor(raw),
+        scheduleName,
+        idempotencyKey,
+        nextTickAt,
+      );
+    },
+
+    deleteSchedule(raw, scheduleName, idempotencyKey) {
+      return deleteSchedule(ctx, ctx.execFor(raw), scheduleName, idempotencyKey);
+    },
+
+    /**
+     * Lease up to `limit` active schedules whose tick is due to `workerId`,
+     * earliest tick first.
+     */
+    async claimDueSchedules(scheduleName, workerId, leaseSeconds, limit) {
+      if (limit <= 0) return [];
+
+      const claim = scheduleDb(ctx, scheduleName)
+        .with("candidates", (qb) =>
+          qb
+            .selectFrom("live")
+            .select("id")
+            .where("status", "=", "active")
+            .where("next_tick_at", "is not", null)
+            .where("next_tick_at", "<=", now)
+            .where((eb) =>
+              eb.or([
+                eb("lease_expires_at", "is", null),
+                eb("lease_expires_at", "<=", now),
+              ]),
+            )
+            .orderBy("next_tick_at", "asc")
+            .orderBy("id", "asc")
+            .limit(limit)
+            .forUpdate()
+            .skipLocked(),
+        )
+        .updateTable("live as s")
+        .from("candidates")
+        .set({
+          lease_owner: workerId,
+          lease_expires_at: secondsFromNow(leaseSeconds),
+        })
+        .whereRef("s.id", "=", "candidates.id")
+        .returning((eb) => [
+          "s.id",
+          "s.idempotency_key",
+          "s.params",
+          eb("s.params", "is", null).as("params_is_null"),
+          "s.metadata",
+          eb("s.metadata", "is", null).as("metadata_is_null"),
+          "s.expression",
+          "s.timezone",
+          "s.tick_index",
+          "s.next_tick_at",
+        ]);
+
+      const claimed = await ctx.transport.transaction((_raw, tx) =>
+        run(tx, claim),
+      );
+      return claimed.rows.map((r) => ({
+        id: r.id,
+        scheduleName,
+        idempotencyKey: r.idempotency_key,
+        params: decodeJsonbValue(r.params, Boolean(r.params_is_null)),
+        metadata: decodeJsonbValue(r.metadata, Boolean(r.metadata_is_null)),
+        expression: r.expression,
+        timezone: r.timezone,
+        tickIndex: Number(r.tick_index ?? 0),
+        scheduledAt: toDate(r.next_tick_at),
+      }));
+    },
+
+    /**
+     * Advance a schedule past the tick `workerId` holds and start the tick's
+     * workflow in the same transaction. Returns `false` if the worker no
+     * longer holds the schedule or it is not active.
+     */
+    async completeScheduleTick(input) {
+      const advance = scheduleDb(ctx, input.scheduleName)
+        .updateTable("live")
+        .set((eb) => ({
+          last_tick_at: timestamptz(input.scheduledAt),
+          next_tick_at: timestamptz(input.nextScheduledAt),
+          tick_index: eb("tick_index", "+", 1),
+          lease_owner: null,
+          lease_expires_at: null,
+        }))
+        .where("id", "=", input.scheduleId)
+        .where("lease_owner", "=", input.workerId)
+        .where("status", "=", "active")
+        .returning("id");
+
+      return ctx.transport.transaction(async (_raw, tx) => {
+        const updated = await run(tx, advance);
+        if (updated.rowCount === 0) {
+          return false;
+        }
+        await deps.startWorkflow(tx, input.targetWorkflowStart);
+        return true;
+      });
+    },
+
+    async releaseScheduleLease(scheduleName, scheduleId, workerId) {
+      await run(
+        ctx.transport,
+        scheduleDb(ctx, scheduleName)
+          .updateTable("live")
+          .set({ lease_owner: null, lease_expires_at: null })
+          .where("id", "=", scheduleId)
+          .where("lease_owner", "=", workerId),
+      );
+    },
+
+    subscribeScheduleNotify(scheduleName, callback) {
+      return ctx.transport.listen(ctx.channels.schedule(scheduleName), callback);
+    },
+  };
+}
