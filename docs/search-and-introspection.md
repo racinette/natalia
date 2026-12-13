@@ -195,15 +195,17 @@ const matching = await client.requests.approveRefund.find((r) =>
 | `eq(field, value)` / `ne(field, value)` | `FieldRef<T>` | Exact equality / inequality against `T` (including union members, booleans, `null`, `undefined`). |
 | `in_(field, values)` / `notIn(field, values)` | `FieldRef<T>` | Set membership / exclusion against `readonly T[]`. |
 | `gt` / `gte` / `lt` / `lte` | `FieldRef<T>` | Range comparison on homogeneous comparable scalars (`string`, `number`, `bigint`, `Date`, including nullable/optional leaves). Heterogeneous unions (such as `string \| number`) and booleans are rejected at compile time. |
-| `isNull(field)` | `FieldRef<T>` | Matches `null`; requires `null` in `T`. |
-| `isMissing(field)` | `FieldRef<T>` | Matches `undefined` (omitted JSON property); requires `undefined` in `T`. |
-| `isNullish(field)` | `FieldRef<T>` | Matches `null` or `undefined`; requires both `null` and `undefined` in `T`. |
+| `isNull(field)` | `ValueRef<T>` | Matches `null`; requires `null` in `T`. Accepts object columns as well as scalar fields (`isNull(w.result)`). |
+| `isMissing(field)` | `ValueRef<T>` | Matches `undefined` (omitted JSON property); requires `undefined` in `T`. |
+| `isNullish(field)` | `ValueRef<T>` | Matches `null` or `undefined`; requires both `null` and `undefined` in `T`. |
 | `contains(arrayField, value)` | `ArrayRef<E>` | Array contains element `value: E`. |
 | `some(arrayField, (item) => pred)` | `ArrayRef<E>` | At least one array element satisfies `pred` (supports nested objects and nested arrays). |
 | `every(arrayField, (item) => pred)` | `ArrayRef<E>` | Every array element satisfies `pred`. |
-| `asc(field)` / `desc(field)` | `FieldRef<unknown>` | Builds `{ path, direction: "asc" \| "desc" }` from a field ref. |
+| `asc(field)` / `desc(field)` | `FieldRef<T>` | A `SortKey` for the `sort` option's function form; `T` must be sortable as in the path rules below. |
 
 ### `sort` path rules
+
+`sort` takes either entries by path, `[{ path: "createdAt", direction: "desc" }]`, or a function of the row's where scope that returns `asc` / `desc` entries, `(w) => [desc(w.createdAt), asc(w.args.amount)]`. Branded ids such as `WorkflowId` are scalar fields: `eq(w.id, id)` compares ids, and `sort` accepts `"id"`.
 
 | Field shape | Allowed in `sort` (`{ path, direction }`)? |
 | --- | --- |

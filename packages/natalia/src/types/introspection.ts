@@ -1,6 +1,6 @@
 import type { HaltRecord } from "./results";
 import type {
-  SearchSort,
+  SearchSortOption,
   WhereFn,
   WhereTemplateRecord,
 } from "./search-query";
@@ -79,7 +79,7 @@ export interface FetchRowOptions<TRow> {
 export interface FindOptions<
   TWhereTemplate extends WhereTemplateRecord,
 > {
-  readonly sort?: readonly SearchSort<TWhereTemplate>[];
+  readonly sort?: SearchSortOption<TWhereTemplate>;
   readonly limit?: number;
 }
 
@@ -202,7 +202,7 @@ export type OperatorAttemptsNamespaceExternal<
 export interface HandlerAttemptFindOptions<
   TWhereTemplate extends WhereTemplateRecord = WhereTemplateRecord,
 > {
-  readonly sort?: readonly SearchSort<TWhereTemplate>[];
+  readonly sort?: SearchSortOption<TWhereTemplate>;
   readonly limit?: number;
 }
 

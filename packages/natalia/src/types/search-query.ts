@@ -19,13 +19,21 @@ const __predicateBrand: unique symbol = Symbol.for(
 ) as never;
 declare const __fieldRefBrand: unique symbol;
 declare const __arrayRefBrand: unique symbol;
+declare const __sortKeyBrand: unique symbol;
 
 export interface Predicate {
   readonly [__predicateBrand]: true;
 }
 
-export interface FieldRef<TValue> {
+/**
+ * Any position in a where scope: a field, or an object whose keys are fields.
+ * The null checks (`isNull`, `isMissing`, `isNullish`) accept one.
+ */
+export interface ValueRef<TValue> {
   readonly [__fieldRefBrand]: TValue;
+}
+
+export interface FieldRef<TValue> extends ValueRef<TValue> {
   readonly __kind: "field";
   readonly path: string;
 }
@@ -36,7 +44,12 @@ export interface ArrayRef<TElement> {
   readonly path: string;
 }
 
-type ScopeObject<T> = T extends object
+/** Values compared as a whole, including branded ids such as `WorkflowId`. */
+type ScalarValue = string | number | bigint | boolean | symbol;
+
+type ScopeObject<T> = T extends ScalarValue
+  ? never
+  : T extends object
   ? T extends readonly unknown[]
     ? never
     : T extends Date
@@ -52,7 +65,7 @@ type ObjectScope<T> = [ScopeObject<StripNullish<T>>] extends [never]
       readonly [K in keyof ScopeObject<StripNullish<T>>]-?: WhereScope<
         ScopeObject<StripNullish<T>>[K]
       >;
-    };
+    } & ValueRef<T>;
 
 export type WhereScope<TValue> = [StripNullish<TValue>] extends [
   readonly (infer TElement)[],
@@ -96,8 +109,8 @@ type HomogeneousComparable<TValue> = Extract<
             : never
   : never;
 
-type FieldValue<TField extends FieldRef<unknown>> =
-  TField extends FieldRef<infer TValue> ? TValue : never;
+type FieldValue<TField extends ValueRef<unknown>> =
+  TField extends ValueRef<infer TValue> ? TValue : never;
 
 type ArrayElement<TArray extends ArrayRef<unknown>> =
   TArray extends ArrayRef<infer TElement> ? TElement : never;
@@ -153,11 +166,13 @@ const __rawPathSymbol: unique symbol = Symbol.for(
   "natalia.whereScopePath",
 ) as never;
 
-const readRefPath = (ref: { readonly path: string }): string => {
-  const viaSymbol = (
-    ref as { readonly [__rawPathSymbol]?: string; readonly path: string }
-  )[__rawPathSymbol];
-  return typeof viaSymbol === "string" ? viaSymbol : ref.path;
+const readRefPath = (ref: object): string => {
+  const viaSymbol = (ref as { readonly [__rawPathSymbol]?: string })[
+    __rawPathSymbol
+  ];
+  return typeof viaSymbol === "string"
+    ? viaSymbol
+    : (ref as { readonly path: string }).path;
 };
 
 export const eq = <TField extends FieldRef<unknown>>(
@@ -208,16 +223,16 @@ export const lte = <TField extends FieldRef<unknown>>(
 ): Predicate =>
   wrapNode({ kind: "lte", path: readRefPath(field), value });
 
-export const isNull = <TField extends FieldRef<unknown>>(
+export const isNull = <TField extends ValueRef<unknown>>(
   field: TField & (null extends FieldValue<TField> ? unknown : never),
 ): Predicate => wrapNode({ kind: "eq", path: readRefPath(field), value: null });
 
-export const isMissing = <TField extends FieldRef<unknown>>(
+export const isMissing = <TField extends ValueRef<unknown>>(
   field: TField & (undefined extends FieldValue<TField> ? unknown : never),
 ): Predicate =>
   wrapNode({ kind: "eq", path: readRefPath(field), value: undefined });
 
-export const isNullish = <TField extends FieldRef<unknown>>(
+export const isNullish = <TField extends ValueRef<unknown>>(
   field: TField &
     (null extends FieldValue<TField> ? unknown : never) &
     (undefined extends FieldValue<TField> ? unknown : never),
@@ -276,7 +291,9 @@ type SortComparablePath<TTemplate, TPath extends string> = PathValue<
 
 type JoinPath<L extends string, R extends string> = `${L}.${R}`;
 
-type ObjectKeys<T> = T extends object
+type ObjectKeys<T> = T extends ScalarValue
+  ? never
+  : T extends object
   ? T extends readonly unknown[]
     ? never
     : T extends Date
@@ -284,7 +301,9 @@ type ObjectKeys<T> = T extends object
       : Extract<keyof T, string>
   : never;
 
-type Descend<T, K extends string> = T extends object
+type Descend<T, K extends string> = T extends ScalarValue
+  ? never
+  : T extends object
   ? K extends keyof T
     ? T[K]
     : never
@@ -315,25 +334,47 @@ export type SearchSort<TTemplate extends WhereTemplateRecord> = {
   readonly direction: SearchSortDirection;
 };
 
+/** A sort entry built by {@link asc} or {@link desc} from a comparable field. */
+export interface SortKey<TDirection extends SearchSortDirection = SearchSortDirection> {
+  readonly [__sortKeyBrand]: true;
+  readonly path: string;
+  readonly direction: TDirection;
+}
+
+/**
+ * The `sort` option: entries by path, or a function of the row's where scope
+ * that returns `asc(field)` / `desc(field)` entries.
+ */
+export type SearchSortOption<TTemplate extends WhereTemplateRecord> =
+  | readonly SearchSort<TTemplate>[]
+  | ((scope: WhereScope<TTemplate>) => readonly SortKey[]);
+
 export interface SearchQuery<TTemplate extends WhereTemplateRecord> {
   readonly where?: Predicate;
-  readonly sort?: readonly SearchSort<TTemplate>[];
+  readonly sort?: SearchSortOption<TTemplate>;
   readonly limit?: number;
 }
 
-export const asc = (
-  field: FieldRef<unknown>,
-): { readonly path: string; readonly direction: "asc" } => ({
-  path: readRefPath(field),
-  direction: "asc",
-});
+type ComparableFieldRef<TField extends FieldRef<unknown>> = TField &
+  ([HomogeneousComparable<FieldValue<TField>>] extends [never] ? never : unknown);
 
-export const desc = (
-  field: FieldRef<unknown>,
-): { readonly path: string; readonly direction: "desc" } => ({
-  path: readRefPath(field),
-  direction: "desc",
-});
+export const asc = <TField extends FieldRef<unknown>>(
+  field: ComparableFieldRef<TField>,
+): SortKey<"asc"> =>
+  ({ path: readRefPath(field), direction: "asc" }) as SortKey<"asc">;
+
+export const desc = <TField extends FieldRef<unknown>>(
+  field: ComparableFieldRef<TField>,
+): SortKey<"desc"> =>
+  ({ path: readRefPath(field), direction: "desc" }) as SortKey<"desc">;
+
+/** The sort entries a `sort` option describes. */
+export const resolveSortOption = (
+  sort: unknown,
+): readonly { readonly path: string; readonly direction: SearchSortDirection }[] | undefined =>
+  typeof sort === "function"
+    ? (sort as (scope: unknown) => readonly SortKey[])(createWhereScopeProxy(""))
+    : (sort as readonly { readonly path: string; readonly direction: SearchSortDirection }[] | undefined);
 
 // -----------------------------------------------------------------------------
 // Scope proxy helper for runtime builders (internal).

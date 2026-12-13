@@ -17,12 +17,10 @@ import {
 } from "../../src/search";
 import { scenarios, type ConformanceTarget } from "./harness";
 import {
-  idRef,
   keySetWhere,
   keysWhere,
   withCatalog,
   withOutcomes,
-  type CatalogRow,
   type CatalogWhere,
 } from "./search-fixtures";
 
@@ -40,10 +38,10 @@ export function searchRowScenarios(target: ConformanceTarget): void {
         const a = await idOf("a");
         const d = await idOf("d");
         assert.notEqual(a, d);
-        assert.deepEqual(await keySetWhere(engine, (w) => eq(idRef(w.id), a)), ["a"]);
-        assert.deepEqual(await keySetWhere(engine, (w) => in_(idRef(w.id), [a, d])), ["a", "d"]);
-        assert.deepEqual(await keySetWhere(engine, (w) => notIn(idRef(w.id), [a, d])), ["b", "c"]);
-        assert.deepEqual(await keySetWhere(engine, (w) => ne(idRef(w.id), a)), ["b", "c", "d"]);
+        assert.deepEqual(await keySetWhere(engine, (w) => eq(w.id, a)), ["a"]);
+        assert.deepEqual(await keySetWhere(engine, (w) => in_(w.id, [a, d])), ["a", "d"]);
+        assert.deepEqual(await keySetWhere(engine, (w) => notIn(w.id, [a, d])), ["b", "c"]);
+        assert.deepEqual(await keySetWhere(engine, (w) => ne(w.id, a)), ["b", "c", "d"]);
       });
     });
 
@@ -227,7 +225,7 @@ export function searchRowScenarios(target: ConformanceTarget): void {
     scenario("isNull on result matches workflows without a result", async (driver) => {
       await withOutcomes(driver, async (engine) => {
         const where: CatalogWhere = (w) =>
-          isNull(w.result as unknown as FieldRef<CatalogRow["result"]>);
+          isNull(w.result);
         assert.deepEqual(await keySetWhere(engine, where), ["failed", "halted", "waiting"]);
       });
     });
@@ -235,7 +233,7 @@ export function searchRowScenarios(target: ConformanceTarget): void {
     scenario("isNull on error matches workflows that did not fail", async (driver) => {
       await withOutcomes(driver, async (engine) => {
         const where: CatalogWhere = (w) =>
-          isNull(w.error as unknown as FieldRef<CatalogRow["error"]>);
+          isNull(w.error);
         assert.deepEqual(await keySetWhere(engine, where), ["done1", "done2", "halted", "waiting"]);
         assert.deepEqual(await keySetWhere(engine, (w) => eq(w.error.message, "rejected")), ["failed"]);
       });

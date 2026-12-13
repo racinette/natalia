@@ -9,7 +9,7 @@ import type {
   SearchSort,
   WhereTemplateRecord,
 } from "../types";
-import { createWhereScopeProxy } from "../types/search-query";
+import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
 import { splitFieldPath } from "./field-path";
 
 type InternalComparisonKind =
@@ -279,7 +279,7 @@ export function createStepAttemptsReadNamespace(
     let matched = ordered.filter((row) => evaluatePredicateInMemory(row, pred));
     matched = sortRowsInMemory(
       matched,
-      opts?.sort as readonly SearchSort<WhereTemplateRecord>[] | undefined,
+      resolveSortOption(opts?.sort) as readonly SearchSort<WhereTemplateRecord>[] | undefined,
     );
     if (typeof opts?.limit === "number") {
       matched = matched.slice(0, Math.max(0, opts.limit));

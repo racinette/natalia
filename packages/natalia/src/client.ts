@@ -62,7 +62,7 @@ import type {
   WorkflowRow,
 } from "./types";
 import type { StandardSchemaV1 } from "./types/standard-schema";
-import { createWhereScopeProxy } from "./types/search-query";
+import { createWhereScopeProxy, resolveSortOption } from "./types/search-query";
 import {
   getNextCronTick,
   parseCronExpression,
@@ -164,7 +164,7 @@ function parseFindArguments<TWhere extends WhereTemplateRecord>(
   return {
     querySpec: {
       where,
-      sort: opts?.sort,
+      sort: resolveSortOption(opts?.sort),
       limit: opts?.limit,
       fields: opts?.fields,
     },

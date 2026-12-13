@@ -4,10 +4,9 @@ import {
   WorkflowEngine,
   defineWorkflow,
   type FindOptions,
-  type WorkflowId,
   type WorkflowRow,
 } from "../../src";
-import type { FieldRef, WhereFn } from "../../src/search";
+import type { WhereFn } from "../../src/search";
 import { FAST_POLLING, eventually, type ConformanceDriver } from "./harness";
 
 const catalogArgs = z.object({
@@ -96,9 +95,6 @@ export type CatalogWhere = WhereFn<CatalogRow>;
  * branded string, which `WhereScope` maps to an object scope instead of a
  * leaf, so the column cannot be passed to an operator without this cast.
  */
-export const idRef = (id: unknown): FieldRef<WorkflowId> =>
-  id as FieldRef<WorkflowId>;
-
 export function createSearchEngine(driver: ConformanceDriver) {
   return new WorkflowEngine({
     driver,

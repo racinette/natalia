@@ -12,17 +12,12 @@ import { scenarios, type ConformanceTarget } from "./harness";
 import {
   NEVER_DUE,
   createSearchEngine,
-  idRef,
   keySetWhere,
   keysWhere,
   withCatalog,
   withOutcomes,
 } from "./search-fixtures";
 
-/**
- * Workflow ids are random, so a handle grounded by identity cannot know its
- * id without reading storage; it reports an empty string instead.
- */
 export function searchResultScenarios(target: ConformanceTarget): void {
   scenarios(target, "Search: sort and limit", (scenario) => {
     scenario("sorts by a JSON number numerically, ascending and descending", async (driver) => {
@@ -221,6 +216,19 @@ export function searchResultScenarios(target: ConformanceTarget): void {
           { path: "args.amount", direction: "desc" },
           { path: "createdAt", direction: "desc" },
         ]);
+      });
+    });
+
+    scenario("sort takes asc and desc entries from the row's scope", async (driver) => {
+      await withCatalog(driver, async (engine) => {
+        assert.deepEqual(
+          await keysWhere(engine, whereTrue, { sort: (w) => [asc(w.args.amount)] }),
+          ["d", "a", "b", "c"],
+        );
+        assert.deepEqual(
+          await keysWhere(engine, whereTrue, { sort: (w) => [desc(w.args.amount)] }),
+          ["c", "b", "a", "d"],
+        );
       });
     });
   });
@@ -454,7 +462,7 @@ export function searchResultScenarios(target: ConformanceTarget): void {
         assert.ok(live && settled);
         assert.equal(settled.id, live.id);
         assert.equal(settled.createdAt.getTime(), live.createdAt.getTime());
-        assert.deepEqual(await keySetWhere(engine, (w) => eq(idRef(w.id), live.id)), ["waiting"]);
+        assert.deepEqual(await keySetWhere(engine, (w) => eq(w.id, live.id)), ["waiting"]);
       });
     });
   });

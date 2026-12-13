@@ -10,7 +10,7 @@ import type {
   StorageDriver,
 } from "../types";
 import { RequestHandlerDeclaredError } from "../types/results";
-import { createWhereScopeProxy } from "../types/search-query";
+import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
 import {
@@ -126,7 +126,7 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
         { requestId },
         {
           where,
-          sort: opts?.sort,
+          sort: resolveSortOption(opts?.sort),
           limit: opts?.limit,
           fields: opts?.fields,
         },
