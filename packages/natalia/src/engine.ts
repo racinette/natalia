@@ -165,6 +165,8 @@ export class WorkflowEngine<
   private unlistenWakeup: (() => Promise<void>) | null = null;
   private scheduleDispatcher: RunningScheduleDispatcher | null = null;
   private pumpInProgress = false;
+  /** The pump pass in progress, which shutdown waits for. */
+  private pumpPass: Promise<void> = Promise.resolve();
   private pumpRequested = false;
   private isStarted = false;
   private isShutdown = false;
@@ -305,6 +307,10 @@ export class WorkflowEngine<
       await unlisten();
     }
 
+    // A pump pass still claiming registers its runs or hands back what it
+    // claimed; either way its claims are accounted for below.
+    await this.pumpPass;
+
     for (const active of this.activeRuns.values()) {
       active.abort.abort();
     }
@@ -365,7 +371,7 @@ export class WorkflowEngine<
       return;
     }
     this.pumpInProgress = true;
-    void this.pumpLoop().finally(() => {
+    this.pumpPass = this.pumpLoop().finally(() => {
       this.pumpInProgress = false;
       if (this.pumpRequested && !this.isShutdown) {
         this.pumpRequested = false;
@@ -407,8 +413,19 @@ export class WorkflowEngine<
           availableSlots,
         );
 
+        if (this.isShutdown) {
+          // Claimed as the engine began shutting down: hand the leases back
+          // so another engine need not wait for them to expire.
+          await Promise.all(
+            claimed.map((snapshot) =>
+              backend
+                .releaseWorkflowLease(wfName, snapshot.id, snapshot.leaseEpoch)
+                .catch(() => undefined),
+            ),
+          );
+          return;
+        }
         for (const snapshot of claimed) {
-          if (this.isShutdown) return;
           const runAbort = new AbortController();
           const runSigtermAbort = new AbortController();
           const compSkipAborts = new Map<string, AbortController>();

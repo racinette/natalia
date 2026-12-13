@@ -269,7 +269,9 @@ export function queueScenarios(target: ConformanceTarget): void {
             retryPolicy: { maxAttempts: null, intervalSeconds: 0.03, backoffRate: 1 },
           },
         );
-        await enqueue(engine, "ttl-retry", [{ id: "doomed", ttl: 0.15 }]);
+        // Long enough to be claimed and retried under load; short enough
+        // that the retries outlast it.
+        await enqueue(engine, "ttl-retry", [{ id: "doomed", ttl: 0.6 }]);
         const deadLetter = await onlyDeadLetter(engine);
         assert.equal(deadLetter.row.reason, "ttl_expired");
         assert.ok(calls >= 2, `handler ran ${calls} time(s)`);

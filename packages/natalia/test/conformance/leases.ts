@@ -7,7 +7,18 @@ import {
   defineStep,
   defineWorkflow,
 } from "../../src";
-import { FAST_POLLING, eventually, scenarios, type ConformanceTarget } from "./harness";
+import {
+  STORAGE_BACKEND_SYMBOL,
+  getStorageBackend,
+  type StorageBackend,
+} from "../../src/internal/storage-backend";
+import {
+  FAST_POLLING,
+  eventually,
+  scenarios,
+  type ConformanceDriver,
+  type ConformanceTarget,
+} from "./harness";
 
 const LEASE_SECONDS = 1;
 /** Long enough that an unrenewed lease runs out more than once. */
@@ -71,6 +82,57 @@ const booking = defineWorkflow({
   },
 });
 
+/**
+ * A view of `driver` whose workflow claims, once `hold()` is called, take
+ * effect in storage but reach the engine only when `release()` is called.
+ */
+function heldClaims(driver: ConformanceDriver) {
+  const backend = getStorageBackend(driver);
+  let holding = false;
+  let claimedWhileHolding: () => void = () => undefined;
+  const claimHeld = new Promise<void>((resolve) => {
+    claimedWhileHolding = resolve;
+  });
+  let releaseHeld: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => {
+    releaseHeld = resolve;
+  });
+  const gated = new Proxy(backend, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (property !== "claimEligibleWorkflows" || typeof value !== "function") {
+        return value;
+      }
+      return async (...args: unknown[]) => {
+        const claimed = (await (value as (...a: unknown[]) => Promise<unknown[]>).apply(
+          target,
+          args,
+        )) as unknown[];
+        if (holding && claimed.length > 0) {
+          claimedWhileHolding();
+          await released;
+        }
+        return claimed;
+      };
+    },
+  }) as StorageBackend<unknown>;
+  const view = new Proxy(driver, {
+    get(target, property, receiver) {
+      if (property === STORAGE_BACKEND_SYMBOL) return gated;
+      if (property === "close") return async () => undefined;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  return {
+    driver: view,
+    hold: () => {
+      holding = true;
+    },
+    claimHeld,
+    release: () => releaseHeld(),
+  };
+}
+
 const FAST_RETRY = { maxAttempts: 5, intervalSeconds: 0.02, backoffRate: 1 } as const;
 
 export function leaseScenarios(target: ConformanceTarget): void {
@@ -115,6 +177,50 @@ export function leaseScenarios(target: ConformanceTarget): void {
         assert.equal(runs, 1);
       } finally {
         await engine.shutdown();
+      }
+    });
+
+    scenario("a workflow claimed as its engine shuts down is handed back, not held for the lease", async (driver) => {
+      const workflow = defineWorkflow({
+        name: "conf-leases-claimed-at-shutdown",
+        args: idArgs,
+        metadata: z.undefined(),
+        result: z.string(),
+        identity: identity("conf-leases-claimed-at-shutdown"),
+        async execute(ctx) {
+          return ctx.args.id;
+        },
+      });
+      const engineOn = (on: ConformanceDriver) =>
+        new WorkflowEngine({
+          driver: on,
+          workflows: { workflow },
+          gcIntervalSeconds: null,
+          polling: FAST_POLLING,
+          leaseSeconds: 60,
+        });
+      const claims = heldClaims(driver);
+      const first = engineOn(claims.driver);
+      const second = engineOn(driver);
+      await first.start();
+      try {
+        claims.hold();
+        await first.workflows.workflow.start({ id: "a" }, { metadata: undefined });
+        await claims.claimHeld;
+        const stopping = first.shutdown();
+        await sleep(20);
+        claims.release();
+        await stopping;
+
+        await second.start();
+        const result = await second.workflows.workflow
+          .get({ id: "a" })
+          .wait({ signal: AbortSignal.timeout(5_000) });
+        assert.deepEqual(result, { ok: true, status: "completed", data: "a" });
+      } finally {
+        claims.release();
+        await first.shutdown();
+        await second.shutdown();
       }
     });
 
