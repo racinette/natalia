@@ -833,6 +833,8 @@ export function createRequestOps(
       await store.enter(raw);
       const t = tablesOf(store, requestName);
       const r = t.live.get(requestId);
+      // An already-manual request keeps its escalation and attempt history.
+      if (r?.status === "manual") return { status: "manual" };
       if (r) {
         const now = store.nowMs();
         r.status = "manual";
@@ -1047,6 +1049,8 @@ export function createRequestOps(
       const compId = resolveCompId(t, lookup);
       if (compId === undefined) return { status: "not_found" };
       const c = t.compLive.get(compId);
+      // An already-manual compensation keeps its escalation and attempt history.
+      if (c?.status === "manual") return { status: "manual" };
       if (c) {
         const now = store.nowMs();
         c.status = "manual";

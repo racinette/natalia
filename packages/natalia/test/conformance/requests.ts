@@ -589,13 +589,6 @@ export function requestScenarios(target: ConformanceTarget): void {
           assert.deepEqual((await request.fetchRow())?.manualAt, manualAt);
         });
       },
-      {
-        knownFailures: {
-          memory: "escalateRequestToManual has no status guard: every call appends an attempt",
-          pglite: "escalateRequestToManual has no status guard: every call appends an attempt",
-          postgres: "escalateRequestToManual has no status guard: every call appends an attempt",
-        },
-      },
     );
 
     scenario("escalateToManual reports already_terminal for a resolved or cancelled request", async (driver) => {

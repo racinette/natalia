@@ -754,6 +754,15 @@ export function requestCompensationScenarios(target: ConformanceTarget): void {
           [{ code: "LockBusy", message: "operator hold" }],
         );
 
+        // Escalating again keeps the first escalation as the only record.
+        const manualAt = (await compensation.fetchRow())?.manualAt;
+        assert.deepEqual(
+          await compensation.escalateToManual({ message: "second hold" }),
+          { status: "manual" },
+        );
+        assert.equal(await compensation.attempts.count(({ manual }) => eq(manual, true)), 1);
+        assert.deepEqual((await compensation.fetchRow())?.manualAt, manualAt);
+
         assert.deepEqual(await compensation.skip({ released: false }), {
           status: "skipped",
         });

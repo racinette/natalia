@@ -1013,6 +1013,7 @@ export function requestMethods<TRaw>(
             manual_at: eb.fn.coalesce("manual_at", now),
           }))
           .where("id", "=", requestId)
+          .where("status", "!=", "manual")
           .returning("attempt_count"),
       );
 
@@ -1042,6 +1043,17 @@ export function requestMethods<TRaw>(
         await notify(exec, ctx.channels.request("ntra", requestName), requestId);
         return { status: "manual" };
       }
+
+      // An already-manual request keeps its escalation and attempt history.
+      const manual = await run(
+        exec,
+        db
+          .selectFrom("live")
+          .select("id")
+          .where("id", "=", requestId)
+          .where("status", "=", "manual"),
+      );
+      if (manual.rows[0]) return { status: "manual" };
 
       const arch = await run(exec, archivedRequestStatus(db, requestId));
       if (arch.rows[0]) {

@@ -777,6 +777,7 @@ export function requestCompensationMethods<TRaw>(
             manual_at: eb.fn.coalesce("manual_at", now),
           }))
           .where(column, "=", value)
+          .where("status", "!=", "manual")
           .returning(["id", "request_id"]),
       );
 
@@ -808,6 +809,17 @@ export function requestCompensationMethods<TRaw>(
         await notify(exec, ctx.channels.request("ntrca", requestName), comp.id);
         return { status: "manual" };
       }
+
+      // An already-manual compensation keeps its escalation and attempt history.
+      const manual = await run(
+        exec,
+        db
+          .selectFrom("comp_live")
+          .select("id")
+          .where(column, "=", value)
+          .where("status", "=", "manual"),
+      );
+      if (manual.rows[0]) return { status: "manual" };
 
       const arch = await run(exec, archivedCompStatus(db, lookup));
       if (arch.rows[0]) {
