@@ -19,9 +19,6 @@ import {
 import { combinatorScenarios } from "./scopes-combinators";
 import { selectScenarios } from "./scopes-select";
 
-const NESTED_CANCEL_HANG =
-  "hangs: the nested scope awaits its callback before cancelling the entry that callback is joining";
-
 export function scopeScenarios(target: ConformanceTarget): void {
   scenarios(target, "Scopes and join", (scenario) => {
     scenario("a scope returns the value its callback returns", async (driver) => {
@@ -353,12 +350,6 @@ export function scopeScenarios(target: ConformanceTarget): void {
       } finally {
         await engine.shutdown();
       }
-    }, {
-      knownFailures: {
-        memory: NESTED_CANCEL_HANG,
-        pglite: NESTED_CANCEL_HANG,
-        postgres: NESTED_CANCEL_HANG,
-      },
     });
 
     scenario("two concurrent scopes with the same name halt the workflow with ScopeNameCollisionError", async (driver) => {

@@ -5619,13 +5619,15 @@ async function executeWorkflowInstance<TRaw>(
           if (cancelledByOuter) return;
           cancelledByOuter = true;
           localScopeAbort.abort();
-          if (execPromise) {
-            await execPromise.catch(() => undefined);
-          }
+          // Cancel the entries first, joined ones included: the callback may
+          // be waiting on one, and only then can it return.
           for (const ctrl of activeControls) {
-            if (!ctrl.isConsumed()) {
+            if (!ctrl.isSettled()) {
               await ctrl.cancelByScopeExit();
             }
+          }
+          if (execPromise) {
+            await execPromise.catch(() => undefined);
           }
         },
         makeScopeHandle() {
