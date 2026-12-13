@@ -1,4 +1,4 @@
-import { sql, type Kysely } from "kysely";
+import { sql, type Kysely, type RawBuilder } from "kysely";
 import type {
   PrimitivePlaneTarget,
   StorageBackend,
@@ -9,7 +9,7 @@ import type {
 import type { ChannelSendResult } from "natalia";
 import { decodeJsonbValue } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run } from "./kysely";
+import { jsonb, notify, now, run, secondsFromNow, timestamptz } from "./kysely";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { wakeWorkflow } from "./workflow-wake";
@@ -343,7 +343,7 @@ async function writePopState(
   newLastSeq: number,
   rootLease: {
     readonly lease_owner: string | null;
-    readonly lease_expires_at: string | null;
+    readonly lease_expires_at: RawBuilder<Date | null>;
     readonly wake_at?: string | null;
   },
 ): Promise<void> {
@@ -591,10 +591,10 @@ export function primitiveMethods<TRaw>(
         const finalEvents: WorkflowNewEventInput[] = [...input.precedingEvents];
         let newLastSeq = input.currentSeq;
 
-        const leaseExpiresIso =
+        const leaseExpiresAt =
           input.leaseOwner !== null && input.leaseSeconds !== null
-            ? new Date(atMs + input.leaseSeconds * 1000).toISOString()
-            : null;
+            ? secondsFromNow(input.leaseSeconds)
+            : timestamptz(null);
 
         if (msgRow) {
           await run(
@@ -617,7 +617,7 @@ export function primitiveMethods<TRaw>(
           // Only a root workflow's own pop clears its wake time.
           await writePopState(tx, db, input, ids, newLastSeq, {
             lease_owner: input.leaseOwner,
-            lease_expires_at: leaseExpiresIso,
+            lease_expires_at: leaseExpiresAt,
             ...(target.kind === "workflow" ? { wake_at: null } : {}),
           });
 
@@ -673,7 +673,7 @@ export function primitiveMethods<TRaw>(
         const park = input.parkIfEmpty;
         await writePopState(tx, db, input, ids, newLastSeq, {
           lease_owner: park ? null : input.leaseOwner,
-          lease_expires_at: park ? null : leaseExpiresIso,
+          lease_expires_at: park ? timestamptz(null) : leaseExpiresAt,
           wake_at: park ? park.wakeAt.toISOString() : null,
         });
 

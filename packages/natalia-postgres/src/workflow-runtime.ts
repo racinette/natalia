@@ -317,8 +317,8 @@ export function workflowRuntimeMethods<TRaw>(
       return ctx.transport.transaction(async (_raw, tx) => {
         const leaseExpiresAt =
           input.leaseOwner !== null && input.leaseSeconds !== null
-            ? new Date(Date.now() + input.leaseSeconds * 1000)
-            : null;
+            ? secondsFromNow(input.leaseSeconds)
+            : timestamptz(null);
 
         const updated = await run(
           tx,
@@ -327,7 +327,7 @@ export function workflowRuntimeMethods<TRaw>(
             .set({
               last_seq: input.newLastSeq,
               lease_owner: input.leaseOwner,
-              lease_expires_at: timestamptz(leaseExpiresAt),
+              lease_expires_at: leaseExpiresAt,
               wake_at: timestamptz(input.wakeAt ? input.wakeAt : null),
               attributes: jsonb(input.attributes),
               events: jsonb(input.events),
