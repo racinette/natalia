@@ -56,6 +56,28 @@ export const accountBillingSchedule = defineSchedule({
 });
 ```
 
+## Cron expressions
+
+Expressions use standard cron syntax: five fields, `minute hour day-of-month month day-of-week`, or six with a leading `second` field. A five-field expression ticks on second 0 of each matching minute.
+
+| Field | Values | Names |
+|---|---|---|
+| `second` (six fields only) | 0–59 | |
+| `minute` | 0–59 | |
+| `hour` | 0–23 | |
+| `day-of-month` | 1–31 | |
+| `month` | 1–12 | `JAN`–`DEC` |
+| `day-of-week` | 0–7 (0 and 7 are Sunday) | `SUN`–`SAT` |
+
+Each field takes `*`, a value, a range `a-b`, a step `*/n` or `a-b/n`, or a comma-separated list of these. When both `day-of-month` and `day-of-week` are restricted, a day matches if either does. Times are wall-clock times in the schedule's IANA `timezone`. A wall-clock time that a daylight-saving change skips does not fire that day, and one that it repeats fires on both occurrences.
+
+```text
+0 9 * * MON-FRI      09:00:00 on weekdays
+*/15 * * * *         every 15 minutes
+30 */5 * * * *       second 30 of every fifth minute
+*/10 * * * * *       every 10 seconds
+```
+
 `tick.scheduledAt` is always the **nominal cron slot timestamp** rather than the wall-clock time at which a worker claimed the schedule. Failover or delayed firing therefore derives the exact same target workflow identity and attaches idempotently without duplicating runs.
 
 If the target workflow omits `deriveIdentity`, `start` must also return `identity` for that tick's workflow start.

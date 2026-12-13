@@ -337,6 +337,26 @@ export function scheduleScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("starts a six-field schedule's workflow on each matching second", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        const { handle } = await engine.schedules[DIGEST].create(
+          { zone: "UTC", expression: "* * * * * *" },
+          { metadata: { owner: "ops" }, identity: { name: "every-second" } },
+        );
+        const row = await handle.fetchRow();
+        assert.equal(row?.nextTickAt?.getUTCMilliseconds(), 0);
+
+        const deadline = Date.now() + 6_000;
+        while ((await engine.workflows.run.count()) < 2) {
+          assert.ok(Date.now() < deadline, "the schedule did not tick twice within 6s");
+          await pause(50);
+        }
+        const runs = await engine.workflows.run.find({ fields: { args: true } });
+        const slots = runs.map((run) => Date.parse(run.row.args.slot)).sort();
+        assert.equal(slots[1]! - slots[0]!, 1000);
+      });
+    });
+
     scenario("rejects a schedule with an invalid cron expression or timezone", async (driver) => {
       await withEngine(driver, async (engine) => {
         const digests = engine.schedules[DIGEST];

@@ -1,7 +1,8 @@
 /**
- * Zero-dependency 5-field cron parser and IANA timezone next-tick calculator.
+ * Zero-dependency cron parser and IANA timezone next-tick calculator.
  *
- * Format: `<minute> <hour> <day-of-month> <month> <day-of-week>`
+ * Format: `[<second>] <minute> <hour> <day-of-month> <month> <day-of-week>`
+ * - `second`: 0..59, optional; five fields mean second 0
  * - `minute`: 0..59
  * - `hour`:   0..23
  * - `dom`:    1..31
@@ -14,6 +15,7 @@
 
 export interface ParsedCronExpression {
   readonly source: string;
+  readonly seconds: readonly number[];
   readonly minutes: readonly number[];
   readonly hours: readonly number[];
   readonly daysOfMonth: readonly number[];
@@ -175,20 +177,17 @@ export function parseCronExpression(expression: string): ParsedCronExpression {
   if (cached) return cached;
 
   const fields = trimmed.split(/\s+/);
-  if (fields.length !== 5) {
+  if (fields.length !== 5 && fields.length !== 6) {
     throw new Error(
-      `Invalid cron expression "${expression}": expected 5 fields (minute hour dom month dow), got ${fields.length}`,
+      `Invalid cron expression "${expression}": expected 5 fields (minute hour dom month dow) or 6 (second minute hour dom month dow), got ${fields.length}`,
     );
   }
 
-  const [minField, hourField, domField, monthField, dowField] = fields as [
-    string,
-    string,
-    string,
-    string,
-    string,
-  ];
+  const [secField, minField, hourField, domField, monthField, dowField] = (
+    fields.length === 6 ? fields : ["0", ...fields]
+  ) as [string, string, string, string, string, string];
 
+  const seconds = parseCronField(secField, 0, 59);
   const minutes = parseCronField(minField, 0, 59);
   const hours = parseCronField(hourField, 0, 23);
   const daysOfMonth = parseCronField(domField, 1, 31);
@@ -196,6 +195,7 @@ export function parseCronExpression(expression: string): ParsedCronExpression {
   const daysOfWeek = parseCronField(dowField, 0, 6, DOW_NAMES, true);
 
   if (
+    seconds.length === 0 ||
     minutes.length === 0 ||
     hours.length === 0 ||
     daysOfMonth.length === 0 ||
@@ -207,6 +207,7 @@ export function parseCronExpression(expression: string): ParsedCronExpression {
 
   const parsed: ParsedCronExpression = {
     source: trimmed,
+    seconds,
     minutes,
     hours,
     daysOfMonth,
@@ -341,9 +342,10 @@ const MINUTE_MS = 60_000;
 /**
  * Compute the first nominal cron tick STRICTLY after `afterDate` in `timezone`.
  *
- * Always aligned to whole minutes (`seconds === 0`, `milliseconds === 0`).
- * Searches up to 8 years ahead (covers leap years including century boundaries)
- * and throws if the expression cannot match any calendar date (e.g. Feb 30).
+ * Ticks fall on whole seconds (on second 0 of the minute for a five-field
+ * expression). Searches up to 8 years ahead (covers leap years including
+ * century boundaries) and throws if the expression cannot match any calendar
+ * date (e.g. Feb 30).
  */
 export function getNextCronTick(
   expressionOrParsed: string | ParsedCronExpression,
@@ -358,9 +360,32 @@ export function getNextCronTick(
   const tz = timezone || "UTC";
   validateTimezone(tz);
 
-  // First whole minute strictly after `afterDate`
-  let candidateMs =
-    Math.floor(afterDate.getTime() / MINUTE_MS) * MINUTE_MS + MINUTE_MS;
+  const afterMs = afterDate.getTime();
+  const minuteStartMs = Math.floor(afterMs / MINUTE_MS) * MINUTE_MS;
+
+  // A later second of the minute `afterDate` falls in, if that minute matches.
+  const sameMinute = firstMatchingMinute(parsed, tz, minuteStartMs, afterDate);
+  if (sameMinute === minuteStartMs) {
+    for (const second of parsed.seconds) {
+      const tickMs = minuteStartMs + second * 1000;
+      if (tickMs > afterMs) return new Date(tickMs);
+    }
+  }
+  const nextMinute =
+    sameMinute === minuteStartMs
+      ? firstMatchingMinute(parsed, tz, minuteStartMs + MINUTE_MS, afterDate)
+      : sameMinute;
+  return new Date(nextMinute + parsed.seconds[0]! * 1000);
+}
+
+/** The first whole minute at or after `fromMs` that the expression matches. */
+function firstMatchingMinute(
+  parsed: ParsedCronExpression,
+  tz: string,
+  fromMs: number,
+  afterDate: Date,
+): number {
+  let candidateMs = fromMs;
 
   // Search ceiling: 8 years + 2 days ahead
   const maxMs = candidateMs + (8 * 366 + 2) * 86_400_000;
@@ -410,7 +435,7 @@ export function getNextCronTick(
         continue;
       }
 
-      return new Date(candidateMs);
+      return candidateMs;
     }
 
     throw new Error(
@@ -446,7 +471,7 @@ export function getNextCronTick(
       continue;
     }
 
-    return new Date(candidateMs);
+    return candidateMs;
   }
 
   throw new Error(
