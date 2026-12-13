@@ -185,12 +185,14 @@ function toConsumerState(row: {
 /**
  * The oldest record of a topic, and whether the position just before it lies
  * after `(xid, id)` — that is, whether a cursor there has a gap ahead of it.
+ * The text form of `xid` is selected under another name so that ORDER BY
+ * sorts by the column, numerically, and not by its text.
  */
 function oldestRecord(db: TopicDb, xid: string, id: number) {
   return db
     .selectFrom("records")
     .select((eb) => [
-      eb.cast<string>("xid", "text").as("xid"),
+      eb.cast<string>("xid", "text").as("xid_text"),
       "id",
       eb(
         eb.tuple(
@@ -464,7 +466,7 @@ export function topicMethods<TRaw>(
             const oldest = await run(tx, oldestRecord(db, lastXid, lastId));
             if (oldest.rows[0]?.starts_after) {
               expired = true;
-              targetXid = oldest.rows[0].xid;
+              targetXid = oldest.rows[0].xid_text;
               targetId = Math.max(0, Number(oldest.rows[0].id) - 1);
             }
           }
@@ -478,7 +480,7 @@ export function topicMethods<TRaw>(
         // watermark when that is further along.
         const oldest = await run(tx, oldestRecord(db, targetXid, targetId));
         if (oldest.rows[0]?.starts_after) {
-          targetXid = oldest.rows[0].xid;
+          targetXid = oldest.rows[0].xid_text;
           targetId = Math.max(0, Number(oldest.rows[0].id) - 1);
         }
 
@@ -746,7 +748,7 @@ export function topicMethods<TRaw>(
         }
         const oldest = await run(exec, oldestRecord(db, nextXid, nextId));
         if (oldest.rows[0]?.starts_after) {
-          nextXid = oldest.rows[0].xid;
+          nextXid = oldest.rows[0].xid_text;
           nextId = Math.max(0, Number(oldest.rows[0].id) - 1);
         }
       } else {
@@ -754,7 +756,10 @@ export function topicMethods<TRaw>(
           exec,
           db
             .selectFrom("records")
-            .select((eb) => [eb.cast<string>("xid", "text").as("xid"), "id"])
+            .select((eb) => [
+              eb.cast<string>("xid", "text").as("xid_text"),
+              "id",
+            ])
             .where((eb) =>
               eb(eb.refTuple("xid", "id"), ">", position(nextXid, nextId)),
             )
@@ -763,7 +768,7 @@ export function topicMethods<TRaw>(
             .limit(1),
         );
         if (next.rows[0]) {
-          nextXid = next.rows[0].xid;
+          nextXid = next.rows[0].xid_text;
           nextId = Number(next.rows[0].id);
         }
       }
