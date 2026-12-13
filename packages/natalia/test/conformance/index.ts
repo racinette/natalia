@@ -1,4 +1,5 @@
 import { childWorkflowScenarios } from "./child-workflows";
+import { compensationScenarios } from "./compensation";
 import type { ConformanceTarget } from "./harness";
 import { searchScenarios } from "./search";
 import { sessionScenarios } from "./sessions";
@@ -12,4 +13,5 @@ export function runDriverConformance(target: ConformanceTarget): void {
   searchScenarios(target);
   sessionScenarios(target);
   childWorkflowScenarios(target);
+  compensationScenarios(target);
 }
