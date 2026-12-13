@@ -74,6 +74,7 @@ if (!child.ok) {
 Any throw in a workflow body other than a currently declared `ctx.errors.X(...)` puts the workflow into `status: "halted"` and creates a `pending` `HaltRecord`:
 
 - Deploying a fix (guarded with [patches](./primitives/patches.md) when history diverges) replays past the halt and transitions the halt record to `resolved`.
+- A replay that halts again before getting past it (the fault is not fixed yet) keeps the same pending record and updates it with the latest error: a workflow, child or compensation block has at most one pending halt.
 - Operator termination (`handle.sigterm()` or `handle.sigkill()`) ends the workflow as `terminated` (`reason: "terminated_by_signal"`) and marks the pending halt `abandoned` (`sigterm` runs eligible compensations; `sigkill` stops immediately without compensation).
 
 ## What the external caller sees

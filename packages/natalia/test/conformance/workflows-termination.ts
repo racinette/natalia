@@ -14,9 +14,6 @@ import {
 
 const idArgs = z.object({ id: z.string() });
 
-const REHALT_LEAVES_OLD_HALT_PENDING =
-  "a replay that halts again inserts a new pending halt and leaves the previous one pending";
-
 /** Poll a handle until its row reports `status`. */
 async function reaches(
   handle: {
@@ -261,13 +258,6 @@ export function workflowTerminationScenarios(target: ConformanceTarget): void {
             1,
           );
         });
-      },
-      {
-        knownFailures: {
-          memory: REHALT_LEAVES_OLD_HALT_PENDING,
-          pglite: REHALT_LEAVES_OLD_HALT_PENDING,
-          postgres: REHALT_LEAVES_OLD_HALT_PENDING,
-        },
       },
     );
 

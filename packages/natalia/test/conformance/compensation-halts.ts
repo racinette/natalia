@@ -7,9 +7,6 @@ import { eventually, scenarios, type ConformanceTarget } from "./harness";
 
 const TERMINAL_WORKFLOW_STATUSES: readonly string[] = ["completed", "failed", "terminated"];
 
-const HALT_RECORDED_TWICE =
-  "each halt of a replayed block adds a pending halt and leaves the earlier one pending";
-
 export function compensationHaltScenarios(target: ConformanceTarget): void {
   scenarios(target, "Step compensation: halts and skip", (scenario) => {
     scenario("a compensation that throws is halted with a pending halt, and the workflow does not settle", async (driver) => {
@@ -642,12 +639,6 @@ export function compensationHaltScenarios(target: ConformanceTarget): void {
       } finally {
         await redeployed.shutdown();
       }
-    }, {
-      knownFailures: {
-        memory: HALT_RECORDED_TWICE,
-        pglite: HALT_RECORDED_TWICE,
-        postgres: HALT_RECORDED_TWICE,
-      },
     });
 
     scenario("a halted compensation completes when an engine with the fix replays it", async (driver) => {

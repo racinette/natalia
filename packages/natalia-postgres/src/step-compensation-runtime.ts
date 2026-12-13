@@ -1,4 +1,3 @@
-import { sql } from "kysely";
 import type {
   CompensationBlockStatus,
   StepCompensationTerminalStatus,
@@ -13,6 +12,7 @@ import type {
 import { decodeJsonbValue, decodeSettledResult, toDate } from "./codec";
 import { rootLeaseIsCurrent } from "./child-workflow-runtime";
 import type { BackendContext } from "./context";
+import { recordPendingHalt } from "./halts";
 import { jsonb, notify, now, run } from "./kysely";
 import { workflowDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
@@ -261,32 +261,13 @@ export function stepCompensationRuntimeMethods<TRaw>(
         );
         await deps.executeOutboundCommands(tx, input.outboundCommands);
 
-        const nextHalt = await run(
+        await recordPendingHalt(
+          ctx,
           tx,
-          db
-            .selectFrom("halts_live")
-            .select(
-              sql<number>`coalesce(max(${sql.ref("id")}), 0)::int + 1`.as(
-                "next_id",
-              ),
-            )
-            .where("comp_id", "=", input.compId),
-        );
-        const haltId = Number(nextHalt.rows[0]?.next_id ?? 1);
-
-        await run(
-          tx,
-          db.insertInto("halts_live").values({
-            id: haltId,
-            workflow_id: input.rootWorkflowId,
-            comp_id: input.compId,
-            after_step_id: input.lastSeq,
-            status: "pending",
-            error_type: input.errorType,
-            error_message: input.errorMessage,
-            error_stacktrace: input.errorStacktrace,
-            error_details: jsonb(input.errorDetails),
-          }),
+          input.rootDefinitionName,
+          { workflowId: input.rootWorkflowId, compId: input.compId },
+          input.lastSeq,
+          input,
         );
 
         if (deps.hasWatchRelevantEvents(input.newEvents)) {

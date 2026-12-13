@@ -11,6 +11,7 @@ import {
   toDateOrNull,
 } from "./codec";
 import type { BackendContext } from "./context";
+import { recordPendingHalt } from "./halts";
 import { jsonb, notify, now, run, secondsFromNow, timestamptz } from "./kysely";
 import {
   executeOutboundCommands,
@@ -416,32 +417,13 @@ export function workflowRuntimeMethods<TRaw>(
         );
         await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
 
-        const nextHalt = await run(
+        await recordPendingHalt(
+          ctx,
           tx,
-          db
-            .selectFrom("halts_live")
-            .select((eb) =>
-              eb(eb.fn.coalesce(eb.fn.max("id"), eb.lit(0)), "+", eb.lit(1)).as(
-                "next_id",
-              ),
-            )
-            .where("workflow_id", "=", input.workflowId),
-        );
-        const haltId = Number(nextHalt.rows[0]?.next_id ?? 1);
-
-        await run(
-          tx,
-          db.insertInto("halts_live").values({
-            id: haltId,
-            workflow_id: input.workflowId,
-            comp_id: null,
-            after_step_id: input.lastSeq,
-            status: "pending",
-            error_type: input.errorType,
-            error_message: input.errorMessage,
-            error_stacktrace: input.errorStacktrace,
-            error_details: jsonb(input.errorDetails),
-          }),
+          input.definitionName,
+          { workflowId: input.workflowId, compId: null },
+          input.lastSeq,
+          input,
         );
 
         if (hasWatchRelevantEvents(input.newEvents)) {
@@ -599,6 +581,17 @@ export function workflowRuntimeMethods<TRaw>(
         // A pending workflow with no history has nothing to compensate and is
         // archived below; any other is flagged for the engine to unwind.
         if (live && !(live.status === "pending" && Number(live.last_seq) === 0)) {
+          // The workflow is unwinding to terminate: a pending halt will not
+          // be resolved by a patch, and its unwind must not resolve it.
+          await run(
+            exec,
+            db
+              .updateTable("halts_live")
+              .set({ status: "abandoned", updated_at: now })
+              .where("workflow_id", "=", live.id)
+              .where("comp_id", "is", null)
+              .where("status", "=", "pending"),
+          );
           await run(
             exec,
             db

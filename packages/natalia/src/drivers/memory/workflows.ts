@@ -566,13 +566,32 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
     afterStepId: number,
     error: HaltErrorInput,
   ): void {
+    const now = store.now();
+    // An owner has at most one pending halt: halting again, as a replay of
+    // the same fault does, records the latest error on it.
+    const pending = t.haltsLive.find(
+      (h) =>
+        h.status === "pending" &&
+        (owner.compId !== null
+          ? h.compId === owner.compId
+          : h.workflowId === owner.workflowId && h.compId === null),
+    );
+    if (pending) {
+      pending.afterStepId = afterStepId;
+      pending.errorType = error.errorType;
+      pending.errorMessage = error.errorMessage;
+      pending.errorStacktrace = error.errorStacktrace;
+      pending.errorDetails = jsonClone(error.errorDetails);
+      pending.updatedAt = new Date(now);
+      return;
+    }
+
     // Halt ids are numbered per owner: `MAX(id) + 1` over the owner's live halts.
     const siblings = t.haltsLive.filter((h) =>
       owner.compId !== null
         ? h.compId === owner.compId
         : h.workflowId === owner.workflowId,
     );
-    const now = store.now();
     t.haltsLive.push({
       id: siblings.reduce((max, h) => Math.max(max, h.id), 0) + 1,
       workflowId: owner.workflowId,
@@ -1506,6 +1525,14 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         // unwind it; an untouched pending workflow is terminated on the spot.
         const untouched = live.status === "pending" && live.lastSeq === 0;
         if (signalKind === "sigterm" && !untouched) {
+          // The workflow is unwinding to terminate: a pending halt will not
+          // be resolved by a patch, and its unwind must not resolve it.
+          setPendingHalts(
+            t,
+            (h) => h.workflowId === live.id && h.compId === null,
+            "abandoned",
+            store.now(),
+          );
           live.sigtermRequested = true;
           live.status = "running";
           live.wakeAt = store.now();
@@ -1837,6 +1864,9 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       insertEvents(t, input.childId, input.newEvents);
       executeOutboundCommands(input.outboundCommands);
       insertHalt(t, { workflowId: input.childId, compId: null }, input.lastSeq, input);
+      if (hasWatchRelevantEvents(input.newEvents)) {
+        notifyWatch(input.rootDefinitionName, input.childId);
+      }
       return true;
     },
 

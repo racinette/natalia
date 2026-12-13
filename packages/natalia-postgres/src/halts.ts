@@ -7,11 +7,77 @@ import {
   type FieldSelection,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { run } from "./kysely";
+import { jsonb, now, run } from "./kysely";
 import { compilePredicate, type TableColumnMap } from "./predicate-compiler";
 import { workflowDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { applyQuerySpec, resolveWorkflowId } from "./workflow-queries";
+
+/** The error a halt records. */
+export interface HaltError {
+  readonly errorType: string | null;
+  readonly errorMessage: string | null;
+  readonly errorStacktrace: string | null;
+  readonly errorDetails: unknown;
+}
+
+/**
+ * Open a pending halt for a workflow or child (`compId` null) or for a
+ * compensation block. When the owner still has a pending halt, as when a
+ * replay halts again, that halt records the latest error instead: an owner
+ * has at most one pending halt. Halt ids are numbered per owner.
+ */
+export async function recordPendingHalt<TRaw>(
+  ctx: BackendContext<TRaw>,
+  tx: SqlExecutor,
+  definitionName: string,
+  owner: { readonly workflowId: string; readonly compId: string | null },
+  afterStepId: number,
+  error: HaltError,
+): Promise<void> {
+  const db = workflowDb(ctx, definitionName);
+  const latest = {
+    after_step_id: afterStepId,
+    error_type: error.errorType,
+    error_message: error.errorMessage,
+    error_stacktrace: error.errorStacktrace,
+    error_details: jsonb(error.errorDetails),
+  };
+
+  const pending = db
+    .updateTable("halts_live")
+    .set({ ...latest, updated_at: now })
+    .where("status", "=", "pending");
+  const updated = await run(
+    tx,
+    owner.compId !== null
+      ? pending.where("comp_id", "=", owner.compId)
+      : pending.where("workflow_id", "=", owner.workflowId).where("comp_id", "is", null),
+  );
+  if (updated.rowCount > 0) return;
+
+  const siblings = db
+    .selectFrom("halts_live")
+    .select((eb) =>
+      eb(eb.fn.coalesce(eb.fn.max("id"), eb.lit(0)), "+", eb.lit(1)).as("next_id"),
+    );
+  const next = await run(
+    tx,
+    owner.compId !== null
+      ? siblings.where("comp_id", "=", owner.compId)
+      : siblings.where("workflow_id", "=", owner.workflowId),
+  );
+  await run(
+    tx,
+    db.insertInto("halts_live").values({
+      id: Number(next.rows[0]?.next_id ?? 1),
+      workflow_id: owner.workflowId,
+      comp_id: owner.compId,
+      status: "pending",
+      ...latest,
+    }),
+  );
+}
 
 /** Searchable fields of a halt, over the row source aliased `r`. */
 const HALT_COLUMNS: TableColumnMap = {

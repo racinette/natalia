@@ -15,9 +15,6 @@ import {
 } from "./compensation-fixtures";
 import { eventually, scenarios, type ConformanceTarget } from "./harness";
 
-const HALT_RESOLVED_EARLY =
-  "commits made while unwinding mark the pending halt resolved before the workflow terminates";
-
 export function terminationScenarios(target: ConformanceTarget): void {
   scenarios(target, "Step compensation: sigterm and sigkill", (scenario) => {
     scenario("sigterm unwinds the completed steps of a running workflow in reverse order", async (driver) => {
@@ -228,12 +225,6 @@ export function terminationScenarios(target: ConformanceTarget): void {
       } finally {
         await engine.shutdown();
       }
-    }, {
-      knownFailures: {
-        memory: HALT_RESOLVED_EARLY,
-        pglite: HALT_RESOLVED_EARLY,
-        postgres: HALT_RESOLVED_EARLY,
-      },
     });
 
     scenario("sigkill of a halted workflow does not compensate", async (driver) => {

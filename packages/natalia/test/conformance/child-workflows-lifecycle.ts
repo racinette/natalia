@@ -19,9 +19,6 @@ import { eventually, scenarios, type ConformanceTarget } from "./harness";
  * Polling too slow to help within a scenario, so a watcher only resolves in
  * time if the driver notifies it of the change.
  */
-const CHILD_HALT_WITHOUT_NOTIFICATION =
-  "halting a child commits its buffered event without a watch notification";
-
 const NOTIFICATION_ONLY_POLLING = {
   workflowPollIntervalMs: 10_000,
   channelPollIntervalMs: 20,
@@ -786,12 +783,6 @@ export function childWorkflowLifecycleScenarios(target: ConformanceTarget): void
           assert.deepEqual(await watching, { ok: true, status: "set" });
         },
       );
-    }, {
-      knownFailures: {
-        memory: CHILD_HALT_WITHOUT_NOTIFICATION,
-        pglite: CHILD_HALT_WITHOUT_NOTIFICATION,
-        postgres: CHILD_HALT_WITHOUT_NOTIFICATION,
-      },
     });
 
     scenario("reports a child's unset event as never once the child is terminated", async (driver) => {
