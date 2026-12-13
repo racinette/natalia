@@ -40,3 +40,30 @@ export function toDateOrNull(value: unknown): Date | null {
   if (value === null || value === undefined) return null;
   return toDate(value);
 }
+
+/** The fields of a row an operator query asked for; absent means all of them. */
+export type FieldSelection = Readonly<Record<string, true | undefined>>;
+
+export function needsField(
+  fields: FieldSelection | undefined,
+  key: string,
+): boolean {
+  return !fields || fields[key] === true;
+}
+
+/** Keep only the selected fields of `fullRow`. */
+export function pickProjected<TRow extends object>(
+  fullRow: TRow,
+  fields?: FieldSelection,
+): Partial<TRow> {
+  if (!fields) {
+    return fullRow;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, enabled] of Object.entries(fields)) {
+    if (enabled === true && k in fullRow) {
+      out[k] = (fullRow as Record<string, unknown>)[k];
+    }
+  }
+  return out as Partial<TRow>;
+}
