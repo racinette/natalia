@@ -199,9 +199,8 @@ Consumer `filter: ({ record, metadata }) => ...` predicates use the functional `
 ## Per-Topic Retention & Expired Offsets
 
 Topic retention is purely time-based per `defineTopic({ retention })` (`number` seconds or `null` to keep forever) and has **no consumer awareness**:
-- On TimescaleDB, `topic_<name>` uses `add_retention_policy('topic_<name>', drop_after => ...)`.
-- On plain Postgres, a sweeper deletes rows where `created_at < NOW() - make_interval(secs => $retention)` in bounded batches, tracking the highest purged `(xid, id)` watermark per topic.
+- The garbage-collection sweeper deletes rows where `created_at < NOW() - make_interval(secs => $retention)` in bounded batches and records the highest deleted `(xid, id)` as the topic's purge watermark (`topic_<name>_meta`). This holds on TimescaleDB too: `topic_<name>` is a hypertable there but gets no chunk-drop retention policy, because dropping chunks would not advance the watermark.
 
-When an offline consumer reconnects and its `(last_xid, last_id)` precedes the topic's oldest surviving watermark (and `last_id > 0`), the engine detects an **expired offset** and applies the consumer's `onOffsetExpired` policy:
+When a consumer's `(last_xid, last_id)` is behind the purge watermark (and `last_id > 0`), records it never read have been removed: the engine detects an **expired offset** and applies the consumer's `onOffsetExpired` policy. A consumer that had read everything before the sweep is at or past the watermark and keeps going, however long it was idle:
 - `"skip"` (default): advance `(last_xid, last_id)` to just before the oldest surviving row and resume consumption.
 - `"halt"`: transition `topic_<name>_consumers.status` to `'offset_expired'` and stop until an operator calls `consumer.skip()` or `consumer.delete()`.

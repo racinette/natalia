@@ -1526,7 +1526,6 @@ export interface StorageBackend<TRaw> {
     topicName: string,
     consumerName: string,
     policy: TopicFailureDisposition,
-    retentionSeconds: number | null | undefined,
   ): Promise<{
     readonly expired: boolean;
     readonly status: TopicConsumerStatus;

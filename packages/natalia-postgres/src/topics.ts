@@ -401,7 +401,6 @@ export function topicMethods<TRaw>(
       topicName,
       consumerName,
       policy,
-      retentionSeconds,
     ) {
       const db = topicDb(ctx, topicName);
       return ctx.transport.transaction(async (_raw, tx) => {
@@ -450,27 +449,9 @@ export function topicMethods<TRaw>(
             .where("singleton", "=", true),
         );
 
-        let expired = Boolean(meta.rows[0]?.is_behind_purged);
+        const expired = Boolean(meta.rows[0]?.is_behind_purged);
         let targetXid = meta.rows[0]?.purged_xid ?? "0";
         let targetId = Number(meta.rows[0]?.purged_id ?? 0);
-
-        // TimescaleDB drops whole chunks without moving `meta.purged_id`, so
-        // an idle cursor is also checked against the oldest surviving record.
-        if (
-          !expired &&
-          typeof retentionSeconds === "number" &&
-          retentionSeconds > 0
-        ) {
-          const updatedAt = toDate(consumer.updated_at);
-          if (Date.now() - updatedAt.getTime() > retentionSeconds * 1000) {
-            const oldest = await run(tx, oldestRecord(db, lastXid, lastId));
-            if (oldest.rows[0]?.starts_after) {
-              expired = true;
-              targetXid = oldest.rows[0].xid_text;
-              targetId = Math.max(0, Number(oldest.rows[0].id) - 1);
-            }
-          }
-        }
 
         if (!expired) {
           return { expired: false, status, lastXid, lastId };

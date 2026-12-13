@@ -289,15 +289,6 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         await until(() => second.length === 2, 1000);
         assert.deepEqual(second, [1, 2]);
       });
-    }, {
-      knownFailures: {
-        memory:
-          "a registration stopped by the delete notification keeps the consumer's singleton lock",
-        pglite:
-          "a registration stopped by the delete notification keeps the consumer's singleton lock",
-        postgres:
-          "a registration stopped by the delete notification keeps the consumer's singleton lock",
-      },
     });
 
     scenario("reports not_found for a consumer that never registered", async (driver) => {
@@ -529,15 +520,6 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.deepEqual(seqs, [1, 2, 3]);
         assert.equal((await consumer.fetchRow())?.status, "active");
       });
-    }, {
-      knownFailures: {
-        memory:
-          "an idle consumer is treated as offset-expired when the next record follows a sweep",
-        pglite:
-          "an idle consumer is treated as offset-expired when the next record follows a sweep",
-        postgres:
-          "an idle consumer is treated as offset-expired when the next record follows a sweep",
-      },
     });
 
     scenario("keeps a caught-up consumer active when a record arrives after it idled past the retention", async (driver) => {

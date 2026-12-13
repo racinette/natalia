@@ -103,7 +103,7 @@ const unsubWarehouse = client.topics.orderEvents.registerBatchConsumer(
 ## Ordering and retention
 
 - **Stable per-topic order:** PostgreSQL publishers append lock-free with `pg_current_xact_id()` (`xid8`), and consumers read rows below the active transaction watermark (`xid < pg_snapshot_xmin(pg_current_snapshot())`) ordered by `(xid, id) ASC`. Every consumer sees the exact same deterministic sequence without cross-publisher lock contention. Note that a long-running transaction anywhere in the PostgreSQL database holds back `pg_snapshot_xmin` and delays topic visibility until that transaction finishes.
-- **Per-topic `retention`:** `retention?: number | null` on `defineTopic` controls how many seconds published records remain before chunk drop or sweep (`null` retains records indefinitely). Retention is independent of consumers; if an offline consumer falls behind expired records, `onOffsetExpired` controls whether it advances automatically (`"skip"`, the default) or parks at `status: "offset_expired"` (`"halt"`).
+- **Per-topic `retention`:** `retention?: number | null` on `defineTopic` controls how many seconds published records remain before the garbage-collection sweep removes them (`null` retains records indefinitely). Retention is independent of consumers; if an offline consumer falls behind expired records, `onOffsetExpired` controls whether it advances automatically (`"skip"`, the default) or parks at `status: "offset_expired"` (`"halt"`).
 
 See [topics-postgresql.md](../implementation-details/topics-postgresql.md) for the full PostgreSQL schema, `xid8` watermark queries, and buffer cursor invariants.
 

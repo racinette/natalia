@@ -606,11 +606,11 @@ async function attachTimescalePolicyIfApplicable(
     "SELECT create_hypertable($1::regclass, $2::name, if_not_exists => TRUE)",
     [regTarget, timeColumn],
   );
+  await exec.query(
+    "SELECT remove_retention_policy($1::regclass, if_exists => TRUE)",
+    [regTarget],
+  );
   if (typeof retention === "number" && retention > 0) {
-    await exec.query(
-      "SELECT remove_retention_policy($1::regclass, if_exists => TRUE)",
-      [regTarget],
-    );
     await exec.query(
       "SELECT add_retention_policy($1::regclass, drop_after => make_interval(secs => $2::double precision))",
       [regTarget, retention],
@@ -699,6 +699,8 @@ export async function ensurePostgresCatalogSchema(
         );
       }
     }
+    // Topic records get no chunk-drop policy: dropping chunks would not
+    // advance the purge watermark, so the batched sweep removes them instead.
     for (const topic of catalog.topicsByName.values()) {
       const t = naming.topicTableNames(topic.name);
       await attachTimescalePolicyIfApplicable(
@@ -706,7 +708,7 @@ export async function ensurePostgresCatalogSchema(
         schemaName,
         t.records,
         "created_at",
-        topic.retention,
+        null,
       );
     }
     for (const sched of catalog.schedulesByName.values()) {
@@ -725,8 +727,9 @@ export async function ensurePostgresCatalogSchema(
 }
 
 /**
- * Fallback batched retention sweep for standard PostgreSQL installations (and
- * `queue_<q>_dead_letters` when `deadLetterRetention` is configured).
+ * Batched retention sweep: archive tables on standard PostgreSQL (TimescaleDB
+ * drops their chunks instead), topic records everywhere, and
+ * `queue_<q>_dead_letters` when `deadLetterRetention` is configured.
  */
 export async function sweepPostgresExpiredRows(
   exec: SqlExecutor,
@@ -791,43 +794,45 @@ export async function sweepPostgresExpiredRows(
         await sweepTable(tbl, "finished_at", q.retention);
       }
     }
-    for (const topic of catalog.topicsByName.values()) {
-      if (typeof topic.retention === "number" && topic.retention > 0) {
-        const t = naming.topicTableNames(topic.name);
-        const qRecords = qualifiedTable(schemaName, t.records);
-        const qMeta = qualifiedTable(schemaName, t.meta);
-        const res = await exec.query<{ cnt: number }>(
-          `WITH deleted AS (
-             DELETE FROM ${qRecords}
-             WHERE ctid IN (
-               SELECT ctid FROM ${qRecords}
-               WHERE created_at < NOW() - make_interval(secs => $1::double precision)
-               LIMIT $2::int
-             )
-             RETURNING xid, id
-           ),
-           max_deleted AS (
-             SELECT xid, id FROM deleted ORDER BY xid DESC, id DESC LIMIT 1
-           ),
-           upd_meta AS (
-             UPDATE ${qMeta} m
-             SET purged_xid = md.xid,
-                 purged_id = md.id
-             FROM max_deleted md
-             WHERE (md.xid, md.id) > (m.purged_xid, m.purged_id)
-           )
-           SELECT COUNT(*)::int AS cnt FROM deleted`,
-          [topic.retention, batchSize],
-        );
-        totalDeleted += Number(res.rows[0]?.cnt ?? 0);
-      }
-    }
     for (const sched of catalog.schedulesByName.values()) {
       const t = naming.scheduleTableNames(sched.name);
       await sweepTable(t.archive, "finished_at", sched.retention);
     }
   }
 
+  // Topic records are always swept here, even on TimescaleDB: the sweep
+  // advances the purge watermark that offset-expiry detection relies on.
+  for (const topic of catalog.topicsByName.values()) {
+    if (typeof topic.retention === "number" && topic.retention > 0) {
+      const t = naming.topicTableNames(topic.name);
+      const qRecords = qualifiedTable(schemaName, t.records);
+      const qMeta = qualifiedTable(schemaName, t.meta);
+      const res = await exec.query<{ cnt: number }>(
+        `WITH deleted AS (
+           DELETE FROM ${qRecords}
+           WHERE ctid IN (
+             SELECT ctid FROM ${qRecords}
+             WHERE created_at < NOW() - make_interval(secs => $1::double precision)
+             LIMIT $2::int
+           )
+           RETURNING xid, id
+         ),
+         max_deleted AS (
+           SELECT xid, id FROM deleted ORDER BY xid DESC, id DESC LIMIT 1
+         ),
+         upd_meta AS (
+           UPDATE ${qMeta} m
+           SET purged_xid = md.xid,
+               purged_id = md.id
+           FROM max_deleted md
+           WHERE (md.xid, md.id) > (m.purged_xid, m.purged_id)
+         )
+         SELECT COUNT(*)::int AS cnt FROM deleted`,
+        [topic.retention, batchSize],
+      );
+      totalDeleted += Number(res.rows[0]?.cnt ?? 0);
+    }
+  }
   // `dead_letters` carries a primary key (`id`) and always sweeps via `deadLetterRetention`.
   for (const q of catalog.queuesByName.values()) {
     if (

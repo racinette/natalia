@@ -68,7 +68,6 @@ describe("Topic record order across transaction id lengths", () => {
         "events",
         "reader",
         "skip",
-        null,
       );
       assert.equal(result?.expired, true);
       assert.equal(result?.lastXid, "998");

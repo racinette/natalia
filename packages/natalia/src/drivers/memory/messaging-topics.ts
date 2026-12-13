@@ -315,7 +315,6 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       topicName,
       consumerName,
       policy,
-      retentionSeconds,
     ) {
       await store.enter();
       const t = topicTables(store, topicName);
@@ -335,26 +334,10 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       const oldest = t.records[0];
 
       // The cursor sits behind the purged watermark: records it never read are gone.
-      let expired =
+      const expired =
         t.purgedId > 0 &&
         compareCursor(lastXid, lastId, t.purgedXid, t.purgedId) < 0;
       let target = { xid: t.purgedXid, id: t.purgedId };
-
-      // Fallback detection for removals that did not advance the watermark: a
-      // consumer idle for longer than the retention whose next record is gone.
-      if (
-        !expired &&
-        typeof retentionSeconds === "number" &&
-        retentionSeconds > 0 &&
-        now - consumer.updatedAt > retentionSeconds * 1000 &&
-        oldest
-      ) {
-        const before = cursorBefore(oldest);
-        if (compareCursor(lastXid, lastId, before.xid, before.id) < 0) {
-          expired = true;
-          target = before;
-        }
-      }
 
       if (!expired) return unchanged;
 

@@ -199,7 +199,7 @@ Every definition carries a flat declarative `retention?: number | null` (seconds
 ### Mode A: TimescaleDB available
 
 - Convert `_archive` tables (partitioned on `finished_at`) and `topic_<name>` tables (partitioned on `created_at`) into hypertables via `create_hypertable(...)`.
-- When `retention` is a number, register `add_retention_policy('<table_name>', drop_after => make_interval(secs => $retention))` so expired history is reclaimed in $O(1)$ via `drop_chunks` without table bloat or vacuum write amplification.
+- When an `_archive` table's `retention` is a number, register `add_retention_policy('<table_name>', drop_after => make_interval(secs => $retention))` so expired history is reclaimed in $O(1)$ via `drop_chunks` without table bloat or vacuum write amplification. `topic_<name>` tables get no policy: their records are always removed by the sweeper, which maintains the purge watermark used to detect expired consumer offsets.
 - Enable columnar compression on `wf_<wf>_events_archive` (`timescaledb.compress_segmentby = 'workflow_id'`, `timescaledb.compress_orderby = 'seq ASC'`) for compact historical replay/audit storage.
 
 ### Mode B: Standard PostgreSQL fallback
