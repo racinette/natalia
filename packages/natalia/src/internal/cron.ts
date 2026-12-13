@@ -11,6 +11,13 @@
  *
  * Uses standard Vixie cron semantics: when both `dom` and `dow` are restricted
  * (neither is literal `*`), a day matches if either `dom` OR `dow` matches.
+ *
+ * Daylight-saving changes, also as in Vixie cron: an expression with a fixed
+ * time of day (no `*` in its second, minute or hour field) fires a time the
+ * change skips once, at the first instant after the gap, and a time the
+ * change repeats only on its first occurrence. Other expressions follow the
+ * wall clock as it runs: nothing for a skipped stretch, both passes of a
+ * repeated one.
  */
 
 export interface ParsedCronExpression {
@@ -28,6 +35,8 @@ export interface ParsedCronExpression {
   readonly dowSet: ReadonlySet<number>;
   readonly domIsWildcard: boolean;
   readonly dowIsWildcard: boolean;
+  /** No `*` in the second, minute or hour field: see daylight-saving changes above. */
+  readonly fixedTime: boolean;
 }
 
 const MONTH_NAMES: Readonly<Record<string, number>> = {
@@ -220,6 +229,7 @@ export function parseCronExpression(expression: string): ParsedCronExpression {
     dowSet: new Set(daysOfWeek),
     domIsWildcard: domField === "*",
     dowIsWildcard: dowField === "*",
+    fixedTime: ![secField, minField, hourField].some((field) => field.startsWith("*")),
   };
 
   if (parsedCronCache.size < 1024) {
@@ -359,6 +369,9 @@ export function getNextCronTick(
 
   const tz = timezone || "UTC";
   validateTimezone(tz);
+  if (parsed.fixedTime && tz !== "UTC" && tz !== "Etc/UTC") {
+    return new Date(nextFixedTimeTick(parsed, tz, afterDate));
+  }
 
   const afterMs = afterDate.getTime();
   const minuteStartMs = Math.floor(afterMs / MINUTE_MS) * MINUTE_MS;
@@ -376,6 +389,69 @@ export function getNextCronTick(
       ? firstMatchingMinute(parsed, tz, minuteStartMs + MINUTE_MS, afterDate)
       : sameMinute;
   return new Date(nextMinute + parsed.seconds[0]! * 1000);
+}
+
+/** `local - utc` in `tz` at instant `atMs`, in milliseconds (whole minutes). */
+function offsetAt(atMs: number, tz: string): number {
+  const minuteMs = Math.floor(atMs / MINUTE_MS) * MINUTE_MS;
+  const p = getWallClockParts(minuteMs, tz);
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - minuteMs;
+}
+
+const OFFSET_SPAN_MS = 14 * 3_600_000;
+
+/**
+ * The instant a fixed-time expression fires for wall-clock time `localMs`
+ * (expressed as if it were UTC): the instant itself, the first of two in a
+ * repeated stretch, or the end of the gap for a skipped one. `before` and
+ * `after` are the offsets on either side of the day's transition.
+ */
+function resolveWallTime(localMs: number, tz: string, before: number, after: number): number {
+  const candidates = [localMs - before, localMs - after]
+    .filter((at) => at + offsetAt(at, tz) === localMs)
+    .sort((a, b) => a - b);
+  if (candidates.length > 0) return candidates[0]!;
+  // Skipped: the gap ends at the transition, the first instant on `after`.
+  let low = localMs - after;
+  let high = localMs - before;
+  while (high - low > MINUTE_MS) {
+    const mid = Math.floor((low + high) / 2 / MINUTE_MS) * MINUTE_MS;
+    if (offsetAt(mid, tz) === after) high = mid;
+    else low = mid;
+  }
+  return high;
+}
+
+/** The next tick of a fixed-time expression in a zone with offset changes. */
+function nextFixedTimeTick(parsed: ParsedCronExpression, tz: string, afterDate: Date): number {
+  const afterMs = afterDate.getTime();
+  const start = getWallClockParts(afterMs, tz);
+  // From the local day before, for an instant that maps to an earlier day.
+  const firstDayMs = Date.UTC(start.year, start.month - 1, start.day - 1);
+  for (let k = 0; k <= 8 * 366 + 3; k++) {
+    const dayMs = firstDayMs + k * 86_400_000;
+    const day = new Date(dayMs);
+    if (!parsed.monthSet.has(day.getUTCMonth() + 1)) continue;
+    if (!dayMatches(parsed, day.getUTCDate(), day.getUTCDay())) continue;
+
+    const before = offsetAt(dayMs - OFFSET_SPAN_MS, tz);
+    const after = offsetAt(dayMs + 86_400_000 + OFFSET_SPAN_MS, tz);
+    for (const hour of parsed.hours) {
+      for (const minute of parsed.minutes) {
+        for (const second of parsed.seconds) {
+          const localMs = dayMs + ((hour * 60 + minute) * 60 + second) * 1000;
+          const atMs =
+            before === after
+              ? localMs - before
+              : resolveWallTime(localMs, tz, before, after);
+          if (atMs > afterMs) return atMs;
+        }
+      }
+    }
+  }
+  throw new Error(
+    `Cron expression "${parsed.source}" in timezone "${tz}" has no matching date within 8 years of ${afterDate.toISOString()}`,
+  );
 }
 
 /** The first whole minute at or after `fromMs` that the expression matches. */

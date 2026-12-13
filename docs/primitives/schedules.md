@@ -69,7 +69,10 @@ Expressions use standard cron syntax: five fields, `minute hour day-of-month mon
 | `month` | 1–12 | `JAN`–`DEC` |
 | `day-of-week` | 0–7 (0 and 7 are Sunday) | `SUN`–`SAT` |
 
-Each field takes `*`, a value, a range `a-b`, a step `*/n` or `a-b/n`, or a comma-separated list of these. When both `day-of-month` and `day-of-week` are restricted, a day matches if either does. Times are wall-clock times in the schedule's IANA `timezone`. A wall-clock time that a daylight-saving change skips does not fire that day, and one that it repeats fires on both occurrences.
+Each field takes `*`, a value, a range `a-b`, a step `*/n` or `a-b/n`, or a comma-separated list of these. When both `day-of-month` and `day-of-week` are restricted, a day matches if either does. Times are wall-clock times in the schedule's IANA `timezone`. Daylight-saving changes are handled as Vixie cron handles them:
+
+- An expression with a fixed time of day (no `*` in its second, minute or hour field, such as `30 2 * * *`) fires a time the change skips once, at the first instant after the gap (03:00 when 02:00–03:00 is skipped), and a time the change repeats only on its first occurrence.
+- Any other expression (such as `*/15 * * * *` or `0 */2 * * *`) follows the wall clock as it runs: it does not fire for the skipped stretch, and fires during both passes of a repeated one.
 
 ```text
 0 9 * * MON-FRI      09:00:00 on weekdays

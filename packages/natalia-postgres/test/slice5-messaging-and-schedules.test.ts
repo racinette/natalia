@@ -104,13 +104,13 @@ describe("Slice 5: Queues, Topics, Schedules, and ctx.ticks", () => {
     );
 
     // IANA timezone: America/New_York spring-forward gap (2026-03-08 02:00 -> 03:00)
-    // 02:30 does not exist on 2026-03-08, so next tick after 01:30 EST (06:30Z) is 2026-03-09 02:30 EDT (06:30Z)!
+    // 02:30 does not exist on 2026-03-08, so the tick fires once at the end of the gap, 03:00 EDT (07:00Z).
     const tSpring = getNextCronTick(
       "30 2 * * *",
       "America/New_York",
       new Date("2026-03-08T06:30:00.000Z"),
     );
-    assert.equal(tSpring.toISOString(), "2026-03-09T06:30:00.000Z");
+    assert.equal(tSpring.toISOString(), "2026-03-08T07:00:00.000Z");
 
     // IANA half-hour offset timezone: Asia/Kolkata (+05:30)
     // 2026-06-01 09:00 IST === 2026-06-01T03:30:00.000Z
