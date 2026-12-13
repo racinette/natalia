@@ -4,6 +4,9 @@ import type { ConformanceTarget } from "./harness";
 import { searchScenarios } from "./search";
 import { sessionScenarios } from "./sessions";
 import { requestScenarios } from "./requests";
+import { queueScenarios } from "./queues";
+import { scheduleScenarios } from "./schedules";
+import { topicScenarios } from "./topics";
 import { workflowScenarios } from "./workflows";
 
 export type { ConformanceDriver, ConformanceTarget } from "./harness";
@@ -16,4 +19,7 @@ export function runDriverConformance(target: ConformanceTarget): void {
   childWorkflowScenarios(target);
   compensationScenarios(target);
   requestScenarios(target);
+  queueScenarios(target);
+  topicScenarios(target);
+  scheduleScenarios(target);
 }
