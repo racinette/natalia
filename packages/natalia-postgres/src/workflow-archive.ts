@@ -1,0 +1,407 @@
+import {
+  sql,
+  type Expression,
+  type ExpressionBuilder,
+  type Kysely,
+  type RawBuilder,
+  type SqlBool,
+} from "kysely";
+import type { WorkflowTerminationReason } from "natalia";
+import type { BackendContext } from "./context";
+import { notify, run, timestamptz } from "./kysely";
+import { workflowDb, type WorkflowTables } from "./schema";
+import type { SqlExecutor } from "./sql-transport";
+
+const SETTLED_CHILD_STATUSES = ["completed", "failed", "terminated"];
+
+/** The right-hand side of `column = any(...)` over a list of ids. */
+function anyOf(ids: readonly string[]): RawBuilder<string> {
+  return sql<string>`any(${ids}::text[])`;
+}
+
+/**
+ * Archive everything a settled root workflow leaves behind in the live tables:
+ * its attached children (those still running become terminated by parent),
+ * events, halts, external links, step compensations and undelivered channel
+ * messages. Pending halts are closed as `haltDisposition` first. Watchers of
+ * the workflow and of each child are notified.
+ */
+export async function moveLiveWorkflowChildrenToArchive<TRaw>(
+  ctx: BackendContext<TRaw>,
+  tx: SqlExecutor,
+  definitionName: string,
+  workflowId: string,
+  finishedAt: Date,
+  haltDisposition: "resolved" | "abandoned",
+): Promise<void> {
+  const db = workflowDb(ctx, definitionName);
+  const finished = timestamptz(finishedAt);
+
+  const comps = await run(
+    tx,
+    db.selectFrom("comp_live").select("id").where("workflow_id", "=", workflowId),
+  );
+  const compIds = comps.rows.map((r) => r.id);
+
+  const descendants = await run(
+    tx,
+    db
+      .withRecursive("descendants(id)", (qb) =>
+        qb
+          .selectFrom("children_live")
+          .select("id")
+          .where("parent_id", "=", anyOf([workflowId, ...compIds]))
+          .unionAll(
+            qb
+              .selectFrom("children_live as c")
+              .innerJoin("descendants as d", "c.parent_id", "d.id")
+              .select("c.id"),
+          ),
+      )
+      .selectFrom("descendants")
+      .select("id"),
+  );
+  const childIds = descendants.rows.map((r) => r.id);
+  const allIds = [workflowId, ...compIds, ...childIds];
+
+  if (childIds.length > 0) {
+    await run(
+      tx,
+      db
+        .with("moved_children", (qb) =>
+          qb
+            .deleteFrom("children_live")
+            .where("id", "=", anyOf(childIds))
+            .returningAll(),
+        )
+        .insertInto("children_archive")
+        .columns([
+          "finished_at",
+          "id",
+          "parent_id",
+          "parent_is_comp",
+          "child_slot",
+          "definition_name",
+          "status",
+          "seed",
+          "args",
+          "metadata",
+          "result",
+          "result_defined",
+          "error",
+          "termination_reason",
+          "attributes",
+          "events",
+          "patches",
+          "created_at",
+          "started_at",
+          "completed_at",
+          "failed_at",
+          "terminated_at",
+          "scheduled_at",
+          "deadline_at",
+        ])
+        .expression((eb) => {
+          const settled = eb("status", "in", SETTLED_CHILD_STATUSES);
+          return eb
+            .selectFrom("moved_children")
+            .select([
+              finished.as("finished_at"),
+              "id",
+              "parent_id",
+              "parent_is_comp",
+              "child_slot",
+              "definition_name",
+              eb
+                .case()
+                .when(settled)
+                .then(eb.ref("status"))
+                .else("terminated")
+                .end()
+                .as("status"),
+              "seed",
+              "args",
+              "metadata",
+              "result",
+              "result_defined",
+              "error",
+              eb
+                .case()
+                .when(settled)
+                .then(eb.ref("termination_reason"))
+                .else("terminated_by_parent")
+                .end()
+                .as("termination_reason"),
+              "attributes",
+              "events",
+              "patches",
+              "created_at",
+              "started_at",
+              "completed_at",
+              "failed_at",
+              eb
+                .case()
+                .when(settled)
+                .then(eb.ref("terminated_at"))
+                .else(finished)
+                .end()
+                .as("terminated_at"),
+              "scheduled_at",
+              "deadline_at",
+            ]);
+        }),
+    );
+  }
+
+  await run(
+    tx,
+    db
+      .updateTable("halts_live")
+      .set({ status: haltDisposition, updated_at: finished })
+      .where("workflow_id", "=", anyOf(allIds))
+      .where("comp_id", "is", null)
+      .where("status", "=", "pending"),
+  );
+
+  await run(
+    tx,
+    db
+      .with("moved_events", (qb) =>
+        qb
+          .deleteFrom("events_live")
+          .where("workflow_id", "=", anyOf(allIds))
+          .returningAll(),
+      )
+      .insertInto("events_archive")
+      .columns([
+        "finished_at",
+        "workflow_id",
+        "seq",
+        "kind",
+        "slot",
+        "payload",
+        "created_at",
+      ])
+      .expression((eb) =>
+        eb
+          .selectFrom("moved_events")
+          .select([
+            finished.as("finished_at"),
+            "workflow_id",
+            "seq",
+            "kind",
+            "slot",
+            "payload",
+            "created_at",
+          ]),
+      ),
+  );
+
+  await run(
+    tx,
+    db
+      .with("moved_halts", (qb) =>
+        qb
+          .deleteFrom("halts_live")
+          .where("workflow_id", "=", anyOf(allIds))
+          .returningAll(),
+      )
+      .insertInto("halts_archive")
+      .columns([
+        "finished_at",
+        "id",
+        "workflow_id",
+        "comp_id",
+        "after_step_id",
+        "status",
+        "error_type",
+        "error_message",
+        "error_stacktrace",
+        "error_details",
+        "created_at",
+        "updated_at",
+      ])
+      .expression((eb) =>
+        eb
+          .selectFrom("moved_halts")
+          .select([
+            finished.as("finished_at"),
+            "id",
+            "workflow_id",
+            "comp_id",
+            "after_step_id",
+            "status",
+            "error_type",
+            "error_message",
+            "error_stacktrace",
+            "error_details",
+            "created_at",
+            "updated_at",
+          ]),
+      ),
+  );
+
+  await run(
+    tx,
+    db
+      .with("moved_links", (qb) =>
+        qb
+          .deleteFrom("links_live")
+          .where("workflow_id", "=", anyOf(allIds))
+          .returningAll(),
+      )
+      .insertInto("links_archive")
+      .columns([
+        "finished_at",
+        "workflow_id",
+        "slot",
+        "target_definition_name",
+        "target_idempotency_key",
+        "target_workflow_id",
+        "created_at",
+      ])
+      .expression((eb) =>
+        eb
+          .selectFrom("moved_links")
+          .select([
+            finished.as("finished_at"),
+            "workflow_id",
+            "slot",
+            "target_definition_name",
+            "target_idempotency_key",
+            "target_workflow_id",
+            "created_at",
+          ]),
+      ),
+  );
+
+  await run(
+    tx,
+    db
+      .with("moved_comps", (qb) =>
+        qb
+          .deleteFrom("comp_live")
+          .where("workflow_id", "=", anyOf(allIds))
+          .returningAll(),
+      )
+      .insertInto("comp_archive")
+      .columns([
+        "finished_at",
+        "id",
+        "workflow_id",
+        "step_name",
+        "status",
+        "args",
+        "result",
+        "result_defined",
+        "info",
+        "attributes",
+        "events",
+        "patches",
+        "created_at",
+        "started_at",
+        "completed_at",
+        "halted_at",
+        "skipped_at",
+      ])
+      .expression((eb) =>
+        eb
+          .selectFrom("moved_comps")
+          .select([
+            finished.as("finished_at"),
+            "id",
+            "workflow_id",
+            "step_name",
+            "status",
+            "args",
+            "result",
+            "result_defined",
+            "info",
+            "attributes",
+            "events",
+            "patches",
+            "created_at",
+            "started_at",
+            "completed_at",
+            "halted_at",
+            "skipped_at",
+          ]),
+      ),
+  );
+
+  await run(
+    tx,
+    db.deleteFrom("channels_live").where("target_id", "=", anyOf(allIds)),
+  );
+
+  const watchChannel = ctx.channels.workflowWatch(definitionName);
+  await notify(tx, watchChannel, workflowId);
+  for (const childId of childIds) {
+    await notify(tx, watchChannel, childId);
+  }
+}
+
+/**
+ * Move the live root workflows matching `filter` to the archive as terminated
+ * for `reason`, keeping the state they had. Returns the moved workflows.
+ */
+export function archiveAsTerminated(
+  db: Kysely<WorkflowTables>,
+  filter: (eb: ExpressionBuilder<WorkflowTables, "live">) => Expression<SqlBool>,
+  reason: WorkflowTerminationReason,
+  finishedAt: Date,
+) {
+  const finished = timestamptz(finishedAt);
+  return db
+    .with("deleted_wf", (qb) =>
+      qb.deleteFrom("live").where(filter).returningAll(),
+    )
+    .insertInto("archive")
+    .columns([
+      "finished_at",
+      "id",
+      "idempotency_key",
+      "status",
+      "result",
+      "result_defined",
+      "error",
+      "termination_reason",
+      "seed",
+      "args",
+      "metadata",
+      "attributes",
+      "events",
+      "patches",
+      "created_at",
+      "started_at",
+      "terminated_at",
+      "scheduled_at",
+      "deadline_at",
+    ])
+    .expression((eb) =>
+      eb
+        .selectFrom("deleted_wf")
+        .select([
+          finished.as("finished_at"),
+          "id",
+          "idempotency_key",
+          eb.val("terminated").as("status"),
+          sql<null>`null::jsonb`.as("result"),
+          eb.val(false).as("result_defined"),
+          sql<null>`null::jsonb`.as("error"),
+          eb.val(reason).as("termination_reason"),
+          "seed",
+          "args",
+          "metadata",
+          "attributes",
+          "events",
+          "patches",
+          "created_at",
+          "started_at",
+          finished.as("terminated_at"),
+          "scheduled_at",
+          "deadline_at",
+        ]),
+    )
+    .returning(["id", "idempotency_key"]);
+}
