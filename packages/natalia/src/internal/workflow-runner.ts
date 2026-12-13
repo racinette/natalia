@@ -6235,5 +6235,12 @@ export async function runClaimedWorkflow<TRaw>(
     });
   } finally {
     await channelHub.close();
+    // An engine shutting down aborts its runs; handing the lease back lets
+    // another engine resume the workflow without waiting for it to expire.
+    if (opts.abortSignal.aborted) {
+      await backend
+        .releaseWorkflowLease(wfDef.name, snapshot.id, snapshot.leaseEpoch)
+        .catch(() => undefined);
+    }
   }
 }

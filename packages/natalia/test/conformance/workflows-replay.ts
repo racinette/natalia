@@ -24,8 +24,6 @@ const SLEEP_SECONDS = 0.15;
 // that are stopped mid-run get a lease short enough to wait for.
 const SHORT_LEASE = { leaseSeconds: 0.5 };
 
-const SHUTDOWN_KEEPS_LEASE =
-  "engine.shutdown() aborts active runs without releasing their lease, so the run is stuck until leaseSeconds elapse";
 
 export function workflowReplayScenarios(target: ConformanceTarget): void {
   scenarios(target, "Workflow replay", (scenario) => {
@@ -381,13 +379,6 @@ export function workflowReplayScenarios(target: ConformanceTarget): void {
             { ok: true, status: "completed", data: { done: true } },
           );
         });
-      },
-      {
-        knownFailures: {
-          memory: SHUTDOWN_KEEPS_LEASE,
-          pglite: SHUTDOWN_KEEPS_LEASE,
-          postgres: SHUTDOWN_KEEPS_LEASE,
-        },
       },
     );
 

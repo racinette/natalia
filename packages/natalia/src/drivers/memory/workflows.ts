@@ -78,6 +78,7 @@ type WorkflowOpName =
   | "expireOverdueWorkflows"
   | "claimEligibleWorkflows"
   | "commitWorkflowBatch"
+  | "releaseWorkflowLease"
   | "haltWorkflow"
   | "finalizeWorkflow"
   | "signalWorkflowTerminate"
@@ -1384,6 +1385,17 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
           history: replayHistory(t, row.id),
         };
       });
+    },
+
+    async releaseWorkflowLease(definitionName, workflowId, expectedLeaseEpoch) {
+      await store.enter();
+      const row = leasedRoot(tables(definitionName), workflowId, expectedLeaseEpoch);
+      if (!row) return;
+      row.leaseOwner = null;
+      row.leaseExpiresAt = null;
+      row.wakeAt = store.now();
+      row.wakeRequested = false;
+      notifyEngine(`release:${definitionName}:${workflowId}`);
     },
 
     async commitWorkflowBatch(input) {

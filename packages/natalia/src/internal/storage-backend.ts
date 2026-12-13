@@ -1250,6 +1250,17 @@ export interface StorageBackend<TRaw> {
 
   commitWorkflowBatch(input: WorkflowBatchCommitInput): Promise<boolean>;
 
+  /**
+   * Give up the lease of a root workflow its executor stopped running, so any
+   * engine can claim it at once. Does nothing unless the lease is still the
+   * one taken at `expectedLeaseEpoch`.
+   */
+  releaseWorkflowLease(
+    definitionName: string,
+    workflowId: string,
+    expectedLeaseEpoch: number,
+  ): Promise<void>;
+
   haltWorkflow(input: WorkflowHaltInput): Promise<boolean>;
 
   finalizeWorkflow(input: WorkflowFinalizeInput): Promise<boolean>;

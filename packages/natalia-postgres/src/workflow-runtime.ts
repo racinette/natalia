@@ -32,6 +32,7 @@ type WorkflowRuntimeMethods<TRaw> = Pick<
   | "expireOverdueWorkflows"
   | "claimEligibleWorkflows"
   | "commitWorkflowBatch"
+  | "releaseWorkflowLease"
   | "haltWorkflow"
   | "finalizeWorkflow"
   | "signalWorkflowTerminate"
@@ -281,6 +282,26 @@ export function workflowRuntimeMethods<TRaw>(
 
         return snapshots;
       });
+    },
+
+    async releaseWorkflowLease(definitionName, workflowId, expectedLeaseEpoch) {
+      const db = workflowDb(ctx, definitionName);
+      const released = await run(
+        ctx.transport,
+        db
+          .updateTable("live")
+          .set({ lease_owner: null, lease_expires_at: null, wake_at: now })
+          .where("id", "=", workflowId)
+          .where("lease_epoch", "=", expectedLeaseEpoch)
+          .where("lease_owner", "is not", null),
+      );
+      if (released.rowCount > 0) {
+        await notify(
+          ctx.transport,
+          ctx.channels.engine,
+          `release:${definitionName}:${workflowId}`,
+        );
+      }
     },
 
     /**
