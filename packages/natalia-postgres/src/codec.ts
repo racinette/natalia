@@ -41,10 +41,20 @@ export function toDateOrNull(value: unknown): Date | null {
   return toDate(value);
 }
 
-/** The fields of `fullRow` enabled in `fields`, or the whole row without a projection. */
+/** The fields of a row an operator query asked for; absent means all of them. */
+export type FieldSelection = Readonly<Record<string, true | undefined>>;
+
+export function needsField(
+  fields: FieldSelection | undefined,
+  key: string,
+): boolean {
+  return !fields || fields[key] === true;
+}
+
+/** Keep only the selected fields of `fullRow`. */
 export function pickProjected<TRow extends object>(
   fullRow: TRow,
-  fields?: Readonly<Record<string, true | undefined>>,
+  fields?: FieldSelection,
 ): Partial<TRow> {
   if (!fields) {
     return fullRow;
