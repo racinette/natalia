@@ -389,23 +389,14 @@ export function scheduleScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario(
-      "gives a handle grounded from the schedule's identity the schedule's id",
-      async (driver) => {
-        await withEngine(driver, async (engine) => {
-          const { handle: created } = await createReport(engine, "alpha");
-          const handle = engine.schedules[REPORT].get({ team: "alpha" });
-          assert.equal(handle.id, created.id);
-        });
-      },
-      {
-        knownFailures: {
-          memory: "get(identity) does no I/O and leaves the handle's id empty",
-          pglite: "get(identity) does no I/O and leaves the handle's id empty",
-          postgres: "get(identity) does no I/O and leaves the handle's id empty",
-        },
-      },
-    );
+    scenario("gives a handle grounded from the schedule's identity no id until its row is read", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        const { handle: created } = await createReport(engine, "alpha");
+        const handle = engine.schedules[REPORT].get({ team: "alpha" });
+        assert.equal("id" in handle, false);
+        assert.equal((await handle.fetchRow())?.id, created.id);
+      });
+    });
 
     scenario("pauses a schedule and keeps its cursor", async (driver) => {
       await withEngine(driver, async (engine) => {

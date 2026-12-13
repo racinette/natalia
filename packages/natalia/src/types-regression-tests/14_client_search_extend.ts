@@ -17,6 +17,7 @@ import type {
   InferWorkflowMetadata,
   InferWorkflowResult,
   WorkflowClient,
+  GroundedWorkflowHandleExternal,
   WorkflowHandleExternal,
 } from "../types";
 import type {
@@ -239,7 +240,7 @@ async function _client14SearchSurface(
 
   const orch = c.workflows.orchestrator.get({ ref: "idem-orch" });
   type _OrchHandle = Assert<
-    IsEqual<typeof orch, WorkflowHandleExternal<typeof orchestratorWorkflow>>
+    IsEqual<typeof orch, GroundedWorkflowHandleExternal<typeof orchestratorWorkflow>>
   >;
 
   const workerMany = orch.childWorkflows.worker.find((s) =>
@@ -296,7 +297,7 @@ async function _client14ExtendSurface(
     region: "us",
   });
   type _CatalogRoot = Assert<
-    IsEqual<typeof catalogRoot, WorkflowHandleExternal<typeof catalogInterface>>
+    IsEqual<typeof catalogRoot, GroundedWorkflowHandleExternal<typeof catalogInterface>>
   >;
   void catalogRoot.streams.out;
 
@@ -308,7 +309,7 @@ async function _client14ExtendSurface(
 
   const weakRoot = c.workflows.workerWeak.get({ task: "idem-worker-weak" });
   type _WeakRoot = Assert<
-    IsEqual<typeof weakRoot, WorkflowHandleExternal<typeof workerHeader>>
+    IsEqual<typeof weakRoot, GroundedWorkflowHandleExternal<typeof workerHeader>>
   >;
 
   const workerStrong = weakRoot.extend(workerInterface);
@@ -327,7 +328,7 @@ async function _client14ExtendSurface(
 
   const orch2 = c.workflows.orchestrator.get({ ref: "idem-orch-2" });
   type _Orch2Handle = Assert<
-    IsEqual<typeof orch2, WorkflowHandleExternal<typeof orchestratorWorkflow>>
+    IsEqual<typeof orch2, GroundedWorkflowHandleExternal<typeof orchestratorWorkflow>>
   >;
   // Synthetic branded id for typing `.get` / `.extend` (real ids come from the engine).
    

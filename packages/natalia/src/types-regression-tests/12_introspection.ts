@@ -44,6 +44,7 @@ import type {
   TopLevelWorkflowHeader,
   WorkflowClientAccessor,
   WorkflowClientCompensationsTree,
+  GroundedWorkflowHandleExternal,
   WorkflowHandleExternal,
   WorkflowId,
   WorkflowResult,
@@ -755,7 +756,7 @@ type _AuditExternalNsType = Assert<
 >;
 const _auditExternal = _auditExternalNs.get({ orderId: "o-audit" });
 type _AuditExternalType = Assert<
-  IsEqual<typeof _auditExternal, WorkflowHandleExternal<typeof auditHeader>>
+  IsEqual<typeof _auditExternal, GroundedWorkflowHandleExternal<typeof auditHeader>>
 >;
 type _AuditExternalHasLifecycle = Assert<
   typeof _auditExternal extends { sigkill(...args: never[]): unknown }
@@ -777,7 +778,7 @@ const opsChildExternalHandle = opsChildExternalNs.get({ orderId: "o-ops" });
 type _OpsChildExternalHandle = Assert<
   IsEqual<
     typeof opsChildExternalHandle,
-    WorkflowHandleExternal<typeof opsChildWorkflow>
+    GroundedWorkflowHandleExternal<typeof opsChildWorkflow>
   >
 >;
 type _OpsChildExternalChannelTyped = Assert<
@@ -997,9 +998,11 @@ async function _exerciseClient(): Promise<void> {
   type _GetReturn = Assert<
     IsEqual<
       typeof _synchronousHandle,
-      WorkflowHandleExternal<typeof _orderWorkflow>
+      GroundedWorkflowHandleExternal<typeof _orderWorkflow>
     >
   >;
+  // @ts-expect-error — a handle grounded by identity has not read the workflow, so it has no id
+  void _synchronousHandle.id;
 
   // find / count from the unified queryable surface.
   const _handles = await clientAcc.find();

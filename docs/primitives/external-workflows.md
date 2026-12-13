@@ -50,4 +50,4 @@ for (const target of startedReconciles) {
 }
 ```
 
-`callerHandle.externalWorkflows.<slot>` is a full `QueryableNamespace` (`find`, `count`, `get(identity)`) returning `WorkflowHandleExternal<TargetW>`. Lookups via `ctx.externalWorkflows.<slot>.get(identity)` inside a body send messages without creating lineage rows.
+`callerHandle.externalWorkflows.<slot>` is a full `QueryableNamespace` (`find`, `count`, `get(identity)`): `find` returns `WorkflowHandleExternal<TargetW>`, and `get(identity)` returns `GroundedWorkflowHandleExternal<TargetW>`, which has no `id`. Lookups via `ctx.externalWorkflows.<slot>.get(identity)` inside a body send messages without creating lineage rows.

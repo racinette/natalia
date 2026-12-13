@@ -40,6 +40,7 @@ import type {
   RequestRow,
   ScheduleClientAccessor,
   ScheduleDefinitions,
+  GroundedScheduleHandleExternal,
   ScheduleHandleExternal,
   ScheduleId,
   ScheduleRow,
@@ -1050,8 +1051,9 @@ export abstract class AbstractWorkflowClient<
       assertAvailable,
     );
 
+    // A handle grounded by identity has not read the workflow: no id.
     const handle: Record<string, unknown> = {
-      id: (grounding.id ?? ("" as WorkflowId)) as WorkflowId,
+      ...(grounding.id !== undefined ? { id: grounding.id } : {}),
       idempotencyKey: grounding.idempotencyKey,
       attributes: primitives.attributes,
       streams: primitives.streams,
@@ -2821,11 +2823,10 @@ export abstract class AbstractWorkflowClient<
       return copy as Partial<ScheduleRow>;
     };
 
-    const makeHandle = (
+    // A handle grounded by identity has not read the schedule: no id.
+    const makeGroundedHandle = (
       idempotencyKey: string,
-      knownId?: string,
-    ): ScheduleHandleExternal<AnyScheduleDefinition> => ({
-      id: (knownId ?? "") as ScheduleId,
+    ): GroundedScheduleHandleExternal<AnyScheduleDefinition> => ({
       idempotencyKey,
       fetchRow: (async (opts?: FetchRowOptions<ScheduleRow>) => {
         return runTx(async (backend, raw) => {
@@ -2851,6 +2852,13 @@ export abstract class AbstractWorkflowClient<
         runTx((backend, raw) =>
           backend.deleteSchedule(raw, scheduleName, idempotencyKey),
         ),
+    });
+    const makeHandle = (
+      idempotencyKey: string,
+      id: string,
+    ): ScheduleHandleExternal<AnyScheduleDefinition> => ({
+      ...makeGroundedHandle(idempotencyKey),
+      id: id as ScheduleId,
     });
 
     return {
@@ -2946,7 +2954,7 @@ export abstract class AbstractWorkflowClient<
           );
         }
         const idempotencyKey = schedMeta.deriveIdempotencyKey(decodedIdentity);
-        return makeHandle(idempotencyKey);
+        return makeGroundedHandle(idempotencyKey);
       },
 
       find: (async (arg0?: unknown, arg1?: unknown) => {

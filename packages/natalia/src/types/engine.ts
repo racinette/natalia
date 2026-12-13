@@ -651,16 +651,27 @@ export type ScheduleDeleteOutcome =
   | { readonly status: "already_terminal"; readonly current: "deleted" }
   | { readonly status: "not_found" };
 
-export interface ScheduleHandleExternal<
+/**
+ * A schedule handle built from an identity by `get`: it addresses the
+ * schedule by idempotency key without reading it, so it carries no `id`
+ * (`fetchRow` returns it).
+ */
+export interface GroundedScheduleHandleExternal<
   S extends AnyScheduleDefinition = AnyScheduleDefinition,
 > extends FetchableHandle<
     ScheduleRow<S["name"], InferScheduleParams<S>, InferScheduleMetadata<S>>
   > {
-  readonly id: ScheduleId<S["name"]>;
   readonly idempotencyKey: string;
   pause(): Promise<SchedulePauseOutcome>;
   resume(): Promise<ScheduleResumeOutcome>;
   delete(): Promise<ScheduleDeleteOutcome>;
+}
+
+/** A schedule handle from `create` or `find`, which know the schedule's id. */
+export interface ScheduleHandleExternal<
+  S extends AnyScheduleDefinition = AnyScheduleDefinition,
+> extends GroundedScheduleHandleExternal<S> {
+  readonly id: ScheduleId<S["name"]>;
 }
 
 export interface ScheduleCreateResult<S extends AnyScheduleDefinition> {
@@ -670,16 +681,25 @@ export interface ScheduleCreateResult<S extends AnyScheduleDefinition> {
 
 export interface ScheduleClientAccessor<
   S extends AnyScheduleDefinition = AnyScheduleDefinition,
-> extends QueryableNamespace<
-    ScheduleHandleExternal<S>,
-    ScheduleWhereTemplate<
-      S["name"],
-      InferScheduleParams<S>,
-      InferScheduleMetadata<S>
+> extends Omit<
+    QueryableNamespace<
+      ScheduleHandleExternal<S>,
+      ScheduleWhereTemplate<
+        S["name"],
+        InferScheduleParams<S>,
+        InferScheduleMetadata<S>
+      >,
+      ScheduleRow<S["name"], InferScheduleParams<S>, InferScheduleMetadata<S>>,
+      never
     >,
-    ScheduleRow<S["name"], InferScheduleParams<S>, InferScheduleMetadata<S>>,
-    InferScheduleIdentityOutput<S>
+    "get"
   > {
+  /**
+   * Construct a handle to a schedule by its decoded identity. Synchronous; no
+   * I/O, so the handle has no `id`.
+   */
+  get(identity: InferScheduleIdentityOutput<S>): GroundedScheduleHandleExternal<S>;
+
   create(
     params: SchemaInvocationInput<InferScheduleParamsSchema<S>>,
     options: ScheduleCreateOptions<S>,
@@ -1333,20 +1353,26 @@ type WorkflowHandleChildWorkflows<
 export type ExternalWorkflowLineageNamespaceExternal<
   W extends TopLevelWorkflowHeader,
   TMode extends ClientMode = "unbound",
-> = QueryableNamespace<
-  WorkflowHandleExternal<W, TMode>,
-  WorkflowWhereTemplate<
-    InferWorkflowArgs<W>,
-    InferWorkflowResult<W>,
-    InferWorkflowMetadata<W>
+> = Omit<
+  QueryableNamespace<
+    WorkflowHandleExternal<W, TMode>,
+    WorkflowWhereTemplate<
+      InferWorkflowArgs<W>,
+      InferWorkflowResult<W>,
+      InferWorkflowMetadata<W>
+    >,
+    WorkflowRow<
+      InferWorkflowArgs<W>,
+      InferWorkflowResult<W>,
+      InferWorkflowMetadata<W>
+    >,
+    never
   >,
-  WorkflowRow<
-    InferWorkflowArgs<W>,
-    InferWorkflowResult<W>,
-    InferWorkflowMetadata<W>
-  >,
-  InferWorkflowIdentityOutput<W>
->;
+  "get"
+> & {
+  /** A handle by the target's decoded identity. No I/O, so it has no `id`. */
+  get(identity: InferWorkflowIdentityOutput<W>): GroundedWorkflowHandleExternal<W, TMode>;
+};
 
 type WorkflowHandleExternalNamespaces<
   W extends AnyWorkflowHeader,
@@ -1395,8 +1421,6 @@ interface WorkflowHandleExternalCore<
       >
     >,
     WorkflowOperatorActions {
-  readonly id: WorkflowId;
-
   readonly idempotencyKey: string;
 
   // Primitive plane.
@@ -1600,11 +1624,22 @@ type HeaderOnlyExtendForWorkflowHandle<
     }
   : NoDefinitionExtension;
 
-export type WorkflowHandleExternal<
+/**
+ * A workflow handle built from an identity by `get`: it addresses the
+ * workflow by idempotency key without reading it, so it carries no `id`
+ * (`fetchRow` returns it).
+ */
+export type GroundedWorkflowHandleExternal<
   W extends AnyWorkflowHeader,
   TMode extends ClientMode = "unbound",
 > = WorkflowHandleExternalBase<W, TMode> &
   HeaderOnlyExtendForWorkflowHandle<W, TMode>;
+
+/** A workflow handle from `start` or `find`, which know the workflow's id. */
+export type WorkflowHandleExternal<
+  W extends AnyWorkflowHeader,
+  TMode extends ClientMode = "unbound",
+> = GroundedWorkflowHandleExternal<W, TMode> & { readonly id: WorkflowId };
 
 // =============================================================================
 // START WORKFLOW OPTIONS & RESULT
@@ -1680,9 +1715,9 @@ export interface WorkflowClientAccessorBase<
 
   /**
    * Construct a handle to an existing workflow instance by its decoded identity
-   * (schema output). Synchronous; no I/O.
+   * (schema output). Synchronous; no I/O, so the handle has no `id`.
    */
-  get(...lookup: WorkflowGetArgs<W>): WorkflowHandleExternal<W, TMode>;
+  get(...lookup: WorkflowGetArgs<W>): GroundedWorkflowHandleExternal<W, TMode>;
 }
 
 export type WorkflowClientAccessor<

@@ -141,7 +141,7 @@ const handle = client.workflows.processOrder.get({
 const partner = ctx.externalWorkflows.partner.get({ token: "partner-1" });
 ```
 
-Handles expose the derived string key on `handle.idempotencyKey`, and `find` / `count` predicates can filter on the `idempotencyKey` row column.
+Handles expose the derived string key on `handle.idempotencyKey`, and `find` / `count` predicates can filter on the `idempotencyKey` row column. A handle from `get(identity)` does no I/O, so it has no `id` (its type is `GroundedWorkflowHandleExternal`); read it with `fetchRow({ fields: { id: true } })`. Handles from `start` and `find` carry `id`.
 
 ## Reference
 

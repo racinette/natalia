@@ -11,7 +11,6 @@ import {
 import { scenarios, type ConformanceTarget } from "./harness";
 import {
   NEVER_DUE,
-  onEveryDriver,
   createSearchEngine,
   idRef,
   keySetWhere,
@@ -24,10 +23,6 @@ import {
  * Workflow ids are random, so a handle grounded by identity cannot know its
  * id without reading storage; it reports an empty string instead.
  */
-const GROUNDED_ID = onEveryDriver(
-  "get(identity).id is \"\": ids are random and get performs no read",
-);
-
 export function searchResultScenarios(target: ConformanceTarget): void {
   scenarios(target, "Search: sort and limit", (scenario) => {
     scenario("sorts by a JSON number numerically, ascending and descending", async (driver) => {
@@ -321,26 +316,23 @@ export function searchResultScenarios(target: ConformanceTarget): void {
       }
     });
 
-    scenario(
-      "a handle built by get carries the id of the workflow it addresses",
-      async (driver) => {
-        const engine = createSearchEngine(driver);
-        await engine.start();
-        try {
-          const started = await engine.workflows.catalog.start(
-            { key: "k2", name: "n", amount: 1 },
-            { metadata: { region: "eu" }, delay: NEVER_DUE },
-          );
-          assert.equal(
-            engine.workflows.catalog.get({ key: "k2" }).id,
-            started.handle.id,
-          );
-        } finally {
-          await engine.shutdown();
-        }
-      },
-      { knownFailures: GROUNDED_ID },
-    );
+    scenario("a handle built by get has no id until its row is read", async (driver) => {
+      const engine = createSearchEngine(driver);
+      await engine.start();
+      try {
+        const started = await engine.workflows.catalog.start(
+          { key: "k2", name: "n", amount: 1 },
+          { metadata: { region: "eu" }, delay: NEVER_DUE },
+        );
+        const handle = engine.workflows.catalog.get({ key: "k2" });
+        assert.equal("id" in handle, false);
+        assert.deepEqual(await handle.fetchRow({ fields: { id: true } }), {
+          id: started.handle.id,
+        });
+      } finally {
+        await engine.shutdown();
+      }
+    });
 
     scenario("the full row of a pending workflow has no outcome columns set", async (driver) => {
       const engine = createSearchEngine(driver);
