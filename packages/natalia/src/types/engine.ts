@@ -566,7 +566,7 @@ export type QueueNamespaceExternal<
         handler: (
           ctx: QueueHandlerContext<TErrors, TMessage>,
         ) => Promise<void>,
-        options: QueueHandlerRegistrationOptions,
+        options?: QueueHandlerRegistrationOptions,
       ): Unsubscribe;
     }
   : NoDefinitionExtension);
@@ -613,7 +613,7 @@ export type TopicNamespaceExternal<
         handler: (
           ctx: TopicConsumerContext<NoInfer<TErrors>, TRecord, TMetadata>,
         ) => Promise<void>,
-        options: TopicConsumerRegistrationOptions<TRecord, TMetadata, TErrors>,
+        options?: TopicConsumerRegistrationOptions<TRecord, TMetadata, TErrors>,
       ): Unsubscribe;
 
       registerBatchConsumer<

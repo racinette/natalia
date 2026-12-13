@@ -148,8 +148,8 @@ function raceWithAttemptAbort<T>(
 export interface TopicWorkerRegistrationOptions {
   readonly errors?: ErrorDefinitions;
   readonly filter?: WhereFn<Record<string, unknown>>;
-  readonly retryPolicy: TopicConsumerRetryPolicy;
-  readonly onAttemptsExhausted?: TopicFailureDisposition;
+  readonly retryPolicy?: TopicConsumerRetryPolicy;
+  readonly onRetriesExhausted?: TopicFailureDisposition;
   readonly onOffsetExpired?: TopicFailureDisposition;
   readonly batch?: TopicBatchOptions;
 }
@@ -182,8 +182,8 @@ export function startTopicConsumerWorker<TRaw>(params: {
     mode === "batch"
       ? Math.max(0, (options.batch?.intervalSeconds ?? 5) * 1000)
       : 0;
-  const onAttemptsExhausted: TopicFailureDisposition =
-    options.onAttemptsExhausted ?? "halt";
+  const onRetriesExhausted: TopicFailureDisposition =
+    options.onRetriesExhausted ?? "halt";
   const onOffsetExpired: TopicFailureDisposition =
     options.onOffsetExpired ?? "skip";
 
@@ -259,11 +259,15 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
     const first = batch[0]!;
     const last = batch[batch.length - 1]!;
-    const policy = options.retryPolicy;
+    const policy = options.retryPolicy ?? {};
     const intervalSeconds = policy.intervalSeconds ?? 1;
     const backoffRate = policy.backoffRate ?? 2;
     const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
-    const maxAttempts = policy.maxAttempts;
+    const maxAttempts = policy.maxAttempts ?? null;
+    const totalTimeoutMs =
+      policy.totalTimeoutSeconds === undefined
+        ? null
+        : policy.totalTimeoutSeconds * 1000;
     const timeoutSeconds = policy.timeoutSeconds;
 
     // Decode payloads & metadata once before invoking handler
@@ -295,6 +299,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
     }
 
     let attemptNumber = 1;
+    const firstAttemptAtMs = clock.now();
     for (;;) {
       if (stopped || deleted || workerAbort.signal.aborted) {
         return;
@@ -401,8 +406,10 @@ export function startTopicConsumerWorker<TRaw>(params: {
           disposition = "halt";
         } else {
           const exhausted =
-            maxAttempts !== null && attemptNumber >= maxAttempts;
-          disposition = exhausted ? onAttemptsExhausted : "retry";
+            (maxAttempts !== null && attemptNumber >= maxAttempts) ||
+            (totalTimeoutMs !== null &&
+              clock.now() - firstAttemptAtMs >= totalTimeoutMs);
+          disposition = exhausted ? onRetriesExhausted : "retry";
         }
 
         const recorded = await backend.recordTopicConsumerAttemptFailure({

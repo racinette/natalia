@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { WORKER_SHUTDOWN_FAILURE } from "./abandoned-attempts";
+import {
+  RETRIES_EXHAUSTED_FAILURE,
+  WORKER_SHUTDOWN_FAILURE,
+} from "./abandoned-attempts";
 import type {
   DeadLetterReason,
   QueueHandlerRegistrationOptions,
@@ -165,12 +168,25 @@ export function startQueueHandlerWorker<TRaw>(params: {
     task: ClaimedQueueTask,
     abortCtrl: AbortController,
   ): Promise<void> => {
-    const policy = options.retryPolicy;
+    const policy = options.retryPolicy ?? {};
     const intervalSeconds = policy.intervalSeconds ?? 1;
     const backoffRate = policy.backoffRate ?? 2;
     const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
-    const maxAttempts = policy.maxAttempts;
+    const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
+
+    // The previous attempt was interrupted and used the last one allowed.
+    if (maxAttempts !== null && task.cycleAttemptNumber > maxAttempts) {
+      await backend.recordQueueAttemptFailure({
+        queueName: queueMeta.name,
+        messageId: task.id,
+        attemptNumber: task.attemptNumber,
+        deadLetter: true,
+        deadLetterReason: "max_attempts",
+        ...RETRIES_EXHAUSTED_FAILURE,
+      });
+      return;
+    }
 
     let timedOutPerAttempt = false;
     let ttlExpired = false;

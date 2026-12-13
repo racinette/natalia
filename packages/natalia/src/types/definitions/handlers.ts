@@ -54,11 +54,14 @@ export interface QueueHandlerContext<
 /**
  * Retry policy for queue handler registration.
  *
- * `maxAttempts: null` retries without an attempt cap until success, message
- * expiry (`ttl_expired`), or `throw ctx.errors.X(..., { deadLetter: true })`.
+ * A failing message is retried until it succeeds, its TTL runs out
+ * (`ttl_expired`), or the handler throws `ctx.errors.X(..., { deadLetter: true })`.
+ * The TTL is the time limit to rely on. `maxAttempts` additionally caps the
+ * number of attempts; attempts abandoned by a shutdown or a crash count too,
+ * so `maxAttempts: 1` never runs a message twice. Omitted or `null`: no cap.
  */
 export interface QueueHandlerRetryPolicy extends RetryPolicyOptions {
-  readonly maxAttempts: number | null;
+  readonly maxAttempts?: number | null;
 }
 
 /**
@@ -220,9 +223,19 @@ export interface TopicBatchConsumerContext<
 
 /**
  * Retry policy for topic consumer handlers.
+ *
+ * A failing record is retried until it succeeds, the handler throws
+ * `ctx.errors.X(..., { action: "skip" | "halt" })`, or a limit is reached;
+ * `onRetriesExhausted` then decides what happens.
  */
 export interface TopicConsumerRetryPolicy extends RetryPolicyOptions {
-  readonly maxAttempts: number | null;
+  /**
+   * Stop retrying a record this many seconds after its first attempt. The
+   * limit to rely on. Omitted: no time limit.
+   */
+  readonly totalTimeoutSeconds?: number;
+  /** Cap on the number of attempts at a record. Omitted or `null`: no cap. */
+  readonly maxAttempts?: number | null;
 }
 
 /**
@@ -246,8 +259,10 @@ export interface TopicConsumerRegistrationOptions<
 > {
   readonly errors?: TErrors;
   readonly filter?: WhereFn<TopicFilterTemplate<TRecord, TMetadata>>;
-  readonly retryPolicy: TopicConsumerRetryPolicy;
-  readonly onAttemptsExhausted?: TopicFailureDisposition;
+  /** Omitted: retry with the default backoff and no limit. */
+  readonly retryPolicy?: TopicConsumerRetryPolicy;
+  /** What happens to a record once a retry limit is reached. Default `"halt"`. */
+  readonly onRetriesExhausted?: TopicFailureDisposition;
   readonly onOffsetExpired?: TopicFailureDisposition;
 }
 

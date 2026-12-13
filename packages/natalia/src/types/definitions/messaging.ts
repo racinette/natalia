@@ -32,7 +32,8 @@ export type QueueEnqueueOptionsWithRequiredTtl = QueueEnqueueOptions & {
  * Client-side queue handler registration options (runtime-owned IO).
  */
 export interface QueueHandlerRegistrationOptions {
-  readonly retryPolicy: QueueHandlerRetryPolicy;
+  /** Omitted: retry with the default backoff until the message's TTL runs out. */
+  readonly retryPolicy?: QueueHandlerRetryPolicy;
   readonly maxConcurrent?: number;
 }
 

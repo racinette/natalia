@@ -72,8 +72,8 @@ const unsub = client.topics.orderEvents.registerConsumer(
     },
     filter: ({ record, metadata }) =>
       and(eq(record.kind, "confirmed"), eq(metadata.region, "eu")),
-    retryPolicy: { maxAttempts: 5, intervalSeconds: 2, backoffRate: 2 },
-    onAttemptsExhausted: "halt",
+    retryPolicy: { totalTimeoutSeconds: 600, intervalSeconds: 2, backoffRate: 2 },
+    onRetriesExhausted: "halt",
     onOffsetExpired: "skip",
   },
 );
@@ -95,7 +95,7 @@ const unsubWarehouse = client.topics.orderEvents.registerBatchConsumer(
   },
   {
     batch: { maxRecords: 500, intervalSeconds: 5 },
-    retryPolicy: { maxAttempts: null, intervalSeconds: 5 },
+    retryPolicy: { intervalSeconds: 5 },
   },
 );
 ```
@@ -132,12 +132,12 @@ await client.topics.orderEvents.consumers.get("legacy-sync").delete();
 | Status | Meaning |
 | --- | --- |
 | `active` | Eligible to fetch and process records. |
-| `halted` | Paused after `action: "halt"` or `onAttemptsExhausted: "halt"` (`lastError` populated). |
+| `halted` | Paused after `action: "halt"` or `onRetriesExhausted: "halt"` (`lastError` populated). |
 | `offset_expired` | Paused because records after the consumer's cursor expired while `onOffsetExpired: "halt"`. |
 
 ### Disposition options
 
 | Option | Default | Effect when triggered |
 | --- | --- | --- |
-| `onAttemptsExhausted` | `"halt"` | `"halt"` parks consumer at `status: "halted"`; `"skip"` advances cursor past the record/batch. |
+| `onRetriesExhausted` | `"halt"` | Applies when a record (or batch) reaches `retryPolicy.totalTimeoutSeconds` since its first attempt, or `retryPolicy.maxAttempts`. `"halt"` parks consumer at `status: "halted"`; `"skip"` advances cursor past the record/batch. With neither limit set, a failing record is retried until it succeeds. |
 | `onOffsetExpired` | `"skip"` | `"skip"` fast-forwards cursor to the earliest retained record; `"halt"` parks at `status: "offset_expired"`. |

@@ -67,7 +67,6 @@ const unregister = client.queues.notifications.registerHandler(
     maxConcurrent: 10,
     retryPolicy: {
       timeoutSeconds: 30,
-      maxAttempts: 5,
       intervalSeconds: 1,
       backoffRate: 2,
       maxIntervalSeconds: 60,
@@ -90,10 +89,10 @@ Handlers receive `{ message, signal, errors }`:
 
 - Returning normally marks the message `processed` and moves it to archive storage under `retention` (`number` seconds, or `null` to keep forever).
 - `throw ctx.errors.X(..., { deadLetter: true })` immediately transitions the message to `dead_lettered` (`reason: "handler_reject"`).
-- `throw ctx.errors.X(..., { deadLetter: false })` or any unhandled throw records a failed attempt and retries until `retryPolicy.maxAttempts` is exhausted (`maxAttempts: null` retries until success, TTL expiry, or `deadLetter: true`).
+- `throw ctx.errors.X(..., { deadLetter: false })` or any unhandled throw records a failed attempt and retries with backoff until the message's TTL runs out (`ttl_expired`). An optional `retryPolicy.maxAttempts` also caps the attempts (`max_attempts`); `retryPolicy` and its fields may all be omitted. See [Retries and limits](../retries.md).
 - Dead-lettered rows are retained according to `deadLetterRetention` on `defineQueue`.
-- When the engine shuts down, a running handler's `signal` aborts and its attempt is recorded as failed with `type: "WorkerShutdown"`. The message is eligible again at once, for the next engine, and is never dead-lettered by a shutdown.
-- A claimed message is leased to its engine for the engine's `leaseSeconds` (default 30), and the engine renews the lease while the handler runs, so a handler may take longer than the lease. If its engine stops renewing (the process crashed), the message becomes claimable again once the lease runs out; the abandoned attempt is then recorded as failed with `type: "LeaseExpired"`, and it counts toward `maxAttempts`. Delivery is therefore at least once: a handler must tolerate seeing a message again.
+- When the engine shuts down, a running handler's `signal` aborts and its attempt is recorded as failed with `type: "WorkerShutdown"`. The message is eligible again at once, for the next engine, without backoff.
+- A claimed message is leased to its engine for the engine's `leaseSeconds` (default 30), and the engine renews the lease while the handler runs, so a handler may take longer than the lease. If its engine stops renewing (the process crashed), the message becomes claimable again once the lease runs out; the abandoned attempt is then recorded as failed with `type: "LeaseExpired"`. Interrupted attempts count toward `maxAttempts` (see [Retries and limits](../retries.md)). Delivery is therefore at least once: a handler must tolerate seeing a message again.
 
 ## Dead letters and TTL window reset on `retry`
 
@@ -124,7 +123,7 @@ Calling `deadLetter.retry()` preserves `priority` and resets `expires_at` by app
 
 | Reason | Trigger |
 | --- | --- |
-| `max_attempts` | `retryPolicy.maxAttempts` exhausted. |
+| `max_attempts` | `retryPolicy.maxAttempts` exhausted, including by interrupted attempts. |
 | `ttl_expired` | `expires_at` elapsed before a handler succeeded. |
 | `invalid_payload` | Stored payload failed `message` schema validation before handler invocation. |
 | `handler_reject` | Handler threw `ctx.errors.X(..., { deadLetter: true })`. |

@@ -361,6 +361,90 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("a queue message capped at one attempt is dead-lettered, not run again, after its engine crashed", async (driver) => {
+      const log = newLog();
+      await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
+        const claimed = deferred<void>();
+        const once = { maxAttempts: 1, intervalSeconds: 0.02, backoffRate: 1 } as const;
+        a.queues[JOBS].registerHandler(
+          async () => {
+            claimed.resolve();
+            await log.hold.promise;
+          },
+          { retryPolicy: once },
+        );
+        await a.workflows.enqueue.execute({ id: "once" }, { metadata: undefined });
+        await claimed.promise;
+        await crashA();
+        log.hold.resolve();
+
+        const b = await startB();
+        let ranOnB = 0;
+        b.queues[JOBS].registerHandler(
+          async () => {
+            ranOnB += 1;
+          },
+          { retryPolicy: once },
+        );
+        const deadLetter = await eventually(
+          async () => (await b.queues[JOBS].deadLetters.find({}))[0],
+          { timeoutMs: RECOVERY_MS },
+        );
+        assert.equal(ranOnB, 0);
+        assert.equal((await deadLetter.fetchRow())?.reason, "max_attempts");
+        const attempts = await deadLetter.attempts.find({
+          fields: { attemptNumber: true, type: true },
+          sort: [{ path: "attemptNumber", direction: "asc" }],
+        });
+        assert.deepEqual(
+          attempts.map((attempt) => attempt.row),
+          [
+            { attemptNumber: 1, type: "LeaseExpired" },
+            { attemptNumber: 2, type: "RetriesExhausted" },
+          ],
+        );
+      });
+    });
+
+    scenario("a request capped at one attempt goes to manual, not run again, after its engine crashed", async (driver) => {
+      const log = newLog();
+      await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
+        const claimed = deferred<void>();
+        const once = { maxAttempts: 1, intervalSeconds: 0.02, backoffRate: 1 } as const;
+        a.requests[RESERVE].registerHandler(
+          async (ctx) => {
+            claimed.resolve();
+            await log.hold.promise;
+            return { seat: `late:${ctx.payload.id}` };
+          },
+          { retryPolicy: once },
+        );
+        await a.workflows.booking.start({ id: "once", fail: false }, { metadata: undefined });
+        await claimed.promise;
+        await crashA();
+        log.hold.resolve();
+
+        const b = await startB();
+        let ranOnB = 0;
+        b.requests[RESERVE].registerHandler(
+          async (ctx) => {
+            ranOnB += 1;
+            return { seat: `seat:${ctx.payload.id}` };
+          },
+          { retryPolicy: once },
+        );
+        const request = await reserveRequest(b, "once");
+        await eventually(
+          async () => ((await request.fetchRow())?.status === "manual" ? true : undefined),
+          { timeoutMs: RECOVERY_MS },
+        );
+        assert.equal(ranOnB, 0);
+        const last = await request.attempts.get(2).fetchRow();
+        assert.ok(last && last.code === null);
+        assert.equal(last.type, "RetriesExhausted");
+      });
+    });
+
     scenario("another engine's consumer takes over a crashed engine's topic consumer at its last cursor", async (driver) => {
       const publishWorkflow = definePublishWorkflow();
       const topicEngine = (on: ConformanceDriver) =>

@@ -121,6 +121,6 @@ Step compensation `undo` runs as an isolated execution block without `ctx.errors
 | **Steps** | — (return value on success) | Record failed `Attempt` (`AttemptError` adds `type`/`details`) and retry |
 | **Requests (forward & compensation)** | `throw ctx.errors.X(..., { manual: true \| false })` (`RequestHandlerDeclaredError`) | Record failed attempt and retry; retry exhaustion parks at `status: "manual"` |
 | **Queues** | `throw ctx.errors.X(..., { deadLetter: true \| false })` (`QueueHandlerDeclaredError`) | Record failed attempt and retry; retry exhaustion moves to dead letters |
-| **Topics** | `throw ctx.errors.X(..., { action: "skip" \| "halt" \| "retry" })` (`TopicHandlerDeclaredError`) | Record failed attempt and retry; exhaustion applies `onAttemptsExhausted` (`"halt"` default, or `"skip"`) |
+| **Topics** | `throw ctx.errors.X(..., { action: "skip" \| "halt" \| "retry" })` (`TopicHandlerDeclaredError`) | Record failed attempt and retry; exhaustion applies `onRetriesExhausted` (`"halt"` default, or `"skip"`) |
 
 See the primitive guides for full lifecycle details: [steps](./primitives/steps.md), [requests](./primitives/requests.md), [queues](./primitives/queues.md), and [topics](./primitives/topics.md).

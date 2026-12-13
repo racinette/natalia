@@ -23,3 +23,17 @@ export const LEASE_EXPIRED_FAILURE = {
   errorType: "LeaseExpired",
   details: { status: "unspecified" as const },
 } as const;
+
+/**
+ * How a worker closes an attempt it claims after an interrupted one used up
+ * the retry limit: the handler is not run, and the item is exhausted at once
+ * (dead-lettered, or moved to manual). An interrupted attempt counts like any
+ * other, so a cap of one attempt never runs a handler twice.
+ */
+export const RETRIES_EXHAUSTED_FAILURE = {
+  code: null,
+  message: "No retries remained after an interrupted attempt; the handler was not run",
+  errorType: "RetriesExhausted",
+  details: { status: "unspecified" as const },
+  nextEligibleAt: null,
+} as const;

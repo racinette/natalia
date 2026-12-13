@@ -458,13 +458,17 @@ type _QueueHandlerDeclaredError = Assert<
     : false
 >;
 
-// @ts-expect-error retryPolicy is required on queue handler registration
+// Every registration option is optional: retries are bounded by the TTL.
 client.queues.emailQueue.registerHandler(async (_ctx) => undefined);
+
+client.queues.emailQueue.registerHandler(async (_ctx) => undefined, {
+  retryPolicy: { timeoutSeconds: 10 },
+});
 
 client.queues.emailQueue.registerHandler(
   async (_ctx) => undefined,
-  // @ts-expect-error maxAttempts is required inside retryPolicy
-  { retryPolicy: { timeoutSeconds: 10 } },
+  // @ts-expect-error maxAttempts is a number or null
+  { retryPolicy: { maxAttempts: "3" } },
 );
 
 client.queues.emailQueue.registerHandler(async (_ctx) => undefined, {

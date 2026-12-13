@@ -383,7 +383,7 @@ function exerciseTopicsOnClient(): void {
       filter: ({ record, metadata }) =>
         and(eq(record.kind, "shipped"), eq(metadata.region, "eu")),
       retryPolicy: { maxAttempts: 5, intervalSeconds: 2 },
-      onAttemptsExhausted: "halt",
+      onRetriesExhausted: "halt",
       onOffsetExpired: "skip",
     },
   );

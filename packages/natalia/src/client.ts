@@ -2587,7 +2587,7 @@ export abstract class AbstractWorkflowClient<
     if (mode === "unbound") {
       ns.registerHandler = (
         handler: (ctx: unknown) => Promise<void>,
-        options: QueueHandlerRegistrationOptions,
+        options: QueueHandlerRegistrationOptions = {},
       ) => {
         assertAvailable();
         if (!queueMeta) {
@@ -2744,7 +2744,7 @@ export abstract class AbstractWorkflowClient<
       ns.registerConsumer = (
         consumerName: string,
         handler: (ctx: unknown) => Promise<void>,
-        options: TopicWorkerRegistrationOptions,
+        options: TopicWorkerRegistrationOptions = {},
       ) => {
         assertAvailable();
         if (!topicMeta) {

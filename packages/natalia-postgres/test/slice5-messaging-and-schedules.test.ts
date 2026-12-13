@@ -539,7 +539,7 @@ describe("Slice 5: Queues, Topics, Schedules, and ctx.ticks", () => {
             backoffRate: 1,
             maxIntervalSeconds: 1,
           },
-          onAttemptsExhausted: "halt",
+          onRetriesExhausted: "halt",
           onOffsetExpired: "skip",
         },
       );

@@ -144,7 +144,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("skips a record that exhausted its attempts under onAttemptsExhausted: skip", async (driver) => {
+    scenario("skips a record that exhausted its attempts under onRetriesExhausted: skip", async (driver) => {
       await withEngine(driver, async (engine) => {
         const calls: number[] = [];
         engine.topics[EVENTS].registerConsumer(
@@ -155,7 +155,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
           },
           {
             retryPolicy: { ...FAST_RETRY, maxAttempts: 2 },
-            onAttemptsExhausted: "skip",
+            onRetriesExhausted: "skip",
           },
         );
         await publish(engine, "exhaust-skip", [1, 2]);
@@ -163,6 +163,44 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.deepEqual(calls, [1, 1, 2]);
         const consumer = engine.topics[EVENTS].consumers.get("lenient");
         assert.equal((await consumer.fetchRow())?.status, "active");
+      });
+    });
+
+    scenario("stops retrying a record once totalTimeoutSeconds has passed since its first attempt", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        const calls: { seq: number; at: number }[] = [];
+        engine.topics[EVENTS].registerConsumer(
+          "time-bounded",
+          async (ctx) => {
+            calls.push({ seq: ctx.record.seq, at: Date.now() });
+            if (ctx.record.seq === 1) throw new Error("always failing");
+          },
+          {
+            retryPolicy: { intervalSeconds: 0.05, backoffRate: 1, totalTimeoutSeconds: 0.3 },
+            onRetriesExhausted: "skip",
+          },
+        );
+        await publish(engine, "exhaust-time", [1, 2]);
+        await until(() => calls.some((call) => call.seq === 2));
+        const failing = calls.filter((call) => call.seq === 1);
+        // Retried for the whole window, with no attempt cap, then skipped.
+        assert.ok(failing.length >= 3, `attempts: ${failing.length}`);
+        const span = failing[failing.length - 1]!.at - failing[0]!.at;
+        assert.ok(span >= 250, `retried for ${span}ms`);
+        assert.equal(calls[calls.length - 1]!.seq, 2);
+      });
+    });
+
+    scenario("retries a record with no retry policy until it succeeds", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        const calls: number[] = [];
+        engine.topics[EVENTS].registerConsumer("defaults", async (ctx) => {
+          calls.push(ctx.record.seq);
+          if (calls.length === 1) throw new Error("first try fails");
+        });
+        await publish(engine, "defaults", [1]);
+        await until(() => calls.length === 2, 5000);
+        assert.deepEqual(calls, [1, 1]);
       });
     });
 
@@ -367,7 +405,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
           },
           {
             retryPolicy: { ...FAST_RETRY, maxAttempts: 2 },
-            onAttemptsExhausted: "skip",
+            onRetriesExhausted: "skip",
           },
         );
         // Two records fail twice each, so attempt numbers repeat across records.

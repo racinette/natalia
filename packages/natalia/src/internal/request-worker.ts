@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { WORKER_SHUTDOWN_FAILURE } from "./abandoned-attempts";
+import {
+  RETRIES_EXHAUSTED_FAILURE,
+  WORKER_SHUTDOWN_FAILURE,
+} from "./abandoned-attempts";
 import type {
   HandlerAttemptFindOptions,
   HandlerAttemptsReadNamespace,
@@ -272,6 +275,21 @@ export function startRequestHandlerWorker<TRaw>(params: {
   // --- Forward request runner ---
   // A claim this worker abandons at shutdown is handed back at once
   // instead of waiting out its lease.
+  /**
+   * Whether the retry limit was already reached before `attemptNumber`
+   * started: every earlier attempt, interrupted ones included, counts.
+   */
+  const limitReachedBefore = (
+    attemptNumber: number,
+    createdAt: Date,
+    maxAttempts: number | null,
+    totalTimeoutSeconds: number | undefined,
+  ): boolean =>
+    (maxAttempts !== null && attemptNumber > maxAttempts) ||
+    (totalTimeoutSeconds !== undefined &&
+      attemptNumber > 1 &&
+      clock.now() - createdAt.getTime() >= totalTimeoutSeconds * 1000);
+
   const releaseForwardClaim = (task: ClaimedRequestTask): Promise<void> =>
     backend
       .recordRequestAttemptFailure({
@@ -297,6 +315,20 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
     const totalTimeoutSeconds = policy.totalTimeoutSeconds;
+
+    // An interrupted attempt used up the limit: escalate without running.
+    if (
+      limitReachedBefore(task.attemptNumber, task.createdAt, maxAttempts, totalTimeoutSeconds)
+    ) {
+      await backend.recordRequestAttemptFailure({
+        requestName: requestMeta.name,
+        requestId: task.id,
+        attemptNumber: task.attemptNumber,
+        escalateToManual: true,
+        ...RETRIES_EXHAUSTED_FAILURE,
+      });
+      return;
+    }
 
     let timedOutPerAttempt = false;
     const timers: ClockTimerHandle[] = [];
@@ -526,6 +558,25 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const maxAttempts = policy.maxAttempts;
     const timeoutSeconds = policy.timeoutSeconds;
     const totalTimeoutSeconds = policy.totalTimeoutSeconds;
+
+    // An interrupted attempt used up the limit: escalate without running.
+    if (
+      limitReachedBefore(
+        task.attemptNumber,
+        task.createdAt,
+        maxAttempts ?? null,
+        totalTimeoutSeconds,
+      )
+    ) {
+      await backend.recordRequestCompAttemptFailure({
+        requestName: requestMeta.name,
+        compId: task.id,
+        attemptNumber: task.attemptNumber,
+        escalateToManual: true,
+        ...RETRIES_EXHAUSTED_FAILURE,
+      });
+      return;
+    }
 
     let timedOutPerAttempt = false;
     const timers: ClockTimerHandle[] = [];

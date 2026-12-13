@@ -37,6 +37,19 @@ export function queueScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("retries a message with no retry policy until it succeeds", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        let calls = 0;
+        engine.queues[JOBS].registerHandler(async () => {
+          calls += 1;
+          if (calls === 1) throw new Error("first try fails");
+        });
+        await enqueue(engine, "defaults", [{ id: "a" }]);
+        await eventually(() => (calls === 2 ? true : undefined));
+        assert.equal(await engine.queues[JOBS].deadLetters.count(), 0);
+      });
+    });
+
     scenario("delivers messages enqueued before any handler was registered", async (driver) => {
       await withEngine(driver, async (engine) => {
         await enqueue(engine, "early", [{ id: "a" }, { id: "b" }]);
@@ -170,7 +183,7 @@ export function queueScenarios(target: ConformanceTarget): void {
               started = true;
               ctx.signal.addEventListener("abort", () => reject(new Error("aborted")));
             }),
-          { retryPolicy: { ...FAST_RETRY, maxAttempts: 1 } },
+          { retryPolicy: { ...FAST_RETRY, maxAttempts: 2 } },
         );
         await enqueue(engine, "handover", [{ id: "a" }]);
         await eventually(() => (started ? true : undefined));
@@ -184,7 +197,7 @@ export function queueScenarios(target: ConformanceTarget): void {
           async () => {
             throw new Error("next engine");
           },
-          { retryPolicy: { ...FAST_RETRY, maxAttempts: 1 } },
+          { retryPolicy: { ...FAST_RETRY, maxAttempts: 2 } },
         );
         const deadLetter = await onlyDeadLetter(engine);
         assert.equal(deadLetter.row.attemptCount, 2);
