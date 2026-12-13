@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { WORKER_SHUTDOWN_FAILURE } from "./worker-shutdown";
 import type {
   DeadLetterReason,
   QueueHandlerRegistrationOptions,
@@ -142,6 +143,23 @@ export function startQueueHandlerWorker<TRaw>(params: {
     retryTimers.add(timer);
   };
 
+  // A claim this worker abandons at shutdown goes back to the queue at once
+  // instead of waiting out its lease.
+  const releaseClaim = (task: ClaimedQueueTask): Promise<void> =>
+    backend
+      .recordQueueAttemptFailure({
+        queueName: queueMeta.name,
+        messageId: task.id,
+        attemptNumber: task.attemptNumber,
+        deadLetter: false,
+        deadLetterReason: null,
+        ...WORKER_SHUTDOWN_FAILURE,
+      })
+      .then(
+        () => undefined,
+        () => undefined,
+      );
+
   const executeTask = async (
     task: ClaimedQueueTask,
     abortCtrl: AbortController,
@@ -229,6 +247,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
       );
 
       if (abortCtrl.signal.aborted && !timedOutPerAttempt && !ttlExpired) {
+        if (stopped) await releaseClaim(task);
         return;
       }
 
@@ -254,8 +273,9 @@ export function startQueueHandlerWorker<TRaw>(params: {
         task.attemptNumber,
       );
     } catch (err) {
-      // Shutdown / unsubscribe abort: release silently so another worker may reclaim after lease.
+      // Shutdown / unsubscribe abort: hand the message back to the queue.
       if (abortCtrl.signal.aborted && !timedOutPerAttempt && !ttlExpired) {
+        if (stopped) await releaseClaim(task);
         return;
       }
 
@@ -337,6 +357,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
     }
   };
 
+  let pumpRun: Promise<void> = Promise.resolve();
   const schedulePump = () => {
     if (stopped) return;
     if (pumpBusy) {
@@ -344,7 +365,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
       return;
     }
     pumpBusy = true;
-    void (async () => {
+    pumpRun = (async () => {
       try {
         if (stopped) return;
         await backend.expireOverdueQueueMessages(queueMeta.name);
@@ -358,8 +379,11 @@ export function startQueueHandlerWorker<TRaw>(params: {
           leaseSeconds,
           available,
         );
-        for (const task of claimed) {
-          if (stopped) return;
+        for (const [index, task] of claimed.entries()) {
+          if (stopped) {
+            await Promise.all(claimed.slice(index).map(releaseClaim));
+            return;
+          }
           const abortCtrl = new AbortController();
           const promise = executeTask(task, abortCtrl)
             .catch(() => undefined)
@@ -419,6 +443,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
       for (const u of unlisteners.splice(0, unlisteners.length)) {
         await u().catch(() => undefined);
       }
+      await pumpRun;
       await Promise.allSettled([...active.values()].map((a) => a.promise));
     })();
     return stopPromise;

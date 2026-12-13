@@ -706,6 +706,10 @@ export function requestCompensationMethods<TRaw>(
         const released = await run(tx, release);
         if (released.rowCount === 0) return false;
         await run(tx, markAttemptFailed);
+        // Eligible at once: tell the workers rather than leave it to a poll.
+        if (!input.escalateToManual && input.nextEligibleAt === null) {
+          await notify(tx, ctx.channels.request("ntrc", input.requestName), input.compId);
+        }
         return true;
       });
     },

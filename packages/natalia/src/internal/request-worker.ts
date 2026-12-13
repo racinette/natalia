@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { WORKER_SHUTDOWN_FAILURE } from "./worker-shutdown";
 import type {
   HandlerAttemptFindOptions,
   HandlerAttemptsReadNamespace,
@@ -242,6 +243,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
   const retryTimers = new Set<ClockTimerHandle>();
 
   let fwdPumpBusy = false;
+  let fwdPumpRun: Promise<void> = Promise.resolve();
+  let compPumpRun: Promise<void> = Promise.resolve();
   let fwdPumpQueued = false;
   let compPumpBusy = false;
   let compPumpQueued = false;
@@ -266,6 +269,22 @@ export function startRequestHandlerWorker<TRaw>(params: {
   };
 
   // --- Forward request runner ---
+  // A claim this worker abandons at shutdown is handed back at once
+  // instead of waiting out its lease.
+  const releaseForwardClaim = (task: ClaimedRequestTask): Promise<void> =>
+    backend
+      .recordRequestAttemptFailure({
+        requestName: requestMeta.name,
+        requestId: task.id,
+        attemptNumber: task.attemptNumber,
+        escalateToManual: false,
+        ...WORKER_SHUTDOWN_FAILURE,
+      })
+      .then(
+        () => undefined,
+        () => undefined,
+      );
+
   const executeForwardTask = async (
     task: ClaimedRequestTask,
     abortCtrl: AbortController,
@@ -322,6 +341,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       );
 
       if (abortCtrl.signal.aborted) {
+        if (stopped) await releaseForwardClaim(task);
         return;
       }
 
@@ -343,6 +363,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
     } catch (err) {
       // If aborted externally (resolved / cancelled / escalated / shutdown) rather than attempt timeout, stop quietly!
       if (abortCtrl.signal.aborted && !timedOutPerAttempt) {
+        if (stopped) await releaseForwardClaim(task);
         return;
       }
 
@@ -420,7 +441,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       return;
     }
     fwdPumpBusy = true;
-    void (async () => {
+    fwdPumpRun = (async () => {
       try {
         const available = maxConcurrent - activeForward.size;
         if (available <= 0 || stopped) return;
@@ -431,8 +452,11 @@ export function startRequestHandlerWorker<TRaw>(params: {
           leaseSeconds,
           available,
         );
-        for (const task of claimed) {
-          if (stopped) return;
+        for (const [index, task] of claimed.entries()) {
+          if (stopped) {
+            await Promise.all(claimed.slice(index).map(releaseForwardClaim));
+            return;
+          }
           const abortCtrl = new AbortController();
           const promise = executeForwardTask(task, abortCtrl)
             .catch(() => undefined)
@@ -457,6 +481,22 @@ export function startRequestHandlerWorker<TRaw>(params: {
   // --- Request compensation runner ---
   const compHandler = options?.compensation?.handler;
   const compMaxConcurrent = options?.compensation?.maxConcurrent ?? 10;
+
+  // A claim this worker abandons at shutdown is handed back at once
+  // instead of waiting out its lease.
+  const releaseCompClaim = (task: ClaimedRequestCompTask): Promise<void> =>
+    backend
+      .recordRequestCompAttemptFailure({
+        requestName: requestMeta.name,
+        compId: task.id,
+        attemptNumber: task.attemptNumber,
+        escalateToManual: false,
+        ...WORKER_SHUTDOWN_FAILURE,
+      })
+      .then(
+        () => undefined,
+        () => undefined,
+      );
 
   const executeCompTask = async (
     task: ClaimedRequestCompTask,
@@ -538,6 +578,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       );
 
       if (abortCtrl.signal.aborted) {
+        if (stopped) await releaseCompClaim(task);
         return;
       }
 
@@ -558,6 +599,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       );
     } catch (err) {
       if (abortCtrl.signal.aborted && !timedOutPerAttempt) {
+        if (stopped) await releaseCompClaim(task);
         return;
       }
 
@@ -640,7 +682,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       return;
     }
     compPumpBusy = true;
-    void (async () => {
+    compPumpRun = (async () => {
       try {
         const available = compMaxConcurrent - activeComp.size;
         if (available <= 0 || stopped) return;
@@ -651,8 +693,11 @@ export function startRequestHandlerWorker<TRaw>(params: {
           leaseSeconds,
           available,
         );
-        for (const task of claimed) {
-          if (stopped) return;
+        for (const [index, task] of claimed.entries()) {
+          if (stopped) {
+            await Promise.all(claimed.slice(index).map(releaseCompClaim));
+            return;
+          }
           const abortCtrl = new AbortController();
           const promise = executeCompTask(task, abortCtrl)
             .catch(() => undefined)
@@ -733,6 +778,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       for (const u of unlisteners.splice(0, unlisteners.length)) {
         await u().catch(() => undefined);
       }
+      await Promise.all([fwdPumpRun, compPumpRun]);
       await Promise.allSettled([
         ...[...activeForward.values()].map((a) => a.promise),
         ...[...activeComp.values()].map((a) => a.promise),

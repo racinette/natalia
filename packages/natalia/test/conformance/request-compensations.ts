@@ -715,6 +715,49 @@ export function requestCompensationScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("hands a running compensation back when its engine shuts down", async (driver) => {
+      // The first engine claims the compensation and stops while its handler runs.
+      await withEngine(driver, async (engine) => {
+        engine.requests[RESERVE].registerHandler(seatFor, {
+          compensation: {
+            retryPolicy: FAST_RETRY,
+            handler: (ctx) => untilAborted(ctx.signal),
+          },
+        });
+        await engine.workflows.bookingWorkflow.start(
+          { key: "handover", plan: "fail" },
+          NO_METADATA,
+        );
+        await compensationInStatus(engine, "handover", "running");
+      });
+
+      // The abandoned attempt is closed as failed and the compensation is
+      // eligible again, so the next engine runs it at once rather than after
+      // the lease.
+      await withEngine(driver, async (engine) => {
+        const { compensation } = await reserveRequest(engine, "handover");
+        assert.equal((await compensation.fetchRow())?.status, "pending");
+        const abandoned = await compensation.attempts.get(1).fetchRow();
+        assert.ok(abandoned && abandoned.code === null);
+        assert.equal(abandoned.type, "WorkerShutdown");
+        assert.equal(abandoned.manual, false);
+
+        engine.requests[RESERVE].registerHandler(seatFor, {
+          compensation: {
+            retryPolicy: FAST_RETRY,
+            async handler() {
+              return { released: true };
+            },
+          },
+        });
+        const handle = engine.workflows.bookingWorkflow.get({ key: "handover" });
+        const result = await handle.wait({ signal: AbortSignal.timeout(5000) });
+        assert.equal(result.status, "failed");
+        assert.equal((await compensation.fetchRow())?.status, "completed");
+        assert.equal(await compensation.attempts.count(), 2);
+      });
+    });
+
     scenario("escalateToManual aborts a running compensation handler and parks the compensation", async (driver) => {
       await withEngine(driver, async (engine) => {
         let aborted = false;

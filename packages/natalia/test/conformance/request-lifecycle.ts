@@ -190,6 +190,37 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("hands a claimed request back when its engine shuts down", async (driver) => {
+      // The first engine claims the request and stops while its handler runs.
+      await withEngine(driver, async (engine) => {
+        engine.requests[APPROVE].registerHandler(async (ctx) => untilAborted(ctx.signal));
+        await engine.workflows.approvalWorkflow.start({ key: "handover" }, NO_METADATA);
+        await approveRequestInStatus(engine, "handover", "claimed");
+      });
+
+      // The abandoned attempt is closed as failed and the request is
+      // eligible again, so the next engine runs it at once rather than after
+      // the lease.
+      await withEngine(driver, async (engine) => {
+        const request = await approveRequest(engine, "handover");
+        assert.equal((await request.fetchRow())?.status, "pending");
+        const abandoned = await request.attempts.get(1).fetchRow();
+        assert.ok(abandoned && abandoned.code === null);
+        assert.equal(abandoned.type, "WorkerShutdown");
+        assert.equal(abandoned.manual, false);
+
+        engine.requests[APPROVE].registerHandler(async () => ({ code: "next-engine" }));
+        const handle = engine.workflows.approvalWorkflow.get({ key: "handover" });
+        const result = await handle.wait({ signal: AbortSignal.timeout(5000) });
+        assert.deepEqual(result, {
+          ok: true,
+          status: "completed",
+          data: { outcome: "resolved", code: "next-engine" },
+        });
+        assert.equal(await request.attempts.count(), 2);
+      });
+    });
+
     scenario("cancels the requests of a child when its parent is sigkilled", async (driver) => {
       await withEngine(driver, async (engine) => {
         const { handle } = await engine.workflows.childApprovalWorkflow.start(

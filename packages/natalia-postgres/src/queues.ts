@@ -460,7 +460,9 @@ export function queueMethods<TRaw>(
             .set({
               lease_owner: null,
               lease_expires_at: null,
-              eligible_at: input.nextEligibleAt ?? new Date(),
+              eligible_at: input.nextEligibleAt
+                ? timestamptz(input.nextEligibleAt)
+                : now,
             })
             .where("id", "=", input.messageId)
             .where("attempt_count", "=", input.attemptNumber)
@@ -469,7 +471,12 @@ export function queueMethods<TRaw>(
       return ctx.transport.transaction(async (_raw, tx) => {
         await run(tx, markAttemptFailed);
         const settled = await run(tx, settleMessage);
-        return settled.rowCount > 0;
+        if (settled.rowCount === 0) return false;
+        // Eligible at once: tell the workers rather than leave it to a poll.
+        if (!input.deadLetter && input.nextEligibleAt === null) {
+          await notify(tx, ctx.channels.queue(input.queueName), input.messageId);
+        }
+        return true;
       });
     },
 

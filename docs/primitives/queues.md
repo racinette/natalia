@@ -92,6 +92,7 @@ Handlers receive `{ message, signal, errors }`:
 - `throw ctx.errors.X(..., { deadLetter: true })` immediately transitions the message to `dead_lettered` (`reason: "handler_reject"`).
 - `throw ctx.errors.X(..., { deadLetter: false })` or any unhandled throw records a failed attempt and retries until `retryPolicy.maxAttempts` is exhausted (`maxAttempts: null` retries until success, TTL expiry, or `deadLetter: true`).
 - Dead-lettered rows are retained according to `deadLetterRetention` on `defineQueue`.
+- When the engine shuts down, a running handler's `signal` aborts and its attempt is recorded as failed with `type: "WorkerShutdown"`. The message is eligible again at once, for the next engine, and is never dead-lettered by a shutdown.
 
 ## Dead letters and TTL window reset on `retry`
 

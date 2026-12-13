@@ -160,6 +160,52 @@ export function queueScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("hands a claimed message back when its engine shuts down", async (driver) => {
+      // The first engine claims the message and stops while its handler runs.
+      let started = false;
+      await withEngine(driver, async (engine) => {
+        engine.queues[JOBS].registerHandler(
+          (ctx) =>
+            new Promise<void>((_, reject) => {
+              started = true;
+              ctx.signal.addEventListener("abort", () => reject(new Error("aborted")));
+            }),
+          { retryPolicy: { ...FAST_RETRY, maxAttempts: 1 } },
+        );
+        await enqueue(engine, "handover", [{ id: "a" }]);
+        await eventually(() => (started ? true : undefined));
+      });
+
+      // The abandoned attempt is closed as failed without dead-lettering the
+      // message, so the next engine takes it at once rather than after the
+      // lease.
+      await withEngine(driver, async (engine) => {
+        engine.queues[JOBS].registerHandler(
+          async () => {
+            throw new Error("next engine");
+          },
+          { retryPolicy: { ...FAST_RETRY, maxAttempts: 1 } },
+        );
+        const deadLetter = await onlyDeadLetter(engine);
+        assert.equal(deadLetter.row.attemptCount, 2);
+        const attempts = await deadLetter.attempts.find({
+          fields: { attemptNumber: true, type: true, message: true },
+          sort: [{ path: "attemptNumber", direction: "asc" }],
+        });
+        assert.deepEqual(
+          attempts.map((attempt) => attempt.row),
+          [
+            {
+              attemptNumber: 1,
+              type: "WorkerShutdown",
+              message: "The worker stopped during this attempt",
+            },
+            { attemptNumber: 2, type: "Error", message: "next engine" },
+          ],
+        );
+      });
+    });
+
     scenario("dead-letters a message whose TTL elapsed before a handler took it", async (driver) => {
       await withEngine(driver, async (engine) => {
         await enqueue(engine, "ttl", [{ id: "stale", ttl: 0.05 }]);

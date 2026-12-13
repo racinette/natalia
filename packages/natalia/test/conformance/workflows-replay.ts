@@ -24,7 +24,6 @@ const SLEEP_SECONDS = 0.15;
 // that are stopped mid-run get a lease short enough to wait for.
 const SHORT_LEASE = { leaseSeconds: 0.5 };
 
-
 export function workflowReplayScenarios(target: ConformanceTarget): void {
   scenarios(target, "Workflow replay", (scenario) => {
     scenario("a workflow evicted while sleeping resumes by replay without re-running its steps", async (driver) => {

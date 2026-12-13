@@ -112,6 +112,7 @@ Forward handlers receive `{ payload, signal, errors }`:
 - `return response` resolves the request (`status: "resolved"`). Business rejections belong in `return` (for example `{ decision: "reject", note: "Policy violation" }`).
 - `throw ctx.errors.X(..., { manual: true })` parks the invocation at `status: "manual"` with structured escalation metadata.
 - `throw ctx.errors.X(..., { manual: false })` or an unhandled throw records a failed attempt and retries per `retryPolicy`. When `maxAttempts` is exhausted, the request moves to `status: "manual"`.
+- When the engine shuts down, a running handler's `signal` aborts and its attempt is recorded as failed with `type: "WorkerShutdown"`. The request (or request compensation) goes back to `pending`, eligible at once, for the next engine; a shutdown never moves it to `manual`. The attempt still counts as started for compensation eligibility.
 
 Manual requests can be queried and resolved on `client.requests.<definitionName>` (or `s.requests.<definitionName>` inside a session):
 
