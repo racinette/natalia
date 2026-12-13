@@ -813,6 +813,26 @@ export interface TopicAttemptFailureInput {
   readonly disposition: "retry" | "skip" | "halt";
 }
 
+/** The batch a topic consumer is about to hand to its handler. */
+export interface TopicAttemptStartInput {
+  readonly topicName: string;
+  readonly consumerName: string;
+  readonly fromXid: string;
+  readonly fromId: number;
+  readonly toXid: string;
+  readonly toId: number;
+}
+
+/** A topic consumer attempt recorded as started. */
+export interface TopicAttemptStart {
+  /** Attempts at this cursor position so far, this one included. */
+  readonly attemptNumber: number;
+  /** When this attempt started, on the storage clock. */
+  readonly startedAt: Date;
+  /** Time since the first attempt at this position started, on the storage clock. */
+  readonly elapsedMs: number;
+}
+
 export interface ClaimedScheduleTask {
   readonly id: string;
   readonly scheduleName: string;
@@ -1610,6 +1630,19 @@ export interface StorageBackend<TRaw> {
     id: number,
   ): Promise<boolean>;
 
+  /**
+   * Record that a consumer is about to run an attempt at a batch starting at
+   * `(fromXid, fromId)`, before its handler runs. Attempts at the same
+   * position are numbered on from the last one, across workers. An attempt
+   * still open at that position was abandoned by a worker that stopped
+   * without recording an outcome; it is first recorded as failed with
+   * `WORKER_LOST_FAILURE`. Resolves `null` if the consumer no longer exists.
+   */
+  startTopicConsumerAttempt(
+    input: TopicAttemptStartInput,
+  ): Promise<TopicAttemptStart | null>;
+
+  /** Record a failed attempt and close it; see `startTopicConsumerAttempt`. */
   recordTopicConsumerAttemptFailure(
     input: TopicAttemptFailureInput,
   ): Promise<boolean>;

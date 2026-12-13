@@ -185,8 +185,10 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         const failing = calls.filter((call) => call.seq === 1);
         // Retried for the whole window, with no attempt cap, then skipped.
         assert.ok(failing.length >= 3, `attempts: ${failing.length}`);
+        // The last attempt that runs starts within one backoff interval of
+        // the 300ms limit; allow two for scheduling.
         const span = failing[failing.length - 1]!.at - failing[0]!.at;
-        assert.ok(span >= 250, `retried for ${span}ms`);
+        assert.ok(span >= 200, `retried for ${span}ms`);
         assert.equal(calls[calls.length - 1]!.seq, 2);
       });
     });

@@ -1,3 +1,4 @@
+import { WORKER_LOST_FAILURE } from "../../internal/abandoned-attempts";
 import { evaluatePredicateInMemory } from "../../internal/predicate-eval";
 import type {
   StorageBackend,
@@ -50,6 +51,19 @@ interface TopicConsumerRecord {
   haltedToId: number | null;
   lastError: WorkflowErrorEnvelope | null;
   updatedAt: number;
+  /** The latest attempt, at the batch starting at `attempt.fromXid/fromId`. */
+  attempt: {
+    fromXid: number;
+    fromId: number;
+    toXid: number;
+    toId: number;
+    number: number;
+    startedAt: number;
+    /** When the first attempt at this position started. */
+    firstStartedAt: number;
+    /** Started and not yet failed: its outcome is not recorded. */
+    open: boolean;
+  } | null;
 }
 
 interface TopicAttemptRow {
@@ -202,6 +216,7 @@ type TopicOps = Pick<
   | "fetchNextTopicRecords"
   | "commitTopicConsumerCursor"
   | "recordTopicConsumerAttemptFailure"
+  | "startTopicConsumerAttempt"
   | "skipTopicConsumer"
   | "deleteTopicConsumer"
   | "subscribeTopicNotify"
@@ -292,6 +307,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
           haltedToId: null,
           lastError: null,
           updatedAt: store.nowMs(),
+          attempt: null,
         };
         consumers.set(consumerName, consumer);
       }
@@ -438,6 +454,54 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       return true;
     },
 
+    async startTopicConsumerAttempt(input) {
+      await store.enter();
+      const t = topicTables(store, input.topicName);
+      const consumer = t.consumers.get(input.consumerName);
+      if (!consumer) return null;
+
+      const now = store.nowMs();
+      const fromXid = Number(input.fromXid);
+      const previous = consumer.attempt;
+      const samePosition =
+        previous !== null &&
+        previous.fromXid === fromXid &&
+        previous.fromId === input.fromId;
+      if (previous && samePosition && previous.open) {
+        t.attempts.push({
+          id: store.nextSeq(`topic:${input.topicName}:attempt_id`),
+          consumerName: input.consumerName,
+          fromXid: previous.fromXid,
+          fromId: previous.fromId,
+          toXid: previous.toXid,
+          toId: previous.toId,
+          attemptNumber: previous.number,
+          errorType: WORKER_LOST_FAILURE.errorType,
+          errorMessage: WORKER_LOST_FAILURE.message,
+          errorDetails: jsonClone(WORKER_LOST_FAILURE.details),
+          startedAt: previous.startedAt,
+          failedAt: now,
+        });
+      }
+      const firstStartedAt =
+        previous && samePosition ? previous.firstStartedAt : now;
+      consumer.attempt = {
+        fromXid,
+        fromId: input.fromId,
+        toXid: Number(input.toXid),
+        toId: input.toId,
+        number: previous && samePosition ? previous.number + 1 : 1,
+        startedAt: now,
+        firstStartedAt,
+        open: true,
+      };
+      return {
+        attemptNumber: consumer.attempt.number,
+        startedAt: new Date(now),
+        elapsedMs: now - firstStartedAt,
+      };
+    },
+
     async recordTopicConsumerAttemptFailure(input) {
       await store.enter();
       const t = topicTables(store, input.topicName);
@@ -445,6 +509,9 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       if (!consumer) return false;
 
       const now = store.nowMs();
+      if (consumer.attempt && consumer.attempt.number === input.attemptNumber) {
+        consumer.attempt.open = false;
+      }
       const toXid = Number(input.toXid);
       t.attempts.push({
         id: store.nextSeq(`topic:${input.topicName}:attempt_id`),

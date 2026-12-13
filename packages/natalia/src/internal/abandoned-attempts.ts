@@ -37,3 +37,15 @@ export const RETRIES_EXHAUSTED_FAILURE = {
   details: { status: "unspecified" as const },
   nextEligibleAt: null,
 } as const;
+
+/**
+ * How storage closes a topic consumer attempt left open by a worker that
+ * stopped without recording an outcome (a crashed process), when the next
+ * attempt at the same records starts.
+ */
+export const WORKER_LOST_FAILURE = {
+  code: null,
+  message: "The worker stopped during this attempt without recording an outcome",
+  errorType: "WorkerLost",
+  details: { status: "unspecified" as const },
+} as const;

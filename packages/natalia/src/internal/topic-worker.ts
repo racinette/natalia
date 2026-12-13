@@ -16,6 +16,10 @@ import {
   type RuntimeClock,
 } from "./clock";
 import {
+  RETRIES_EXHAUSTED_FAILURE,
+  WORKER_SHUTDOWN_FAILURE,
+} from "./abandoned-attempts";
+import {
   validateStandardSchema,
   validateStandardSchemaSync,
 } from "./standard-schema";
@@ -298,14 +302,111 @@ export function startTopicConsumerWorker<TRaw>(params: {
       });
     }
 
-    let attemptNumber = 1;
-    const firstAttemptAtMs = clock.now();
+    /**
+     * Record a failed attempt and apply its disposition. Returns `true` when
+     * the batch should be attempted again.
+     */
+    const concludeFailure = async (failure: {
+      readonly attemptNumber: number;
+      readonly startedAt: Date;
+      readonly errorType: string;
+      readonly errorMessage: string;
+      readonly errorDetails: unknown;
+      readonly disposition: "retry" | "skip" | "halt";
+    }): Promise<boolean> => {
+      const recorded = await backend.recordTopicConsumerAttemptFailure({
+        topicName: topicMeta.name,
+        consumerName,
+        fromXid: first.xid,
+        fromId: first.id,
+        toXid: last.xid,
+        toId: last.id,
+        ...failure,
+      });
+      if (!recorded) {
+        // Consumer row was deleted externally.
+        deleted = true;
+        return false;
+      }
+      if (failure.disposition === "skip") {
+        committedXid = last.xid;
+        committedId = last.id;
+        await persistSafeCursor();
+        return false;
+      }
+      if (failure.disposition === "halt") {
+        buffer = [];
+        bufferFirstAddedAtMs = null;
+        clearBatchTimer();
+        return false;
+      }
+      return true;
+    };
+
+    /** Close the running attempt when the worker stops during it. */
+    const concludeShutdown = (attemptNumber: number, startedAt: Date) =>
+      deleted
+        ? Promise.resolve()
+        : backend
+            .recordTopicConsumerAttemptFailure({
+              topicName: topicMeta.name,
+              consumerName,
+              fromXid: first.xid,
+              fromId: first.id,
+              toXid: last.xid,
+              toId: last.id,
+              attemptNumber,
+              startedAt,
+              errorType: WORKER_SHUTDOWN_FAILURE.errorType,
+              errorMessage: WORKER_SHUTDOWN_FAILURE.message,
+              errorDetails: undefined,
+              disposition: "retry",
+            })
+            .then(
+              () => undefined,
+              () => undefined,
+            );
+
     for (;;) {
       if (stopped || deleted || workerAbort.signal.aborted) {
         return;
       }
 
-      const startedAt = clock.date();
+      // Written before the handler runs, so attempts are counted across
+      // workers and an attempt a crashed worker abandoned is recorded.
+      const started = await backend.startTopicConsumerAttempt({
+        topicName: topicMeta.name,
+        consumerName,
+        fromXid: first.xid,
+        fromId: first.id,
+        toXid: last.xid,
+        toId: last.id,
+      });
+      if (!started) {
+        deleted = true;
+        return;
+      }
+      const { attemptNumber, startedAt } = started;
+      const startedLocallyAtMs = clock.now();
+      const elapsedMs = () => started.elapsedMs + (clock.now() - startedLocallyAtMs);
+      const limitReached = (attempts: number, elapsed: number) =>
+        (maxAttempts !== null && attempts >= maxAttempts) ||
+        (totalTimeoutMs !== null && elapsed >= totalTimeoutMs);
+
+      // An earlier attempt (an interrupted one, or one that failed just
+      // before the time limit) already used up the limit: do not run.
+      if (attemptNumber > 1 && limitReached(attemptNumber - 1, started.elapsedMs)) {
+        await concludeFailure({
+          attemptNumber,
+          startedAt,
+          errorType: RETRIES_EXHAUSTED_FAILURE.errorType,
+          errorMessage: RETRIES_EXHAUSTED_FAILURE.message,
+          errorDetails: undefined,
+          disposition: onRetriesExhausted,
+        });
+        return;
+      }
+
       const attemptAbort = new AbortController();
       let timedOut = false;
       const onWorkerAbort = () => attemptAbort.abort();
@@ -350,6 +451,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         );
 
         if (stopped || deleted || (attemptAbort.signal.aborted && !timedOut)) {
+          await concludeShutdown(attemptNumber, startedAt);
           return;
         }
 
@@ -376,6 +478,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         return;
       } catch (err) {
         if (stopped || deleted || (workerAbort.signal.aborted && !timedOut)) {
+          await concludeShutdown(attemptNumber, startedAt);
           return;
         }
 
@@ -405,20 +508,12 @@ export function startTopicConsumerWorker<TRaw>(params: {
         } else if (requestedAction === "halt") {
           disposition = "halt";
         } else {
-          const exhausted =
-            (maxAttempts !== null && attemptNumber >= maxAttempts) ||
-            (totalTimeoutMs !== null &&
-              clock.now() - firstAttemptAtMs >= totalTimeoutMs);
-          disposition = exhausted ? onRetriesExhausted : "retry";
+          disposition = limitReached(attemptNumber, elapsedMs())
+            ? onRetriesExhausted
+            : "retry";
         }
 
-        const recorded = await backend.recordTopicConsumerAttemptFailure({
-          topicName: topicMeta.name,
-          consumerName,
-          fromXid: first.xid,
-          fromId: first.id,
-          toXid: last.xid,
-          toId: last.id,
+        const again = await concludeFailure({
           attemptNumber,
           startedAt,
           errorType,
@@ -426,33 +521,12 @@ export function startTopicConsumerWorker<TRaw>(params: {
           errorDetails,
           disposition,
         });
+        if (!again) return;
 
-        if (!recorded) {
-          // Consumer row was deleted externally.
-          deleted = true;
-          return;
-        }
-
-        if (disposition === "skip") {
-          committedXid = last.xid;
-          committedId = last.id;
-          await persistSafeCursor();
-          return;
-        }
-
-        if (disposition === "halt") {
-          buffer = [];
-          bufferFirstAddedAtMs = null;
-          clearBatchTimer();
-          return;
-        }
-
-        // disposition === "retry"
         const backoffSecs = Math.min(
           maxIntervalSeconds,
           intervalSeconds * Math.pow(backoffRate, attemptNumber - 1),
         );
-        attemptNumber += 1;
         await sleepAbortable(
           clock,
           Math.max(0, backoffSecs) * 1000,

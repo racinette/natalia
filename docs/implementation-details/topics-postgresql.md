@@ -43,7 +43,16 @@ CREATE TABLE topic_audit_consumers (
   last_xid       xid8 NOT NULL DEFAULT '0'::xid8,
   last_id        BIGINT NOT NULL DEFAULT 0,
   last_error     JSONB,
-  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- The latest attempt, written before its handler runs:
+  attempt_from_xid    xid8,     -- position of the batch's first record
+  attempt_from_id     BIGINT,
+  attempt_to_xid      xid8,
+  attempt_to_id       BIGINT,
+  attempt_number      INT NOT NULL DEFAULT 0,
+  attempt_started_at  TIMESTAMPTZ,
+  first_attempt_at    TIMESTAMPTZ,  -- first attempt at this position
+  attempt_open        BOOLEAN NOT NULL DEFAULT FALSE  -- no outcome recorded yet
 ) WITH (fillfactor = 50);
 
 CREATE TABLE topic_audit_attempts (
@@ -61,6 +70,8 @@ CREATE TABLE topic_audit_attempts (
   failed_at       TIMESTAMPTZ NOT NULL
 );
 ```
+
+Before each attempt the worker records it on the consumer row, in the same `UPDATE` that keeps the row's HOT discipline. Attempts at the same position are numbered on from `attempt_number`, by whichever worker holds the consumer. If `attempt_open` is still set at the same position, the worker that made that attempt died without recording an outcome: the attempt is first appended to `topic_<name>_attempts` as failed with `error_type = 'WorkerLost'`. A successful attempt needs no extra write: the cursor commit moves past the position, and the next attempt starts numbering afresh.
 
 ---
 

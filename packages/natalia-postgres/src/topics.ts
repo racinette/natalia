@@ -12,6 +12,7 @@ import type {
   WorkflowErrorEnvelope,
 } from "natalia";
 import {
+  WORKER_LOST_FAILURE,
   deriveStableInt32,
   type StorageBackend,
   type TopicConsumerState,
@@ -257,6 +258,7 @@ type TopicMethods<TRaw> = Pick<
   | "fetchNextTopicRecords"
   | "commitTopicConsumerCursor"
   | "recordTopicConsumerAttemptFailure"
+  | "startTopicConsumerAttempt"
   | "skipTopicConsumer"
   | "deleteTopicConsumer"
   | "subscribeTopicNotify"
@@ -616,16 +618,111 @@ export function topicMethods<TRaw>(
      * or halt the consumer, as `disposition` says. Returns `false` if the
      * consumer no longer exists.
      */
+    async startTopicConsumerAttempt(input) {
+      const db = topicDb(ctx, input.topicName);
+      return ctx.transport.transaction(async (_raw, tx) => {
+        const found = await run(
+          tx,
+          db
+            .selectFrom("consumers")
+            .select((eb) => [
+              eb
+                .and([
+                  eb("attempt_from_xid", "=", xid8(input.fromXid)),
+                  eb("attempt_from_id", "=", input.fromId),
+                ])
+                .as("same_position"),
+              "attempt_open",
+              "attempt_number",
+              now.as("now"),
+              sql<number>`extract(epoch from now() - first_attempt_at) * 1000`.as(
+                "elapsed_ms",
+              ),
+            ])
+            .where("name", "=", input.consumerName)
+            .forUpdate(),
+        );
+        const consumer = found.rows[0];
+        if (!consumer) return null;
+        const samePosition = consumer.same_position === true;
+
+        if (samePosition && consumer.attempt_open) {
+          // Abandoned by a worker that stopped without recording an outcome.
+          await run(
+            tx,
+            db
+              .insertInto("attempts")
+              .columns([
+                "consumer_name",
+                "from_xid",
+                "from_id",
+                "to_xid",
+                "to_id",
+                "attempt_number",
+                "error_type",
+                "error_message",
+                "error_details",
+                "started_at",
+                "failed_at",
+              ])
+              .expression(
+                db
+                  .selectFrom("consumers")
+                  .select((eb) => [
+                    "name",
+                    eb.fn.coalesce("attempt_from_xid", xid8("0")).as("from_xid"),
+                    eb.fn.coalesce("attempt_from_id", sql<number>`0`).as("from_id"),
+                    eb.fn.coalesce("attempt_to_xid", xid8("0")).as("to_xid"),
+                    eb.fn.coalesce("attempt_to_id", sql<number>`0`).as("to_id"),
+                    "attempt_number",
+                    sql<string>`${WORKER_LOST_FAILURE.errorType}::text`.as("error_type"),
+                    sql<string>`${WORKER_LOST_FAILURE.message}::text`.as("error_message"),
+                    jsonb(WORKER_LOST_FAILURE.details).as("error_details"),
+                    eb.fn.coalesce("attempt_started_at", now).as("started_at"),
+                    now.as("failed_at"),
+                  ])
+                  .where("name", "=", input.consumerName),
+              ),
+          );
+        }
+
+        const attemptNumber = samePosition ? Number(consumer.attempt_number) + 1 : 1;
+        await run(
+          tx,
+          db
+            .updateTable("consumers")
+            .set((eb) => ({
+              attempt_from_xid: xid8(input.fromXid),
+              attempt_from_id: input.fromId,
+              attempt_to_xid: xid8(input.toXid),
+              attempt_to_id: input.toId,
+              attempt_number: attemptNumber,
+              attempt_started_at: now,
+              first_attempt_at: samePosition
+                ? eb.fn.coalesce("first_attempt_at", now)
+                : now,
+              attempt_open: true,
+            }))
+            .where("name", "=", input.consumerName),
+        );
+        return {
+          attemptNumber,
+          startedAt: toDate(consumer.now),
+          elapsedMs: samePosition ? Number(consumer.elapsed_ms ?? 0) : 0,
+        };
+      });
+    },
+
     async recordTopicConsumerAttemptFailure(input) {
       const db = topicDb(ctx, input.topicName);
       return ctx.transport.transaction(async (_raw, tx) => {
         const exists = await run(
           tx,
           db
-            .selectFrom("consumers")
-            .select("name")
+            .updateTable("consumers")
+            .set({ attempt_open: false })
             .where("name", "=", input.consumerName)
-            .forUpdate(),
+            .returning("name"),
         );
         if (exists.rowCount === 0) return false;
 

@@ -486,6 +486,22 @@ export interface TopicConsumerTable {
   >;
   last_error: Jsonb;
   updated_at: TimestampDefaultNow;
+  attempt_from_xid: ColumnType<string | null, string | null | undefined, string | null>;
+  attempt_from_id: ColumnType<
+    string | number | bigint | null,
+    string | number | bigint | null | undefined,
+    string | number | bigint | null
+  >;
+  attempt_to_xid: ColumnType<string | null, string | null | undefined, string | null>;
+  attempt_to_id: ColumnType<
+    string | number | bigint | null,
+    string | number | bigint | null | undefined,
+    string | number | bigint | null
+  >;
+  attempt_number: Defaulted<number>;
+  attempt_started_at: ColumnType<Date | null, Date | string | null | undefined, Date | string | null>;
+  first_attempt_at: ColumnType<Date | null, Date | string | null | undefined, Date | string | null>;
+  attempt_open: Defaulted<boolean>;
 }
 
 export interface TopicMetaTable {

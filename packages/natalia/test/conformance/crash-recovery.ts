@@ -489,6 +489,75 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         await until(() => seenByB.length === 2, RECOVERY_MS);
         assert.deepEqual(seenByA, [1, 2]);
         assert.deepEqual(seenByB, [2, 3]);
+        // The attempt the crashed engine left open is recorded, numbered on.
+        const attempts = await b.topics[EVENTS].consumers
+          .get("failover")
+          .attempts.find({ fields: { attemptNumber: true, type: true } });
+        assert.deepEqual(
+          attempts.map((attempt) => attempt.row),
+          [{ attemptNumber: 1, type: "WorkerLost" }],
+        );
+      } finally {
+        hold.resolve();
+        await a.shutdown().catch(() => undefined);
+        await b.shutdown();
+      }
+    });
+
+    scenario("a topic record capped at one attempt is not delivered again after its consumer's engine crashed", async (driver) => {
+      const publishWorkflow = definePublishWorkflow();
+      const topicEngine = (on: ConformanceDriver) =>
+        new WorkflowEngine({
+          driver: on,
+          workflows: { publish: publishWorkflow },
+          gcIntervalSeconds: null,
+          polling: FAST_POLLING,
+        });
+      const view = crashable(driver);
+      const a = topicEngine(view.driver);
+      const b = topicEngine(driver);
+      const hold = deferred<void>();
+      const once = {
+        retryPolicy: { maxAttempts: 1, intervalSeconds: 0.02, backoffRate: 1 },
+        onRetriesExhausted: "skip",
+      } as const;
+      await a.start();
+      try {
+        const seenByA: number[] = [];
+        a.topics[EVENTS].registerConsumer(
+          "once",
+          async (ctx) => {
+            seenByA.push(ctx.record.seq);
+            if (ctx.record.seq === 2) await hold.promise;
+          },
+          once,
+        );
+        await publish(a, "crash-once", [1, 2, 3]);
+        await until(() => seenByA.length === 2);
+        await view.crash();
+        hold.resolve();
+
+        await b.start();
+        const seenByB: number[] = [];
+        b.topics[EVENTS].registerConsumer(
+          "once",
+          async (ctx) => {
+            seenByB.push(ctx.record.seq);
+          },
+          once,
+        );
+        await until(() => seenByB.length === 1, RECOVERY_MS);
+        assert.deepEqual(seenByB, [3]);
+        const attempts = await b.topics[EVENTS].consumers
+          .get("once")
+          .attempts.find({ fields: { attemptNumber: true, type: true } });
+        assert.deepEqual(
+          attempts.map((attempt) => attempt.row).sort((x, y) => x.attemptNumber - y.attemptNumber),
+          [
+            { attemptNumber: 1, type: "WorkerLost" },
+            { attemptNumber: 2, type: "RetriesExhausted" },
+          ],
+        );
       } finally {
         hold.resolve();
         await a.shutdown().catch(() => undefined);

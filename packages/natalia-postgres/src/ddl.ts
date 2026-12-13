@@ -525,7 +525,15 @@ CREATE TABLE IF NOT EXISTS ${q(t.consumers)} (
   halted_to_xid  xid8,
   halted_to_id   BIGINT,
   last_error     JSONB,
-  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  attempt_from_xid    xid8,
+  attempt_from_id     BIGINT,
+  attempt_to_xid      xid8,
+  attempt_to_id       BIGINT,
+  attempt_number      INT NOT NULL DEFAULT 0,
+  attempt_started_at  TIMESTAMPTZ,
+  first_attempt_at    TIMESTAMPTZ,
+  attempt_open        BOOLEAN NOT NULL DEFAULT FALSE
 ) WITH (fillfactor = 50);
 
 CREATE TABLE IF NOT EXISTS ${q(t.meta)} (
