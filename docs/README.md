@@ -30,6 +30,7 @@ Storage is provisioned explicitly: `engine.start()` creates the schema and table
 - [Workflow contract authoring](./header-interface-implementation.md) — header → interface → implementation layering
 - [Error model](./error-model.md) — declared failures, execution halts, and handler vocabularies
 - [Retries and limits](./retries.md) — time limits first, optional attempt caps, and how interrupted attempts count
+- [How engines find work](./finding-work.md) — notifications and due timers instead of polling, and the fallback wake
 - [Operator sessions](./operator-sessions.md) — one-shot `client.*` calls, transactional `client.session(fn)` / `adoptSession(raw)`, and watch IO
 - [Search and introspection](./search-and-introspection.md) — `QueryableNamespace` (`get`, `find`, `count`), `fetchRow` / `fields` projection, and `natalia/search` predicates
 - [Testing workflows](./testing.md) — `natalia/testing`: mocked unit harness with a virtual clock, compensation and schedule tests, and the in-memory driver

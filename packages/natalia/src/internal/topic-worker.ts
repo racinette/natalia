@@ -15,6 +15,7 @@ import {
   type ClockTimerHandle,
   type RuntimeClock,
 } from "./clock";
+import { DEFAULT_FALLBACK_INTERVAL_MS, startDueTimer } from "./due-timer";
 import {
   validateStandardSchema,
   validateStandardSchemaSync,
@@ -28,6 +29,10 @@ import type {
 function isStandardSchema(val: unknown): val is StandardSchemaV1 {
   return Boolean(val && typeof val === "object" && "~standard" in val);
 }
+
+/** First and longest wait before looking again at records held back. */
+const HELD_BACK_FIRST_RETRY_MS = 25;
+const HELD_BACK_MAX_RETRY_MS = 1_000;
 
 export function buildTopicErrorFactories(
   contextLabel: string,
@@ -171,11 +176,15 @@ export function startTopicConsumerWorker<TRaw>(params: {
   readonly mode: "single" | "batch";
   readonly handler: (ctx: unknown) => Promise<void>;
   readonly options: TopicWorkerRegistrationOptions;
-  readonly pollIntervalMs?: number;
+  /**
+   * How often to look for records whose notification was lost, and, for a
+   * standby instance, to try the consumer's lock in case its holder died
+   * (which nothing announces).
+   */
+  readonly fallbackIntervalMs?: number;
 }): RunningTopicWorker {
   const { backend, topicMeta, consumerName, mode, handler, options } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
-  const pollMs = params.pollIntervalMs ?? 100;
   const maxRecords =
     mode === "batch" ? Math.max(1, options.batch?.maxRecords ?? 100) : 1;
   const batchIntervalMs =
@@ -537,6 +546,25 @@ export function startTopicConsumerWorker<TRaw>(params: {
     }
   };
 
+  // Records held back by an older open transaction become deliverable when
+  // it ends, which nothing announces: look again, backing off while they
+  // stay held back.
+  let heldBackTimer: ClockTimerHandle | null = null;
+  let heldBackDelayMs = HELD_BACK_FIRST_RETRY_MS;
+  const retryHeldBack = (heldBack: boolean): void => {
+    if (!heldBack) {
+      heldBackDelayMs = HELD_BACK_FIRST_RETRY_MS;
+      return;
+    }
+    if (heldBackTimer || stopped || deleted) return;
+    heldBackTimer = clock.setTimeout(() => {
+      heldBackTimer = null;
+      scheduleTick();
+    }, heldBackDelayMs);
+    heldBackTimer.unref();
+    heldBackDelayMs = Math.min(heldBackDelayMs * 2, HELD_BACK_MAX_RETRY_MS);
+  };
+
   const runTick = async (): Promise<void> => {
     if (stopped || deleted) return;
 
@@ -628,6 +656,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
     }
 
     // 4. Fetch visible matching rows up to `maxRecords`
+    let heldBack = false;
     while (!stopped && !deleted && buffer.length < maxRecords) {
       const need = maxRecords - buffer.length;
       const fetched = await backend.fetchNextTopicRecords({
@@ -638,6 +667,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         limit: need,
       });
 
+      heldBack = fetched.heldBack;
       if (fetched.records.length > 0) {
         if (buffer.length === 0) {
           bufferFirstAddedAtMs = clock.now();
@@ -665,6 +695,8 @@ export function startTopicConsumerWorker<TRaw>(params: {
         break;
       }
     }
+
+    retryHeldBack(heldBack);
 
     if (stopped || deleted || buffer.length === 0) {
       return;
@@ -737,17 +769,17 @@ export function startTopicConsumerWorker<TRaw>(params: {
         }),
       );
     } catch {
-      // Fallback polling remains active.
+      // The fallback wake looks for records instead.
     }
   })();
 
-  // A virtual clock never polls: the backend notifies when work becomes eligible.
-  const pollInterval = clock.isVirtual
-    ? null
-    : setInterval(() => {
-        scheduleTick();
-      }, pollMs);
-  pollInterval?.unref();
+  // Records arrive by notification and retries wait in process, so nothing
+  // here becomes due by time alone: only the fallback wake is armed.
+  const fallback = startDueTimer({
+    clock,
+    fallbackIntervalMs: params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
+    onWake: () => scheduleTick(),
+  });
 
   scheduleTick();
 
@@ -755,7 +787,8 @@ export function startTopicConsumerWorker<TRaw>(params: {
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
-    if (pollInterval) clearInterval(pollInterval);
+    fallback.stop();
+    heldBackTimer?.cancel();
     clearBatchTimer();
     workerAbort.abort();
 

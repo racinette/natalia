@@ -14,6 +14,7 @@ import { RequestHandlerDeclaredError } from "../types/results";
 import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
+import { DEFAULT_FALLBACK_INTERVAL_MS, startDueTimer } from "./due-timer";
 import { keepLeaseAlive } from "./lease-keeper";
 import {
   validateStandardSchema,
@@ -222,13 +223,12 @@ export function startRequestHandlerWorker<TRaw>(params: {
   readonly requestMeta: RegisteredRequestMeta;
   readonly forwardHandler: (ctx: unknown) => Promise<unknown>;
   readonly options?: RequestWorkerOptions;
-  readonly pollIntervalMs?: number;
+  readonly fallbackIntervalMs?: number;
   readonly leaseSeconds?: number;
 }): RunningRequestWorker {
   const { driver, backend, requestMeta, forwardHandler, options } = params;
   const workerId = `req-worker-${randomUUID().slice(0, 8)}`;
   const clock = backend.clock ?? SYSTEM_CLOCK;
-  const pollMs = params.pollIntervalMs ?? 100;
   const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds ?? 30);
   const maxConcurrent = options?.maxConcurrent ?? 10;
 
@@ -268,6 +268,21 @@ export function startRequestHandlerWorker<TRaw>(params: {
     timer.unref();
     retryTimers.add(timer);
   };
+
+  // Retries and other workers' leases become due by time alone: one timer
+  // wakes both runners when the next of them does.
+  const dueTimer = startDueTimer({
+    clock,
+    fallbackIntervalMs: params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
+    onWake: () => {
+      scheduleForwardPump();
+      if (compHandler) scheduleCompPump();
+    },
+  });
+  // Read before claiming, so work coming due during the claim is in the
+  // reading rather than missed by both.
+  const readNextDue = (): Promise<Date | null> =>
+    backend.nextDueAt({ kind: "request", name: requestMeta.name, holder: workerId });
 
   // --- Forward request runner ---
   // A claim this worker abandons at shutdown is handed back at once
@@ -457,6 +472,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
     fwdPumpBusy = true;
     fwdPumpRun = (async () => {
       try {
+        const nextDue = await readNextDue();
         const available = maxConcurrent - activeForward.size;
         if (available <= 0 || stopped) return;
 
@@ -500,8 +516,9 @@ export function startRequestHandlerWorker<TRaw>(params: {
             });
           activeForward.set(task.id, { abort: abortCtrl, promise });
         }
+        if (!stopped) dueTimer.arm(nextDue);
       } catch {
-        // Retry on next poll tick.
+        // The fallback wake retries.
       } finally {
         fwdPumpBusy = false;
         if (fwdPumpQueued && !stopped) {
@@ -731,6 +748,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
     compPumpBusy = true;
     compPumpRun = (async () => {
       try {
+        const nextDue = await readNextDue();
         const available = compMaxConcurrent - activeComp.size;
         if (available <= 0 || stopped) return;
 
@@ -772,8 +790,9 @@ export function startRequestHandlerWorker<TRaw>(params: {
             });
           activeComp.set(task.id, { abort: abortCtrl, promise });
         }
+        if (!stopped) dueTimer.arm(nextDue);
       } catch {
-        // Retry on next poll tick.
+        // The fallback wake retries.
       } finally {
         compPumpBusy = false;
         if (compPumpQueued && !stopped) {
@@ -812,18 +831,9 @@ export function startRequestHandlerWorker<TRaw>(params: {
         );
       }
     } catch {
-      // Poll timers remain active even if LISTEN is unavailable.
+      // The fallback wake looks for work instead.
     }
   })();
-
-  // A virtual clock never polls: the backend notifies when work becomes eligible.
-  const pollInterval = clock.isVirtual
-    ? null
-    : setInterval(() => {
-        scheduleForwardPump();
-        if (compHandler) scheduleCompPump();
-      }, pollMs);
-  pollInterval?.unref();
 
   scheduleForwardPump();
   if (compHandler) scheduleCompPump();
@@ -832,7 +842,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
-    if (pollInterval) clearInterval(pollInterval);
+    dueTimer.stop();
     for (const t of retryTimers) t.cancel();
     retryTimers.clear();
     for (const a of activeForward.values()) a.abort.abort();

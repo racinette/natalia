@@ -13,16 +13,12 @@ import {
   withEngine,
   worker,
 } from "./child-workflows-support";
-import { eventually, scenarios, type ConformanceTarget } from "./harness";
-
-/**
- * Polling too slow to help within a scenario, so a watcher only resolves in
- * time if the driver notifies it of the change.
- */
-const NOTIFICATION_ONLY_POLLING = {
-  workflowPollIntervalMs: 10_000,
-  channelPollIntervalMs: 20,
-} as const;
+import {
+  NO_POLLING,
+  eventually,
+  scenarios,
+  type ConformanceTarget,
+} from "./harness";
 
 /**
  * Child that waits for `go`, sets its `ready` event and then either halts on
@@ -743,7 +739,7 @@ export function childWorkflowLifecycleScenarios(target: ConformanceTarget): void
           driver,
           workflows: { signallerParent },
           gcIntervalSeconds: null,
-          polling: NOTIFICATION_ONLY_POLLING,
+          polling: NO_POLLING,
         }),
         async (engine) => {
           const { handle } = await engine.workflows.signallerParent.start(
@@ -767,7 +763,7 @@ export function childWorkflowLifecycleScenarios(target: ConformanceTarget): void
           driver,
           workflows: { signallerParent },
           gcIntervalSeconds: null,
-          polling: NOTIFICATION_ONLY_POLLING,
+          polling: NO_POLLING,
         }),
         async (engine) => {
           const { handle } = await engine.workflows.signallerParent.start(

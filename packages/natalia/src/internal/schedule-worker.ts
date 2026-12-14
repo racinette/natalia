@@ -1,6 +1,11 @@
 import type { ScheduleTick, TimeBoundary } from "../types";
 import { SYSTEM_CLOCK, resolveLeaseSeconds, type RuntimeClock } from "./clock";
 import { getNextCronTick } from "./cron";
+import {
+  DEFAULT_FALLBACK_INTERVAL_MS,
+  earliestDate,
+  startDueTimer,
+} from "./due-timer";
 import { validateStandardSchema } from "./standard-schema";
 import type {
   RegisteredScheduleMeta,
@@ -103,7 +108,7 @@ export function startScheduleDispatcher<TRaw>(params: {
   readonly schemaCatalog: StorageSchemaCatalog;
   readonly executorId: string;
   readonly leaseSeconds: number;
-  readonly pollIntervalMs?: number;
+  readonly fallbackIntervalMs?: number;
   readonly logger?: {
     readonly error: (message: string, meta?: Record<string, unknown>) => void;
   };
@@ -111,7 +116,6 @@ export function startScheduleDispatcher<TRaw>(params: {
   const { backend, schemaCatalog, executorId, logger } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
   const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds);
-  const pollMs = params.pollIntervalMs ?? 200;
 
   const runnableSchedules: RegisteredScheduleMeta[] = [];
   for (const s of schemaCatalog.schedulesByName.values()) {
@@ -129,6 +133,13 @@ export function startScheduleDispatcher<TRaw>(params: {
     if (stopped || runnableSchedules.length === 0) return;
 
     let anyCatchupRemaining = false;
+    // Ticks become due by time alone: wake when the next one does. Read
+    // before claiming, so a tick coming due during the claim is not missed.
+    const dues = await Promise.all(
+      runnableSchedules.map((schedMeta) =>
+        backend.nextDueAt({ kind: "schedule", name: schedMeta.name, holder: executorId }),
+      ),
+    );
 
     for (const schedMeta of runnableSchedules) {
       if (stopped) return;
@@ -224,6 +235,15 @@ export function startScheduleDispatcher<TRaw>(params: {
     if (anyCatchupRemaining && !stopped) {
       pumpQueued = true;
     }
+
+    if (stopped) return;
+    // Completing a tick wrote the schedule's next one: read again for it.
+    const nextTicks = await Promise.all(
+      runnableSchedules.map((schedMeta) =>
+        backend.nextDueAt({ kind: "schedule", name: schedMeta.name, holder: executorId }),
+      ),
+    );
+    dueTimer?.arm(earliestDate([...dues, ...nextTicks]));
   };
 
   const triggerPump = () => {
@@ -265,14 +285,14 @@ export function startScheduleDispatcher<TRaw>(params: {
     }
   })();
 
-  // A virtual clock never polls: the backend notifies when a tick becomes due.
-  const pollInterval =
-    runnableSchedules.length > 0 && !clock.isVirtual
-      ? setInterval(() => {
-          triggerPump();
-        }, pollMs)
+  const dueTimer =
+    runnableSchedules.length > 0
+      ? startDueTimer({
+          clock,
+          fallbackIntervalMs: params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
+          onWake: () => triggerPump(),
+        })
       : null;
-  pollInterval?.unref();
 
   triggerPump();
 
@@ -280,7 +300,7 @@ export function startScheduleDispatcher<TRaw>(params: {
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
-    if (pollInterval) clearInterval(pollInterval);
+    dueTimer?.stop();
 
     stopPromise = (async () => {
       await initPromise;

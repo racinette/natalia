@@ -30,6 +30,7 @@ import {
   type RuntimeClock,
 } from "./clock";
 import { EngineShutdownError } from "./errors";
+import { DEFAULT_FALLBACK_INTERVAL_MS } from "./due-timer";
 import { keepLeaseAlive } from "./lease-keeper";
 import { buildRngAccessors } from "./deterministic-rng";
 import { createStepAttemptsReadNamespace } from "./predicate-eval";
@@ -1000,6 +1001,8 @@ function indexHistory(
 
 class ChannelNotificationHub<TRaw> {
   private readonly listeners = new Map<string, Set<() => void>>();
+  /** Notifications received per watched instance, so none is missed. */
+  private readonly counts = new Map<string, number>();
   private unlisten: (() => Promise<void>) | null = null;
   private subscribePromise: Promise<void> | null = null;
 
@@ -1008,21 +1011,43 @@ class ChannelNotificationHub<TRaw> {
     private readonly rootDefinitionName: string,
   ) {}
 
-  async subscribe(instanceId: string, onNotify: () => void): Promise<() => void> {
-    if (!this.subscribePromise) {
-      this.subscribePromise = this.backend
-        .subscribeWorkflowChannel(this.rootDefinitionName, (targetId) => {
-          const set = this.listeners.get(targetId);
-          if (set) {
-            for (const fn of set) fn();
-          }
-        })
-        .then((unsub) => {
-          this.unlisten = unsub;
-        });
-    }
-    await this.subscribePromise;
+  private ensureSubscribed(): Promise<void> {
+    this.subscribePromise ??= this.backend
+      .subscribeWorkflowChannel(this.rootDefinitionName, (targetId) => {
+        // An empty payload means notifications may have been lost: wake all.
+        const targets = targetId === "" ? [...this.counts.keys()] : [targetId];
+        for (const id of targets) {
+          const count = this.counts.get(id);
+          if (count !== undefined) this.counts.set(id, count + 1);
+        }
+        const sets =
+          targetId === "" ? [...this.listeners.values()] : [this.listeners.get(targetId)];
+        for (const set of sets) {
+          if (set) for (const fn of [...set]) fn();
+        }
+      })
+      .then((unsub) => {
+        this.unlisten = unsub;
+      });
+    return this.subscribePromise;
+  }
 
+  /**
+   * Start counting the notifications for `instanceId`. A waiter reads
+   * `seq` before it looks for a message, and waits only if no notification
+   * arrived since: one landing in between is not lost.
+   */
+  async watch(instanceId: string): Promise<void> {
+    await this.ensureSubscribed();
+    if (!this.counts.has(instanceId)) this.counts.set(instanceId, 0);
+  }
+
+  seq(instanceId: string): number {
+    return this.counts.get(instanceId) ?? 0;
+  }
+
+  /** Call `onNotify` on each notification for `instanceId`; once watched. */
+  listen(instanceId: string, onNotify: () => void): () => void {
     let set = this.listeners.get(instanceId);
     if (!set) {
       set = new Set();
@@ -1240,7 +1265,7 @@ interface ExecuteInstanceParams<TRaw> {
   readonly channelHub: ChannelNotificationHub<TRaw>;
   readonly executorId: string;
   readonly leaseSeconds: number;
-  readonly channelPollIntervalMs: number;
+  readonly fallbackIntervalMs: number;
   readonly defaultEvictAfterSeconds?: number | null;
   readonly logger?: WorkflowLogger;
   readonly abortSignal: AbortSignal;
@@ -1265,7 +1290,7 @@ async function executeWorkflowInstance<TRaw>(
     channelHub,
     executorId,
     leaseSeconds,
-    channelPollIntervalMs,
+    fallbackIntervalMs,
     defaultEvictAfterSeconds,
     abortSignal: externalAbortSignal,
     sigtermSignal,
@@ -1824,7 +1849,7 @@ async function executeWorkflowInstance<TRaw>(
         channelHub,
         executorId,
         leaseSeconds,
-        channelPollIntervalMs,
+        fallbackIntervalMs,
         defaultEvictAfterSeconds,
         logger: params.logger,
         abortSignal: AbortSignal.any([abortSignal, compSkipAbort.signal]),
@@ -1915,7 +1940,11 @@ async function executeWorkflowInstance<TRaw>(
 
     const waitStartedAtMs = clock.now();
     let wakeResolve: (() => void) | null = null;
+    // Counts settlement notifications, so one arriving between a read and
+    // the wait that follows it is not lost.
+    let wakeSeq = 0;
     const triggerWake = () => {
+      wakeSeq += 1;
       if (wakeResolve) {
         const r = wakeResolve;
         wakeResolve = null;
@@ -1937,6 +1966,7 @@ async function executeWorkflowInstance<TRaw>(
         if (abortSignal.aborted) {
           throw new WorkflowYieldSignal("fenced_or_aborted");
         }
+        const seenWakeSeq = wakeSeq;
         const state = await backend.fetchRequestCompState(
           entry.reqDef.name,
           initial.id,
@@ -1974,13 +2004,14 @@ async function executeWorkflowInstance<TRaw>(
           });
         }
 
+        if (wakeSeq !== seenWakeSeq) continue;
         await new Promise<void>((resolve, reject) => {
           const timer: ClockTimerHandle | null = clock.isVirtual
             ? null
             : clock.setTimeout(() => {
                 cleanup();
                 resolve();
-              }, Math.max(20, channelPollIntervalMs));
+              }, Math.max(20, fallbackIntervalMs));
           const onAbort = () => {
             cleanup();
             reject(new WorkflowYieldSignal("fenced_or_aborted"));
@@ -2342,8 +2373,14 @@ async function executeWorkflowInstance<TRaw>(
   }
 
   // Wait helper for channel arrival, timer expiry, or abort/sigterm
+  /**
+   * Wait for a notification for this instance, or until `waitUntilMs`.
+   * `seenNotifications` is the hub's count read before the caller last
+   * looked for a message: a notification since then returns at once.
+   */
   const waitForChannelOrTimeout = async (
     waitUntilMs: number | null,
+    seenNotifications: number,
     localAbort?: AbortSignal,
   ): Promise<void> => {
     const combinedSignal = localAbort
@@ -2360,7 +2397,7 @@ async function executeWorkflowInstance<TRaw>(
     const deadlineMs = adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY;
     const pollStopMs = clock.isVirtual
       ? Number.POSITIVE_INFINITY
-      : now + Math.max(20, channelPollIntervalMs);
+      : now + Math.max(20, fallbackIntervalMs);
     const stopMs = Math.min(
       waitUntilMs ?? Number.POSITIVE_INFINITY,
       deadlineMs,
@@ -2371,6 +2408,7 @@ async function executeWorkflowInstance<TRaw>(
         ? Number.POSITIVE_INFINITY
         : Math.max(0, stopMs - now);
     if (delayMs === 0) return;
+    if (channelHub.seq(adapter.instanceId) !== seenNotifications) return;
 
     await new Promise<void>((resolve, reject) => {
       let unsubHub: (() => void) | null = null;
@@ -2399,14 +2437,7 @@ async function executeWorkflowInstance<TRaw>(
           : clock.setTimeout(() => finish(), delayMs);
       combinedSignal.addEventListener("abort", onAbort, { once: true });
       sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
-
-      void channelHub
-        .subscribe(adapter.instanceId, () => finish())
-        .then((u) => {
-          if (done) u();
-          else unsubHub = u;
-        })
-        .catch(() => undefined);
+      unsubHub = channelHub.listen(adapter.instanceId, () => finish());
     });
   };
 
@@ -2542,10 +2573,12 @@ async function executeWorkflowInstance<TRaw>(
 
       const waitStartedAtMs = clock.now();
       let persistedWaitMarker = Boolean(existingWait);
+      await channelHub.watch(adapter.instanceId);
 
       for (;;) {
         await checkDeadlineOrAbort(scopeAbortSignal);
 
+        const seenNotifications = channelHub.seq(adapter.instanceId);
         const popResult = await withCommitLock(async () => {
           if (abortSignal.aborted || scopeAbortSignal?.aborted) {
             throw new WorkflowYieldSignal("fenced_or_aborted");
@@ -2691,6 +2724,7 @@ async function executeWorkflowInstance<TRaw>(
             : deadlineMs;
         await waitForChannelOrTimeout(
           nextWaitCap === Number.POSITIVE_INFINITY ? null : nextWaitCap,
+          seenNotifications,
           scopeAbortSignal,
         );
       }
@@ -3707,7 +3741,11 @@ async function executeWorkflowInstance<TRaw>(
 
             const waitStartedAtMs = clock.now();
             let wakeResolve: (() => void) | null = null;
+            // Counts settlement notifications, so one arriving between a
+            // read and the wait that follows it is not lost.
+            let wakeSeq = 0;
             const triggerWake = () => {
+              wakeSeq += 1;
               if (wakeResolve) {
                 const r = wakeResolve;
                 wakeResolve = null;
@@ -3729,6 +3767,7 @@ async function executeWorkflowInstance<TRaw>(
                 }
                 await checkDeadlineOrAbort(scopeAbortSignal);
 
+                const seenWakeSeq = wakeSeq;
                 const latest = await backend.fetchRequestState(
                   reqDef.name,
                   requestId,
@@ -3817,7 +3856,7 @@ async function executeWorkflowInstance<TRaw>(
                 const now = clock.now();
                 const pollStopMs = clock.isVirtual
                   ? Number.POSITIVE_INFINITY
-                  : now + Math.max(20, channelPollIntervalMs);
+                  : now + Math.max(20, fallbackIntervalMs);
                 const stopMs = Math.min(
                   deadlineMs ?? Number.POSITIVE_INFINITY,
                   adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY,
@@ -3828,6 +3867,7 @@ async function executeWorkflowInstance<TRaw>(
                     ? Number.POSITIVE_INFINITY
                     : Math.max(0, stopMs - now);
 
+                if (wakeSeq !== seenWakeSeq) continue;
                 await new Promise<void>((resolve, reject) => {
                   const combined = scopeAbortSignal
                     ? AbortSignal.any([
@@ -4334,7 +4374,7 @@ async function executeWorkflowInstance<TRaw>(
               channelHub,
               executorId,
               leaseSeconds,
-              channelPollIntervalMs,
+              fallbackIntervalMs,
               defaultEvictAfterSeconds,
               logger: params.logger,
               abortSignal: combinedChildAbort,
@@ -5331,9 +5371,11 @@ async function executeWorkflowInstance<TRaw>(
 
           isLive = true;
           const waitStartedAtMs = clock.now();
+          if (channelBranches.length > 0) await channelHub.watch(adapter.instanceId);
 
           for (;;) {
             await checkDeadlineOrAbort(scopeAbortSignal);
+            const seenNotifications = channelHub.seq(adapter.instanceId);
 
             const readyEntry = allEntryItems.find(
               (item) => !item.yielded && item.control.isSettled(),
@@ -5572,7 +5614,7 @@ async function executeWorkflowInstance<TRaw>(
             const pollStopMs = clock.isVirtual
               ? Number.POSITIVE_INFINITY
               : activeChannels.length > 0
-                ? clock.now() + Math.max(20, channelPollIntervalMs)
+                ? clock.now() + Math.max(20, fallbackIntervalMs)
                 : clock.now() + Math.max(250, (leaseSeconds * 1000) / 2);
             const targetStopMs = Math.min(
               earliestDeadline,
@@ -5620,13 +5662,9 @@ async function executeWorkflowInstance<TRaw>(
               }
 
               if (activeChannels.length > 0) {
-                void channelHub
-                  .subscribe(adapter.instanceId, () => finish())
-                  .then((u) => {
-                    if (done) u();
-                    else unsubs.push(u);
-                  })
-                  .catch(() => undefined);
+                unsubs.push(channelHub.listen(adapter.instanceId, () => finish()));
+                // A message announced while this iteration looked for one.
+                if (channelHub.seq(adapter.instanceId) !== seenNotifications) finish();
               }
             });
           }
@@ -6265,7 +6303,7 @@ export interface RunClaimedWorkflowOptions<TRaw> {
   readonly snapshot: ClaimedWorkflowSnapshot;
   readonly executorId: string;
   readonly leaseSeconds: number;
-  readonly channelPollIntervalMs?: number;
+  readonly fallbackIntervalMs?: number;
   readonly defaultEvictAfterSeconds?: number | null;
   readonly logger?: WorkflowLogger;
   readonly abortSignal: AbortSignal;
@@ -6402,7 +6440,7 @@ export async function runClaimedWorkflow<TRaw>(
       channelHub,
       executorId: opts.executorId,
       leaseSeconds: opts.leaseSeconds,
-      channelPollIntervalMs: opts.channelPollIntervalMs ?? 200,
+      fallbackIntervalMs: opts.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
       defaultEvictAfterSeconds: opts.defaultEvictAfterSeconds,
       logger: opts.logger,
       abortSignal: AbortSignal.any([opts.abortSignal, leaseLost.signal]),

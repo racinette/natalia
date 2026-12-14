@@ -7,7 +7,7 @@ import {
   type WorkflowRow,
 } from "../../src";
 import type { WhereFn } from "../../src/search";
-import { FAST_POLLING, eventually, type ConformanceDriver } from "./harness";
+import { NO_POLLING, eventually, type ConformanceDriver } from "./harness";
 
 const catalogArgs = z.object({
   key: z.string(),
@@ -100,7 +100,7 @@ export function createSearchEngine(driver: ConformanceDriver) {
     driver,
     workflows: { catalog: catalogWorkflow, other: otherWorkflow },
     gcIntervalSeconds: null,
-    polling: FAST_POLLING,
+    polling: NO_POLLING,
   });
 }
 export type Engine = ReturnType<typeof createSearchEngine>;

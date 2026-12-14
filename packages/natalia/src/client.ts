@@ -64,6 +64,7 @@ import type {
   TopicConsumerAttempt,
 } from "./types";
 import type { StandardSchemaV1 } from "./types/standard-schema";
+import { DEFAULT_FALLBACK_INTERVAL_MS } from "./internal/due-timer";
 import { createWhereScopeProxy, resolveSortOption } from "./types/search-query";
 import {
   getNextCronTick,
@@ -793,8 +794,13 @@ export abstract class AbstractWorkflowClient<
 
   protected abstract assertClientAvailable(): void;
 
-  protected getWorkflowWatchPollMs(): number {
-    return 150;
+  /**
+   * How long a waiting call relies on notifications before it re-reads
+   * storage in case one was lost; also the fallback wake of the handlers it
+   * registers.
+   */
+  protected getFallbackIntervalMs(): number {
+    return DEFAULT_FALLBACK_INTERVAL_MS;
   }
 
   /** Lease length for handler claims; `undefined` keeps the worker default. */
@@ -969,7 +975,7 @@ export abstract class AbstractWorkflowClient<
         getStorageBackend(this.driver) as StorageBackend<
           InferSessionRaw<TDriver>
         >,
-      getPollMs: () => this.getWorkflowWatchPollMs(),
+      getPollMs: () => this.getFallbackIntervalMs(),
       assertAvailable,
     });
 
@@ -1200,7 +1206,11 @@ export abstract class AbstractWorkflowClient<
         };
 
         let wakeResolve: (() => void) | null = null;
+        // Counts settlement notifications, so one arriving between a check
+        // and the wait that follows it is not lost.
+        let wakeSeq = 0;
         const triggerWake = () => {
+          wakeSeq += 1;
           if (wakeResolve) {
             const r = wakeResolve;
             wakeResolve = null;
@@ -1230,16 +1240,18 @@ export abstract class AbstractWorkflowClient<
               );
             }
 
+            const seenWakeSeq = wakeSeq;
             const settled = await checkOnce();
             if (settled !== null) {
               return settled;
             }
+            if (wakeSeq !== seenWakeSeq) continue;
 
             await new Promise<void>((resolve, reject) => {
               const pollTimer = setTimeout(() => {
                 cleanup();
                 resolve();
-              }, this.getWorkflowWatchPollMs());
+              }, this.getFallbackIntervalMs());
 
               const onAbort = () => {
                 cleanup();
@@ -1514,7 +1526,7 @@ export abstract class AbstractWorkflowClient<
         getStorageBackend(this.driver) as StorageBackend<
           InferSessionRaw<TDriver>
         >,
-      getPollMs: () => this.getWorkflowWatchPollMs(),
+      getPollMs: () => this.getFallbackIntervalMs(),
       assertAvailable,
     });
     const handle: Record<string, unknown> = {
@@ -1893,7 +1905,7 @@ export abstract class AbstractWorkflowClient<
           getStorageBackend(this.driver) as StorageBackend<
             InferSessionRaw<TDriver>
           >,
-        getPollMs: () => this.getWorkflowWatchPollMs(),
+        getPollMs: () => this.getFallbackIntervalMs(),
         assertAvailable,
       });
 
@@ -2410,7 +2422,7 @@ export abstract class AbstractWorkflowClient<
           requestMeta: reqMeta,
           forwardHandler: handler,
           options,
-          pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+          fallbackIntervalMs: this.getFallbackIntervalMs(),
           leaseSeconds: this.getWorkerLeaseSeconds(),
         });
         this.registeredWorkers.add(worker);
@@ -2603,7 +2615,7 @@ export abstract class AbstractWorkflowClient<
           queueMeta,
           handler,
           options,
-          pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+          fallbackIntervalMs: this.getFallbackIntervalMs(),
           leaseSeconds: this.getWorkerLeaseSeconds(),
         });
         this.registeredWorkers.add(worker);
@@ -2762,7 +2774,7 @@ export abstract class AbstractWorkflowClient<
           mode: "single",
           handler,
           options,
-          pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+          fallbackIntervalMs: this.getFallbackIntervalMs(),
         });
         this.registeredWorkers.add(worker);
         return () => {
@@ -2789,7 +2801,7 @@ export abstract class AbstractWorkflowClient<
           mode: "batch",
           handler,
           options,
-          pollIntervalMs: Math.min(100, this.getWorkflowWatchPollMs()),
+          fallbackIntervalMs: this.getFallbackIntervalMs(),
         });
         this.registeredWorkers.add(worker);
         return () => {

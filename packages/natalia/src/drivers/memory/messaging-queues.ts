@@ -17,7 +17,7 @@ import {
   type StoredAttemptColumns,
   type StoredAttemptEnding,
 } from "./attempts";
-import { compareText, removeBatch } from "./messaging-shared";
+import { compareText, dueOnceAll, earliestAfter, removeBatch } from "./messaging-shared";
 import {
   countRows,
   jsonClone,
@@ -582,4 +582,25 @@ export function sweepExpiredQueueRows(
     }
   }
   return total;
+}
+
+/**
+ * When a message of `queueName` next becomes deliverable (eligible and not
+ * leased) or expires, after now.
+ */
+export function nextQueueDueAt(
+  store: MemoryStore,
+  queueName: string,
+  holder: string,
+): Date | null {
+  const now = store.nowMs();
+  const times: (number | null)[] = [];
+  for (const msg of queueTables(store, queueName).live.values()) {
+    if (msg.leaseOwner === holder && (msg.leaseExpiresAt ?? 0) > now) continue;
+    times.push(
+      dueOnceAll(msg.eligibleAt, msg.leaseExpiresAt),
+      dueOnceAll(msg.expiresAt, msg.leaseExpiresAt),
+    );
+  }
+  return earliestAfter(now, times);
 }

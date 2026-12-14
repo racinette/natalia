@@ -9,7 +9,7 @@ import {
   defineWorkflow,
 } from "../../src";
 import { VirtualClock } from "../../src/internal/clock";
-import { FAST_POLLING, eventually, type ConformanceDriver, type ConformanceTarget } from "./harness";
+import { NO_POLLING, eventually, type ConformanceDriver, type ConformanceTarget } from "./harness";
 
 const START = new Date("2026-01-01T00:00:00.000Z");
 const HOUR = 3600;
@@ -114,7 +114,7 @@ function engineOn(driver: ConformanceDriver) {
     workflows: { sleeper, slotRun, enqueueLater, charger },
     schedules: { hourly },
     gcIntervalSeconds: null,
-    polling: FAST_POLLING,
+    polling: NO_POLLING,
   });
 }
 type Engine = ReturnType<typeof engineOn>;

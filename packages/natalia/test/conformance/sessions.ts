@@ -3,7 +3,7 @@ import { z } from "zod";
 import { SessionClosedError, WorkflowEngine, defineWorkflow } from "../../src";
 import { eq } from "../../src/search";
 import {
-  FAST_POLLING,
+  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceDriver,
@@ -35,7 +35,7 @@ function createEngine(driver: ConformanceDriver) {
     driver,
     workflows: { task: taskWorkflow },
     gcIntervalSeconds: null,
-    polling: FAST_POLLING,
+    polling: NO_POLLING,
   });
 }
 type Engine = ReturnType<typeof createEngine>;

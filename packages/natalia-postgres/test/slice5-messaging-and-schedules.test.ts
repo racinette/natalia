@@ -193,7 +193,9 @@ describe("Slice 5: Queues, Topics, Schedules, and ctx.ticks", () => {
       driver,
       workflows: { enqueueWf },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 30, channelPollIntervalMs: 30 },
+      // It writes to storage directly, unannounced, as an outside process
+      // might: only the fallback wake finds those writes.
+      polling: { fallbackIntervalMs: 100 },
     });
 
     await engine.start();
@@ -452,7 +454,7 @@ describe("Slice 5: Queues, Topics, Schedules, and ctx.ticks", () => {
       driver,
       workflows: { publishWf },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 30, channelPollIntervalMs: 30 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -883,7 +885,9 @@ describe("Slice 5: Queues, Topics, Schedules, and ctx.ticks", () => {
       workflows: { billingRun, onboardAccount, tickPollerWf },
       schedules: { accountBilling: accountBillingSchedule },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 30, channelPollIntervalMs: 30 },
+      // It writes to storage directly, unannounced, as an outside process
+      // might: only the fallback wake finds those writes.
+      polling: { fallbackIntervalMs: 100 },
     });
 
     await engine.start();

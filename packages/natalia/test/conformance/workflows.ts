@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import { WorkflowEngine, defineStep, defineWorkflow } from "../../src";
 import {
-  FAST_POLLING,
+  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceTarget,
@@ -54,7 +54,7 @@ export function workflowScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { sumWorkflow },
         gcIntervalSeconds: null,
-        polling: FAST_POLLING,
+        polling: NO_POLLING,
       });
       await engine.start();
       try {
@@ -77,7 +77,7 @@ export function workflowScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { sumWorkflow },
         gcIntervalSeconds: null,
-        polling: FAST_POLLING,
+        polling: NO_POLLING,
       });
       await engine.start();
       try {

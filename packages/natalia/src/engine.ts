@@ -7,6 +7,11 @@ import type {
   TopLevelWorkflowDefinition,
 } from "./types";
 import { SYSTEM_CLOCK, resolveLeaseSeconds } from "./internal/clock";
+import {
+  DEFAULT_FALLBACK_INTERVAL_MS,
+  earliestDate,
+  startDueTimer,
+} from "./internal/due-timer";
 import { EngineShutdownError } from "./internal/errors";
 import {
   startScheduleDispatcher,
@@ -112,15 +117,15 @@ export interface WorkflowEngineConfig<
   defaultEvictAfterSeconds?: number | null;
 
   /**
-   * Polling intervals for notifications fallback.
+   * Storage announces every change with a notification, and the engine sets
+   * a timer for work that becomes due by time alone; it does not poll. A
+   * notification can still be lost (a dropped connection), so the engine and
+   * its workers re-read storage every `fallbackIntervalMs`, which bounds how
+   * late work is when that happens.
    */
   polling?: {
-    /** Channel message polling interval in ms @default 1000 */
-    channelPollIntervalMs?: number;
-    /** Event polling interval in ms @default 5000 */
-    eventPollIntervalMs?: number;
-    /** Workflow status / wakeup polling interval in ms @default 200 */
-    workflowPollIntervalMs?: number;
+    /** @default 10000 */
+    fallbackIntervalMs?: number;
   };
 }
 
@@ -161,7 +166,7 @@ export class WorkflowEngine<
     }
   >();
   private gcInterval: NodeJS.Timeout | null = null;
-  private pumpInterval: NodeJS.Timeout | null = null;
+  private dueTimer: ReturnType<typeof startDueTimer> | null = null;
   private unlistenWakeup: (() => Promise<void>) | null = null;
   private scheduleDispatcher: RunningScheduleDispatcher | null = null;
   private pumpInProgress = false;
@@ -240,20 +245,18 @@ export class WorkflowEngine<
         this.schedulePump();
       });
 
-      const pollMs = this.config.polling?.workflowPollIntervalMs ?? 200;
-      if (!backend.clock?.isVirtual) {
-        this.pumpInterval = setInterval(() => {
-          this.schedulePump();
-        }, pollMs);
-        this.pumpInterval.unref();
-      }
+      this.dueTimer = startDueTimer({
+        clock: backend.clock ?? SYSTEM_CLOCK,
+        fallbackIntervalMs: this.fallbackIntervalMs(),
+        onWake: () => this.schedulePump(),
+      });
 
       this.scheduleDispatcher = startScheduleDispatcher({
         backend,
         schemaCatalog: this.schemaCatalog,
         executorId: this.resolvedExecutorId,
         leaseSeconds: this.config.leaseSeconds ?? 30,
-        pollIntervalMs: pollMs,
+        fallbackIntervalMs: this.fallbackIntervalMs(),
         logger: this.config.logger,
       });
     }
@@ -296,10 +299,8 @@ export class WorkflowEngine<
       this.gcInterval = null;
     }
 
-    if (this.pumpInterval) {
-      clearInterval(this.pumpInterval);
-      this.pumpInterval = null;
-    }
+    this.dueTimer?.stop();
+    this.dueTimer = null;
 
     if (this.unlistenWakeup) {
       const unlisten = this.unlistenWakeup;
@@ -356,8 +357,12 @@ export class WorkflowEngine<
       : (this.config.executorId ?? "not-started");
   }
 
-  protected override getWorkflowWatchPollMs(): number {
-    return this.config.polling?.workflowPollIntervalMs ?? 150;
+  protected override getFallbackIntervalMs(): number {
+    return this.fallbackIntervalMs();
+  }
+
+  private fallbackIntervalMs(): number {
+    return this.config.polling?.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
   }
 
   protected override getWorkerLeaseSeconds(): number | undefined {
@@ -395,6 +400,15 @@ export class WorkflowEngine<
     );
 
     try {
+      // Work that becomes due by time alone is announced by no notification:
+      // wake when the earliest of it does. Read before claiming, so work
+      // coming due during the claim is in the reading, not missed by both.
+      const dues = await Promise.all(
+        [...this.definitionsByName.keys()].map((name) =>
+          backend.nextDueAt({ kind: "workflow", name, holder: this.resolvedExecutorId }),
+        ),
+      );
+
       for (const [wfName, wfDef] of this.definitionsByName.entries()) {
         if (this.isShutdown) return;
 
@@ -438,8 +452,7 @@ export class WorkflowEngine<
             snapshot,
             executorId: this.resolvedExecutorId,
             leaseSeconds,
-            channelPollIntervalMs:
-              this.config.polling?.channelPollIntervalMs ?? 200,
+            fallbackIntervalMs: this.fallbackIntervalMs(),
             defaultEvictAfterSeconds: this.config.defaultEvictAfterSeconds,
             logger: this.config.logger,
             abortSignal: runAbort.signal,
@@ -472,6 +485,9 @@ export class WorkflowEngine<
           });
         }
       }
+
+      if (this.isShutdown) return;
+      this.dueTimer?.arm(earliestDate(dues));
     } catch (err) {
       if (!this.isShutdown) {
         this.config.logger?.error("WorkflowEngine pump failed", { error: err });

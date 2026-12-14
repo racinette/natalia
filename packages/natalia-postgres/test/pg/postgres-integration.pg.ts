@@ -128,7 +128,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       executorId: "exec-A",
       maxConcurrentExecutions: 10,
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 10_000, channelPollIntervalMs: 10_000 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     const engineB = new WorkflowEngine({
@@ -137,7 +137,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       executorId: "exec-B",
       maxConcurrentExecutions: 10,
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 10_000, channelPollIntervalMs: 10_000 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engineA.start();
@@ -383,13 +383,13 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       driver: driverA,
       workflows: { pubWf },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 50 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { pubWf },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 50 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engineA.start();
@@ -616,6 +616,83 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       await driver.close();
       await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
       await pool.end();
+    }
+  });
+
+  it("6. Reconnects a dropped listening connection and catches up on what it missed", async () => {
+    const schemaName = uniqueSchema("relisten");
+    const appName = `nt-relisten-${randomUUID().slice(0, 8)}`;
+    const adminPool = new Pool({ connectionString: CONNECTION_STRING });
+    const pool = new Pool({ connectionString: CONNECTION_STRING, application_name: appName });
+    const inboxWf = defineWorkflow({
+      name: "pg-relisten-inbox",
+      args: z.object({ key: z.string() }),
+      metadata: z.undefined(),
+      result: z.object({ text: z.string() }),
+      identity: {
+        schema: z.object({ key: z.string() }),
+        deriveIdentity: ({ args }) => ({ key: args.key }),
+        deriveIdempotencyKey: ({ key }) => `relisten:${key}`,
+      },
+      channels: { inbox: z.object({ text: z.string() }) },
+      async execute(ctx) {
+        const msg = await ctx.channels.inbox.receive();
+        return { text: msg.text };
+      },
+    });
+    // Nothing polls within the test: only notifications can finish it.
+    const driver = createPostgresDriver({ pool, schemaName });
+    const engine = new WorkflowEngine({
+      driver,
+      workflows: { inboxWf },
+      gcIntervalSeconds: null,
+      polling: { fallbackIntervalMs: 60_000 },
+    });
+    await engine.start();
+    try {
+      const waiting = await engine.workflows.inboxWf.start(
+        { key: "before" },
+        { metadata: undefined },
+      );
+      await waitForCondition(async () => {
+        const row = await waiting.handle.fetchRow({ fields: { status: true } });
+        return row?.status === "running";
+      });
+
+      // Drop the engine's listening connection, as a network fault would.
+      const killed = await adminPool.query<{ pid: number }>(
+        `SELECT pg_terminate_backend(pid) AS pid FROM pg_stat_activity
+         WHERE application_name = $1 AND query ILIKE 'LISTEN%'`,
+        [appName],
+      );
+      assert.ok(killed.rows.length >= 1, "found the listening connection");
+
+      // Announced while the engine may not be listening: the catch-up after
+      // reconnecting must still deliver them.
+      await waiting.handle.channels.inbox.send({ text: "sent-after-drop" });
+      const started = await engine.workflows.inboxWf.start(
+        { key: "after" },
+        { metadata: undefined },
+      );
+      await started.handle.channels.inbox.send({ text: "started-after-drop" });
+
+      const signal = AbortSignal.timeout(5000);
+      assert.deepEqual(await waiting.handle.wait({ signal }), {
+        ok: true,
+        status: "completed",
+        data: { text: "sent-after-drop" },
+      });
+      assert.deepEqual(await started.handle.wait({ signal }), {
+        ok: true,
+        status: "completed",
+        data: { text: "started-after-drop" },
+      });
+    } finally {
+      await engine.shutdown();
+      await driver.close();
+      await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+      await pool.end();
+      await adminPool.end();
     }
   });
 

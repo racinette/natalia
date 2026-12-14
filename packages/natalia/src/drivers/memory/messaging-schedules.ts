@@ -6,7 +6,7 @@ import type {
   StorageSchemaCatalog,
 } from "../../internal/storage-backend";
 import type { ScheduleId, ScheduleRow } from "../../types";
-import { compareText, removeBatch } from "./messaging-shared";
+import { compareText, dueOnceAll, earliestAfter, removeBatch } from "./messaging-shared";
 import {
   countRows,
   jsonClone,
@@ -428,4 +428,23 @@ export function sweepExpiredScheduleRows(
     total += removed.length;
   }
   return total;
+}
+
+/**
+ * When a schedule of `scheduleName` next ticks (or a tick's claim lease runs
+ * out), after now.
+ */
+export function nextScheduleDueAt(
+  store: MemoryStore,
+  scheduleName: string,
+  holder: string,
+): Date | null {
+  const now = store.nowMs();
+  const times: (number | null)[] = [];
+  for (const row of scheduleTables(store, scheduleName).live.values()) {
+    if (row.status !== "active") continue;
+    if (row.leaseOwner === holder && (row.leaseExpiresAt ?? 0) > now) continue;
+    times.push(dueOnceAll(row.nextTickAt, row.leaseExpiresAt));
+  }
+  return earliestAfter(now, times);
 }

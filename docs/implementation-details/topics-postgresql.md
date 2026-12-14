@@ -99,6 +99,7 @@ Sequence values (`BIGSERIAL`) are assigned at `INSERT` time rather than `COMMIT`
 3. **Operational trade-off:**
    - Records are delivered in a deterministic, stable per-topic order `(xid, id)`.
    - A long-running transaction *anywhere* in the PostgreSQL database holds back `pg_snapshot_xmin`, adding delivery latency without affecting correctness.
+   - The end of that transaction sends no notification. A fetch therefore also reports whether committed records past the cursor sit at or above `xmin` (`heldBack`); while they do, the consumer fetches again after 25 ms, doubling up to once a second, until they become deliverable.
 
 ---
 

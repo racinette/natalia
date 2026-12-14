@@ -13,7 +13,7 @@ import {
   type StorageBackend,
 } from "../../src/internal/storage-backend";
 import {
-  FAST_POLLING,
+  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceDriver,
@@ -164,7 +164,7 @@ export function leaseScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { workflow },
         gcIntervalSeconds: null,
-        polling: FAST_POLLING,
+        polling: NO_POLLING,
         leaseSeconds: LEASE_SECONDS,
       });
       await engine.start();
@@ -196,7 +196,7 @@ export function leaseScenarios(target: ConformanceTarget): void {
           driver: on,
           workflows: { workflow },
           gcIntervalSeconds: null,
-          polling: FAST_POLLING,
+          polling: NO_POLLING,
           leaseSeconds: 60,
         });
       const claims = heldClaims(driver);
@@ -229,7 +229,7 @@ export function leaseScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { enqueueSlow },
         gcIntervalSeconds: null,
-        polling: FAST_POLLING,
+        polling: NO_POLLING,
         leaseSeconds: LEASE_SECONDS,
       });
       await engine.start();
@@ -259,7 +259,7 @@ export function leaseScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { booking },
         gcIntervalSeconds: null,
-        polling: FAST_POLLING,
+        polling: NO_POLLING,
         leaseSeconds: LEASE_SECONDS,
       });
       await engine.start();
@@ -289,7 +289,7 @@ export function leaseScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { booking },
         gcIntervalSeconds: null,
-        polling: FAST_POLLING,
+        polling: NO_POLLING,
         leaseSeconds: LEASE_SECONDS,
       });
       await engine.start();

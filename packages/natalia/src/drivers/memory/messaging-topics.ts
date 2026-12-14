@@ -379,7 +379,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       return mapConsumerState(consumer);
     },
 
-    async tryAcquireTopicConsumerLock(_topicName, lockId) {
+    async tryAcquireTopicConsumerLock(topicName, lockId) {
       await store.enter();
       if (heldLocks.has(lockId)) return null;
       heldLocks.add(lockId);
@@ -388,6 +388,8 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         if (released) return;
         released = true;
         heldLocks.delete(lockId);
+        // A standby instance of the consumer can take over now.
+        store.notify(MEMORY_CHANNELS.topic(topicName), "released");
       };
     },
 
@@ -470,7 +472,14 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       );
       const ceiling = pending.at(-1);
       if (!ceiling) {
-        return { records: [], ceilingXid: null, ceilingId: null, reachedCeiling: true };
+        // Every stored record is committed: none is ever held back.
+        return {
+          records: [],
+          ceilingXid: null,
+          ceilingId: null,
+          reachedCeiling: true,
+          heldBack: false,
+        };
       }
 
       // Fetch one row beyond the limit to learn whether more matches remain.
@@ -499,6 +508,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         ceilingXid: String(ceiling.xid),
         ceilingId: ceiling.id,
         reachedCeiling: !hasMore,
+        heldBack: false,
       };
     },
 

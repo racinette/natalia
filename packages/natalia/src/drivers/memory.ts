@@ -7,9 +7,19 @@ import {
 } from "../internal/storage-backend";
 import type { OperatorSession, SessionCapabilities } from "../types";
 import { createMessagingOps, sweepExpiredMessagingRows } from "./memory/messaging";
-import { createRequestOps, sweepExpiredRequestRows } from "./memory/requests";
+import { nextQueueDueAt } from "./memory/messaging-queues";
+import { nextScheduleDueAt } from "./memory/messaging-schedules";
+import {
+  createRequestOps,
+  nextRequestDueAt,
+  sweepExpiredRequestRows,
+} from "./memory/requests";
 import { MemoryStore, type MemoryTransaction } from "./memory/store";
-import { createWorkflowOps, sweepExpiredWorkflowRows } from "./memory/workflows";
+import {
+  createWorkflowOps,
+  nextWorkflowDueAt,
+  sweepExpiredWorkflowRows,
+} from "./memory/workflows";
 
 export type { MemoryTransaction } from "./memory/store";
 
@@ -62,6 +72,20 @@ export function createMemoryBackend(
 
     async close(): Promise<void> {
       store.close();
+    },
+
+    async nextDueAt(target) {
+      await store.enter();
+      switch (target.kind) {
+        case "workflow":
+          return nextWorkflowDueAt(store, target.name, target.holder);
+        case "queue":
+          return nextQueueDueAt(store, target.name, target.holder);
+        case "request":
+          return nextRequestDueAt(store, target.name, target.holder);
+        case "schedule":
+          return nextScheduleDueAt(store, target.name, target.holder);
+      }
     },
 
     ...createWorkflowOps(store),

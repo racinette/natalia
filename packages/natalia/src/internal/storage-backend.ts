@@ -346,6 +346,17 @@ export interface WorkflowBatchCommitInput {
   readonly outboundCommands?: readonly WorkflowOutboundCommand[];
 }
 
+/** The work of one definition, as `nextDueAt` asks about it. */
+export interface DueTarget {
+  readonly kind: "workflow" | "queue" | "request" | "schedule";
+  readonly name: string;
+  /**
+   * The engine or worker asking. Work it holds a lease on is left out: it
+   * renews those leases while it works, and acts when it finishes.
+   */
+  readonly holder: string;
+}
+
 export interface WorkflowHaltInput {
   readonly definitionName: string;
   readonly workflowId: WorkflowId;
@@ -847,6 +858,13 @@ export interface FetchTopicRecordsResult {
   readonly ceilingXid: string | null;
   readonly ceilingId: number | null;
   readonly reachedCeiling: boolean;
+  /**
+   * Committed records past the cursor are held back: a transaction older
+   * than them is still open, so they cannot be delivered in order yet. That
+   * transaction may have nothing to do with the topic, and its end announces
+   * nothing, so the consumer must look again.
+   */
+  readonly heldBack: boolean;
 }
 
 export interface TopicAttemptEndInput {
@@ -1311,6 +1329,11 @@ export interface StorageBackend<TRaw> {
   ): Promise<{ readonly status: "deleted" } | { readonly status: "already_terminal"; readonly current: "deleted" } | { readonly status: "not_found" }>;
 
   // --- Workflow runtime execution, signals & watch notifications ---
+  /**
+   * Every `subscribe…` callback may also receive an empty payload: storage
+   * lost notifications (a dropped connection) and the subscriber should look
+   * again at whatever it waits on.
+   */
   subscribeEngineWakeup(
     callback: (payload: string) => void,
   ): Promise<() => Promise<void>>;
@@ -1324,7 +1347,16 @@ export interface StorageBackend<TRaw> {
 
   expireOverdueWorkflows(definitionName: string): Promise<readonly string[]>;
 
-  claimEligibleWorkflows(
+/**
+   * The earliest time after now at which work of `target` becomes due with no
+   * write to announce it: a workflow's wake time or deadline, a message's
+   * eligibility or TTL, a request's retry, a schedule's next tick, or a lease
+   * running out (its holder stopped renewing). Workers set one timer for it
+   * instead of polling. `null` when nothing of `target` waits on time.
+   */
+  nextDueAt(target: DueTarget): Promise<Date | null>;
+
+    claimEligibleWorkflows(
     definitionName: string,
     executorId: string,
     leaseSeconds: number,

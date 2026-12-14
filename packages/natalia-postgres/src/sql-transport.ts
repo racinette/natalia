@@ -74,6 +74,10 @@ function wrapPgQueryable(client: {
   };
 }
 
+/** Backoff for reconnecting a lost listening connection. */
+const LISTEN_RECONNECT_MIN_MS = 100;
+const LISTEN_RECONNECT_MAX_MS = 5_000;
+
 export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
   const rootExec = wrapPgQueryable(pool);
   let listenerClient: PoolClient | null = null;
@@ -88,12 +92,66 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
       return lockClient;
     }
     if (!lockClientPromise) {
-      lockClientPromise = pool.connect().then((client) => {
-        lockClient = client;
-        return client;
-      });
+      lockClientPromise = pool.connect().then(
+        (client) => {
+          // The session's locks end with it; an unhandled "error" would
+          // crash the process.
+          const onLost = (err?: Error) => {
+            if (lockClient !== client) return;
+            lockClient = null;
+            lockClientPromise = null;
+            heldLocks.clear();
+            client.release(err ?? true);
+          };
+          client.on("error", (err) => onLost(err));
+          client.on("end", () => onLost());
+          lockClient = client;
+          return client;
+        },
+        (err: unknown) => {
+          lockClientPromise = null;
+          throw err;
+        },
+      );
     }
     return lockClientPromise;
+  };
+
+  let closed = false;
+  // A listening connection was lost: notifications sent since then are gone.
+  let listenerLost = false;
+  let reconnectTimer: NodeJS.Timeout | null = null;
+  let reconnectDelayMs = LISTEN_RECONNECT_MIN_MS;
+
+  const quoteChannel = (channel: string) => `"${channel.replaceAll('"', '""')}"`;
+
+  /** Tell every subscriber to look again: notifications may have been lost. */
+  const resyncSubscribers = () => {
+    for (const subs of channelSubscribers.values()) {
+      for (const cb of [...subs]) cb("");
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (reconnectTimer || closed || channelSubscribers.size === 0) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      ensureListener().catch(() => {
+        reconnectDelayMs = Math.min(reconnectDelayMs * 2, LISTEN_RECONNECT_MAX_MS);
+        scheduleReconnect();
+      });
+    }, reconnectDelayMs);
+    reconnectTimer.unref();
+  };
+
+  const onListenerLost = (client: PoolClient, err?: Error) => {
+    if (listenerClient !== client) return;
+    listenerClient = null;
+    listenerPromise = null;
+    listenerLost = true;
+    // Discard the broken connection rather than return it to the pool.
+    client.release(err ?? true);
+    scheduleReconnect();
   };
 
   const ensureListener = async (): Promise<PoolClient> => {
@@ -101,18 +159,39 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
       return listenerClient;
     }
     if (!listenerPromise) {
-      listenerPromise = pool.connect().then((client) => {
+      listenerPromise = (async () => {
+        const client = await pool.connect();
         client.on("notification", (msg) => {
           const subs = channelSubscribers.get(msg.channel);
           if (subs) {
             const payload = msg.payload ?? "";
-            for (const cb of subs) {
+            for (const cb of [...subs]) {
               cb(payload);
             }
           }
         });
+        // An unhandled "error" would crash the process; a dropped listening
+        // connection is reconnected instead.
+        client.on("error", (err) => onListenerLost(client, err));
+        client.on("end", () => onListenerLost(client));
+        try {
+          for (const channel of channelSubscribers.keys()) {
+            await client.query(`LISTEN ${quoteChannel(channel)}`);
+          }
+        } catch (err) {
+          client.release(err instanceof Error ? err : true);
+          throw err;
+        }
         listenerClient = client;
+        reconnectDelayMs = LISTEN_RECONNECT_MIN_MS;
+        if (listenerLost) {
+          listenerLost = false;
+          resyncSubscribers();
+        }
         return client;
+      })().catch((err: unknown) => {
+        listenerPromise = null;
+        throw err;
       });
     }
     return listenerPromise;
@@ -161,7 +240,7 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
       }
       subs.add(callback);
       if (isFirst) {
-        await client.query(`LISTEN "${channel.replaceAll('"', '""')}"`);
+        await client.query(`LISTEN ${quoteChannel(channel)}`);
       }
       return async () => {
         const current = channelSubscribers.get(channel);
@@ -170,9 +249,9 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
         if (current.size === 0) {
           channelSubscribers.delete(channel);
           if (listenerClient) {
-            await listenerClient.query(
-              `UNLISTEN "${channel.replaceAll('"', '""')}"`,
-            );
+            await listenerClient
+              .query(`UNLISTEN ${quoteChannel(channel)}`)
+              .catch(() => undefined);
           }
         }
       };
@@ -219,6 +298,11 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
     },
 
     async close(): Promise<void> {
+      closed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       if (listenerClient) {
         const client = listenerClient;
         listenerClient = null;

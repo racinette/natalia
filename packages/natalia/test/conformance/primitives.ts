@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { z } from "zod";
 import { WorkflowEngine, defineWorkflow } from "../../src";
-import { FAST_POLLING, scenarios, type ConformanceTarget } from "./harness";
+import { NO_POLLING, scenarios, type ConformanceTarget } from "./harness";
 import { channelScenarios } from "./primitives-channels";
 import { START, idArgs, idIdentity, isAbortError, soon, startEngine } from "./primitives-support";
 
@@ -695,7 +695,7 @@ export function primitiveScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { ioWorkflow },
         gcIntervalSeconds: null,
-        polling: FAST_POLLING,
+        polling: NO_POLLING,
         leaseSeconds: 0.3,
       };
       const first = new WorkflowEngine(config);

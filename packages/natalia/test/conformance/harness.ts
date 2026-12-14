@@ -18,11 +18,12 @@ export interface ConformanceTarget {
   createDriver(options?: { readonly clock?: RuntimeClock }): Promise<ConformanceDriver>;
 }
 
-/** Engine polling fast enough that scenarios finish in milliseconds. */
-export const FAST_POLLING = {
-  workflowPollIntervalMs: 20,
-  channelPollIntervalMs: 20,
-} as const;
+/**
+ * The fallback wake pushed past the end of any scenario: every scenario must
+ * finish on notifications and due timers alone, so one that waits on polling
+ * times out instead of passing slowly.
+ */
+export const NO_POLLING = { fallbackIntervalMs: 60_000 } as const;
 
 export interface ScenarioOptions {
   /**

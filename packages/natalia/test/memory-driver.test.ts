@@ -66,7 +66,7 @@ describe("In-memory driver", () => {
       driver,
       workflows: { wf },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 20, channelPollIntervalMs: 20 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {

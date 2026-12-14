@@ -6,6 +6,7 @@ import type {
 import { QueueHandlerDeclaredError } from "../types/results";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
+import { DEFAULT_FALLBACK_INTERVAL_MS, startDueTimer } from "./due-timer";
 import { keepLeaseAlive } from "./lease-keeper";
 import {
   validateStandardSchema,
@@ -108,13 +109,12 @@ export function startQueueHandlerWorker<TRaw>(params: {
   readonly queueMeta: RegisteredQueueMeta;
   readonly handler: (ctx: unknown) => Promise<void>;
   readonly options: QueueHandlerRegistrationOptions;
-  readonly pollIntervalMs?: number;
+  readonly fallbackIntervalMs?: number;
   readonly leaseSeconds?: number;
 }): RunningQueueWorker {
   const { backend, queueMeta, handler, options } = params;
   const workerId = `queue-worker-${randomUUID().slice(0, 8)}`;
   const clock = backend.clock ?? SYSTEM_CLOCK;
-  const pollMs = params.pollIntervalMs ?? 100;
   const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds ?? 30);
   const maxConcurrent = options.maxConcurrent ?? 10;
 
@@ -370,21 +370,30 @@ export function startQueueHandlerWorker<TRaw>(params: {
     pumpRun = (async () => {
       try {
         if (stopped) return;
+        // Retries, delayed messages, TTLs and other workers' leases become
+        // due by time alone. Read before claiming, so work coming due during
+        // the claim is in the reading rather than missed by both.
+        const nextDue = await backend.nextDueAt({
+          kind: "queue",
+          name: queueMeta.name,
+          holder: workerId,
+        });
         await backend.expireOverdueQueueMessages(queueMeta.name);
 
         const available = maxConcurrent - active.size;
-        if (available <= 0 || stopped) return;
-
-        const claimed = await backend.claimEligibleQueueMessages(
-          queueMeta.name,
-          workerId,
-          leaseSeconds,
-          available,
-          {
-            maxAttempts: options.retryPolicy?.maxAttempts ?? null,
-            totalTimeoutSeconds: null,
-          },
-        );
+        const claimed =
+          available <= 0 || stopped
+            ? []
+            : await backend.claimEligibleQueueMessages(
+                queueMeta.name,
+                workerId,
+                leaseSeconds,
+                available,
+                {
+                  maxAttempts: options.retryPolicy?.maxAttempts ?? null,
+                  totalTimeoutSeconds: null,
+                },
+              );
         for (const [index, task] of claimed.entries()) {
           if (stopped) {
             await Promise.all(claimed.slice(index).map(releaseClaim));
@@ -414,8 +423,11 @@ export function startQueueHandlerWorker<TRaw>(params: {
             });
           active.set(task.id, { abort: abortCtrl, promise });
         }
+
+        if (stopped) return;
+        dueTimer.arm(nextDue);
       } catch {
-        // Retry on next poll tick.
+        // The fallback wake retries.
       } finally {
         pumpBusy = false;
         if (pumpQueued && !stopped) {
@@ -436,17 +448,15 @@ export function startQueueHandlerWorker<TRaw>(params: {
         }),
       );
     } catch {
-      // Fallback polling remains active.
+      // The fallback wake looks for work instead.
     }
   })();
 
-  // A virtual clock never polls: the backend notifies when work becomes eligible.
-  const pollInterval = clock.isVirtual
-    ? null
-    : setInterval(() => {
-        schedulePump();
-      }, pollMs);
-  pollInterval?.unref();
+  const dueTimer = startDueTimer({
+    clock,
+    fallbackIntervalMs: params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
+    onWake: () => schedulePump(),
+  });
 
   schedulePump();
 
@@ -454,7 +464,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
-    if (pollInterval) clearInterval(pollInterval);
+    dueTimer.stop();
     for (const t of retryTimers) t.cancel();
     retryTimers.clear();
     for (const a of active.values()) a.abort.abort();

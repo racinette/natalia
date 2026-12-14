@@ -30,6 +30,7 @@ import {
   type StoredAttemptColumns,
   type StoredAttemptEnding,
 } from "./attempts";
+import { earliestAfter } from "./messaging-shared";
 import {
   MEMORY_CHANNELS,
   countRows,
@@ -1221,4 +1222,27 @@ export function sweepExpiredRequestRows(
   }
 
   return totalDeleted;
+}
+
+/**
+ * When a request or request compensation of `requestName` next becomes
+ * claimable (its retry is due, or a claim's lease ran out), after now.
+ */
+export function nextRequestDueAt(
+  store: MemoryStore,
+  requestName: string,
+  holder: string,
+): Date | null {
+  const now = store.nowMs();
+  const t = tablesOf(store, requestName);
+  const times: (number | null)[] = [];
+  for (const r of t.live.values()) {
+    if (r.status === "pending") times.push(r.eligibleAt);
+    else if (r.status === "claimed" && r.leaseOwner !== holder) times.push(r.leaseExpiresAt);
+  }
+  for (const c of t.compLive.values()) {
+    if (c.status === "pending") times.push(c.eligibleAt);
+    else if (c.status === "running" && c.leaseOwner !== holder) times.push(c.leaseExpiresAt);
+  }
+  return earliestAfter(now, times);
 }

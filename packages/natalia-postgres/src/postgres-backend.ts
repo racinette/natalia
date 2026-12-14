@@ -9,6 +9,7 @@ import {
   type StorageSchemaCatalog,
 } from "natalia/driver";
 import { childWorkflowRuntimeMethods } from "./child-workflow-runtime";
+import { dueTimeMethods } from "./due-times";
 import {
   ChannelNames,
   createBackendContext,
@@ -116,6 +117,8 @@ function createBackend<TRaw>(
     },
 
     close: () => ctx.transport.close(),
+
+    ...dueTimeMethods(ctx),
 
     ...workflowQueryMethods(ctx),
     ...haltMethods(ctx),

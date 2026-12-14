@@ -435,8 +435,18 @@ export function topicMethods<TRaw>(
     },
 
     /** Session advisory lock (namespace 2) that keeps a consumer single-instance. */
-    async tryAcquireTopicConsumerLock(_topicName, lockId) {
-      return ctx.transport.acquireAdvisoryLock(2, lockId);
+    async tryAcquireTopicConsumerLock(topicName, lockId) {
+      const release = await ctx.transport.acquireAdvisoryLock(2, lockId);
+      if (!release) return null;
+      return async () => {
+        await release();
+        // A standby instance of the consumer can take over now. A holder
+        // that dies releases the lock with its connection, unannounced:
+        // standbys find that on their fallback wake.
+        await notify(ctx.transport, ctx.channels.topic(topicName), "released").catch(
+          () => undefined,
+        );
+      };
     },
 
     async fetchTopicConsumerState(topicName, consumerName) {
@@ -624,12 +634,24 @@ export function topicMethods<TRaw>(
 
       const res = await run(ctx.transport, query);
 
+      // Records this snapshot sees committed at or past its xmin wait on an
+      // older, still-open transaction.
+      const heldBackQuery = topicDb(ctx, input.topicName)
+        .selectFrom("records")
+        .select(sql<number>`1`.as("held"))
+        .where(sql<boolean>`xid >= pg_snapshot_xmin(pg_current_snapshot())`)
+        .where((eb) => eb(eb.refTuple("xid", "id"), ">", after))
+        .limit(1);
+      const heldBack = async () =>
+        (await run(ctx.transport, heldBackQuery)).rows.length > 0;
+
       if (res.rows.length === 0) {
         return {
           records: [],
           ceilingXid: null,
           ceilingId: null,
           reachedCeiling: true,
+          heldBack: await heldBack(),
         };
       }
 
@@ -653,6 +675,7 @@ export function topicMethods<TRaw>(
         ceilingXid: res.rows[0]!.ceiling_xid,
         ceilingId: Number(res.rows[0]!.ceiling_id),
         reachedCeiling: !hasMore,
+        heldBack: hasMore ? false : await heldBack(),
       };
     },
 

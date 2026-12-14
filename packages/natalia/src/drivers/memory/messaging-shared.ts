@@ -20,3 +20,28 @@ export function removeBatch<T>(
   }
   return { kept, removed };
 }
+
+/**
+ * The earliest of `times` (epoch milliseconds) later than `now`, as a date:
+ * when the next piece of work waiting on time becomes due. `null` entries
+ * and times already passed are ignored.
+ */
+export function earliestAfter(
+  now: number,
+  times: Iterable<number | null>,
+): Date | null {
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const at of times) {
+    if (at !== null && at > now && at < earliest) earliest = at;
+  }
+  return earliest === Number.POSITIVE_INFINITY ? null : new Date(earliest);
+}
+
+/** When work waiting on all of `times` becomes due: the latest of them. */
+export function dueOnceAll(...times: (number | null)[]): number | null {
+  let latest: number | null = null;
+  for (const at of times) {
+    if (at !== null && (latest === null || at > latest)) latest = at;
+  }
+  return latest;
+}

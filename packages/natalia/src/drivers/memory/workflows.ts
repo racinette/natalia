@@ -33,6 +33,7 @@ import {
   type MemoryStore,
   type MemoryTransaction,
 } from "./store";
+import { dueOnceAll, earliestAfter } from "./messaging-shared";
 import {
   childToPublic,
   compToPublic,
@@ -2151,4 +2152,26 @@ export function releaseWorkflowLeases(
     row.leaseExpiresAt = null;
     row.wakeAt = now;
   }
+}
+
+/**
+ * When a workflow of `definitionName` next becomes claimable (its wake time
+ * passed and no lease held) or reaches its deadline, after now.
+ */
+export function nextWorkflowDueAt(
+  store: MemoryStore,
+  definitionName: string,
+  holder: string,
+): Date | null {
+  const now = store.nowMs();
+  const times: (number | null)[] = [];
+  for (const row of workflowTables(store, definitionName).live.values()) {
+    if (row.status !== "pending" && row.status !== "running") continue;
+    if (row.leaseOwner === holder && (row.leaseExpiresAt?.getTime() ?? 0) > now) continue;
+    times.push(
+      dueOnceAll(row.wakeAt?.getTime() ?? null, row.leaseExpiresAt?.getTime() ?? null),
+      row.deadlineAt?.getTime() ?? null,
+    );
+  }
+  return earliestAfter(now, times);
 }

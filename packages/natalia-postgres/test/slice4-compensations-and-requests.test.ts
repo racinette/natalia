@@ -224,7 +224,7 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      polling: { workflowPollIntervalMs: 25, channelPollIntervalMs: 25 },
+      polling: { fallbackIntervalMs: 60_000 },
       gcIntervalSeconds: null,
     });
     await engine.start();
@@ -395,7 +395,7 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { parentWf },
-      polling: { workflowPollIntervalMs: 20, channelPollIntervalMs: 20 },
+      polling: { fallbackIntervalMs: 60_000 },
       gcIntervalSeconds: null,
     });
     await engine.start();
@@ -612,7 +612,7 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      polling: { workflowPollIntervalMs: 25, channelPollIntervalMs: 25 },
+      polling: { fallbackIntervalMs: 60_000 },
       gcIntervalSeconds: null,
     });
     await engine.start();
@@ -773,7 +773,7 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
       const engine2 = new WorkflowEngine({
         driver,
         workflows: { wf },
-        polling: { workflowPollIntervalMs: 25, channelPollIntervalMs: 25 },
+        polling: { fallbackIntervalMs: 60_000 },
         gcIntervalSeconds: null,
       });
       await engine2.start();
@@ -902,7 +902,7 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      polling: { workflowPollIntervalMs: 20, channelPollIntervalMs: 20 },
+      polling: { fallbackIntervalMs: 60_000 },
       gcIntervalSeconds: null,
     });
     await engine.start();
@@ -1234,7 +1234,7 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      polling: { workflowPollIntervalMs: 20, channelPollIntervalMs: 20 },
+      polling: { fallbackIntervalMs: 60_000 },
       gcIntervalSeconds: null,
     });
     await engine.start();

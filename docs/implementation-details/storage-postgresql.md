@@ -228,9 +228,24 @@ Every definition carries a flat declarative `retention?: number | null` (seconds
 
 A wake for a workflow that is still running is stored as a row in `wf_<wf>_wakes`, consumed when the workflow is next claimed. A wake that races with the workflow settling can outlive it; the sweeper deletes `wf_<wf>_wakes` rows whose workflow is no longer in `wf_<wf>_live`.
 
+## Notifications and Due Times
+
+Each driver keeps one connection for `LISTEN`. A write that makes work available sends `pg_notify` in its transaction, so the notification is delivered when the write commits. If the listening connection is lost (a network fault, a server restart, `pg_terminate_backend`), the driver reconnects with a backoff from 100 ms to 5 s, issues `LISTEN` for every channel again, and then calls every subscriber with an empty payload: notifications sent while it was disconnected are gone, and subscribers look again at what they wait on.
+
+Work that becomes due by time alone is found with `nextDueAt`: the earliest future time, over a definition's live rows, at which a row becomes claimable or expires, using the claim's own conditions. A row is due no sooner than its lease runs out, and rows leased by the caller are left out, since it renews them itself:
+
+| Definition | Due times read |
+| --- | --- |
+| Workflow | `greatest(wake_at, lease_expires_at)`, `deadline_at`, of `pending` and `running` rows |
+| Queue | `greatest(eligible_at, lease_expires_at)`, `greatest(expires_at, lease_expires_at)` |
+| Request | `eligible_at` of `pending` rows, `lease_expires_at` of claimed or running ones, in `req_<req>_live` and `req_<req>_comp_live` |
+| Schedule | `greatest(next_tick_at, lease_expires_at)` of `active` rows |
+
+The session advisory lock that keeps a topic consumer single-instance ends with its connection. A clean release sends `pg_notify` on the topic's channel so a standby takes over at once; a holder that dies releases it unannounced, and standbys find out on their fallback wake.
+
 ## Virtual Time (tests)
 
 A driver created with a virtual `clock` wraps its SQL transport so that storage keeps the clock's time:
 
 - **`now()` substitution.** Every time the driver writes or compares is `now()` in its SQL, never `current_timestamp` or `clock_timestamp()`, and every insert sets its timestamp columns rather than leaving them to their `DEFAULT now()`. The wrapper replaces `now()` in each statement with the clock's time as a `timestamptz` literal, fixed for the length of a transaction as PostgreSQL's `now()` is, and rejects a statement that reads another database clock.
-- **Wakes.** Under a virtual clock the engine and its workers do not poll. After a statement that writes, or a transaction, the wrapper reads the earliest future value among the columns that hold a due time (`wake_at`, `scheduled_at`, `deadline_at`, `eligible_at`, `lease_expires_at`, `expires_at`, `next_tick_at`) across the schema's live tables, and sets a clock timer for it before returning the result. When the timer fires it sends `pg_notify` on each engine, queue, request, compensation, schedule and topic channel that is being listened on, then looks for the next due time.
+- **Wakes.** Under a virtual clock nothing polls, not even the fallback wake. After a statement that writes, or a transaction, the wrapper reads the earliest future value among the columns that hold a due time (`wake_at`, `scheduled_at`, `deadline_at`, `eligible_at`, `lease_expires_at`, `expires_at`, `next_tick_at`) across the schema's live tables, and sets a clock timer for it before returning the result. When the timer fires it sends `pg_notify` on each engine, queue, request, compensation, schedule and topic channel that is being listened on, then looks for the next due time.

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { WorkflowEngine, defineRequest, defineWorkflow } from "../../src";
 import { eq } from "../../src/search";
-import { FAST_POLLING, eventually, type ConformanceDriver } from "./harness";
+import { NO_POLLING, eventually, type ConformanceDriver } from "./harness";
 
 export const APPROVE = "conf-requests-approve";
 const GATE = "conf-requests-gate";
@@ -197,7 +197,7 @@ function createEngine(driver: ConformanceDriver) {
       childApprovalWorkflow,
     },
     gcIntervalSeconds: null,
-    polling: FAST_POLLING,
+    polling: NO_POLLING,
   });
 }
 

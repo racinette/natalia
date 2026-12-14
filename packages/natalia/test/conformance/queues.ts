@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { WorkflowEngine } from "../../src";
 import {
-  FAST_POLLING,
+  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceTarget,
@@ -448,7 +448,7 @@ export function queueScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { strict: strictWorkflow },
         gcIntervalSeconds: null,
-        polling: FAST_POLLING,
+        polling: NO_POLLING,
       });
       await strictEngine.start();
       try {

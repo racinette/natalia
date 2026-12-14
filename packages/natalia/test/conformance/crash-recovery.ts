@@ -18,7 +18,7 @@ import {
   until,
 } from "./topic-fixtures";
 import {
-  FAST_POLLING,
+  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceDriver,
@@ -210,7 +210,7 @@ function engineOn(driver: ConformanceDriver, log: StepLog, leaseSeconds?: number
     driver,
     workflows: defineWorkflows(log),
     gcIntervalSeconds: null,
-    polling: FAST_POLLING,
+    polling: NO_POLLING,
     leaseSeconds,
   });
 }
@@ -596,7 +596,7 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           driver: on,
           workflows: { publish: publishWorkflow },
           gcIntervalSeconds: null,
-          polling: FAST_POLLING,
+          polling: NO_POLLING,
           leaseSeconds: LEASE_SECONDS,
         });
       const view = crashable(driver);
@@ -662,7 +662,7 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           driver: on,
           workflows: { publish: publishWorkflow },
           gcIntervalSeconds: null,
-          polling: FAST_POLLING,
+          polling: NO_POLLING,
         });
       const view = crashable(driver);
       const a = topicEngine(view.driver);

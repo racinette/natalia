@@ -113,7 +113,7 @@ describe("Slice 3 — Instance I/O, structured concurrency, child workflows, and
       driver,
       workflows: { channelWorkflow },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 25, channelPollIntervalMs: 25 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -240,7 +240,7 @@ describe("Slice 3 — Instance I/O, structured concurrency, child workflows, and
       driver,
       workflows: { ioWorkflow },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 25, channelPollIntervalMs: 25 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -548,7 +548,7 @@ describe("Slice 3 — Instance I/O, structured concurrency, child workflows, and
       driver,
       workflows: { scopeWorkflow, collidingScopeWorkflow },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 25, channelPollIntervalMs: 20 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -746,7 +746,7 @@ describe("Slice 3 — Instance I/O, structured concurrency, child workflows, and
       driver,
       workflows: { combinatorWorkflow },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 25 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -898,7 +898,7 @@ describe("Slice 3 — Instance I/O, structured concurrency, child workflows, and
       driver,
       workflows: { parentWorkflow },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 25, channelPollIntervalMs: 20 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -1039,7 +1039,7 @@ describe("Slice 3 — Instance I/O, structured concurrency, child workflows, and
       driver,
       workflows: { workerWorkflow, coordinatorWorkflow },
       gcIntervalSeconds: null,
-      polling: { workflowPollIntervalMs: 25, channelPollIntervalMs: 20 },
+      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
