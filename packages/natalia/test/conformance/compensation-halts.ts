@@ -18,12 +18,15 @@ import {
 const TERMINAL_WORKFLOW_STATUSES: readonly string[] = ["completed", "failed", "terminated"];
 
 /**
- * A view of `driver` whose workflow halts, once `hold()` is called, wait at
- * the storage boundary until `release()` is called, before they reach
- * storage. It opens the window between a compensation halting and its
- * workflow halting on it.
+ * A view of `driver` whose `method` calls (a workflow's or a child's halt)
+ * wait at the storage boundary until `release()` is called, before they reach
+ * storage. It opens the window between a compensation halting and the
+ * instance that ran it halting on it.
  */
-function heldWorkflowHalts(driver: ConformanceDriver) {
+function heldHalts(
+  driver: ConformanceDriver,
+  method: "haltWorkflow" | "haltChildWorkflow" = "haltWorkflow",
+) {
   const backend = getStorageBackend(driver);
   let reachedHalt: () => void = () => undefined;
   const haltHeld = new Promise<void>((resolve) => {
@@ -36,7 +39,7 @@ function heldWorkflowHalts(driver: ConformanceDriver) {
   const gated = new Proxy(backend, {
     get(target, property, receiver) {
       const value: unknown = Reflect.get(target, property, receiver);
-      if (property !== "haltWorkflow" || typeof value !== "function") return value;
+      if (property !== method || typeof value !== "function") return value;
       return async (...args: unknown[]) => {
         reachedHalt();
         await released;
@@ -202,7 +205,7 @@ export function compensationHaltScenarios(target: ConformanceTarget): void {
 
     scenario("a compensation skipped while its workflow is halting on it still lets the workflow unwind", async (driver) => {
       const { wf, undone } = operatorSaga("halt-race");
-      const gate = heldWorkflowHalts(driver);
+      const gate = heldHalts(driver);
       const engine = new WorkflowEngine({ ...engineOptions(gate.driver), workflows: { wf } });
       await engine.start();
       try {
@@ -235,6 +238,98 @@ export function compensationHaltScenarios(target: ConformanceTarget): void {
         await engine.shutdown();
       }
     });
+
+    for (const race of [false, true]) {
+      scenario(
+        race
+          ? "a compensation skipped while the child that ran it is halting on it still lets the child and its parent settle"
+          : "a child halted on its own halted compensation settles, with its parent, once the block is skipped",
+        async (driver) => {
+          const slug = race ? "child-halt-race" : "child-halt-skip";
+          const undone: string[] = [];
+          const book = defineStep({
+            name: `conf-compensation-${slug}-book`,
+            args: z.object({ label: z.string(), refuse: z.boolean() }),
+            result: z.object({ ok: z.boolean() }),
+            async execute() {
+              return { ok: true };
+            },
+            compensation: {
+              result: z.object({ note: z.string() }),
+              async undo(ctx) {
+                if (ctx.args.refuse) throw new Error(`cannot undo ${ctx.args.label}`);
+                undone.push(ctx.args.label);
+                return { note: `undone:${ctx.args.label}` };
+              },
+            },
+          });
+          const child = defineWorkflow({
+            name: `conf-compensation-${slug}-child`,
+            args: z.object({ tag: z.string() }),
+            metadata: z.undefined(),
+            result: z.object({ done: z.boolean() }),
+            errors: { ChildGaveUp: true },
+            steps: { book },
+            async execute(ctx) {
+              await ctx.steps.book({ label: "child-ok", refuse: false });
+              await ctx.steps.book({ label: "child-stuck", refuse: true });
+              throw ctx.errors.ChildGaveUp("child gave up");
+            },
+          });
+          const wf = defineWorkflow({
+            name: `conf-compensation-${slug}`,
+            args: z.object({ id: z.string() }),
+            metadata: z.undefined(),
+            result: z.object({ childStatus: z.string() }),
+            identity: identityById(`conf-compensation-${slug}`),
+            // The engine-wide namespace is typed from the steps of the
+            // registered workflows only, so the parent declares the child's
+            // step without calling it.
+            steps: { book },
+            childWorkflows: { child },
+            async execute(ctx) {
+              const outcome = await ctx.childWorkflows.child(
+                { tag: "x" },
+                { metadata: undefined },
+              );
+              return { childStatus: outcome.ok ? "completed" : outcome.status };
+            },
+          });
+          const gate = heldHalts(driver, "haltChildWorkflow");
+          const engine = new WorkflowEngine({
+            ...engineOptions(race ? gate.driver : driver),
+            workflows: { wf },
+          });
+          await engine.start();
+          try {
+            const { handle } = await engine.workflows.wf.start({ id: "1" }, { metadata: undefined });
+            // In the race, the child is about to halt on its halted block.
+            if (race) await gate.haltHeld;
+            const block = await eventually(async () => {
+              const found = await engine.compensations.steps[book.name].find(
+                ({ status }) => eq(status, "halted"),
+                { fields: { args: true } },
+              );
+              return found[0];
+            });
+            assert.deepEqual(block.row.args, { label: "child-stuck", refuse: true });
+            assert.deepEqual(await block.skip({ note: "skipped" }), { status: "skipped" });
+            gate.release();
+
+            const result = await handle.wait({ signal: AbortSignal.timeout(5000) });
+            assert.deepEqual(result, {
+              ok: true,
+              status: "completed",
+              data: { childStatus: "failed" },
+            });
+            assert.deepEqual(undone, ["child-ok"]);
+          } finally {
+            gate.release();
+            await engine.shutdown();
+          }
+        },
+      );
+    }
 
     scenario("sigkill of a workflow whose compensation is halted terminates it and leaves the block halted", async (driver) => {
       const { wf, undone } = operatorSaga("halt-sigkill");
