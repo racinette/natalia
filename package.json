@@ -6,7 +6,8 @@
     "test": "pnpm -r test",
     "test:pg": "pnpm --filter natalia-postgres test:pg",
     "lint": "eslint .",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm -r typecheck",
+    "types:lineage": "tsx scripts/type-lineage.ts packages/natalia/tsconfig.json packages/natalia-postgres/tsconfig.json --implicit"
   },
   "packageManager": "pnpm@10.12.4",
   "devDependencies": {
