@@ -311,8 +311,10 @@ export class WorkflowEngine<
     // claimed; either way its claims are accounted for below.
     await this.pumpPass;
 
+    // The reason tells a run it is stopping with its engine, so it records
+    // the step attempts it interrupts before handing its lease back.
     for (const active of this.activeRuns.values()) {
-      active.abort.abort();
+      active.abort.abort(new EngineShutdownError());
     }
 
     const activePromises = [

@@ -64,6 +64,8 @@ interface StepLog {
   /** Holds the `slow` step on the first engine until the scenario lets go. */
   readonly hold: ReturnType<typeof deferred<void>>;
   readonly slowStarted: ReturnType<typeof deferred<void>>;
+  /** The forward attempts each `charge` compensation was shown. */
+  readonly chargeAttempts: { attemptNumber: number; type: string | null }[][];
 }
 
 function defineWorkflows(log: StepLog) {
@@ -88,6 +90,52 @@ function defineWorkflows(log: StepLog) {
         await log.hold.promise;
       }
       return `slow@${engine}`;
+    },
+  });
+  const charge = defineStep({
+    name: "conf-crash-charge",
+    args: z.undefined(),
+    result: z.string(),
+    async execute() {
+      const engine = log.engine;
+      log.ran.push(`charge@${engine}`);
+      if (engine === "A") {
+        log.slowStarted.resolve();
+        await log.hold.promise;
+      }
+      return `charge@${engine}`;
+    },
+    compensation: {
+      result: z.void(),
+      async undo(ctx) {
+        const attempts = await ctx.info.attempts.find({
+          sort: [{ path: "attemptNumber", direction: "asc" }],
+        });
+        log.chargeAttempts.push(
+          attempts.map(({ attemptNumber, type }) => ({ attemptNumber, type })),
+        );
+      },
+    },
+  });
+  const charges = defineWorkflow({
+    name: "conf-crash-charges",
+    args: z.object({ id: z.string(), once: z.boolean() }),
+    metadata: z.undefined(),
+    result: z.void(),
+    identity: {
+      schema: idArgs,
+      deriveIdentity: ({ args }) => ({ id: args.id }),
+      deriveIdempotencyKey: ({ id }) => `conf-crash-charges:${id}`,
+    },
+    errors: { Declined: true },
+    steps: { charge },
+    async execute(ctx) {
+      if (ctx.args.once) {
+        await ctx.steps.charge(undefined, { timeout: { maxAttempts: 1 } });
+      } else {
+        await ctx.steps.charge(undefined);
+      }
+      throw ctx.errors.Declined("declined after charging");
     },
   });
   const steps = defineWorkflow({
@@ -132,11 +180,17 @@ function defineWorkflows(log: StepLog) {
       return reserved;
     },
   });
-  return { steps, enqueue, booking };
+  return { steps, enqueue, booking, charges };
 }
 
 function newLog(): StepLog {
-  return { engine: "A", ran: [], hold: deferred<void>(), slowStarted: deferred<void>() };
+  return {
+    engine: "A",
+    ran: [],
+    hold: deferred<void>(),
+    slowStarted: deferred<void>(),
+    chargeAttempts: [],
+  };
 }
 
 function engineOn(driver: ConformanceDriver, log: StepLog, leaseSeconds?: number) {
@@ -223,6 +277,70 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           data: { first: "first@A", slow: "slow@B" },
         });
         assert.deepEqual(log.ran, ["first@A", "slow@A", "slow@B"]);
+      });
+    });
+
+    scenario("a step attempt a crashed engine left open is recorded as failed with LeaseExpired", async (driver) => {
+      const log = newLog();
+      await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
+        await a.workflows.charges.start({ id: "crash", once: false }, { metadata: undefined });
+        await log.slowStarted.promise;
+        await crashA();
+
+        const b = await startB();
+        const result = await b.workflows.charges
+          .get({ id: "crash" })
+          .wait({ signal: AbortSignal.timeout(RECOVERY_MS) });
+        assert.equal(result.status, "failed");
+        assert.deepEqual(log.ran, ["charge@A", "charge@B"]);
+        assert.deepEqual(log.chargeAttempts, [
+          [
+            { attemptNumber: 1, type: "LeaseExpired" },
+            { attemptNumber: 2, type: null },
+          ],
+        ]);
+      });
+    });
+
+    scenario("a step attempt interrupted by its engine shutting down is recorded as failed with WorkerShutdown", async (driver) => {
+      const log = newLog();
+      await withCrashingEngine(driver, log, async ({ a, startB }) => {
+        await a.workflows.charges.start({ id: "stop", once: false }, { metadata: undefined });
+        await log.slowStarted.promise;
+        await a.shutdown();
+        log.engine = "B";
+
+        const b = await startB();
+        const result = await b.workflows.charges
+          .get({ id: "stop" })
+          .wait({ signal: AbortSignal.timeout(RECOVERY_MS) });
+        assert.equal(result.status, "failed");
+        assert.deepEqual(log.ran, ["charge@A", "charge@B"]);
+        assert.deepEqual(log.chargeAttempts, [
+          [
+            { attemptNumber: 1, type: "WorkerShutdown" },
+            { attemptNumber: 2, type: null },
+          ],
+        ]);
+      });
+    });
+
+    scenario("a step capped at one attempt is not run again after its engine crashed", async (driver) => {
+      const log = newLog();
+      await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
+        await a.workflows.charges.start({ id: "once", once: true }, { metadata: undefined });
+        await log.slowStarted.promise;
+        await crashA();
+
+        const b = await startB();
+        const result = await b.workflows.charges
+          .get({ id: "once" })
+          .wait({ signal: AbortSignal.timeout(RECOVERY_MS) });
+        assert.equal(result.status, "failed");
+        assert.deepEqual(log.ran, ["charge@A"]);
+        assert.deepEqual(log.chargeAttempts, [
+          [{ attemptNumber: 1, type: "LeaseExpired" }],
+        ]);
       });
     });
 
