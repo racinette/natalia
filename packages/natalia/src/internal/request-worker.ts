@@ -555,7 +555,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const intervalSeconds = policy.intervalSeconds ?? 1;
     const backoffRate = policy.backoffRate ?? 2;
     const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
-    const maxAttempts = policy.maxAttempts;
+    const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
     const totalTimeoutSeconds = policy.totalTimeoutSeconds;
 
@@ -702,7 +702,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         : { status: "unspecified" as const };
 
       const exhaustedAttempts =
-        maxAttempts !== undefined && task.attemptNumber >= maxAttempts;
+        maxAttempts !== null && task.attemptNumber >= maxAttempts;
       const exceededTotalTimeout =
         totalTimeoutSeconds !== undefined &&
         clock.now() - task.createdAt.getTime() >= totalTimeoutSeconds * 1000;

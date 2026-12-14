@@ -85,8 +85,6 @@ export type {
   Selector,
 } from "./types/context/selection";
 export type {
-  ScheduleHandle,
-  ScheduleOptions,
   ScheduleTick,
   TicksHandle,
   TicksOptions,

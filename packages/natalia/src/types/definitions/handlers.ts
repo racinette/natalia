@@ -277,10 +277,8 @@ export interface TopicBatchConsumerRegistrationOptions<
 /**
  * Options for retried handlers.
  */
-export interface HandlerRetryOptions extends RetryPolicyOptions {
-  readonly maxAttempts?: number;
-}
-
-export interface RequestCompensationRetryOptions extends HandlerRetryOptions {
+export interface RequestCompensationRetryOptions extends RetryPolicyOptions {
+  /** Cap on the number of attempts. Omitted or `null`: no cap. */
+  readonly maxAttempts?: number | null;
   readonly totalTimeoutSeconds?: number;
 }

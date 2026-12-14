@@ -51,12 +51,6 @@ export interface TicksHandle extends AsyncIterable<ScheduleTick> {
   [Symbol.asyncIterator](): AsyncIterableIterator<ScheduleTick>;
 }
 
-/** Alias preserved for external callers migrating from `ScheduleOptions`. */
-export type ScheduleOptions = TicksOptions;
-
-/** Alias preserved for external callers migrating from `ScheduleHandle`. */
-export type ScheduleHandle = TicksHandle;
-
 // =============================================================================
 // LOGGER
 // =============================================================================
