@@ -409,6 +409,21 @@ async function _exerciseOperatorAttemptsNamespace(): Promise<void> {
     void (0 as unknown as _Fetch);
   }
 
+  // A mask may only name fields of the row: a misspelled or removed field
+  // is a type error, not an empty projection.
+  // @ts-expect-error `failedAt` is not a field of an attempt row
+  await operatorAttempts.find({ fields: { failedAt: true } });
+  // @ts-expect-error `message` lives under `error`
+  await operatorAttempts.find(({ attemptNumber }) => eq(attemptNumber, 1), {
+    fields: { attemptNumber: true, message: true },
+  });
+  // @ts-expect-error fetchRow masks are checked the same way
+  await syncHandle.fetchRow({ fields: { type: true } });
+  // @ts-expect-error handler-runtime attempt reads are checked too
+  await handlerAttempts.get(1, { code: true });
+  // @ts-expect-error and so are their finds
+  await handlerAttempts.find({ fields: { failedAt: true } });
+
   const _total = await operatorAttempts.count();
   type _Count = Assert<IsEqual<typeof _total, number>>;
 

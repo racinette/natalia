@@ -49,6 +49,15 @@ export type FieldsMask<TRow> = {
 };
 
 /**
+ * The mask `F` as a query accepts it: a key that is not a field of `TRow` is
+ * typed `never`, so a mask naming a field the row does not have is rejected
+ * instead of projecting nothing.
+ */
+export type ExactFieldsMask<F, TRow> = F & {
+  readonly [K in Exclude<keyof F, keyof TRow>]: never;
+};
+
+/**
  * Resolve a `FieldsMask<TRow>` to the set of projected keys (the keys whose
  * mask value is `true`).
  */
@@ -98,7 +107,7 @@ export type CountOptions = Record<string, never>;
  */
 export interface FetchableHandle<TRow> {
   fetchRow<F extends FieldsMask<TRow>>(
-    opts: FetchRowOptions<TRow> & { readonly fields: F },
+    opts: FetchRowOptions<TRow> & { readonly fields: ExactFieldsMask<F, TRow> },
   ): Promise<Pick<TRow, ProjectedKeys<TRow, F>> | undefined>;
   fetchRow(opts?: FetchRowOptions<TRow>): Promise<TRow | undefined>;
 }
@@ -152,11 +161,11 @@ export interface QueryableNamespace<
   ): FindResult<THandle>;
   find<F extends FieldsMask<TRow>>(
     query: QueryPredicate<TWhereTemplate>,
-    opts: FindOptions<TWhereTemplate> & { readonly fields: F },
+    opts: FindOptions<TWhereTemplate> & { readonly fields: ExactFieldsMask<F, TRow> },
   ): FindResult<HandleWithRow<THandle, Pick<TRow, ProjectedKeys<TRow, F>>>>;
   find(opts?: FindOptions<TWhereTemplate>): FindResult<THandle>;
   find<F extends FieldsMask<TRow>>(
-    opts: FindOptions<TWhereTemplate> & { readonly fields: F },
+    opts: FindOptions<TWhereTemplate> & { readonly fields: ExactFieldsMask<F, TRow> },
   ): FindResult<HandleWithRow<THandle, Pick<TRow, ProjectedKeys<TRow, F>>>>;
 
   /** Aggregate count over the same predicate (or the full scoped set). */
@@ -218,7 +227,7 @@ export interface HandlerAttemptsReadNamespace<
   get(attemptNumber: number): Promise<TRow | undefined>;
   get<F extends FieldsMask<TRow>>(
     attemptNumber: number,
-    fields: F,
+    fields: ExactFieldsMask<F, TRow>,
   ): Promise<Pick<TRow, ProjectedKeys<TRow, F>> | undefined>;
 
   find(
@@ -227,13 +236,13 @@ export interface HandlerAttemptsReadNamespace<
   ): FindResult<TRow>;
   find<F extends FieldsMask<TRow>>(
     query: QueryPredicate<TWhereTemplate>,
-    opts: HandlerAttemptFindOptions<TWhereTemplate> & { readonly fields: F },
+    opts: HandlerAttemptFindOptions<TWhereTemplate> & { readonly fields: ExactFieldsMask<F, TRow> },
   ): FindResult<Pick<TRow, ProjectedKeys<TRow, F>>>;
   find(
     opts?: HandlerAttemptFindOptions<TWhereTemplate>,
   ): FindResult<TRow>;
   find<F extends FieldsMask<TRow>>(
-    opts: HandlerAttemptFindOptions<TWhereTemplate> & { readonly fields: F },
+    opts: HandlerAttemptFindOptions<TWhereTemplate> & { readonly fields: ExactFieldsMask<F, TRow> },
   ): FindResult<Pick<TRow, ProjectedKeys<TRow, F>>>;
 
   count(query: QueryPredicate<TWhereTemplate>): Promise<number>;
