@@ -360,6 +360,14 @@ export interface WorkflowHaltInput {
   readonly errorMessage: string | null;
   readonly errorStacktrace: string | null;
   readonly errorDetails: unknown;
+  /**
+   * The compensation block whose halt halts the workflow, if one does. The
+   * block halts first, in its own write; an operator may skip it before
+   * this halt is recorded, too early for the skip to wake the workflow. So
+   * if the block is no longer halted, the workflow is not halted: its lease
+   * is released and it is woken to carry on.
+   */
+  readonly blockedOnCompId?: string | null;
 }
 
 export interface WorkflowFinalizeInput {

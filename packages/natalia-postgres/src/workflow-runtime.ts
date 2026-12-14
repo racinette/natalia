@@ -402,16 +402,31 @@ export function workflowRuntimeMethods<TRaw>(
       const t = ctx.naming.workflowTableNames(input.definitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        // The block it would halt on was skipped first: carry on instead.
+        // Locking the block's row orders this against a concurrent skip.
+        let unblocked = false;
+        if (input.blockedOnCompId) {
+          const block = await run(
+            tx,
+            db
+              .selectFrom("comp_live")
+              .select("status")
+              .where("id", "=", input.blockedOnCompId)
+              .forUpdate(),
+          );
+          unblocked = block.rows[0] !== undefined && block.rows[0].status !== "halted";
+        }
+
         const updated = await run(
           tx,
           db
             .updateTable("live")
             .set({
-              status: "halted",
+              status: unblocked ? "running" : "halted",
               last_seq: input.lastSeq,
               lease_owner: null,
               lease_expires_at: null,
-              wake_at: null,
+              wake_at: unblocked ? now : null,
               attributes: jsonb(input.attributes),
               events: jsonb(input.events),
               patches: jsonb(input.patches),
@@ -431,6 +446,15 @@ export function workflowRuntimeMethods<TRaw>(
           input.newEvents,
         );
         await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
+
+        if (unblocked) {
+          await notify(
+            tx,
+            ctx.channels.engine,
+            `wake:${input.definitionName}:${input.workflowId}`,
+          );
+          return true;
+        }
 
         await recordPendingHalt(
           ctx,

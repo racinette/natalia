@@ -3,9 +3,56 @@ import { z } from "zod";
 import { WorkflowEngine, defineStep, defineWorkflow } from "../../src";
 import { and, eq } from "../../src/search";
 import { engineOptions, identityById, operatorSaga, pause } from "./compensation-fixtures";
-import { eventually, scenarios, type ConformanceTarget } from "./harness";
+import {
+  STORAGE_BACKEND_SYMBOL,
+  getStorageBackend,
+  type StorageBackend,
+} from "../../src/internal/storage-backend";
+import {
+  eventually,
+  scenarios,
+  type ConformanceDriver,
+  type ConformanceTarget,
+} from "./harness";
 
 const TERMINAL_WORKFLOW_STATUSES: readonly string[] = ["completed", "failed", "terminated"];
+
+/**
+ * A view of `driver` whose workflow halts, once `hold()` is called, wait at
+ * the storage boundary until `release()` is called, before they reach
+ * storage. It opens the window between a compensation halting and its
+ * workflow halting on it.
+ */
+function heldWorkflowHalts(driver: ConformanceDriver) {
+  const backend = getStorageBackend(driver);
+  let reachedHalt: () => void = () => undefined;
+  const haltHeld = new Promise<void>((resolve) => {
+    reachedHalt = resolve;
+  });
+  let releaseHeld: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => {
+    releaseHeld = resolve;
+  });
+  const gated = new Proxy(backend, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (property !== "haltWorkflow" || typeof value !== "function") return value;
+      return async (...args: unknown[]) => {
+        reachedHalt();
+        await released;
+        return (value as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+      };
+    },
+  }) as StorageBackend<unknown>;
+  const view = new Proxy(driver, {
+    get(target, property, receiver) {
+      if (property === STORAGE_BACKEND_SYMBOL) return gated;
+      if (property === "close") return async () => undefined;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  return { driver: view, haltHeld, release: () => releaseHeld() };
+}
 
 export function compensationHaltScenarios(target: ConformanceTarget): void {
   scenarios(target, "Step compensation: halts and skip", (scenario) => {
@@ -149,6 +196,42 @@ export function compensationHaltScenarios(target: ConformanceTarget): void {
           assert.deepEqual([row?.id, row?.status], [halt.id, halt.row.status]);
         }
       } finally {
+        await engine.shutdown();
+      }
+    });
+
+    scenario("a compensation skipped while its workflow is halting on it still lets the workflow unwind", async (driver) => {
+      const { wf, undone } = operatorSaga("halt-race");
+      const gate = heldWorkflowHalts(driver);
+      const engine = new WorkflowEngine({ ...engineOptions(gate.driver), workflows: { wf } });
+      await engine.start();
+      try {
+        const { handle } = await engine.workflows.wf.start(
+          {
+            id: "1",
+            plan: [
+              { label: "a", mode: "finish" },
+              { label: "b", mode: "throw" },
+            ],
+          },
+          { metadata: undefined },
+        );
+        // Block "b" has halted; its workflow is about to halt on it.
+        await gate.haltHeld;
+        const block = await eventually(async () => {
+          const found = await handle.compensations.steps.book.find(
+            ({ status }) => eq(status, "halted"),
+          );
+          return found[0];
+        });
+        assert.deepEqual(await block.skip({ note: "skipped" }), { status: "skipped" });
+        gate.release();
+
+        const result = await handle.wait({ signal: AbortSignal.timeout(5000) });
+        assert.equal(result.status, "failed");
+        assert.deepEqual(undone, ["a"]);
+      } finally {
+        gate.release();
         await engine.shutdown();
       }
     });

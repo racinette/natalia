@@ -117,12 +117,15 @@ class WorkflowSigtermSignal extends Error {
 class ChildWorkflowHaltedError extends Error {
   readonly childId: string;
   readonly childDefinitionName: string;
+  /** The compensation block whose halt halted the child, if one did. */
+  readonly blockedOnCompId: string | null;
 
   constructor(
     childId: string,
     childDefinitionName: string,
     errorType: string,
     errorMessage: string,
+    blockedOnCompId: string | null,
   ) {
     super(
       `Attached child workflow "${childDefinitionName}" (${childId}) halted with ${errorType}: ${errorMessage}`,
@@ -130,7 +133,19 @@ class ChildWorkflowHaltedError extends Error {
     this.name = "ChildWorkflowHaltedError";
     this.childId = childId;
     this.childDefinitionName = childDefinitionName;
+    this.blockedOnCompId = blockedOnCompId;
   }
+}
+
+/**
+ * The compensation block whose halt `fault` reports, directly or through a
+ * child workflow it halted: the block an instance halting on `fault` waits
+ * on.
+ */
+function blockingCompId(fault: unknown): string | null {
+  if (fault instanceof StepCompensationHaltedError) return fault.compId;
+  if (fault instanceof ChildWorkflowHaltedError) return fault.blockedOnCompId;
+  return null;
 }
 
 class StepCompensationHaltedError extends Error {
@@ -1166,6 +1181,8 @@ interface ExecutionInstanceAdapter {
     readonly errorMessage: string | null;
     readonly errorStacktrace: string | null;
     readonly errorDetails: unknown;
+    /** See {@link WorkflowHaltInput.blockedOnCompId}. */
+    readonly blockedOnCompId?: string | null;
   }) => Promise<boolean>;
   readonly finalize: (p: {
     readonly status: "completed" | "failed" | "terminated";
@@ -1204,6 +1221,8 @@ type ExecutionInstanceOutcome =
       readonly kind: "halted";
       readonly errorType: string;
       readonly errorMessage: string;
+      /** The compensation block it halted on, if a block's halt halted it. */
+      readonly blockedOnCompId: string | null;
     }
   | {
       readonly kind: "yielded";
@@ -2110,6 +2129,7 @@ async function executeWorkflowInstance<TRaw>(
       }
       const fault =
         unwindErr instanceof Error ? unwindErr : new Error(String(unwindErr));
+      const blockedOnCompId = blockingCompId(fault);
       await withCommitLock(async () => {
         const { events, commands } = drainBufferedToSequenced();
         await adapter.halt({
@@ -2123,12 +2143,14 @@ async function executeWorkflowInstance<TRaw>(
           errorMessage: fault.message,
           errorStacktrace: fault.stack ?? null,
           errorDetails: undefined,
+          blockedOnCompId,
         });
       });
       return {
         kind: "halted",
         errorType: fault.name,
         errorMessage: fault.message,
+        blockedOnCompId,
       };
     }
   }
@@ -2195,7 +2217,12 @@ async function executeWorkflowInstance<TRaw>(
         errorDetails: undefined,
       });
     });
-    return { kind: "halted", errorType: e.name, errorMessage: e.message };
+    return {
+      kind: "halted",
+      errorType: e.name,
+      errorMessage: e.message,
+      blockedOnCompId: null,
+    };
   }
 
   // Replay-aware logger
@@ -4337,6 +4364,7 @@ async function executeWorkflowInstance<TRaw>(
                 childDef.name,
                 childOutcome.errorType,
                 childOutcome.errorMessage,
+                childOutcome.blockedOnCompId,
               );
             }
 
@@ -6193,10 +6221,12 @@ async function executeWorkflowInstance<TRaw>(
     // 4. Any other throw -> Execution Halt (`status = 'halted'`)
     const fault =
       caughtErr instanceof Error ? caughtErr : new Error(String(caughtErr));
+    const blockedOnCompId = blockingCompId(caughtErr);
 
     await withCommitLock(async () => {
       const { events, commands } = drainBufferedToSequenced();
       await adapter.halt({
+        blockedOnCompId,
         lastSeq: currentSeq,
         attributes: attributesState,
         events: eventsState,
@@ -6217,6 +6247,7 @@ async function executeWorkflowInstance<TRaw>(
       kind: "halted",
       errorType: fault.name,
       errorMessage: fault.message,
+      blockedOnCompId,
     };
   } finally {
     instanceStopAbort.abort();
@@ -6324,6 +6355,7 @@ export async function runClaimedWorkflow<TRaw>(
         errorMessage: p.errorMessage,
         errorStacktrace: p.errorStacktrace,
         errorDetails: p.errorDetails,
+        blockedOnCompId: p.blockedOnCompId ?? null,
       }),
     finalize: (p) =>
       backend.finalizeWorkflow({

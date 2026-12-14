@@ -1476,15 +1476,24 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       const row = leasedRoot(t, input.workflowId, input.expectedLeaseEpoch);
       if (!row) return false;
 
-      row.status = "halted";
+      // The block it would halt on was skipped first: carry on instead.
+      const blockedOn =
+        input.blockedOnCompId == null ? undefined : t.compLive.get(input.blockedOnCompId);
+      const unblocked = blockedOn !== undefined && blockedOn.status !== "halted";
+
+      row.status = unblocked ? "running" : "halted";
       row.lastSeq = input.lastSeq;
       row.leaseOwner = null;
       row.leaseExpiresAt = null;
-      row.wakeAt = null;
+      row.wakeAt = unblocked ? store.now() : null;
       applyState(row, input);
 
       insertEvents(t, input.workflowId, input.newEvents);
       executeOutboundCommands(input.outboundCommands);
+      if (unblocked) {
+        notifyEngine(`wake:${input.definitionName}:${input.workflowId}`);
+        return true;
+      }
       insertHalt(t, { workflowId: input.workflowId, compId: null }, input.lastSeq, input);
       if (hasWatchRelevantEvents(input.newEvents)) {
         notifyWatch(input.definitionName, input.workflowId);
