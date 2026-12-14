@@ -6,7 +6,13 @@ import type {
   QueueHandlerAttempt,
 } from "natalia";
 import type { StorageBackend } from "natalia/driver";
-import { LEASE_EXPIRED_FAILURE } from "natalia/driver";
+import {
+  ATTEMPT_ERROR_JSONB,
+  ATTEMPT_QUERY_COLUMNS,
+  ATTEMPT_ROW_COLUMNS,
+  attemptEndingColumns,
+  attemptRowBase,
+} from "./attempts";
 import {
   decodeJsonbValue,
   pickProjected,
@@ -14,7 +20,7 @@ import {
   toDateOrNull,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, secondsFromNow, timestamptz } from "./kysely";
+import { notify, now, run, secondsFromNow, timestamptz } from "./kysely";
 import {
   compilePredicate,
   compileSort,
@@ -48,20 +54,12 @@ const DEAD_LETTER_COLUMNS: TableColumnMap = {
 };
 
 const QUEUE_ATTEMPT_COLUMNS: TableColumnMap = {
-  attemptNumber: {
-    kind: "scalar",
-    column: "r.attempt_number",
-    scalarType: "int",
-  },
+  ...ATTEMPT_QUERY_COLUMNS,
   deadLetter: {
     kind: "scalar",
     column: "r.dead_letter",
     scalarType: "boolean",
   },
-  code: { kind: "scalar", column: "r.code", scalarType: "text" },
-  message: { kind: "scalar", column: "r.message", scalarType: "text" },
-  type: { kind: "scalar", column: "r.error_type", scalarType: "text" },
-  details: { kind: "jsonb", column: "r.details" },
 };
 
 /** The dead letters of a queue, each carrying the queue's name. */
@@ -98,27 +96,25 @@ function mapDeadLetterRow(
   return pickProjected(full, fields);
 }
 
-const QUEUE_ATTEMPT_ROW = [
-  "message_id",
-  "attempt_number",
-  "dead_letter",
-  "code",
-  "message",
-  "error_type",
-  "details",
-] as const;
+const QUEUE_ATTEMPT_ROW = ["message_id", "dead_letter", ...ATTEMPT_ROW_COLUMNS] as const;
 
 /** Every recorded attempt of a queue, for pending and finished messages alike. */
 function queueAttemptRows(db: Kysely<QueueTables>) {
   return db
     .selectFrom("attempts_live")
     .select(QUEUE_ATTEMPT_ROW)
-    .select((eb) => eb("details", "is", null).as("details_is_null"))
+    .select((eb) => [
+      eb("details", "is", null).as("details_is_null"),
+      ATTEMPT_ERROR_JSONB.as("error"),
+    ])
     .unionAll(
       db
         .selectFrom("attempts_archive")
         .select(QUEUE_ATTEMPT_ROW)
-        .select((eb) => eb("details", "is", null).as("details_is_null")),
+        .select((eb) => [
+          eb("details", "is", null).as("details_is_null"),
+          ATTEMPT_ERROR_JSONB.as("error"),
+        ]),
     );
 }
 
@@ -126,25 +122,57 @@ function mapQueueAttemptRow(
   row: InferResult<ReturnType<typeof queueAttemptRows>>[number],
   fields?: Fields,
 ): Partial<QueueHandlerAttempt> {
-  const full =
-    row.code === null
-      ? {
-          attemptNumber: Number(row.attempt_number),
-          deadLetter: Boolean(row.dead_letter),
-          code: null,
-          message: row.message,
-          type: row.error_type,
-          details: { status: "unspecified" as const },
-        }
-      : {
-          attemptNumber: Number(row.attempt_number),
-          deadLetter: Boolean(row.dead_letter),
-          code: row.code,
-          message: row.message ?? "",
-          details: decodeJsonbValue(row.details, Boolean(row.details_is_null)),
-        };
-  // The shape of `details` depends on the queue's declared errors.
-  return pickProjected(full as QueueHandlerAttempt, fields);
+  // The shape of `error.details` depends on the queue's declared errors.
+  const full = {
+    ...attemptRowBase(row),
+    deadLetter: Boolean(row.dead_letter),
+  } as QueueHandlerAttempt;
+  return pickProjected(full, fields);
+}
+
+/**
+ * Move live messages to the dead letters for `reason`, with `attemptCount`
+ * attempts behind them: `attempt_count` itself, or one fewer for messages
+ * this transaction claimed and is handing straight on.
+ */
+function deadLetterMessages(
+  db: Kysely<QueueTables>,
+  ids: readonly string[],
+  reason: DeadLetterReason,
+  claimedInThisTransaction: boolean,
+) {
+  return db
+    .with("deleted", (qb) =>
+      qb.deleteFrom("live").where("id", "in", ids).returningAll(),
+    )
+    .insertInto("dead_letters")
+    .columns([
+      "id",
+      "payload",
+      "reason",
+      "priority",
+      "attempt_count",
+      "original_window_secs",
+      "dead_lettered_at",
+      "created_at",
+    ])
+    .expression((eb) =>
+      eb
+        .selectFrom("deleted")
+        .select([
+          "id",
+          "payload",
+          eb.cast<string>(eb.val(reason), "text").as("reason"),
+          "priority",
+          claimedInThisTransaction
+            ? eb("attempt_count", "-", 1).as("attempt_count")
+            : eb.ref("attempt_count").as("attempt_count"),
+          "original_window_secs",
+          now.as("dead_lettered_at"),
+          "created_at",
+        ]),
+    )
+    .onConflict((oc) => oc.column("id").doNothing());
 }
 
 type QueueMethods<TRaw> = Pick<
@@ -152,7 +180,7 @@ type QueueMethods<TRaw> = Pick<
   | "expireOverdueQueueMessages"
   | "claimEligibleQueueMessages"
   | "completeQueueMessageAttempt"
-  | "recordQueueAttemptFailure"
+  | "endQueueAttempt"
   | "renewQueueClaim"
   | "retryDeadLetter"
   | "purgeDeadLetter"
@@ -227,7 +255,7 @@ export function queueMethods<TRaw>(
      * Lease up to `limit` deliverable messages to `workerId`, highest priority
      * first, and record the start of an attempt for each before it is handled.
      */
-    async claimEligibleQueueMessages(queueName, workerId, leaseSeconds, limit) {
+    async claimEligibleQueueMessages(queueName, workerId, leaseSeconds, limit, limits) {
       if (limit <= 0) return [];
       const db = queueDb(ctx, queueName);
 
@@ -277,26 +305,47 @@ export function queueMethods<TRaw>(
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
-        // An attempt still open on a claimed row was abandoned: its lease ran out.
+        // An attempt still running on a claimed row was abandoned: its lease
+        // ran out.
         await run(
           tx,
           db
             .updateTable("attempts_live")
-            .set({
-              code: LEASE_EXPIRED_FAILURE.code,
-              message: LEASE_EXPIRED_FAILURE.message,
-              error_type: LEASE_EXPIRED_FAILURE.errorType,
-              details: jsonb(LEASE_EXPIRED_FAILURE.details),
-              failed_at: now,
-            })
+            .set(
+              attemptEndingColumns({
+                status: "interrupted",
+                interruption: "lease_expired",
+              }),
+            )
             .where("message_id", "in", claimed.rows.map((row) => row.id))
-            .where("failed_at", "is", null),
+            .where("status", "=", "running"),
         );
+
+        // A message whose earlier attempts (the last one interrupted) used up
+        // the limit goes to the dead letters without another attempt.
+        const exhausted = claimed.rows.filter(
+          (row) =>
+            limits.maxAttempts !== null &&
+            Number(row.cycle_attempts) - 1 >= limits.maxAttempts,
+        );
+        if (exhausted.length > 0) {
+          await run(
+            tx,
+            deadLetterMessages(
+              db,
+              exhausted.map((row) => row.id),
+              "max_attempts",
+              true,
+            ),
+          );
+        }
+        const started = claimed.rows.filter((row) => !exhausted.includes(row));
+        if (started.length === 0) return [];
 
         await run(
           tx,
           db.insertInto("attempts_live").values(
-            claimed.rows.map((row) => ({
+            started.map((row) => ({
               message_id: row.id,
               attempt_number: Number(row.attempt_count),
               dead_letter: false,
@@ -305,7 +354,7 @@ export function queueMethods<TRaw>(
           ),
         );
 
-        return claimed.rows.map((row) => ({
+        return started.map((row) => ({
           id: row.id,
           queueName,
           payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
@@ -371,14 +420,14 @@ export function queueMethods<TRaw>(
         )
         .returning("id");
 
-      // The successful attempt carries no failure and is not kept.
-      const dropSuccessfulAttempt = db
-        .deleteFrom("attempts_live")
+      const markAttemptSucceeded = db
+        .updateTable("attempts_live")
+        .set(attemptEndingColumns({ status: "succeeded" }))
         .where("message_id", "=", messageId)
         .where("attempt_number", "=", attemptNumber)
-        .where("failed_at", "is", null);
+        .where("status", "=", "running");
 
-      const archiveFailedAttempts = db
+      const archiveAttempts = db
         .with("moved", (qb) =>
           qb
             .deleteFrom("attempts_live")
@@ -386,107 +435,57 @@ export function queueMethods<TRaw>(
             .returningAll(),
         )
         .insertInto("attempts_archive")
-        .columns([
-          "finished_at",
-          "message_id",
-          "attempt_number",
-          "dead_letter",
-          "code",
-          "message",
-          "error_type",
-          "details",
-          "started_at",
-          "failed_at",
-        ])
+        .columns(["finished_at", ...QUEUE_ATTEMPT_ROW])
         .expression((eb) =>
           eb
             .selectFrom("moved")
-            .select([
-              finishedAt.as("finished_at"),
-              "message_id",
-              "attempt_number",
-              "dead_letter",
-              "code",
-              "message",
-              "error_type",
-              "details",
-              "started_at",
-              "failed_at",
-            ]),
+            .select([finishedAt.as("finished_at"), ...QUEUE_ATTEMPT_ROW]),
         );
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const moved = await run(tx, archiveMessage);
         if (moved.rowCount === 0) return false;
-        await run(tx, dropSuccessfulAttempt);
-        await run(tx, archiveFailedAttempts);
+        await run(tx, markAttemptSucceeded);
+        await run(tx, archiveAttempts);
         return true;
       });
     },
 
     /**
-     * Record a failed attempt, then either dead-letter the message or release
-     * it for redelivery at `nextEligibleAt`. Returns `false` if the message is
-     * no longer on that attempt.
+     * End an attempt that did not succeed, then either dead-letter the message
+     * or release it for redelivery at `nextEligibleAt`. Returns `false` if the
+     * message is no longer on that attempt.
      */
-    async recordQueueAttemptFailure(input) {
+    async endQueueAttempt(input) {
       const db = queueDb(ctx, input.queueName);
+      const deadLetter = input.deadLetterReason !== null;
 
-      const markAttemptFailed = db
+      const endAttempt = db
         .updateTable("attempts_live")
-        .set({
-          dead_letter: input.deadLetter,
-          code: input.code,
-          message: input.message,
-          error_type: input.errorType,
-          details: jsonb(input.details),
-          failed_at: now,
-        })
+        .set({ ...attemptEndingColumns(input.ending), dead_letter: deadLetter })
         .where("message_id", "=", input.messageId)
-        .where("attempt_number", "=", input.attemptNumber);
+        .where("attempt_number", "=", input.attemptNumber)
+        .where("status", "=", "running");
 
-      const settleMessage = input.deadLetter
-        ? db
-            .with("deleted", (qb) =>
-              qb
-                .deleteFrom("live")
-                .where("id", "=", input.messageId)
-                .where("attempt_count", "=", input.attemptNumber)
-                .returningAll(),
-            )
-            .insertInto("dead_letters")
-            .columns([
-              "id",
-              "payload",
-              "reason",
-              "priority",
-              "attempt_count",
-              "original_window_secs",
-              "dead_lettered_at",
-              "created_at",
-            ])
-            .expression((eb) =>
-              eb
-                .selectFrom("deleted")
-                .select([
-                  "id",
-                  "payload",
-                  eb
-                    .cast<string>(
-                      eb.val(input.deadLetterReason ?? "max_attempts"),
-                      "text",
-                    )
-                    .as("reason"),
-                  "priority",
-                  "attempt_count",
-                  "original_window_secs",
-                  now.as("dead_lettered_at"),
-                  "created_at",
-                ]),
-            )
-            .onConflict((oc) => oc.column("id").doNothing())
-            .returning("id")
-        : db
+      const onAttempt = db
+        .selectFrom("live")
+        .select("id")
+        .where("id", "=", input.messageId)
+        .where("attempt_count", "=", input.attemptNumber);
+
+      return ctx.transport.transaction(async (_raw, tx) => {
+        await run(tx, endAttempt);
+        if ((await run(tx, onAttempt.forUpdate())).rows.length === 0) return false;
+        if (input.deadLetterReason !== null) {
+          await run(
+            tx,
+            deadLetterMessages(db, [input.messageId], input.deadLetterReason, false),
+          );
+          return true;
+        }
+        await run(
+          tx,
+          db
             .updateTable("live")
             .set({
               lease_owner: null,
@@ -495,16 +494,10 @@ export function queueMethods<TRaw>(
                 ? timestamptz(input.nextEligibleAt)
                 : now,
             })
-            .where("id", "=", input.messageId)
-            .where("attempt_count", "=", input.attemptNumber)
-            .returning("id");
-
-      return ctx.transport.transaction(async (_raw, tx) => {
-        await run(tx, markAttemptFailed);
-        const settled = await run(tx, settleMessage);
-        if (settled.rowCount === 0) return false;
+            .where("id", "=", input.messageId),
+        );
         // Eligible at once: tell the workers rather than leave it to a poll.
-        if (!input.deadLetter && input.nextEligibleAt === null) {
+        if (input.nextEligibleAt === null) {
           await notify(tx, ctx.channels.queue(input.queueName), input.messageId);
         }
         return true;

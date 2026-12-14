@@ -1,13 +1,28 @@
 import { sql, type AliasedSelectQueryBuilder, type Kysely, type RawBuilder } from "kysely";
 import type {
+  RequestAttemptCancelReason,
   RequestCancellationReason,
+  RequestEscalation,
   RequestHandlerAttempt,
   RequestId,
   RequestRow,
   RequestStatus,
 } from "natalia";
-import type { RequestStateSnapshot, StorageBackend } from "natalia/driver";
-import { LEASE_EXPIRED_FAILURE } from "natalia/driver";
+import {
+  RETRY_LIMIT_ESCALATION,
+  type AttemptLimits,
+  type RequestManualEscalationRecord,
+  type RequestStateSnapshot,
+  type StorageBackend,
+} from "natalia/driver";
+import {
+  ATTEMPT_ERROR_JSONB,
+  ATTEMPT_QUERY_COLUMNS,
+  ATTEMPT_ROW_COLUMNS,
+  attemptEndingColumns,
+  attemptRowBase,
+  type StoredAttemptEnding,
+} from "./attempts";
 import {
   decodeJsonbValue,
   decodeSettledResult,
@@ -41,7 +56,7 @@ type RequestMethods<TRaw> = Pick<
   | "fetchRequestState"
   | "claimEligibleRequests"
   | "completeRequestAttempt"
-  | "recordRequestAttemptFailure"
+  | "endRequestAttempt"
   | "renewRequestClaim"
   | "cancelRequest"
   | "resolveRequest"
@@ -107,19 +122,13 @@ const REQUEST_COLUMNS: TableColumnMap = {
     column: "r.deadline_at",
     scalarType: "timestamptz",
   },
+  escalation: { kind: "jsonb", column: "r.escalation", unset: "null" },
 };
 
-const REQUEST_ATTEMPT_COLUMNS: TableColumnMap = {
-  attemptNumber: {
-    kind: "scalar",
-    column: "r.attempt_number",
-    scalarType: "int",
-  },
+export const REQUEST_ATTEMPT_COLUMNS: TableColumnMap = {
+  ...ATTEMPT_QUERY_COLUMNS,
   manual: { kind: "scalar", column: "r.manual", scalarType: "boolean" },
-  code: { kind: "scalar", column: "r.code", scalarType: "text" },
-  message: { kind: "scalar", column: "r.message", scalarType: "text" },
-  type: { kind: "scalar", column: "r.error_type", scalarType: "text" },
-  details: { kind: "jsonb", column: "r.details" },
+  cancelReason: { kind: "scalar", column: "r.cancel_reason", scalarType: "text" },
 };
 
 const REQ_LIVE_STATUSES = new Set(["pending", "claimed", "manual"]);
@@ -186,6 +195,7 @@ function requestRows(
     "manual_at",
     "cancelled_at",
     "deadline_at",
+    "escalation",
   ] as const;
   const live = db.selectFrom("live").select(columns);
   const archive = db.selectFrom("archive").select(columns);
@@ -217,6 +227,7 @@ function mapRequestRow(
     manualAt: toDateOrNull(row.manual_at),
     cancelledAt: toDateOrNull(row.cancelled_at),
     deadlineAt: toDateOrNull(row.deadline_at),
+    escalation: (row.escalation as RequestEscalation | null) ?? null,
   };
   return pickProjected(full, fields);
 }
@@ -237,13 +248,10 @@ function requestAttemptRows(
 ) {
   const columns = [
     "request_id",
-    "attempt_number",
     "manual",
-    "code",
-    "message",
-    "error_type",
-    "details",
+    ...ATTEMPT_ROW_COLUMNS,
     isNull("details").as("details_is_null"),
+    ATTEMPT_ERROR_JSONB.as("error"),
   ] as const;
 
   if (owner.requestId !== undefined) {
@@ -282,24 +290,13 @@ function mapRequestAttemptRow(
   row: SubqueryRow<ReturnType<typeof requestAttemptRows>>,
   fields?: FieldSelection,
 ): Partial<RequestHandlerAttempt> {
-  const full =
-    row.code === null
-      ? {
-          attemptNumber: Number(row.attempt_number),
-          manual: Boolean(row.manual),
-          code: null,
-          message: row.message ?? null,
-          type: row.error_type ?? null,
-          details: { status: "unspecified" as const },
-        }
-      : {
-          attemptNumber: Number(row.attempt_number),
-          manual: Boolean(row.manual),
-          code: row.code,
-          message: row.message ?? "",
-          details: decodeJsonbValue(row.details, Boolean(row.details_is_null)),
-        };
-  return pickProjected(full as RequestHandlerAttempt, fields);
+  // The shape of `error.details` depends on the request's declared errors.
+  const full = {
+    ...attemptRowBase(row),
+    manual: Boolean(row.manual),
+    cancelReason: (row.cancel_reason as RequestAttemptCancelReason | null) ?? null,
+  } as RequestHandlerAttempt;
+  return pickProjected(full, fields);
 }
 
 // -----------------------------------------------------------------------------
@@ -432,6 +429,7 @@ function archiveRequest(
       "manual_at",
       "cancelled_at",
       "deadline_at",
+      "escalation",
     ])
     .expression((eb) =>
       eb
@@ -454,53 +452,52 @@ function archiveRequest(
           "manual_at",
           timestampOrNull(settled.cancelledAt).as("cancelled_at"),
           "deadline_at",
+          "escalation",
         ]),
     )
     .returning(["id", "workflow_id", "workflow_definition", "attempt_count"]);
 }
 
-function moveRequestAttemptsToArchive(
+/**
+ * Move a settling request's attempts to the archive, first ending the one
+ * still running, if any, as `runningAttempt` says.
+ */
+async function archiveRequestAttempts(
+  exec: SqlExecutor,
   db: Kysely<RequestTables>,
   requestId: string,
   finishedAt: RawBuilder<Date>,
-) {
-  return db
-    .with("moved", (qb) =>
-      qb
-        .deleteFrom("attempts_live")
-        .where("request_id", "=", requestId)
-        .returningAll(),
-    )
-    .insertInto("attempts_archive")
-    .columns([
-      "finished_at",
-      "request_id",
-      "attempt_number",
-      "manual",
-      "code",
-      "message",
-      "error_type",
-      "details",
-      "started_at",
-      "failed_at",
-    ])
-    .expression((eb) =>
-      eb
-        .selectFrom("moved")
-        .select([
-          finishedAt.as("finished_at"),
-          "request_id",
-          "attempt_number",
-          "manual",
-          "code",
-          "message",
-          "error_type",
-          "details",
-          "started_at",
-          "failed_at",
-        ]),
-    );
+  runningAttempt: StoredAttemptEnding,
+): Promise<void> {
+  await run(
+    exec,
+    db
+      .updateTable("attempts_live")
+      .set(attemptEndingColumns(runningAttempt))
+      .where("request_id", "=", requestId)
+      .where("status", "=", "running"),
+  );
+  await run(
+    exec,
+    db
+      .with("moved", (qb) =>
+        qb
+          .deleteFrom("attempts_live")
+          .where("request_id", "=", requestId)
+          .returningAll(),
+      )
+      .insertInto("attempts_archive")
+      .columns(["finished_at", ...REQUEST_ATTEMPT_ROW])
+      .expression((eb) =>
+        eb
+          .selectFrom("moved")
+          .select([finishedAt.as("finished_at"), ...REQUEST_ATTEMPT_ROW]),
+      ),
+  );
 }
+
+/** The stored columns of a request attempt, as moved to the archive. */
+const REQUEST_ATTEMPT_ROW = ["request_id", "manual", ...ATTEMPT_ROW_COLUMNS] as const;
 
 /**
  * Cancel every live request owned by the root workflow `workflowId` as
@@ -542,11 +539,43 @@ export async function cancelRequestsOwnedBy<TRaw>(
           reason: "workflow_ended",
         }),
       );
-      await run(tx, moveRequestAttemptsToArchive(db, id, finishedAt));
+      await archiveRequestAttempts(tx, db, id, finishedAt, { status: "cancelled", cancelReason: "request_cancelled" });
       await notify(tx, ctx.channels.request("ntra", requestName), id);
       await notify(tx, ctx.channels.request("ntrs", requestName), id);
     }
   }
+}
+
+/** The escalation an operator's move to manual records. */
+export function operatorEscalation(
+  escalation: RequestManualEscalationRecord,
+): RequestEscalation {
+  return {
+    source: "operator",
+    code: escalation.code,
+    type: escalation.errorType,
+    message: escalation.message,
+    details: escalation.details,
+  };
+}
+
+/**
+ * Whether work with `attemptCount` attempts behind it, created at
+ * `createdAt`, already reached the claiming worker's limits.
+ */
+export function limitsReached(
+  limits: AttemptLimits,
+  attemptCount: number,
+  createdAt: Date,
+  now: Date,
+): boolean {
+  return (
+    (limits.maxAttempts !== null && attemptCount >= limits.maxAttempts) ||
+    (limits.totalTimeoutSeconds !== null &&
+      attemptCount >= 1 &&
+      toDate(now).getTime() - toDate(createdAt).getTime() >=
+        limits.totalTimeoutSeconds * 1000)
+  );
 }
 
 /** Request records, their attempts, and their handling by workers and operators. */
@@ -739,7 +768,7 @@ export function requestMethods<TRaw>(
      * deadline — and record the start of an attempt for each before it is
      * handled.
      */
-    async claimEligibleRequests(requestName, workerId, leaseSeconds, limit) {
+    async claimEligibleRequests(requestName, workerId, leaseSeconds, limit, limits) {
       if (limit <= 0) return [];
       const db = requestDb(ctx, requestName);
 
@@ -790,33 +819,57 @@ export function requestMethods<TRaw>(
           eb("r.payload", "is", null).as("payload_is_null"),
           "r.created_at",
           "r.deadline_at",
+          now.as("now"),
         ]);
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
-        // An attempt still open on a claimed row was abandoned: its lease ran out.
+        // An attempt still running on a claimed row was abandoned: its lease
+        // ran out.
         await run(
           tx,
           db
             .updateTable("attempts_live")
-            .set({
-              manual: false,
-              code: LEASE_EXPIRED_FAILURE.code,
-              message: LEASE_EXPIRED_FAILURE.message,
-              error_type: LEASE_EXPIRED_FAILURE.errorType,
-              details: jsonb(LEASE_EXPIRED_FAILURE.details),
-              failed_at: now,
-            })
+            .set(
+              attemptEndingColumns({
+                status: "interrupted",
+                interruption: "lease_expired",
+              }),
+            )
             .where("request_id", "in", claimed.rows.map((row) => row.id))
-            .where("failed_at", "is", null),
+            .where("status", "=", "running"),
         );
+
+        // A request whose earlier attempts used up the limits goes to manual
+        // without another attempt.
+        const exhausted = claimed.rows.filter((row) =>
+          limitsReached(limits, Number(row.attempt_count) - 1, row.created_at, row.now),
+        );
+        if (exhausted.length > 0) {
+          await run(
+            tx,
+            db
+              .updateTable("live")
+              .set((eb) => ({
+                status: "manual",
+                attempt_count: eb("attempt_count", "-", 1),
+                lease_owner: null,
+                lease_expires_at: null,
+                manual_at: eb.fn.coalesce("manual_at", now),
+                escalation: jsonb(RETRY_LIMIT_ESCALATION),
+              }))
+              .where("id", "in", exhausted.map((row) => row.id)),
+          );
+        }
+        const started = claimed.rows.filter((row) => !exhausted.includes(row));
+        if (started.length === 0) return [];
 
         await run(
           tx,
           db.insertInto("attempts_live").values(
-            claimed.rows.map((row) => ({
+            started.map((row) => ({
               request_id: row.id,
               attempt_number: Number(row.attempt_count),
               manual: false,
@@ -825,7 +878,7 @@ export function requestMethods<TRaw>(
           ),
         );
 
-        return claimed.rows.map((row) => ({
+        return started.map((row) => ({
           id: row.id,
           requestName,
           workflowId: row.workflow_id ?? null,
@@ -865,7 +918,9 @@ export function requestMethods<TRaw>(
         const request = moved.rows[0];
         if (!request) return false;
 
-        await run(tx, moveRequestAttemptsToArchive(db, requestId, finishedAt));
+        await archiveRequestAttempts(tx, db, requestId, finishedAt, {
+          status: "succeeded",
+        });
         await wakeOwningWorkflowForRequest(
           ctx,
           tx,
@@ -891,24 +946,26 @@ export function requestMethods<TRaw>(
     },
 
     /**
-     * Record a failed attempt and release the request, either for redelivery
-     * at `nextEligibleAt` or to manual handling. Returns `false` if the
-     * request is no longer claimed on that attempt.
+     * End an attempt that did not succeed and release the request, either for
+     * redelivery at `nextEligibleAt` or to manual handling. Returns `false` if
+     * the request is no longer claimed on that attempt.
      */
-    async recordRequestAttemptFailure(input) {
+    async endRequestAttempt(input) {
       const db = requestDb(ctx, input.requestName);
+      const manual = input.escalation !== null;
 
       const release = db
         .updateTable("live")
         .set((eb) => ({
-          status: input.escalateToManual ? "manual" : "pending",
+          status: manual ? "manual" : "pending",
           lease_owner: null,
           lease_expires_at: null,
           eligible_at: input.nextEligibleAt
             ? timestamptz(input.nextEligibleAt)
             : now,
-          ...(input.escalateToManual && {
+          ...(manual && {
             manual_at: eb.fn.coalesce("manual_at", now),
+            escalation: jsonb(input.escalation),
           }),
         }))
         .where("id", "=", input.requestId)
@@ -916,25 +973,19 @@ export function requestMethods<TRaw>(
         .where("attempt_count", "=", input.attemptNumber)
         .returning("id");
 
-      const markAttemptFailed = db
+      const endAttempt = db
         .updateTable("attempts_live")
-        .set({
-          manual: input.escalateToManual,
-          code: input.code,
-          message: input.message,
-          error_type: input.errorType,
-          details: jsonb(input.details),
-          failed_at: now,
-        })
+        .set({ ...attemptEndingColumns(input.ending), manual })
         .where("request_id", "=", input.requestId)
-        .where("attempt_number", "=", input.attemptNumber);
+        .where("attempt_number", "=", input.attemptNumber)
+        .where("status", "=", "running");
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const released = await run(tx, release);
         if (released.rowCount === 0) return false;
-        await run(tx, markAttemptFailed);
+        await run(tx, endAttempt);
         // Eligible at once: tell the workers rather than leave it to a poll.
-        if (!input.escalateToManual && input.nextEligibleAt === null) {
+        if (!manual && input.nextEligibleAt === null) {
           await notify(tx, ctx.channels.request("ntr", input.requestName), input.requestId);
         }
         return true;
@@ -959,7 +1010,7 @@ export function requestMethods<TRaw>(
         );
 
         if (moved.rows[0]) {
-          await run(tx, moveRequestAttemptsToArchive(db, requestId, finishedAt));
+          await archiveRequestAttempts(tx, db, requestId, finishedAt, { status: "cancelled", cancelReason: "request_cancelled" });
           await notify(tx, ctx.channels.request("ntra", requestName), requestId);
           await notify(tx, ctx.channels.request("ntrs", requestName), requestId);
           return {
@@ -1010,7 +1061,7 @@ export function requestMethods<TRaw>(
 
       const request = moved.rows[0];
       if (request) {
-        await run(exec, moveRequestAttemptsToArchive(db, requestId, finishedAt));
+        await archiveRequestAttempts(exec, db, requestId, finishedAt, { status: "cancelled", cancelReason: "resolved" });
         await wakeOwningWorkflowForRequest(
           ctx,
           exec,
@@ -1033,8 +1084,8 @@ export function requestMethods<TRaw>(
     },
 
     /**
-     * Hand a live request over to manual handling, recording the escalation
-     * as a failed attempt, and tell its handler to abort.
+     * Hand a live request over to manual handling, recording the operator's
+     * escalation on it, and tell its handler to abort.
      */
     async escalateRequestToManual(raw, requestName, requestId, escalation) {
       const exec = ctx.execFor(raw);
@@ -1049,6 +1100,7 @@ export function requestMethods<TRaw>(
             lease_owner: null,
             lease_expires_at: null,
             manual_at: eb.fn.coalesce("manual_at", now),
+            escalation: jsonb(operatorEscalation(escalation)),
           }))
           .where("id", "=", requestId)
           .where("status", "!=", "manual")
@@ -1056,33 +1108,20 @@ export function requestMethods<TRaw>(
       );
 
       if (updated.rows[0]) {
-        const last = await run(
-          exec,
-          db
-            .selectFrom("attempts_live")
-            .select((eb) => eb.fn.max("attempt_number").as("attempt_number"))
-            .where("request_id", "=", requestId),
-        );
         await run(
           exec,
-          db.insertInto("attempts_live").values({
-            request_id: requestId,
-            attempt_number: Number(last.rows[0]?.attempt_number ?? 0) + 1,
-            manual: true,
-            code: escalation.code,
-            message: escalation.message,
-            error_type: escalation.errorType,
-            details: jsonb(escalation.details),
-            started_at: now,
-            failed_at: now,
-          }),
+          db
+            .updateTable("attempts_live")
+            .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
+            .where("request_id", "=", requestId)
+            .where("status", "=", "running"),
         );
 
         await notify(exec, ctx.channels.request("ntra", requestName), requestId);
         return { status: "manual" };
       }
 
-      // An already-manual request keeps its escalation and attempt history.
+      // An already-manual request keeps its first escalation.
       const manual = await run(
         exec,
         db

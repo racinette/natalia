@@ -7,7 +7,8 @@ import {
   defineStep,
   defineWorkflow,
 } from "../../src";
-import { eq } from "../../src/search";
+import { eq, gt } from "../../src/search";
+import type { AttemptInterruption, AttemptStatus } from "../../src";
 import { crashable } from "./crash";
 import {
   EVENTS,
@@ -37,6 +38,13 @@ const identity = (prefix: string) => ({
 });
 const FAST_RETRY = { maxAttempts: 2, intervalSeconds: 0.02, backoffRate: 1 } as const;
 
+/** What a scenario checks of an attempt: its number and how it ended. */
+interface AttemptSummary {
+  readonly attemptNumber: number;
+  readonly status: AttemptStatus;
+  readonly interruption?: AttemptInterruption | null;
+}
+
 /** A promise that settles only when the scenario says so. */
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -65,7 +73,7 @@ interface StepLog {
   readonly hold: ReturnType<typeof deferred<void>>;
   readonly slowStarted: ReturnType<typeof deferred<void>>;
   /** The forward attempts each `charge` compensation was shown. */
-  readonly chargeAttempts: { attemptNumber: number; type: string | null }[][];
+  readonly chargeAttempts: AttemptSummary[][];
 }
 
 function defineWorkflows(log: StepLog) {
@@ -112,7 +120,11 @@ function defineWorkflows(log: StepLog) {
           sort: [{ path: "attemptNumber", direction: "asc" }],
         });
         log.chargeAttempts.push(
-          attempts.map(({ attemptNumber, type }) => ({ attemptNumber, type })),
+          attempts.map(({ attemptNumber, status, interruption }) => ({
+            attemptNumber,
+            status,
+            interruption,
+          })),
         );
       },
     },
@@ -242,6 +254,28 @@ async function withCrashingEngine(
   }
 }
 
+/** The attempt fields a scenario reads. */
+const SUMMARY = { attemptNumber: true, status: true, interruption: true } as const;
+
+/** Attempt rows found with `SUMMARY`, in order. */
+function summaries(
+  found: readonly {
+    readonly row: {
+      readonly attemptNumber: number;
+      readonly status: AttemptStatus;
+      readonly interruption: AttemptInterruption | null;
+    };
+  }[],
+): AttemptSummary[] {
+  return found
+    .map(({ row }) => ({
+      attemptNumber: row.attemptNumber,
+      status: row.status,
+      interruption: row.interruption,
+    }))
+    .sort((x, y) => x.attemptNumber - y.attemptNumber);
+}
+
 function reserveRequest(engine: Engine, id: string) {
   return eventually(async () => {
     const found = await engine.requests[RESERVE].find((r) => eq(r.payload.id, id));
@@ -249,12 +283,8 @@ function reserveRequest(engine: Engine, id: string) {
   });
 }
 
-/** What every engine records for an attempt its worker abandoned by crashing. */
-const ABANDONED = {
-  code: null,
-  type: "LeaseExpired",
-  message: "The worker's lease ran out during this attempt",
-} as const;
+/** How every engine records an attempt its worker abandoned by crashing. */
+const ABANDONED = { status: "interrupted", interruption: "lease_expired" } as const;
 
 export function crashRecoveryScenarios(target: ConformanceTarget): void {
   scenarios(target, "Crash recovery", (scenario) => {
@@ -280,7 +310,7 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("a step attempt a crashed engine left open is recorded as failed with LeaseExpired", async (driver) => {
+    scenario("a step attempt a crashed engine left running is recorded as interrupted by its lease running out", async (driver) => {
       const log = newLog();
       await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
         await a.workflows.charges.start({ id: "crash", once: false }, { metadata: undefined });
@@ -295,14 +325,14 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         assert.deepEqual(log.ran, ["charge@A", "charge@B"]);
         assert.deepEqual(log.chargeAttempts, [
           [
-            { attemptNumber: 1, type: "LeaseExpired" },
-            { attemptNumber: 2, type: null },
+            { attemptNumber: 1, ...ABANDONED },
+            { attemptNumber: 2, status: "succeeded", interruption: null },
           ],
         ]);
       });
     });
 
-    scenario("a step attempt interrupted by its engine shutting down is recorded as failed with WorkerShutdown", async (driver) => {
+    scenario("a step attempt interrupted by its engine shutting down is recorded as interrupted by the shutdown", async (driver) => {
       const log = newLog();
       await withCrashingEngine(driver, log, async ({ a, startB }) => {
         await a.workflows.charges.start({ id: "stop", once: false }, { metadata: undefined });
@@ -318,8 +348,8 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         assert.deepEqual(log.ran, ["charge@A", "charge@B"]);
         assert.deepEqual(log.chargeAttempts, [
           [
-            { attemptNumber: 1, type: "WorkerShutdown" },
-            { attemptNumber: 2, type: null },
+            { attemptNumber: 1, status: "interrupted", interruption: "worker_shutdown" },
+            { attemptNumber: 2, status: "succeeded", interruption: null },
           ],
         ]);
       });
@@ -338,9 +368,7 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           .wait({ signal: AbortSignal.timeout(RECOVERY_MS) });
         assert.equal(result.status, "failed");
         assert.deepEqual(log.ran, ["charge@A"]);
-        assert.deepEqual(log.chargeAttempts, [
-          [{ attemptNumber: 1, type: "LeaseExpired" }],
-        ]);
+        assert.deepEqual(log.chargeAttempts, [[{ attemptNumber: 1, ...ABANDONED }]]);
       });
     });
 
@@ -372,14 +400,24 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           { timeoutMs: RECOVERY_MS },
         );
         const attempts = await deadLetter.attempts.find({
-          fields: { attemptNumber: true, code: true, type: true, message: true },
+          fields: { attemptNumber: true, status: true, interruption: true, error: true },
           sort: [{ path: "attemptNumber", direction: "asc" }],
         });
         assert.deepEqual(
           attempts.map((attempt) => attempt.row),
           [
-            { attemptNumber: 1, ...ABANDONED },
-            { attemptNumber: 2, code: null, type: "Error", message: "second engine" },
+            { attemptNumber: 1, ...ABANDONED, error: null },
+            {
+              attemptNumber: 2,
+              status: "failed",
+              interruption: null,
+              error: {
+                code: null,
+                type: "Error",
+                message: "second engine",
+                details: { status: "unspecified" },
+              },
+            },
           ],
         );
       });
@@ -413,14 +451,11 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         assert.deepEqual(result, { ok: true, status: "completed", data: { seat: "seat:r" } });
 
         const request = await reserveRequest(b, "r");
-        assert.equal(await request.attempts.count(), 2);
-        const abandoned = await request.attempts.get(1).fetchRow();
-        assert.ok(abandoned && abandoned.code === null);
-        assert.deepEqual(
-          { code: abandoned.code, type: abandoned.type, message: abandoned.message },
-          ABANDONED,
-        );
-        assert.equal(abandoned.manual, false);
+        assert.deepEqual(summaries(await request.attempts.find({ fields: SUMMARY })), [
+          { attemptNumber: 1, ...ABANDONED },
+          { attemptNumber: 2, status: "succeeded", interruption: null },
+        ]);
+        assert.equal((await request.attempts.get(1).fetchRow())?.manual, false);
       });
     });
 
@@ -469,13 +504,10 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         const row = await compensation.fetchRow();
         assert.equal(row?.status, "completed");
         assert.deepEqual(row?.status === "completed" && row.result, { released: true });
-        assert.equal(await compensation.attempts.count(), 2);
-        const abandoned = await compensation.attempts.get(1).fetchRow();
-        assert.ok(abandoned && abandoned.code === null);
-        assert.deepEqual(
-          { code: abandoned.code, type: abandoned.type, message: abandoned.message },
-          ABANDONED,
-        );
+        assert.deepEqual(summaries(await compensation.attempts.find({ fields: SUMMARY })), [
+          { attemptNumber: 1, ...ABANDONED },
+          { attemptNumber: 2, status: "succeeded", interruption: null },
+        ]);
       });
     });
 
@@ -510,17 +542,10 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         );
         assert.equal(ranOnB, 0);
         assert.equal((await deadLetter.fetchRow())?.reason, "max_attempts");
-        const attempts = await deadLetter.attempts.find({
-          fields: { attemptNumber: true, type: true },
-          sort: [{ path: "attemptNumber", direction: "asc" }],
-        });
-        assert.deepEqual(
-          attempts.map((attempt) => attempt.row),
-          [
-            { attemptNumber: 1, type: "LeaseExpired" },
-            { attemptNumber: 2, type: "RetriesExhausted" },
-          ],
-        );
+        // No attempt is recorded for the run that never happened.
+        assert.deepEqual(summaries(await deadLetter.attempts.find({ fields: SUMMARY })), [
+          { attemptNumber: 1, ...ABANDONED },
+        ]);
       });
     });
 
@@ -557,9 +582,10 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           { timeoutMs: RECOVERY_MS },
         );
         assert.equal(ranOnB, 0);
-        const last = await request.attempts.get(2).fetchRow();
-        assert.ok(last && last.code === null);
-        assert.equal(last.type, "RetriesExhausted");
+        assert.deepEqual(summaries(await request.attempts.find({ fields: SUMMARY })), [
+          { attemptNumber: 1, ...ABANDONED },
+        ]);
+        assert.equal((await request.fetchRow())?.escalation?.source, "retry_limit");
       });
     });
 
@@ -607,13 +633,20 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         await until(() => seenByB.length === 2, RECOVERY_MS);
         assert.deepEqual(seenByA, [1, 2]);
         assert.deepEqual(seenByB, [2, 3]);
-        // The attempt the crashed engine left open is recorded, numbered on.
-        const attempts = await b.topics[EVENTS].consumers
-          .get("failover")
-          .attempts.find({ fields: { attemptNumber: true, type: true } });
+        // The attempt the crashed engine left running is recorded, and the
+        // next one at the same record is numbered on from it.
+        const consumer = b.topics[EVENTS].consumers.get("failover");
         assert.deepEqual(
-          attempts.map((attempt) => attempt.row),
-          [{ attemptNumber: 1, type: "WorkerLost" }],
+          summaries(
+            await consumer.attempts.find(({ status }) => eq(status, "interrupted"), {
+              fields: SUMMARY,
+            }),
+          ),
+          [{ attemptNumber: 1, status: "interrupted", interruption: "worker_lost" }],
+        );
+        assert.equal(
+          await consumer.attempts.count(({ attemptNumber }) => eq(attemptNumber, 2)),
+          1,
         );
       } finally {
         hold.resolve();
@@ -666,15 +699,19 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         );
         await until(() => seenByB.length === 1, RECOVERY_MS);
         assert.deepEqual(seenByB, [3]);
-        const attempts = await b.topics[EVENTS].consumers
-          .get("once")
-          .attempts.find({ fields: { attemptNumber: true, type: true } });
+        const consumer = b.topics[EVENTS].consumers.get("once");
         assert.deepEqual(
-          attempts.map((attempt) => attempt.row).sort((x, y) => x.attemptNumber - y.attemptNumber),
-          [
-            { attemptNumber: 1, type: "WorkerLost" },
-            { attemptNumber: 2, type: "RetriesExhausted" },
-          ],
+          summaries(
+            await consumer.attempts.find(({ status }) => eq(status, "interrupted"), {
+              fields: SUMMARY,
+            }),
+          ),
+          [{ attemptNumber: 1, status: "interrupted", interruption: "worker_lost" }],
+        );
+        // No attempt is recorded for the run that never happened.
+        assert.equal(
+          await consumer.attempts.count(({ attemptNumber }) => gt(attemptNumber, 1)),
+          0,
         );
       } finally {
         hold.resolve();

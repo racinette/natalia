@@ -42,7 +42,6 @@ import type {
   WorkflowId,
 } from "./schema";
 import type {
-  Attempt,
   ChannelSendResult,
   CompensationBlockOperatorActions,
   CompensationId,
@@ -61,7 +60,10 @@ import type {
   WorkflowResult,
   WorkflowWaitResult,
   QueueHandlerAttempt,
+  QueueHandlerAttemptWhereTemplate,
   RequestHandlerAttempt,
+  RequestHandlerAttemptWhereTemplate,
+  TopicConsumerAttempt,
   SkipOutcome,
   RequestManualEscalationInput,
 } from "./results";
@@ -352,7 +354,8 @@ export interface RequestCompensationUniqueHandleExternal<
   readonly id: RequestCompensationInstanceId;
 
   readonly attempts: OperatorAttemptsNamespaceExternal<
-    RequestHandlerAttempt<TCompensationErrors>
+    RequestHandlerAttempt<TCompensationErrors>,
+    RequestHandlerAttemptWhereTemplate
   >;
 
   skip(
@@ -426,7 +429,8 @@ interface RequestHandleExternalBase<
   readonly id: RequestId<TRequestName>;
 
   readonly attempts: OperatorAttemptsNamespaceExternal<
-    RequestHandlerAttempt<TErrors>
+    RequestHandlerAttempt<TErrors>,
+    RequestHandlerAttemptWhereTemplate
   >;
 
   resolve(response: TResponseInput): Promise<RequestResolveOutcome>;
@@ -527,7 +531,8 @@ export interface DeadLetterHandleExternal<
   readonly id: DeadLetterId<TQueueName>;
 
   readonly attempts: OperatorAttemptsNamespaceExternal<
-    QueueHandlerAttempt<TErrors>
+    QueueHandlerAttempt<TErrors>,
+    QueueHandlerAttemptWhereTemplate
   >;
 
   retry(opts?: DeadLetterRetryOptions): Promise<DeadLetterRetryOutcome>;
@@ -586,7 +591,7 @@ export type TopicConsumerDeleteOutcome =
 export interface TopicConsumerHandleExternal<TTopicName extends string = string>
   extends FetchableHandle<TopicConsumerRow<TTopicName>> {
   readonly name: string;
-  readonly attempts: OperatorAttemptsNamespaceExternal<Attempt>;
+  readonly attempts: OperatorAttemptsNamespaceExternal<TopicConsumerAttempt>;
   skip(): Promise<TopicConsumerSkipOutcome>;
   delete(): Promise<TopicConsumerDeleteOutcome>;
 }

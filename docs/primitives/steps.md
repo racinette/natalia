@@ -72,7 +72,9 @@ Before invoking `execute`, the worker durably records the **attempt start** (wri
 
 A running workflow is leased to its engine for the engine's `leaseSeconds` (default 30), and the engine renews the lease for as long as the run lasts, so a step may take longer than the lease. If the engine stops renewing (the process crashed), another engine claims the workflow once the lease runs out and replays it: steps that finished are not run again, and the step that was in flight runs again.
 
-An attempt cut short this way is recorded as failed, like any attempt that threw. An engine that shuts down records the attempts it interrupts with `type: "WorkerShutdown"`, and the next engine retries them at once. An attempt left open by an engine that crashed is recorded with `type: "LeaseExpired"` when another engine resumes the workflow. Both count toward the call's `maxAttempts`: a step called with `{ timeout: { maxAttempts: 1 } }` is not run again after a crash, and settles with `reason: "attempts_exhausted"`.
+An attempt cut short this way is recorded with `status: "interrupted"`. An engine that shuts down records the attempts it interrupts with `interruption: "worker_shutdown"`, and the next engine retries them at once. An attempt left running by an engine that crashed is recorded with `interruption: "lease_expired"` when another engine resumes the workflow. Both count toward the call's `maxAttempts`: a step called with `{ timeout: { maxAttempts: 1 } }` is not run again after a crash, and settles with `reason: "attempts_exhausted"`.
+
+An attempt still running when its scope exits or its workflow ends is recorded with `status: "cancelled"` and `cancelReason: "scope_exit"` or `"workflow_ended"`. See [What an attempt records](../retries.md#what-an-attempt-records).
 
 A step becomes **compensable** by declaring `compensation: { result, undo, ... }` on `defineStep`.
 

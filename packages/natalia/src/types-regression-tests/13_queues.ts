@@ -12,7 +12,7 @@ import type {
   DeadLetterNamespaceExternal,
   DeadLetterPurgeOutcome,
   DeadLetterRetryOutcome,
-  DeclaredQueueHandlerAttempt,
+  DeclaredQueueHandlerAttemptError,
   FindResult,
   HandleWithRow,
   QueueEnqueueOptions,
@@ -25,7 +25,7 @@ import type {
   QueueNamespaceExternal,
   QueueTerminalStatus,
   RetentionValue,
-  UnhandledQueueHandlerAttempt,
+  UnhandledHandlerAttemptError,
   Unsubscribe,
 } from "../types";
 import type { DeadLetterId, DeadLetterReason, DeadLetterRow } from "../types/schema";
@@ -254,11 +254,10 @@ type _DetailsShape = Assert<
 
 type _DeclaredTrueAttempt = Assert<
   IsEqual<
-    DeclaredQueueHandlerAttempt<_EmailQueueErrors, "InvalidTemplate">,
+    DeclaredQueueHandlerAttemptError<_EmailQueueErrors, "InvalidTemplate">,
     {
-      readonly attemptNumber: number;
-      readonly deadLetter: boolean;
       readonly code: "InvalidTemplate";
+      readonly type: null;
       readonly message: string;
       readonly details: undefined;
     }
@@ -267,11 +266,10 @@ type _DeclaredTrueAttempt = Assert<
 
 type _DeclaredSchemaAttempt = Assert<
   IsEqual<
-    DeclaredQueueHandlerAttempt<_EmailQueueErrors, "ProviderRejected">,
+    DeclaredQueueHandlerAttemptError<_EmailQueueErrors, "ProviderRejected">,
     {
-      readonly attemptNumber: number;
-      readonly deadLetter: boolean;
       readonly code: "ProviderRejected";
+      readonly type: null;
       readonly message: string;
       readonly details: QueueHandlerAttemptDetails<_ProviderRejectedDetails>;
     }
@@ -280,13 +278,11 @@ type _DeclaredSchemaAttempt = Assert<
 
 type _UnhandledAttempt = Assert<
   IsEqual<
-    UnhandledQueueHandlerAttempt,
+    UnhandledHandlerAttemptError,
     {
-      readonly attemptNumber: number;
-      readonly deadLetter: boolean;
       readonly code: null;
-      readonly message: string | null;
       readonly type: string | null;
+      readonly message: string | null;
       readonly details: { readonly status: "unspecified" };
     }
   >
@@ -493,12 +489,13 @@ type _DeadLetterReasons = Assert<
   >
 >;
 
-type _QueueHandlerAttemptUnion = Assert<
+type _QueueHandlerAttemptErrorUnion = Assert<
   IsEqual<
-    QueueHandlerAttempt<_EmailQueueErrors>,
-    | DeclaredQueueHandlerAttempt<_EmailQueueErrors, "InvalidTemplate">
-    | DeclaredQueueHandlerAttempt<_EmailQueueErrors, "ProviderRejected">
-    | UnhandledQueueHandlerAttempt
+    QueueHandlerAttempt<_EmailQueueErrors>["error"],
+    | DeclaredQueueHandlerAttemptError<_EmailQueueErrors, "InvalidTemplate">
+    | DeclaredQueueHandlerAttemptError<_EmailQueueErrors, "ProviderRejected">
+    | UnhandledHandlerAttemptError
+    | null
   >
 >;
 
@@ -550,31 +547,28 @@ async function inspectDeadLetters(): Promise<void> {
   const attemptRows = await deadLetter.attempts.find({
     sort: [{ path: "attemptNumber", direction: "desc" }],
     limit: 1,
-    fields: { code: true, message: true, details: true },
+    fields: { status: true, error: true },
   });
   type _AttemptHandles = Assert<
     IsEqual<
       (typeof attemptRows)[number],
       HandleWithRow<
         AttemptHandle<QueueHandlerAttempt<_EmailQueueErrors>>,
-        Pick<
-          QueueHandlerAttempt<_EmailQueueErrors>,
-          "code" | "message" | "details"
-        >
+        Pick<QueueHandlerAttempt<_EmailQueueErrors>, "status" | "error">
       >
     >
   >;
   void (0 as unknown as _AttemptHandles);
-  const lastRow = attemptRows[0]?.row;
-  if (lastRow?.code === "ProviderRejected") {
-    const details = lastRow.details;
+  const lastError = attemptRows[0]?.row.error;
+  if (lastError?.code === "ProviderRejected") {
+    const details = lastError.details;
     if (details && "ok" in details && details.ok === true) {
       const _orderId: string = details.result.orderId;
       void _orderId;
     }
   }
-  if (lastRow?.code === null) {
-    const _nullableMessage: string | null = lastRow.message;
+  if (lastError?.code === null) {
+    const _nullableMessage: string | null = lastError.message;
     void _nullableMessage;
   }
 

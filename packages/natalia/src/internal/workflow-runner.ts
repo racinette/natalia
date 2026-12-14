@@ -1,7 +1,6 @@
 import type {
   AttemptError,
   JoinOptions,
-  JsonInput,
   RequestCallOptions,
   RequestCancellationReason,
   RetryPolicyOptions,
@@ -30,10 +29,6 @@ import {
   type ClockTimerHandle,
   type RuntimeClock,
 } from "./clock";
-import {
-  LEASE_EXPIRED_FAILURE,
-  WORKER_SHUTDOWN_FAILURE,
-} from "./abandoned-attempts";
 import { EngineShutdownError } from "./errors";
 import { keepLeaseAlive } from "./lease-keeper";
 import { buildRngAccessors } from "./deterministic-rng";
@@ -45,7 +40,9 @@ import {
   deriveDeterministicRequestCompId,
   deriveDeterministicRequestId,
   deserializeSagaRefs,
+  endStepAttemptRecord,
   flattenSagaEntries,
+  runningStepAttempt,
   serializeSagaEntries,
   toPublicAttempts,
   type MutableStepAttempt,
@@ -53,6 +50,7 @@ import {
   type SagaEntry,
   type SerializedSagaRef,
   type SerializedStepAttempt,
+  type StepAttemptEnding,
   type WorkflowDefinitionLookup,
 } from "./saga-helpers";
 import {
@@ -663,17 +661,12 @@ function indexHistory(
             stepAttemptCountByOp.set(opKey, p.attemptNumber);
           }
           const list = stepAttemptsByOp.get(opKey) ?? [];
-          const attemptObj: MutableStepAttempt = {
-            attemptNumber: p.attemptNumber,
-            startedAtMs:
-              typeof p.startedAtMs === "number"
-                ? p.startedAtMs
-                : ev.createdAt.getTime(),
-            failedAtMs: null,
-            type: null,
-            message: null,
-            details: undefined,
-          };
+          const attemptObj = runningStepAttempt(
+            p.attemptNumber,
+            typeof p.startedAtMs === "number"
+              ? p.startedAtMs
+              : ev.createdAt.getTime(),
+          );
           list.push(attemptObj);
           stepAttemptsByOp.set(opKey, list);
           stepAttemptOriginByOp.set(opKey, {
@@ -704,18 +697,18 @@ function indexHistory(
         }
         break;
       }
-      case "step_attempt_failed": {
+      case "step_attempt_ended": {
         if (opKey && typeof p.attemptNumber === "number") {
           const list = stepAttemptsByOp.get(opKey);
           const found = list?.find((a) => a.attemptNumber === p.attemptNumber);
           if (found) {
-            found.failedAtMs =
-              typeof p.failedAtMs === "number"
-                ? p.failedAtMs
-                : ev.createdAt.getTime();
-            found.type = typeof p.type === "string" ? p.type : null;
-            found.message = typeof p.message === "string" ? p.message : null;
-            found.details = p.details as JsonInput | undefined;
+            endStepAttemptRecord(
+              found,
+              p.ending as StepAttemptEnding,
+              typeof p.endedAtMs === "number"
+                ? p.endedAtMs
+                : ev.createdAt.getTime(),
+            );
           }
         }
         break;
@@ -1368,35 +1361,43 @@ async function executeWorkflowInstance<TRaw>(
     return { events, commands };
   };
 
-  // A step attempt this instance's history leaves open was interrupted: the
-  // engine running it stopped renewing its lease without recording an
-  // outcome. Close it as failed, as a queue or request attempt is closed when
-  // its lease runs out; it counts like any other attempt.
+  /** Buffer the event recording how a step attempt ended. */
+  const bufferStepAttemptEnded = (
+    opKey: string,
+    origin: { readonly slot: string | null; readonly stepName: string },
+    attempt: MutableStepAttempt,
+    ending: StepAttemptEnding,
+    endedAtMs: number,
+  ): void => {
+    endStepAttemptRecord(attempt, ending, endedAtMs);
+    bufferEvent("step_attempt_ended", origin.slot, {
+      opId: opKey,
+      stepName: origin.stepName,
+      attemptNumber: attempt.attemptNumber,
+      endedAtMs,
+      ending,
+    });
+  };
+
+  // A step attempt this instance's history leaves running was interrupted:
+  // the engine running it stopped renewing its lease without recording an
+  // outcome. It counts like any other attempt.
   {
-    const closedAtMs = clock.now();
+    const endedAtMs = clock.now();
     for (const [opKey, attempts] of indexed.stepAttemptsByOp) {
-      if (indexed.stepSettledByOp.has(opKey)) continue;
       const last = attempts[attempts.length - 1];
-      if (!last || last.failedAtMs !== null) continue;
-      const origin = indexed.stepAttemptOriginByOp.get(opKey);
-      last.failedAtMs = closedAtMs;
-      last.type = LEASE_EXPIRED_FAILURE.errorType;
-      last.message = LEASE_EXPIRED_FAILURE.message;
-      last.details = undefined;
-      bufferEvent("step_attempt_failed", origin?.slot ?? null, {
-        opId: opKey,
-        stepName: origin?.stepName ?? "",
-        attemptNumber: last.attemptNumber,
-        startedAtMs: last.startedAtMs,
-        failedAtMs: closedAtMs,
-        type: LEASE_EXPIRED_FAILURE.errorType,
-        message: LEASE_EXPIRED_FAILURE.message,
-      });
+      if (!last || last.status !== "running") continue;
+      bufferStepAttemptEnded(
+        opKey,
+        indexed.stepAttemptOriginByOp.get(opKey) ?? { slot: null, stepName: "" },
+        last,
+        { status: "interrupted", interruption: "lease_expired" },
+        endedAtMs,
+      );
     }
   }
 
-  // Step attempts whose start is recorded and whose outcome is not yet, so an
-  // engine that stops mid-attempt can record them as interrupted.
+  // Step attempts this run started and has not yet ended.
   const openStepAttempts = new Map<
     string,
     {
@@ -1405,6 +1406,26 @@ async function executeWorkflowInstance<TRaw>(
       readonly attempt: MutableStepAttempt;
     }
   >();
+
+  /** End the open attempt of the step at `opKey`, if it has one. */
+  const endOpenStepAttempt = (
+    opKey: string,
+    ending: StepAttemptEnding,
+    endedAtMs = clock.now(),
+  ): void => {
+    const open = openStepAttempts.get(opKey);
+    if (!open) return;
+    openStepAttempts.delete(opKey);
+    bufferStepAttemptEnded(opKey, open, open.attempt, ending, endedAtMs);
+  };
+
+  /** End every open step attempt the same way, as the run stops. */
+  const endAllOpenStepAttempts = (ending: StepAttemptEnding): void => {
+    const endedAtMs = clock.now();
+    for (const opKey of [...openStepAttempts.keys()]) {
+      endOpenStepAttempt(opKey, ending, endedAtMs);
+    }
+  };
 
   let commitTail: Promise<unknown> = Promise.resolve();
   const withCommitLock = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -1417,28 +1438,16 @@ async function executeWorkflowInstance<TRaw>(
   };
 
   // An engine stopping cleanly aborts its runs. Record each step attempt in
-  // flight as failed with `WorkerShutdown`, as a queue or request worker
-  // does, together with whatever the run had buffered, so the next engine
-  // retries it at once instead of closing it as a lapsed lease.
+  // flight as interrupted by the shutdown, as a queue or request worker does,
+  // together with whatever the run had buffered, so the next engine retries
+  // it at once instead of ending it as a lapsed lease.
   const recordShutdownOfOpenAttempts = async (): Promise<void> => {
     await withCommitLock(async () => {
       if (openStepAttempts.size === 0) return;
-      const failedAtMs = clock.now();
-      for (const [opKey, open] of openStepAttempts) {
-        open.attempt.failedAtMs = failedAtMs;
-        open.attempt.type = WORKER_SHUTDOWN_FAILURE.errorType;
-        open.attempt.message = WORKER_SHUTDOWN_FAILURE.message;
-        bufferEvent("step_attempt_failed", open.slot, {
-          opId: opKey,
-          stepName: open.stepName,
-          attemptNumber: open.attempt.attemptNumber,
-          startedAtMs: open.attempt.startedAtMs,
-          failedAtMs,
-          type: WORKER_SHUTDOWN_FAILURE.errorType,
-          message: WORKER_SHUTDOWN_FAILURE.message,
-        });
-      }
-      openStepAttempts.clear();
+      endAllOpenStepAttempts({
+        status: "interrupted",
+        interruption: "worker_shutdown",
+      });
       const { events, commands } = drainBufferedToSequenced();
       await adapter.commitBatch({
         newLastSeq: currentSeq,
@@ -1507,6 +1516,10 @@ async function executeWorkflowInstance<TRaw>(
       // cancels its own; a deadline runs no compensation.
       await cancelAllLiveRequestsForWorkflowEnd();
       await withCommitLock(async () => {
+        endAllOpenStepAttempts({
+          status: "cancelled",
+          cancelReason: "workflow_ended",
+        });
         const { events, commands } = drainBufferedToSequenced();
         await adapter.finalize({
           status: "terminated",
@@ -1597,14 +1610,7 @@ async function executeWorkflowInstance<TRaw>(
     );
 
     const serializedAttempts: SerializedStepAttempt[] = entry.attempts.map(
-      (a) => ({
-        attemptNumber: a.attemptNumber,
-        startedAtMs: a.startedAtMs,
-        failedAtMs: a.failedAtMs,
-        type: a.type,
-        message: a.message,
-        details: a.details,
-      }),
+      (a) => ({ ...a }),
     );
 
     const infoForStorage =
@@ -3048,14 +3054,10 @@ async function executeWorkflowInstance<TRaw>(
 
               attemptNumber += 1;
               const attemptStartedAtMs = clock.now();
-              const currentAttemptObj: MutableStepAttempt = {
+              const currentAttemptObj = runningStepAttempt(
                 attemptNumber,
-                startedAtMs: attemptStartedAtMs,
-                failedAtMs: null,
-                type: null,
-                message: null,
-                details: undefined,
-              };
+                attemptStartedAtMs,
+              );
               attemptsList.push(currentAttemptObj);
 
               // Write-ahead attempt start BEFORE invoking `stepDef.execute`!
@@ -3078,7 +3080,10 @@ async function executeWorkflowInstance<TRaw>(
               ensureStepSagaRegistered();
 
               if (cancelledByScope || entryAbort.signal.aborted) {
-                openStepAttempts.delete(opKey);
+                endOpenStepAttempt(opKey, {
+                  status: "cancelled",
+                  cancelReason: "scope_exit",
+                });
                 return { ok: false as const, status: "cancelled" as const };
               }
 
@@ -3088,8 +3093,7 @@ async function executeWorkflowInstance<TRaw>(
               let abortedByAttemptTimeout = false;
               let abortedBySigterm = false;
               // Set when the run stops mid-attempt (engine stopping, lease
-              // lost, sigterm): the attempt stays open for the run to record
-              // as interrupted.
+              // lost): the attempt stays open for the run to end as it stops.
               let attemptInterrupted = false;
 
               const onAbortForward = () => attemptAbort.abort();
@@ -3209,6 +3213,8 @@ async function executeWorkflowInstance<TRaw>(
                 ) {
                   const atMs = clock.now();
                   if (atMs > currentTimestampMs) currentTimestampMs = atMs;
+                  // The attempt returned, after the step's deadline.
+                  endOpenStepAttempt(opKey, { status: "succeeded" }, atMs);
                   bufferEvent("step_settled", slot, {
                     opId: opKey,
                     stepName: stepDef.name,
@@ -3233,7 +3239,7 @@ async function executeWorkflowInstance<TRaw>(
                   return { ok: false as const, status: "cancelled" as const };
                 }
 
-                openStepAttempts.delete(opKey);
+                endOpenStepAttempt(opKey, { status: "succeeded" }, atMs);
                 bufferEvent("step_settled", slot, {
                   opId: opKey,
                   stepName: stepDef.name,
@@ -3255,10 +3261,16 @@ async function executeWorkflowInstance<TRaw>(
                 if (cancelledByScope || entryAbort.signal.aborted) {
                   return { ok: false as const, status: "cancelled" as const };
                 }
-                if (
-                  stepErr instanceof WorkflowYieldSignal ||
-                  stepErr instanceof WorkflowSigtermSignal
-                ) {
+                if (stepErr instanceof WorkflowSigtermSignal) {
+                  // The workflow is ending; its compensations see this.
+                  endOpenStepAttempt(opKey, {
+                    status: "cancelled",
+                    cancelReason: "workflow_ended",
+                  });
+                  attemptInterrupted = true;
+                  throw stepErr;
+                }
+                if (stepErr instanceof WorkflowYieldSignal) {
                   attemptInterrupted = true;
                   throw stepErr;
                 }
@@ -3282,22 +3294,14 @@ async function executeWorkflowInstance<TRaw>(
                     ? asAttemptErr.details
                     : undefined;
 
-                currentAttemptObj.failedAtMs = failedAtMs;
-                currentAttemptObj.type = errType;
-                currentAttemptObj.message = errMsg;
-                currentAttemptObj.details = errDetails;
-
-                openStepAttempts.delete(opKey);
-                bufferEvent("step_attempt_failed", slot, {
-                  opId: opKey,
-                  stepName: stepDef.name,
-                  attemptNumber,
-                  startedAtMs: attemptStartedAtMs,
+                endOpenStepAttempt(
+                  opKey,
+                  {
+                    status: "failed",
+                    error: { type: errType, message: errMsg, details: errDetails },
+                  },
                   failedAtMs,
-                  type: errType,
-                  message: errMsg,
-                  details: errDetails,
-                });
+                );
                 await flushBatch({ wakeAt: null });
 
                 if (abortedByWallDeadline) {
@@ -3383,7 +3387,13 @@ async function executeWorkflowInstance<TRaw>(
                   throw waitErr;
                 }
               } finally {
-                if (!attemptInterrupted) openStepAttempts.delete(opKey);
+                // Left open only when its scope cancelled the step mid-attempt.
+                if (!attemptInterrupted) {
+                  endOpenStepAttempt(opKey, {
+                    status: "cancelled",
+                    cancelReason: "scope_exit",
+                  });
+                }
                 for (const t of timers) t.cancel();
                 abortSignal.removeEventListener("abort", onAbortForward);
                 entryAbort.signal.removeEventListener("abort", onAbortForward);
@@ -6045,6 +6055,11 @@ async function executeWorkflowInstance<TRaw>(
     };
   } catch (err) {
     let caughtErr: unknown = err;
+    // The workflow ends here unless it only yielded: a step attempt still
+    // running is cut off by its end.
+    if (!(caughtErr instanceof WorkflowYieldSignal)) {
+      endAllOpenStepAttempts({ status: "cancelled", cancelReason: "workflow_ended" });
+    }
 
     // 1. Graceful `sigterm` (or attached child scope-exit cancellation) -> LIFO unwind!
     if (caughtErr instanceof WorkflowSigtermSignal) {

@@ -6,21 +6,24 @@ import {
   type RawBuilder,
 } from "kysely";
 import type {
-  Attempt,
+  AttemptInterruption,
+  JsonInput,
+  TopicConsumerAttempt,
   TopicConsumerRow,
   TopicConsumerStatus,
   WorkflowErrorEnvelope,
 } from "natalia";
 import {
-  WORKER_LOST_FAILURE,
+  RETRY_LIMIT_ERROR,
   deriveStableInt32,
+  type AttemptEnding,
   type StorageBackend,
   type TopicConsumerState,
   type TopicFetchedRecord,
 } from "natalia/driver";
-import { decodeJsonbValue, pickProjected, toDate } from "./codec";
+import { decodeJsonbValue, pickProjected, toDate, toDateOrNull } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, timestamptz } from "./kysely";
+import { jsonb, notify, now, run } from "./kysely";
 import {
   compilePredicate,
   compileSort,
@@ -54,20 +57,45 @@ const TOPIC_ATTEMPT_COLUMNS: TableColumnMap = {
     column: "r.attempt_number",
     scalarType: "int",
   },
+  status: { kind: "scalar", column: "r.status", scalarType: "text" },
   startedAt: {
     kind: "scalar",
     column: "r.started_at",
     scalarType: "timestamptz",
   },
-  failedAt: {
+  endedAt: {
     kind: "scalar",
-    column: "r.failed_at",
+    column: "r.ended_at",
     scalarType: "timestamptz",
   },
-  message: { kind: "scalar", column: "r.error_message", scalarType: "text" },
-  type: { kind: "scalar", column: "r.error_type", scalarType: "text" },
-  details: { kind: "jsonb", column: "r.error_details" },
+  error: { kind: "jsonb", column: "r.error", unset: "null" },
+  interruption: { kind: "scalar", column: "r.interruption", scalarType: "text" },
 };
+
+/** The error of a failed topic attempt as one JSONB value, for predicates. */
+const TOPIC_ATTEMPT_ERROR_JSONB = sql<unknown>`CASE WHEN status = 'failed' THEN jsonb_build_object('type', error_type, 'message', error_message, 'details', error_details) END`;
+
+/** Any way a stored topic attempt ends. */
+type TopicAttemptEnding =
+  | AttemptEnding
+  | { readonly status: "succeeded" }
+  | { readonly status: "interrupted"; readonly interruption: AttemptInterruption };
+
+/** The columns a topic attempt's ending sets. */
+function topicAttemptEndingColumns(ending: TopicAttemptEnding) {
+  return {
+    status: ending.status,
+    ended_at: now,
+    ...(ending.status === "failed"
+      ? {
+          error_type: ending.errorType,
+          error_message: ending.message,
+          error_details: jsonb(ending.details),
+        }
+      : {}),
+    interruption: ending.status === "interrupted" ? ending.interruption : null,
+  };
+}
 
 type TopicDb = Kysely<TopicTables>;
 
@@ -116,19 +144,22 @@ function mapTopicConsumerRow(
   return pickProjected(full, fields);
 }
 
-/** The failed attempts recorded for one consumer. */
+/** The attempts recorded for one consumer. */
 function attemptRows(db: TopicDb, consumerName: string) {
   return db
     .selectFrom("attempts")
     .select((eb) => [
       "id",
       "attempt_number",
+      "status",
       "started_at",
-      "failed_at",
+      "ended_at",
       "error_message",
       "error_type",
       "error_details",
       eb("error_details", "is", null).as("details_is_null"),
+      "interruption",
+      TOPIC_ATTEMPT_ERROR_JSONB.as("error"),
     ])
     .where("consumer_name", "=", consumerName);
 }
@@ -136,19 +167,48 @@ function attemptRows(db: TopicDb, consumerName: string) {
 function mapTopicAttemptRow(
   row: InferResult<ReturnType<typeof attemptRows>>[number],
   fields?: Fields,
-): Partial<Attempt> {
-  const full: Attempt = {
+): Partial<TopicConsumerAttempt> {
+  const status = row.status as TopicConsumerAttempt["status"];
+  const full: TopicConsumerAttempt = {
     attemptNumber: Number(row.attempt_number),
+    status,
     startedAt: toDate(row.started_at),
-    failedAt: toDate(row.failed_at),
-    message: row.error_message,
-    type: row.error_type,
-    details: decodeJsonbValue(
-      row.error_details,
-      Boolean(row.details_is_null),
-    ) as Attempt["details"],
+    endedAt: toDateOrNull(row.ended_at),
+    error:
+      status === "failed"
+        ? {
+            type: row.error_type,
+            message: row.error_message,
+            details: decodeJsonbValue(
+              row.error_details,
+              Boolean(row.details_is_null),
+            ) as JsonInput | undefined,
+          }
+        : null,
+    interruption: row.interruption as AttemptInterruption | null,
   };
   return pickProjected(full, fields);
+}
+
+/** End a consumer's latest attempt, if it is still running. */
+function endLatestAttempt(
+  db: TopicDb,
+  consumerName: string,
+  ending: TopicAttemptEnding,
+  attemptNumber?: number,
+) {
+  let latest = db
+    .selectFrom("consumers")
+    .select("attempt_id")
+    .where("name", "=", consumerName);
+  if (attemptNumber !== undefined) {
+    latest = latest.where("attempt_number", "=", attemptNumber);
+  }
+  return db
+    .updateTable("attempts")
+    .set(topicAttemptEndingColumns(ending))
+    .where("id", "=", (eb) => eb.selectFrom(latest.as("l")).select("l.attempt_id"))
+    .where("status", "=", "running");
 }
 
 // -----------------------------------------------------------------------------
@@ -257,7 +317,7 @@ type TopicMethods<TRaw> = Pick<
   | "checkAndHandleTopicOffsetExpiry"
   | "fetchNextTopicRecords"
   | "commitTopicConsumerCursor"
-  | "recordTopicConsumerAttemptFailure"
+  | "endTopicConsumerAttempt"
   | "startTopicConsumerAttempt"
   | "skipTopicConsumer"
   | "deleteTopicConsumer"
@@ -597,10 +657,17 @@ export function topicMethods<TRaw>(
     },
 
     /** Advance an active consumer's cursor; it never moves backwards. */
-    async commitTopicConsumerCursor(topicName, consumerName, xid, id) {
+    async commitTopicConsumerCursor(topicName, consumerName, xid, id, succeededAttempt) {
+      const db = topicDb(ctx, topicName);
+      if (succeededAttempt !== null) {
+        await run(
+          ctx.transport,
+          endLatestAttempt(db, consumerName, { status: "succeeded" }, succeededAttempt),
+        );
+      }
       const res = await run(
         ctx.transport,
-        topicDb(ctx, topicName)
+        db
           .updateTable("consumers")
           .set({ last_xid: xid8(xid), last_id: id, updated_at: now })
           .where("name", "=", consumerName)
@@ -614,9 +681,10 @@ export function topicMethods<TRaw>(
     },
 
     /**
-     * Record a failed attempt at a batch, then move the cursor past the batch
-     * or halt the consumer, as `disposition` says. Returns `false` if the
-     * consumer no longer exists.
+     * Record the start of an attempt at a batch, numbered on from earlier
+     * attempts at the same position; or, when those already reached the
+     * limits, skip or halt the consumer as `onRetriesExhausted` says without
+     * starting one. Returns `null` if the consumer no longer exists.
      */
     async startTopicConsumerAttempt(input) {
       const db = topicDb(ctx, input.topicName);
@@ -632,7 +700,6 @@ export function topicMethods<TRaw>(
                   eb("attempt_from_id", "=", input.fromId),
                 ])
                 .as("same_position"),
-              "attempt_open",
               "attempt_number",
               now.as("now"),
               sql<number>`extract(epoch from now() - first_attempt_at) * 1000`.as(
@@ -644,49 +711,62 @@ export function topicMethods<TRaw>(
         );
         const consumer = found.rows[0];
         if (!consumer) return null;
-        const samePosition = consumer.same_position === true;
 
-        if (samePosition && consumer.attempt_open) {
-          // Abandoned by a worker that stopped without recording an outcome.
+        // An attempt still running was abandoned by a worker that stopped
+        // without recording an outcome.
+        await run(
+          tx,
+          endLatestAttempt(db, input.consumerName, {
+            status: "interrupted",
+            interruption: "worker_lost",
+          }),
+        );
+
+        const samePosition = consumer.same_position === true;
+        const attemptsSoFar = samePosition ? Number(consumer.attempt_number) : 0;
+        const elapsedMs = samePosition ? Number(consumer.elapsed_ms ?? 0) : 0;
+        const { maxAttempts, totalTimeoutSeconds } = input.limits;
+        const exhausted =
+          attemptsSoFar >= 1 &&
+          ((maxAttempts !== null && attemptsSoFar >= maxAttempts) ||
+            (totalTimeoutSeconds !== null && elapsedMs >= totalTimeoutSeconds * 1000));
+        if (exhausted) {
           await run(
             tx,
-            db
-              .insertInto("attempts")
-              .columns([
-                "consumer_name",
-                "from_xid",
-                "from_id",
-                "to_xid",
-                "to_id",
-                "attempt_number",
-                "error_type",
-                "error_message",
-                "error_details",
-                "started_at",
-                "failed_at",
-              ])
-              .expression(
-                db
-                  .selectFrom("consumers")
-                  .select((eb) => [
-                    "name",
-                    eb.fn.coalesce("attempt_from_xid", xid8("0")).as("from_xid"),
-                    eb.fn.coalesce("attempt_from_id", sql<number>`0`).as("from_id"),
-                    eb.fn.coalesce("attempt_to_xid", xid8("0")).as("to_xid"),
-                    eb.fn.coalesce("attempt_to_id", sql<number>`0`).as("to_id"),
-                    "attempt_number",
-                    sql<string>`${WORKER_LOST_FAILURE.errorType}::text`.as("error_type"),
-                    sql<string>`${WORKER_LOST_FAILURE.message}::text`.as("error_message"),
-                    jsonb(WORKER_LOST_FAILURE.details).as("error_details"),
-                    eb.fn.coalesce("attempt_started_at", now).as("started_at"),
-                    now.as("failed_at"),
-                  ])
-                  .where("name", "=", input.consumerName),
-              ),
+            input.onRetriesExhausted === "skip"
+              ? db
+                  .updateTable("consumers")
+                  .set(resumeAt(input.toXid, input.toId))
+                  .where("name", "=", input.consumerName)
+              : haltConsumer(
+                  db,
+                  input.consumerName,
+                  "halted",
+                  RETRY_LIMIT_ERROR,
+                  input.toXid,
+                  input.toId,
+                ),
           );
+          return { kind: "exhausted", disposition: input.onRetriesExhausted };
         }
 
-        const attemptNumber = samePosition ? Number(consumer.attempt_number) + 1 : 1;
+        const attemptNumber = attemptsSoFar + 1;
+        const inserted = await run(
+          tx,
+          db
+            .insertInto("attempts")
+            .values({
+              consumer_name: input.consumerName,
+              from_xid: xid8(input.fromXid),
+              from_id: input.fromId,
+              to_xid: xid8(input.toXid),
+              to_id: input.toId,
+              attempt_number: attemptNumber,
+              status: "running",
+              started_at: now,
+            })
+            .returning("id"),
+        );
         await run(
           tx,
           db
@@ -697,78 +777,83 @@ export function topicMethods<TRaw>(
               attempt_to_xid: xid8(input.toXid),
               attempt_to_id: input.toId,
               attempt_number: attemptNumber,
-              attempt_started_at: now,
               first_attempt_at: samePosition
                 ? eb.fn.coalesce("first_attempt_at", now)
                 : now,
-              attempt_open: true,
+              attempt_id: inserted.rows[0]!.id,
             }))
             .where("name", "=", input.consumerName),
         );
         return {
+          kind: "started",
           attemptNumber,
           startedAt: toDate(consumer.now),
-          elapsedMs: samePosition ? Number(consumer.elapsed_ms ?? 0) : 0,
+          elapsedMs,
         };
       });
     },
 
-    async recordTopicConsumerAttemptFailure(input) {
+    /**
+     * End an attempt that did not succeed, then try the batch again, move
+     * the cursor past it, or halt the consumer, as `disposition` says.
+     * Returns `false` if the consumer no longer exists.
+     */
+    async endTopicConsumerAttempt(input) {
       const db = topicDb(ctx, input.topicName);
       return ctx.transport.transaction(async (_raw, tx) => {
-        const exists = await run(
+        const found = await run(
           tx,
           db
-            .updateTable("consumers")
-            .set({ attempt_open: false })
+            .selectFrom("consumers")
+            .select((eb) => [
+              "attempt_number",
+              eb.cast<string | null>("attempt_to_xid", "text").as("to_xid"),
+              "attempt_to_id",
+            ])
             .where("name", "=", input.consumerName)
-            .returning("name"),
+            .forUpdate(),
         );
-        if (exists.rowCount === 0) return false;
+        const consumer = found.rows[0];
+        if (!consumer) return false;
 
         await run(
           tx,
-          db.insertInto("attempts").values({
-            consumer_name: input.consumerName,
-            from_xid: xid8(input.fromXid),
-            from_id: input.fromId,
-            to_xid: xid8(input.toXid),
-            to_id: input.toId,
-            attempt_number: input.attemptNumber,
-            error_type: input.errorType,
-            error_message: input.errorMessage,
-            error_details: jsonb(input.errorDetails),
-            started_at: timestamptz(input.startedAt),
-            failed_at: now,
-          }),
+          endLatestAttempt(db, input.consumerName, input.ending, input.attemptNumber),
         );
 
-        if (input.disposition === "skip") {
+        const batchEnd =
+          Number(consumer.attempt_number) === input.attemptNumber &&
+          consumer.to_xid !== null &&
+          consumer.attempt_to_id !== null
+            ? { xid: consumer.to_xid, id: Number(consumer.attempt_to_id) }
+            : null;
+        if (batchEnd && input.disposition === "skip") {
           await run(
             tx,
             db
               .updateTable("consumers")
-              .set(resumeAt(input.toXid, input.toId))
+              .set(resumeAt(batchEnd.xid, batchEnd.id))
               .where("name", "=", input.consumerName),
           );
-        } else if (input.disposition === "halt") {
+        } else if (batchEnd && input.disposition === "halt") {
           await run(
             tx,
             haltConsumer(
               db,
               input.consumerName,
               "halted",
-              {
-                type: input.errorType,
-                message: input.errorMessage,
-                details: input.errorDetails as WorkflowErrorEnvelope["details"],
-              },
-              input.toXid,
-              input.toId,
+              input.ending.status === "failed"
+                ? {
+                    type: input.ending.errorType,
+                    message: input.ending.message,
+                    details: input.ending.details as WorkflowErrorEnvelope["details"],
+                  }
+                : RETRY_LIMIT_ERROR,
+              batchEnd.xid,
+              batchEnd.id,
             ),
           );
         }
-
         return true;
       });
     },

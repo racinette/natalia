@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import type {
-  Attempt,
+  AttemptFailure,
+  AttemptInterruption,
+  AttemptStatus,
   ErrorDefinitions,
-  JsonInput,
   PatchDefinitions,
   RequestCancellationReason,
   RetryPolicyOptions,
   RngDefinitions,
+  StepAttempt,
+  StepAttemptCancelReason,
   StepCancellationReason,
   TimeBoundary,
 } from "../types";
@@ -126,22 +129,56 @@ export interface RawRuntimeWorkflowDef {
   readonly execute: (ctx: unknown) => Promise<unknown>;
 }
 
+/** How a step attempt ended; see {@link StepAttempt}. */
+export type StepAttemptEnding =
+  | { readonly status: "succeeded" }
+  | { readonly status: "failed"; readonly error: AttemptFailure }
+  | { readonly status: "interrupted"; readonly interruption: AttemptInterruption }
+  | { readonly status: "cancelled"; readonly cancelReason: StepAttemptCancelReason };
+
+/** A step attempt as a run tracks it: ended in place when it ends. */
 export interface MutableStepAttempt {
   readonly attemptNumber: number;
   readonly startedAtMs: number;
-  failedAtMs: number | null;
-  type: string | null;
-  message: string | null;
-  details: JsonInput | undefined;
+  status: AttemptStatus;
+  endedAtMs: number | null;
+  error: AttemptFailure | null;
+  interruption: AttemptInterruption | null;
+  cancelReason: StepAttemptCancelReason | null;
 }
 
-export interface SerializedStepAttempt {
-  readonly attemptNumber: number;
-  readonly startedAtMs: number;
-  readonly failedAtMs: number | null;
-  readonly type: string | null;
-  readonly message: string | null;
-  readonly details?: JsonInput;
+/** A step attempt as stored with a compensation's forward info. */
+export type SerializedStepAttempt = Readonly<MutableStepAttempt>;
+
+/** A step attempt that has started and not yet ended. */
+export function runningStepAttempt(
+  attemptNumber: number,
+  startedAtMs: number,
+): MutableStepAttempt {
+  return {
+    attemptNumber,
+    startedAtMs,
+    status: "running",
+    endedAtMs: null,
+    error: null,
+    interruption: null,
+    cancelReason: null,
+  };
+}
+
+/** Record how `attempt` ended, at `endedAtMs`. */
+export function endStepAttemptRecord(
+  attempt: MutableStepAttempt,
+  ending: StepAttemptEnding,
+  endedAtMs: number,
+): void {
+  attempt.status = ending.status;
+  attempt.endedAtMs = endedAtMs;
+  attempt.error = ending.status === "failed" ? ending.error : null;
+  attempt.interruption =
+    ending.status === "interrupted" ? ending.interruption : null;
+  attempt.cancelReason =
+    ending.status === "cancelled" ? ending.cancelReason : null;
 }
 
 export type SerializedSagaRef =
@@ -239,14 +276,15 @@ export function deriveDeterministicRequestCompId(requestId: string): string {
 
 export function toPublicAttempts(
   attempts: readonly SerializedStepAttempt[],
-): Attempt[] {
+): StepAttempt[] {
   return attempts.map((a) => ({
     attemptNumber: a.attemptNumber,
+    status: a.status,
     startedAt: new Date(a.startedAtMs),
-    failedAt: new Date(a.failedAtMs ?? a.startedAtMs),
-    type: a.type,
-    message: a.message,
-    details: a.details,
+    endedAt: a.endedAtMs === null ? null : new Date(a.endedAtMs),
+    error: a.error,
+    interruption: a.interruption,
+    cancelReason: a.cancelReason,
   }));
 }
 
@@ -280,14 +318,7 @@ export function serializeSagaEntries(
         status: e.status,
         result: e.result,
         cancelReason: e.cancelReason,
-        attempts: e.attempts.map((a) => ({
-          attemptNumber: a.attemptNumber,
-          startedAtMs: a.startedAtMs,
-          failedAtMs: a.failedAtMs,
-          type: a.type,
-          message: a.message,
-          details: a.details,
-        })),
+        attempts: e.attempts.map((a) => ({ ...a })),
       };
     }
     return {
@@ -377,14 +408,7 @@ export function deserializeSagaRefs(
         status: ref.status,
         result: ref.result,
         cancelReason: ref.cancelReason,
-        attempts: ref.attempts.map((a) => ({
-          attemptNumber: a.attemptNumber,
-          startedAtMs: a.startedAtMs,
-          failedAtMs: a.failedAtMs,
-          type: a.type,
-          message: a.message,
-          details: a.details,
-        })),
+        attempts: ref.attempts.map((a) => ({ ...a })),
       });
     } else {
       const reqDef = lookup.requestsByName.get(ref.reqName);

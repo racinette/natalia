@@ -50,9 +50,8 @@ CREATE TABLE topic_audit_consumers (
   attempt_to_xid      xid8,
   attempt_to_id       BIGINT,
   attempt_number      INT NOT NULL DEFAULT 0,
-  attempt_started_at  TIMESTAMPTZ,
   first_attempt_at    TIMESTAMPTZ,  -- first attempt at this position
-  attempt_open        BOOLEAN NOT NULL DEFAULT FALSE  -- no outcome recorded yet
+  attempt_id          BIGINT        -- its row in topic_<name>_attempts
 ) WITH (fillfactor = 50);
 
 CREATE TABLE topic_audit_attempts (
@@ -63,15 +62,17 @@ CREATE TABLE topic_audit_attempts (
   to_xid          xid8 NOT NULL,
   to_id           BIGINT NOT NULL,
   attempt_number  INT NOT NULL,
-  error_code      TEXT,
+  status          TEXT NOT NULL DEFAULT 'running', -- 'running' | 'succeeded' | 'failed' | 'interrupted'
+  started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ended_at        TIMESTAMPTZ,
+  error_type      TEXT,          -- set on a failed attempt
   error_message   TEXT,
   error_details   JSONB,
-  started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  failed_at       TIMESTAMPTZ NOT NULL
+  interruption    TEXT           -- set on an interrupted attempt
 );
 ```
 
-Before each attempt the worker records it on the consumer row, in the same `UPDATE` that keeps the row's HOT discipline. Attempts at the same position are numbered on from `attempt_number`, by whichever worker holds the consumer. If `attempt_open` is still set at the same position, the worker that made that attempt died without recording an outcome: the attempt is first appended to `topic_<name>_attempts` as failed with `error_type = 'WorkerLost'`. A successful attempt needs no extra write: the cursor commit moves past the position, and the next attempt starts numbering afresh.
+Before each attempt the worker inserts its row into `topic_<name>_attempts` with `status = 'running'` and points the consumer row at it. Attempts at the same position are numbered on from `attempt_number`, by whichever worker holds the consumer. If the latest attempt is still running when the next one starts, the worker that made it died without recording an outcome: it is first ended as `interrupted` with `interruption = 'worker_lost'`. If the attempts at the position already reached the worker's limits, no attempt starts; the consumer is skipped past the batch or halted, as `onRetriesExhausted` says. A successful attempt is marked `succeeded` when the cursor commit moves past its batch.
 
 ---
 

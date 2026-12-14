@@ -549,9 +549,11 @@ export function requestCompensationScenarios(target: ConformanceTarget): void {
         assert.equal((await compensation.fetchRow())?.status, "completed");
         assert.equal(await compensation.attempts.count(), 3);
         const first = await compensation.attempts.get(1).fetchRow();
-        assert.equal(first?.code, null);
-        assert.equal(first?.message, "release failed 1");
+        assert.equal(first?.status, "failed");
+        assert.equal(first?.error?.code, null);
+        assert.equal(first?.error?.message, "release failed 1");
         assert.equal(first?.manual, false);
+        assert.equal((await compensation.attempts.get(3).fetchRow())?.status, "succeeded");
       });
     });
 
@@ -607,27 +609,34 @@ export function requestCompensationScenarios(target: ConformanceTarget): void {
 
         const compensation = await compensationInStatus(engine, "stuck", "manual");
         const attempts = await compensation.attempts.find({
-          fields: { attemptNumber: true, code: true, message: true, manual: true, details: true },
+          fields: { attemptNumber: true, error: true, manual: true },
         });
         assert.deepEqual(
           attempts.map((a) => a.row),
           [
             {
               attemptNumber: 1,
-              code: "LockBusy",
-              message: "transient",
+              error: {
+                code: "LockBusy",
+                type: null,
+                message: "transient",
+                details: { ok: true, status: "serialized", result: { lockId: "L-1" } },
+              },
               manual: false,
-              details: { ok: true, status: "serialized", result: { lockId: "L-1" } },
             },
             {
               attemptNumber: 2,
-              code: "LockBusy",
-              message: "stuck",
+              error: {
+                code: "LockBusy",
+                type: null,
+                message: "stuck",
+                details: { ok: true, status: "serialized", result: { lockId: "L-7" } },
+              },
               manual: true,
-              details: { ok: true, status: "serialized", result: { lockId: "L-7" } },
             },
           ],
         );
+        assert.equal((await compensation.fetchRow())?.escalation?.source, "handler");
         assert.equal(await compensation.attempts.count((a) => eq(a.manual, true)), 1);
       });
     });
@@ -731,16 +740,16 @@ export function requestCompensationScenarios(target: ConformanceTarget): void {
         await compensationInStatus(engine, "handover", "running");
       });
 
-      // The abandoned attempt is closed as failed and the compensation is
-      // eligible again, so the next engine runs it at once rather than after
-      // the lease.
+      // The abandoned attempt is recorded as interrupted and the compensation
+      // is eligible again, so the next engine runs it at once rather than
+      // after the lease.
       await withEngine(driver, async (engine) => {
         const { compensation } = await reserveRequest(engine, "handover");
         assert.equal((await compensation.fetchRow())?.status, "pending");
         const abandoned = await compensation.attempts.get(1).fetchRow();
-        assert.ok(abandoned && abandoned.code === null);
-        assert.equal(abandoned.type, "WorkerShutdown");
-        assert.equal(abandoned.manual, false);
+        assert.equal(abandoned?.status, "interrupted");
+        assert.equal(abandoned?.interruption, "worker_shutdown");
+        assert.equal(abandoned?.manual, false);
 
         engine.requests[RESERVE].registerHandler(seatFor, {
           compensation: {
@@ -789,22 +798,24 @@ export function requestCompensationScenarios(target: ConformanceTarget): void {
         );
         await eventually(() => (aborted ? true : undefined));
         assert.equal((await compensation.fetchRow())?.status, "manual");
-        const escalations = await compensation.attempts.find((a) => eq(a.manual, true), {
-          fields: { code: true, message: true },
-        });
-        assert.deepEqual(
-          escalations.map((a) => a.row),
-          [{ code: "LockBusy", message: "operator hold" }],
-        );
+        const escalated = await compensation.fetchRow();
+        assert.equal(escalated?.escalation?.source, "operator");
+        assert.equal(escalated?.escalation?.code, "LockBusy");
+        assert.equal(escalated?.escalation?.message, "operator hold");
+        // The attempt that was running ends with the move to manual.
+        const attempt = await compensation.attempts.get(1).fetchRow();
+        assert.equal(attempt?.status, "cancelled");
+        assert.equal(attempt?.cancelReason, "escalated");
 
-        // Escalating again keeps the first escalation as the only record.
+        // Escalating again keeps the first escalation.
         const manualAt = (await compensation.fetchRow())?.manualAt;
         assert.deepEqual(
           await compensation.escalateToManual({ message: "second hold" }),
           { status: "manual" },
         );
-        assert.equal(await compensation.attempts.count(({ manual }) => eq(manual, true)), 1);
-        assert.deepEqual((await compensation.fetchRow())?.manualAt, manualAt);
+        const reEscalated = await compensation.fetchRow();
+        assert.equal(reEscalated?.escalation?.message, "operator hold");
+        assert.deepEqual(reEscalated?.manualAt, manualAt);
 
         assert.deepEqual(await compensation.skip({ released: false }), {
           status: "skipped",

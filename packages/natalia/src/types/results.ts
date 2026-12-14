@@ -53,16 +53,77 @@ export type CompensationId<TStep> = string & {
   readonly __step: TStep;
 };
 
-export interface Failure {
-  readonly startedAt: Date;
-  readonly failedAt: Date;
-  readonly message: string | null;
+// =============================================================================
+// ATTEMPTS
+// =============================================================================
+
+/**
+ * What became of one attempt at running a handler or a step.
+ *
+ * - `running`: started, no outcome yet.
+ * - `succeeded`: returned.
+ * - `failed`: threw; `error` describes what.
+ * - `interrupted`: its worker stopped before it ended; `interruption` says how.
+ *   It counts toward attempt limits like any other attempt.
+ * - `cancelled`: the work it was for ended while it ran; `cancelReason` says
+ *   why.
+ */
+export type AttemptStatus =
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "interrupted"
+  | "cancelled";
+
+/**
+ * How an attempt was cut short.
+ *
+ * - `worker_shutdown`: its engine stopped cleanly and recorded it.
+ * - `lease_expired`: its engine stopped renewing its claim (it crashed), and
+ *   the claim ran out.
+ * - `worker_lost`: a topic consumer was taken over while the attempt ran.
+ */
+export type AttemptInterruption =
+  | "worker_shutdown"
+  | "lease_expired"
+  | "worker_lost";
+
+/** What a failed step or topic consumer attempt threw. */
+export interface AttemptFailure {
   readonly type: string | null;
+  readonly message: string | null;
   readonly details: JsonInput | undefined;
 }
 
-export interface Attempt extends Failure {
+/** Why a step attempt was cancelled: its scope exited, or its workflow ended. */
+export type StepAttemptCancelReason = "scope_exit" | "workflow_ended";
+
+/** One attempt at running a step. */
+export interface StepAttempt {
   readonly attemptNumber: number;
+  readonly status: AttemptStatus;
+  readonly startedAt: Date;
+  /** When the attempt ended; `null` while it runs. */
+  readonly endedAt: Date | null;
+  /** Set when `status` is `failed`. */
+  readonly error: AttemptFailure | null;
+  /** Set when `status` is `interrupted`. */
+  readonly interruption: AttemptInterruption | null;
+  /** Set when `status` is `cancelled`. */
+  readonly cancelReason: StepAttemptCancelReason | null;
+}
+
+/** One attempt at handling a topic consumer's batch of records. */
+export interface TopicConsumerAttempt {
+  readonly attemptNumber: number;
+  readonly status: Exclude<AttemptStatus, "cancelled">;
+  readonly startedAt: Date;
+  /** When the attempt ended; `null` while it runs. */
+  readonly endedAt: Date | null;
+  /** Set when `status` is `failed`. */
+  readonly error: AttemptFailure | null;
+  /** Set when `status` is `interrupted`. */
+  readonly interruption: AttemptInterruption | null;
 }
 
 export class AttemptError extends Error {
@@ -150,13 +211,13 @@ export type QueueHandlerAttemptDetails<TDetails> = [TDetails] extends [never]
         }
       | { readonly ok: false; readonly status: "unspecified" };
 
-export type DeclaredQueueHandlerAttempt<
+/** A declared queue handler error, as a failed attempt records it. */
+export type DeclaredQueueHandlerAttemptError<
   TErrors extends ErrorDefinitions,
   TCode extends keyof TErrors & string,
 > = {
-  readonly attemptNumber: number;
-  readonly deadLetter: boolean;
   readonly code: TCode;
+  readonly type: null;
   readonly message: string;
   readonly details: TErrors[TCode] extends true
     ? undefined
@@ -167,37 +228,84 @@ export type DeclaredQueueHandlerAttempt<
       >;
 };
 
-export type UnhandledQueueHandlerAttempt = {
-  readonly attemptNumber: number;
-  readonly deadLetter: boolean;
+/** Anything else a queue handler threw, as a failed attempt records it. */
+export type UnhandledHandlerAttemptError = {
   readonly code: null;
-  readonly message: string | null;
   readonly type: string | null;
+  readonly message: string | null;
   readonly details: { readonly status: "unspecified" };
 };
 
-export type QueueHandlerAttempt<
+export type QueueHandlerAttemptError<
   TErrors extends ErrorDefinitions = Record<string, never>,
 > =
-  | UnhandledQueueHandlerAttempt
+  | UnhandledHandlerAttemptError
   | ([keyof TErrors & string] extends [never]
       ? never
       : {
-          [K in keyof TErrors & string]: DeclaredQueueHandlerAttempt<
+          [K in keyof TErrors & string]: DeclaredQueueHandlerAttemptError<
             TErrors,
             K
           >;
         }[keyof TErrors & string]);
 
-export type AttemptWhereTemplate = Attempt;
-
-export type QueueHandlerAttemptWhereTemplate<
+/** One attempt at handling a queue message. */
+export interface QueueHandlerAttempt<
   TErrors extends ErrorDefinitions = Record<string, never>,
-> = QueueHandlerAttempt<TErrors>;
+> {
+  readonly attemptNumber: number;
+  readonly status: Exclude<AttemptStatus, "cancelled">;
+  readonly startedAt: Date;
+  /** When the attempt ended; `null` while it runs. */
+  readonly endedAt: Date | null;
+  /** Set when `status` is `failed`. */
+  readonly error: QueueHandlerAttemptError<TErrors> | null;
+  /** Whether this attempt's failure moved the message to the dead letters. */
+  readonly deadLetter: boolean;
+  /** Set when `status` is `interrupted`. */
+  readonly interruption: AttemptInterruption | null;
+}
 
-export type RequestHandlerAttemptWhereTemplate<
-  TErrors extends ErrorDefinitions = Record<string, never>,
-> = RequestHandlerAttempt<TErrors>;
+/**
+ * The error fields a query over attempts can filter and sort on: those of
+ * every error kind, so a predicate can test `error.code` or `error.type`
+ * whichever kind the attempt recorded.
+ */
+export interface AttemptErrorWhereTemplate {
+  readonly code: string | null;
+  readonly type: string | null;
+  readonly message: string | null;
+  readonly details: unknown;
+}
+
+/** Query template over step attempts. */
+export type StepAttemptWhereTemplate = StepAttempt;
+
+/** Query template over topic consumer attempts. */
+export type TopicConsumerAttemptWhereTemplate = TopicConsumerAttempt;
+
+/** Query template over queue attempts; see {@link AttemptErrorWhereTemplate}. */
+export interface QueueHandlerAttemptWhereTemplate {
+  readonly attemptNumber: number;
+  readonly status: Exclude<AttemptStatus, "cancelled">;
+  readonly startedAt: Date;
+  readonly endedAt: Date | null;
+  readonly error: AttemptErrorWhereTemplate | null;
+  readonly deadLetter: boolean;
+  readonly interruption: AttemptInterruption | null;
+}
+
+/** Query template over request attempts; see {@link AttemptErrorWhereTemplate}. */
+export interface RequestHandlerAttemptWhereTemplate {
+  readonly attemptNumber: number;
+  readonly status: AttemptStatus;
+  readonly startedAt: Date;
+  readonly endedAt: Date | null;
+  readonly error: AttemptErrorWhereTemplate | null;
+  readonly manual: boolean;
+  readonly interruption: AttemptInterruption | null;
+  readonly cancelReason: RequestAttemptCancelReason | null;
+}
 
 // =============================================================================
 // REQUEST HANDLER ERRORS
@@ -249,13 +357,13 @@ export class RequestHandlerDeclaredError<
 
 export type RequestHandlerAttemptDetails<TDetails> = QueueHandlerAttemptDetails<TDetails>;
 
-export type DeclaredRequestHandlerAttempt<
+/** A declared request handler error, as a failed attempt records it. */
+export type DeclaredRequestHandlerAttemptError<
   TErrors extends ErrorDefinitions,
   TCode extends keyof TErrors & string,
 > = {
-  readonly attemptNumber: number;
-  readonly manual: boolean;
   readonly code: TCode;
+  readonly type: null;
   readonly message: string;
   readonly details: TErrors[TCode] extends true
     ? undefined
@@ -266,27 +374,52 @@ export type DeclaredRequestHandlerAttempt<
       >;
 };
 
-export type UnhandledRequestHandlerAttempt = {
-  readonly attemptNumber: number;
-  readonly manual: boolean;
-  readonly code: null;
-  readonly message: string | null;
-  readonly type: string | null;
-  readonly details: { readonly status: "unspecified" };
-};
-
-export type RequestHandlerAttempt<
+export type RequestHandlerAttemptError<
   TErrors extends ErrorDefinitions = Record<string, never>,
 > =
-  | UnhandledRequestHandlerAttempt
+  | UnhandledHandlerAttemptError
   | ([keyof TErrors & string] extends [never]
       ? never
       : {
-          [K in keyof TErrors & string]: DeclaredRequestHandlerAttempt<
+          [K in keyof TErrors & string]: DeclaredRequestHandlerAttemptError<
             TErrors,
             K
           >;
         }[keyof TErrors & string]);
+
+/**
+ * Why a request handler attempt was cancelled: the request ended while it
+ * ran.
+ *
+ * - `request_cancelled`: its workflow cancelled the request.
+ * - `resolved`: an operator resolved the request.
+ * - `escalated`: an operator moved the request to manual.
+ * - `skipped`: an operator skipped the compensation.
+ */
+export type RequestAttemptCancelReason =
+  | "request_cancelled"
+  | "resolved"
+  | "escalated"
+  | "skipped";
+
+/** One attempt at handling a request or a request compensation. */
+export interface RequestHandlerAttempt<
+  TErrors extends ErrorDefinitions = Record<string, never>,
+> {
+  readonly attemptNumber: number;
+  readonly status: AttemptStatus;
+  readonly startedAt: Date;
+  /** When the attempt ended; `null` while it runs. */
+  readonly endedAt: Date | null;
+  /** Set when `status` is `failed`. */
+  readonly error: RequestHandlerAttemptError<TErrors> | null;
+  /** Whether this attempt's failure moved the request to manual. */
+  readonly manual: boolean;
+  /** Set when `status` is `interrupted`. */
+  readonly interruption: AttemptInterruption | null;
+  /** Set when `status` is `cancelled`. */
+  readonly cancelReason: RequestAttemptCancelReason | null;
+}
 
 export type RequestUntypedManualEscalationInput = {
   readonly message: string;

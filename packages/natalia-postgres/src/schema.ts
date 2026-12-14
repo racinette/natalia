@@ -280,6 +280,8 @@ interface RequestColumns {
   manual_at: NullableTimestamp;
   cancelled_at: NullableTimestamp;
   deadline_at: NullableTimestamp;
+  /** A `RequestEscalation`, set once the request went to manual. */
+  escalation: Jsonb;
 }
 
 export interface RequestLiveTable extends RequestColumns {
@@ -296,11 +298,15 @@ export interface RequestArchiveTable extends RequestColumns {
 
 interface AttemptColumns {
   attempt_number: number;
+  /** An `AttemptStatus`; the error columns are set when it is `failed`. */
+  status: Defaulted<string>;
+  ended_at: NullableTimestamp;
   code: Nullable<string>;
   message: Nullable<string>;
   error_type: Nullable<string>;
   details: Jsonb;
-  failed_at: NullableTimestamp;
+  interruption: Nullable<string>;
+  cancel_reason: Nullable<string>;
 }
 
 interface RequestAttemptColumns extends AttemptColumns {
@@ -332,6 +338,8 @@ interface RequestCompensationColumns {
   completed_at: NullableTimestamp;
   manual_at: NullableTimestamp;
   skipped_at: NullableTimestamp;
+  /** A `RequestEscalation`, set once the compensation went to manual. */
+  escalation: Jsonb;
 }
 
 export interface RequestCompensationLiveTable
@@ -499,9 +507,13 @@ export interface TopicConsumerTable {
     string | number | bigint | null
   >;
   attempt_number: Defaulted<number>;
-  attempt_started_at: ColumnType<Date | null, Date | string | null | undefined, Date | string | null>;
   first_attempt_at: ColumnType<Date | null, Date | string | null | undefined, Date | string | null>;
-  attempt_open: Defaulted<boolean>;
+  /** The row in `attempts` of the latest attempt. */
+  attempt_id: ColumnType<
+    string | number | bigint | null,
+    string | number | bigint | null | undefined,
+    string | number | bigint | null
+  >;
 }
 
 export interface TopicMetaTable {
@@ -518,11 +530,14 @@ export interface TopicAttemptTable {
   to_xid: ColumnType<string, string, string>;
   to_id: ColumnType<string | number | bigint, string | number | bigint, string | number | bigint>;
   attempt_number: number;
+  /** An `AttemptStatus`; the error columns are set when it is `failed`. */
+  status: Defaulted<string>;
+  started_at: TimestampDefaultNow;
+  ended_at: NullableTimestamp;
   error_type: Nullable<string>;
   error_message: Nullable<string>;
   error_details: Jsonb;
-  started_at: TimestampDefaultNow;
-  failed_at: Timestamp;
+  interruption: Nullable<string>;
 }
 
 /** Tables of one topic definition, by the names queries refer to them. */

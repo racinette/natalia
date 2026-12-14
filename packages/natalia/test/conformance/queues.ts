@@ -202,18 +202,29 @@ export function queueScenarios(target: ConformanceTarget): void {
         const deadLetter = await onlyDeadLetter(engine);
         assert.equal(deadLetter.row.attemptCount, 2);
         const attempts = await deadLetter.attempts.find({
-          fields: { attemptNumber: true, type: true, message: true },
+          fields: { attemptNumber: true, status: true, interruption: true, error: true },
           sort: [{ path: "attemptNumber", direction: "asc" }],
         });
         assert.deepEqual(
-          attempts.map((attempt) => attempt.row),
+          attempts.map(({ row }) => ({
+            attemptNumber: row.attemptNumber,
+            status: row.status,
+            interruption: row.interruption,
+            message: row.error?.message ?? null,
+          })),
           [
             {
               attemptNumber: 1,
-              type: "WorkerShutdown",
-              message: "The worker stopped during this attempt",
+              status: "interrupted",
+              interruption: "worker_shutdown",
+              message: null,
             },
-            { attemptNumber: 2, type: "Error", message: "next engine" },
+            {
+              attemptNumber: 2,
+              status: "failed",
+              interruption: null,
+              message: "next engine",
+            },
           ],
         );
       });
@@ -351,15 +362,15 @@ export function queueScenarios(target: ConformanceTarget): void {
         assert.equal(deadLetter.row.attemptCount, 1);
         assert.equal(calls, 1);
         const attempts = await deadLetter.attempts.find({
-          fields: { attemptNumber: true, code: true, message: true, deadLetter: true },
+          fields: { attemptNumber: true, status: true, error: true, deadLetter: true },
         });
         assert.deepEqual(
           attempts.map((a) => a.row),
           [
             {
               attemptNumber: 1,
-              code: "Rejected",
-              message: "unsupported",
+              status: "failed",
+              error: { code: "Rejected", type: null, message: "unsupported", details: undefined },
               deadLetter: true,
             },
           ],
@@ -387,15 +398,18 @@ export function queueScenarios(target: ConformanceTarget): void {
         assert.equal(calls, 2);
         const attempts = await deadLetter.attempts.find({
           sort: [{ path: "attemptNumber", direction: "asc" }],
-          fields: { attemptNumber: true, code: true, message: true, details: true },
+          fields: { attemptNumber: true, error: true },
         });
         assert.deepEqual(
           attempts.map((a) => a.row),
           [1, 2].map((n) => ({
             attemptNumber: n,
-            code: "Throttled",
-            message: "slow down",
-            details: { ok: true, status: "serialized", result: { retryAfter: n } },
+            error: {
+              code: "Throttled",
+              type: null,
+              message: "slow down",
+              details: { ok: true, status: "serialized", result: { retryAfter: n } },
+            },
           })),
         );
       });

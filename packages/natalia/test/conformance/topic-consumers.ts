@@ -34,7 +34,25 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.deepEqual(calls, [1, 1, 2]);
         const consumer = engine.topics[EVENTS].consumers.get("retrier");
         assert.equal((await consumer.fetchRow())?.status, "active");
-        assert.equal(await consumer.attempts.count(), 1);
+        // The failed attempt, the retry of record 1, and record 2, once its
+        // success is recorded just after the handler returns.
+        await eventually(async () =>
+          (await consumer.attempts.count(({ status }) => eq(status, "succeeded"))) === 2
+            ? true
+            : undefined,
+        );
+        const attempts = await consumer.attempts.find({
+          fields: { attemptNumber: true, status: true },
+          sort: [{ path: "startedAt", direction: "asc" }],
+        });
+        assert.deepEqual(
+          attempts.map((a) => a.row),
+          [
+            { attemptNumber: 1, status: "failed" },
+            { attemptNumber: 2, status: "succeeded" },
+            { attemptNumber: 1, status: "succeeded" },
+          ],
+        );
       });
     });
 
@@ -79,19 +97,25 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.equal(calls, 3);
         const consumer = engine.topics[EVENTS].consumers.get("skipper");
         assert.equal((await consumer.fetchRow())?.status, "active");
-        const attempts = await consumer.attempts.find({
-          fields: { attemptNumber: true, type: true, message: true, details: true },
-        });
+        const attempts = await consumer.attempts.find(
+          ({ status }) => eq(status, "failed"),
+          { fields: { attemptNumber: true, error: true } },
+        );
         assert.deepEqual(
           attempts.map((a) => a.row),
           [
             {
               attemptNumber: 1,
-              type: "Malformed",
-              message: "bad record",
-              details: { seq: 2 },
+              error: { type: "Malformed", message: "bad record", details: { seq: 2 } },
             },
           ],
+        );
+        // Every delivery is an attempt: records 1 and 3 succeeded. Success is
+        // recorded just after the handler returns.
+        await eventually(async () =>
+          (await consumer.attempts.count(({ status }) => eq(status, "succeeded"))) === 2
+            ? true
+            : undefined,
         );
       });
     });
@@ -413,25 +437,29 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         // Two records fail twice each, so attempt numbers repeat across records.
         await publish(engine, "attempts", [1, 2]);
         const consumer = engine.topics[EVENTS].consumers.get("audited");
+        // Attempts are recorded as they start; wait for all four to fail.
         await eventually(async () =>
-          (await consumer.attempts.count()) === 4 ? true : undefined,
+          (await consumer.attempts.count(({ status }) => eq(status, "failed"))) === 4
+            ? true
+            : undefined,
         );
 
         const found = await consumer.attempts.find({
-          fields: { attemptNumber: true, message: true },
+          fields: { attemptNumber: true, error: true },
         });
         assert.deepEqual(
-          found.map((a) => `${a.row.message}#${a.row.attemptNumber}`).sort(),
+          found.map((a) => `${a.row.error?.message}#${a.row.attemptNumber}`).sort(),
           ["boom 1#1", "boom 1#2", "boom 2#1", "boom 2#2"],
         );
         assert.equal(new Set(found.map((a) => a.id)).size, 4);
         for (const attempt of found) {
           const row = await consumer.attempts.get(attempt.id).fetchRow();
-          assert.equal(row?.message, attempt.row.message);
+          assert.deepEqual(row?.error, attempt.row.error);
           assert.equal(row?.attemptNumber, attempt.row.attemptNumber);
-          assert.equal(row?.type, "Error");
+          assert.equal(row?.status, "failed");
+          assert.equal(row?.error?.type, "Error");
           assert.ok(row?.startedAt instanceof Date);
-          assert.ok(row?.failedAt instanceof Date);
+          assert.ok(row?.endedAt instanceof Date);
           assert.deepEqual(await attempt.fetchRow(), row);
         }
         assert.equal(

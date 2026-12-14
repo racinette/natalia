@@ -1,5 +1,5 @@
 import type {
-  Attempt,
+  AttemptInterruption,
   AttributeGetNowaitResult,
   ChannelSendResult,
   CompensationBlockRow,
@@ -19,6 +19,7 @@ import type {
   RequestCompensationStatus,
   RequestCompensationTerminalStatus,
   RequestEscalateToManualOutcome,
+  RequestEscalation,
   RequestHandlerAttempt,
   RequestResolveOutcome,
   RequestRow,
@@ -33,11 +34,13 @@ import type {
   StorageDriver,
   StreamReadNowaitResult,
   TimeBoundary,
+  TopicConsumerAttempt,
   TopicConsumerDeleteOutcome,
   TopicConsumerRow,
   TopicConsumerSkipOutcome,
   TopicConsumerStatus,
   TopicFailureDisposition,
+  WorkflowErrorEnvelope,
   WorkflowId,
   WorkflowRow,
   WorkflowStatus,
@@ -657,15 +660,60 @@ export interface ClaimedRequestTask {
   readonly deadlineAt: Date | null;
 }
 
-export interface RequestAttemptFailureInput {
+/**
+ * How a worker ends an attempt that did not succeed: its handler threw, or
+ * the worker stopped while it ran. Storage itself ends attempts whose worker
+ * stopped without saying so (`lease_expired`, `worker_lost`).
+ */
+export type AttemptEnding =
+  | {
+      readonly status: "failed";
+      readonly code: string | null;
+      readonly message: string | null;
+      readonly errorType: string | null;
+      readonly details: unknown;
+    }
+  | {
+      readonly status: "interrupted";
+      readonly interruption: Extract<AttemptInterruption, "worker_shutdown">;
+    };
+
+/**
+ * The retry limits of the worker claiming work. Work whose earlier attempts
+ * already reached them (an interrupted attempt that used up the last try, or
+ * a retry that came due after the time limit) is not claimed: storage
+ * exhausts it (dead-letters a message, moves a request to manual) without
+ * starting another attempt.
+ */
+export interface AttemptLimits {
+  readonly maxAttempts: number | null;
+  /** Measured from the work's creation; checked once an attempt has run. */
+  readonly totalTimeoutSeconds: number | null;
+}
+
+/** What storage records on a request it moves to manual at its retry limit. */
+export const RETRY_LIMIT_ESCALATION: RequestEscalation = {
+  source: "retry_limit",
+  code: null,
+  type: null,
+  message: "The retry limit was reached before another attempt could start",
+  details: undefined,
+};
+
+/** What storage records on a topic consumer it halts at its retry limit. */
+export const RETRY_LIMIT_ERROR: WorkflowErrorEnvelope = {
+  type: "RetryLimitReached",
+  message: RETRY_LIMIT_ESCALATION.message,
+  details: undefined,
+};
+
+export interface RequestAttemptEndInput {
   readonly requestName: string;
   readonly requestId: string;
   readonly attemptNumber: number;
-  readonly escalateToManual: boolean;
-  readonly code: string | null;
-  readonly message: string | null;
-  readonly errorType: string | null;
-  readonly details: unknown;
+  readonly ending: AttemptEnding;
+  /** Set to move the request to manual, recording why. */
+  readonly escalation: RequestEscalation | null;
   readonly nextEligibleAt: Date | null;
 }
 
@@ -721,15 +769,13 @@ export interface ClaimedRequestCompTask {
   readonly createdAt: Date;
 }
 
-export interface RequestCompAttemptFailureInput {
+export interface RequestCompAttemptEndInput {
   readonly requestName: string;
   readonly compId: string;
   readonly attemptNumber: number;
-  readonly escalateToManual: boolean;
-  readonly code: string | null;
-  readonly message: string | null;
-  readonly errorType: string | null;
-  readonly details: unknown;
+  readonly ending: AttemptEnding;
+  /** Set to move the compensation to manual, recording why. */
+  readonly escalation: RequestEscalation | null;
   readonly nextEligibleAt: Date | null;
 }
 
@@ -748,16 +794,13 @@ export interface ClaimedQueueTask {
   readonly expiresAt: Date | null;
 }
 
-export interface QueueAttemptFailureInput {
+export interface QueueAttemptEndInput {
   readonly queueName: string;
   readonly messageId: string;
   readonly attemptNumber: number;
-  readonly deadLetter: boolean;
+  readonly ending: AttemptEnding;
+  /** Set to move the message to the dead letters, for this reason. */
   readonly deadLetterReason: DeadLetterReason | null;
-  readonly code: string | null;
-  readonly message: string | null;
-  readonly errorType: string | null;
-  readonly details: unknown;
   readonly nextEligibleAt: Date | null;
 }
 
@@ -798,19 +841,13 @@ export interface FetchTopicRecordsResult {
   readonly reachedCeiling: boolean;
 }
 
-export interface TopicAttemptFailureInput {
+export interface TopicAttemptEndInput {
   readonly topicName: string;
   readonly consumerName: string;
-  readonly fromXid: string;
-  readonly fromId: number;
-  readonly toXid: string;
-  readonly toId: number;
   readonly attemptNumber: number;
-  readonly startedAt: Date;
-  readonly errorType: string | null;
-  readonly errorMessage: string | null;
-  readonly errorDetails: unknown;
-  readonly disposition: "retry" | "skip" | "halt";
+  readonly ending: AttemptEnding;
+  /** What happens to the batch: tried again, skipped, or the consumer halts. */
+  readonly disposition: TopicFailureDisposition | "retry";
 }
 
 /** The batch a topic consumer is about to hand to its handler. */
@@ -821,17 +858,28 @@ export interface TopicAttemptStartInput {
   readonly fromId: number;
   readonly toXid: string;
   readonly toId: number;
+  /** Measured from the first attempt at the batch. */
+  readonly limits: AttemptLimits;
+  /** What happens to the batch when the limits are already reached. */
+  readonly onRetriesExhausted: TopicFailureDisposition;
 }
 
-/** A topic consumer attempt recorded as started. */
-export interface TopicAttemptStart {
-  /** Attempts at this cursor position so far, this one included. */
-  readonly attemptNumber: number;
-  /** When this attempt started, on the storage clock. */
-  readonly startedAt: Date;
-  /** Time since the first attempt at this position started, on the storage clock. */
-  readonly elapsedMs: number;
-}
+/**
+ * The outcome of starting a topic consumer attempt: it started, or the
+ * batch's earlier attempts already reached the limits, and storage applied
+ * `onRetriesExhausted` without starting one.
+ */
+export type TopicAttemptStart =
+  | {
+      readonly kind: "started";
+      /** Attempts at this batch so far, this one included. */
+      readonly attemptNumber: number;
+      /** When this attempt started, on the storage clock. */
+      readonly startedAt: Date;
+      /** Time since the first attempt at this batch started, on the storage clock. */
+      readonly elapsedMs: number;
+    }
+  | { readonly kind: "exhausted"; readonly disposition: TopicFailureDisposition };
 
 export interface ClaimedScheduleTask {
   readonly id: string;
@@ -1194,14 +1242,14 @@ export interface StorageBackend<TRaw> {
     consumerName: string,
     attemptId: number,
     fields?: Readonly<Record<string, true | undefined>>,
-  ): Promise<Partial<Attempt> | undefined>;
+  ): Promise<Partial<TopicConsumerAttempt> | undefined>;
 
   findTopicAttempts(
     raw: TRaw,
     topicName: string,
     consumerName: string,
     query: BackendQuerySpec,
-  ): Promise<readonly { readonly id: number; readonly row: Partial<Attempt> }[]>;
+  ): Promise<readonly { readonly id: number; readonly row: Partial<TopicConsumerAttempt> }[]>;
 
   countTopicAttempts(
     raw: TRaw,
@@ -1411,6 +1459,7 @@ export interface StorageBackend<TRaw> {
     workerId: string,
     leaseSeconds: number,
     limit: number,
+    limits: AttemptLimits,
   ): Promise<readonly ClaimedRequestTask[]>;
 
   completeRequestAttempt(
@@ -1421,9 +1470,8 @@ export interface StorageBackend<TRaw> {
     responseDefined: boolean,
   ): Promise<boolean>;
 
-  recordRequestAttemptFailure(
-    input: RequestAttemptFailureInput,
-  ): Promise<boolean>;
+  /** End an attempt that did not succeed. */
+  endRequestAttempt(input: RequestAttemptEndInput): Promise<boolean>;
 
   /**
    * Push out the lease of a claimed request to `leaseSeconds` from now.
@@ -1488,6 +1536,7 @@ export interface StorageBackend<TRaw> {
     workerId: string,
     leaseSeconds: number,
     limit: number,
+    limits: AttemptLimits,
   ): Promise<readonly ClaimedRequestCompTask[]>;
 
   completeRequestCompAttempt(
@@ -1498,9 +1547,8 @@ export interface StorageBackend<TRaw> {
     resultDefined: boolean,
   ): Promise<boolean>;
 
-  recordRequestCompAttemptFailure(
-    input: RequestCompAttemptFailureInput,
-  ): Promise<boolean>;
+  /** End an attempt that did not succeed. */
+  endRequestCompAttempt(input: RequestCompAttemptEndInput): Promise<boolean>;
 
   /**
    * Push out the lease of a claimed request compensation to `leaseSeconds`
@@ -1547,11 +1595,13 @@ export interface StorageBackend<TRaw> {
   // --- Queues runtime & dead-letter operator actions ---
   expireOverdueQueueMessages(queueName: string): Promise<number>;
 
+  /** `limits.totalTimeoutSeconds` does not apply: a message's TTL is its time limit. */
   claimEligibleQueueMessages(
     queueName: string,
     workerId: string,
     leaseSeconds: number,
     limit: number,
+    limits: AttemptLimits,
   ): Promise<readonly ClaimedQueueTask[]>;
 
   completeQueueMessageAttempt(
@@ -1560,7 +1610,8 @@ export interface StorageBackend<TRaw> {
     attemptNumber: number,
   ): Promise<boolean>;
 
-  recordQueueAttemptFailure(input: QueueAttemptFailureInput): Promise<boolean>;
+  /** End an attempt that did not succeed. */
+  endQueueAttempt(input: QueueAttemptEndInput): Promise<boolean>;
 
   /**
    * Push out the lease of a claimed queue message to `leaseSeconds` from
@@ -1623,29 +1674,33 @@ export interface StorageBackend<TRaw> {
     input: FetchTopicRecordsInput,
   ): Promise<FetchTopicRecordsResult>;
 
+  /**
+   * Advance a consumer's cursor. `succeededAttempt` names the running
+   * attempt whose success this records, if the cursor moves because a batch
+   * was handled.
+   */
   commitTopicConsumerCursor(
     topicName: string,
     consumerName: string,
     xid: string,
     id: number,
+    succeededAttempt: number | null,
   ): Promise<boolean>;
 
   /**
    * Record that a consumer is about to run an attempt at a batch starting at
    * `(fromXid, fromId)`, before its handler runs. Attempts at the same
    * position are numbered on from the last one, across workers. An attempt
-   * still open at that position was abandoned by a worker that stopped
-   * without recording an outcome; it is first recorded as failed with
-   * `WORKER_LOST_FAILURE`. Resolves `null` if the consumer no longer exists.
+   * still running at that position was abandoned by a worker that stopped
+   * without recording an outcome; it is first ended as interrupted
+   * (`worker_lost`). Resolves `null` if the consumer no longer exists.
    */
   startTopicConsumerAttempt(
     input: TopicAttemptStartInput,
   ): Promise<TopicAttemptStart | null>;
 
-  /** Record a failed attempt and close it; see `startTopicConsumerAttempt`. */
-  recordTopicConsumerAttemptFailure(
-    input: TopicAttemptFailureInput,
-  ): Promise<boolean>;
+  /** End an attempt that did not succeed; see `startTopicConsumerAttempt`. */
+  endTopicConsumerAttempt(input: TopicAttemptEndInput): Promise<boolean>;
 
   skipTopicConsumer(
     raw: TRaw,

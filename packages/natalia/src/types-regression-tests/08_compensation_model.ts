@@ -150,7 +150,8 @@ const chargeStep = defineStep({
           sort: [{ path: "attemptNumber", direction: "desc" }],
           limit: 1,
         });
-        void _latest[0]?.type;
+        void _latest[0]?.status;
+        void _latest[0]?.error?.type;
       }
 
       // Unified ChildWorkflowUnifiedAccessor works inside compensation undo (#16).

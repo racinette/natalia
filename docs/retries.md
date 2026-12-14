@@ -14,9 +14,33 @@ Every retried handler in Natalia — steps, request handlers and their compensat
 
 Without a limit, failing work is retried until it succeeds, an operator acts on it, or (for steps and requests) its workflow ends.
 
+## What an attempt records
+
+An attempt is recorded before its handler runs, and every attempt is kept, whatever became of it: step attempts (in a step compensation's `ctx.info.attempts`), queue attempts (`deadLetter.attempts`), request and request compensation attempts (`request.attempts`, `compensation.attempts`, `ctx.forward.attempts`), and topic consumer attempts (`consumer.attempts`).
+
+Every attempt row has an `attemptNumber`, a `status`, `startedAt`, and `endedAt` (`null` while it runs):
+
+| `status` | Meaning | Set alongside |
+| --- | --- | --- |
+| `"running"` | Started; no outcome yet. | — |
+| `"succeeded"` | The handler returned. | — |
+| `"failed"` | The handler threw. | `error`: `code`, `type`, `message`, `details` |
+| `"interrupted"` | Its worker stopped before it ended. | `interruption` |
+| `"cancelled"` | The work it was for ended while it ran (steps and requests only). | `cancelReason` |
+
+`error`, `interruption` and `cancelReason` are `null` unless the status calls for them. Queries can filter on any of them, for example `({ status }) => eq(status, "failed")` or `({ error }) => eq(error.code, "Busy")`.
+
+`interruption` says how the attempt was cut short:
+
+- `"worker_shutdown"`: the engine stopped cleanly and recorded it. The work is eligible again at once.
+- `"lease_expired"`: the engine died. Another engine takes the work once its lease (`leaseSeconds`, default 30) runs out, and records the attempt then.
+- `"worker_lost"`: a topic consumer was taken over by another worker while the attempt ran. A consumer holds its records through its singleton lock rather than a lease.
+
+`cancelReason` is `"scope_exit"` or `"workflow_ended"` for a step, and for a request handler `"request_cancelled"` (its workflow cancelled it), `"resolved"` or `"escalated"` (an operator resolved it or moved it to manual), or `"skipped"` (an operator skipped the compensation).
+
 ## Attempts that did not finish
 
-An attempt is recorded before the handler runs. If the engine stops while a handler is running, the attempt is closed as failed with `type: "WorkerShutdown"` and the work is eligible again at once. If the engine dies instead, the work is claimed by another engine once its lease (`leaseSeconds`, default 30) runs out, and the attempt is closed as failed with `type: "LeaseExpired"`. A topic consumer holds its records through its singleton lock rather than a lease: when another worker takes the consumer over, the attempt left open at the same records is closed as failed with `type: "WorkerLost"`. Both kinds count like any other attempt. When an interrupted attempt was the last one a `maxAttempts` cap allows, the next claim does not run the handler: it records an attempt of `type: "RetriesExhausted"` and exhausts the item at once (a queue message is dead-lettered as `max_attempts`, a request or compensation moves to `manual`). The same holds for a request or topic record whose `totalTimeoutSeconds` passed while it was interrupted; a topic consumer then applies `onRetriesExhausted`.
+Interrupted attempts count like any other attempt. When earlier attempts, the last one interrupted, already used up a `maxAttempts` cap, the work is exhausted without starting another attempt: a queue message is dead-lettered as `max_attempts`, a request or compensation moves to `manual` with `escalation.source: "retry_limit"`, and a topic consumer applies `onRetriesExhausted`. The same holds when a request's or a topic record's `totalTimeoutSeconds` passed before the next attempt could start.
 
 This is why time is the limit to rely on. With a small `maxAttempts`, a few deploys during a slow handler can use up the cap, and a single genuine failure afterwards exhausts it. A time limit is indifferent to how many times the work was interrupted.
 

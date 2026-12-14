@@ -134,6 +134,20 @@ export interface WorkflowRow<
   readonly deadlineAt: Date | null;
 }
 
+/** Why a request or a request compensation went to manual. */
+export interface RequestEscalation {
+  /**
+   * - `handler`: its handler threw an error marked `manual`.
+   * - `retry_limit`: its retry limit was reached.
+   * - `operator`: an operator moved it to manual.
+   */
+  readonly source: "handler" | "retry_limit" | "operator";
+  readonly code: string | null;
+  readonly type: string | null;
+  readonly message: string | null;
+  readonly details: unknown;
+}
+
 export interface RequestCompensationRow<
   TPayload = unknown,
   TCompResult = unknown,
@@ -148,6 +162,8 @@ export interface RequestCompensationRow<
   readonly completedAt: Date | null;
   readonly manualAt: Date | null;
   readonly skippedAt: Date | null;
+  /** Set while the compensation is, or once it was, in manual. */
+  readonly escalation: RequestEscalation | null;
 }
 
 export interface RequestRow<
@@ -168,6 +184,8 @@ export interface RequestRow<
   readonly manualAt: Date | null;
   readonly cancelledAt: Date | null;
   readonly deadlineAt: Date | null;
+  /** Set while the request is, or once it was, in manual. */
+  readonly escalation: RequestEscalation | null;
 }
 
 export interface DeadLetterRow<

@@ -59,7 +59,7 @@ describe("Topic record order across transaction id lengths", () => {
     const { db, driver, backend, meta } =
       await topicAcrossDigitBoundary("order_expiry");
     try {
-      await backend.commitTopicConsumerCursor("events", "reader", "900", 1);
+      await backend.commitTopicConsumerCursor("events", "reader", "900", 1, null);
       await db.query(
         `UPDATE ${meta} SET purged_xid = '950'::xid8, purged_id = 2`,
       );

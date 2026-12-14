@@ -1,8 +1,4 @@
 import { randomUUID } from "node:crypto";
-import {
-  RETRIES_EXHAUSTED_FAILURE,
-  WORKER_SHUTDOWN_FAILURE,
-} from "./abandoned-attempts";
 import type {
   DeadLetterReason,
   QueueHandlerRegistrationOptions,
@@ -151,13 +147,13 @@ export function startQueueHandlerWorker<TRaw>(params: {
   // instead of waiting out its lease.
   const releaseClaim = (task: ClaimedQueueTask): Promise<void> =>
     backend
-      .recordQueueAttemptFailure({
+      .endQueueAttempt({
         queueName: queueMeta.name,
         messageId: task.id,
         attemptNumber: task.attemptNumber,
-        deadLetter: false,
+        ending: { status: "interrupted", interruption: "worker_shutdown" },
         deadLetterReason: null,
-        ...WORKER_SHUTDOWN_FAILURE,
+        nextEligibleAt: null,
       })
       .then(
         () => undefined,
@@ -174,19 +170,6 @@ export function startQueueHandlerWorker<TRaw>(params: {
     const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
     const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
-
-    // The previous attempt was interrupted and used the last one allowed.
-    if (maxAttempts !== null && task.cycleAttemptNumber > maxAttempts) {
-      await backend.recordQueueAttemptFailure({
-        queueName: queueMeta.name,
-        messageId: task.id,
-        attemptNumber: task.attemptNumber,
-        deadLetter: true,
-        deadLetterReason: "max_attempts",
-        ...RETRIES_EXHAUSTED_FAILURE,
-      });
-      return;
-    }
 
     let timedOutPerAttempt = false;
     let ttlExpired = false;
@@ -229,16 +212,18 @@ export function startQueueHandlerWorker<TRaw>(params: {
           : String(validationErr);
       const errType =
         validationErr instanceof Error ? validationErr.name : "ValidationError";
-      await backend.recordQueueAttemptFailure({
+      await backend.endQueueAttempt({
         queueName: queueMeta.name,
         messageId: task.id,
         attemptNumber: task.attemptNumber,
-        deadLetter: true,
+        ending: {
+          status: "failed",
+          code: null,
+          message: errMsg,
+          errorType: errType,
+          details: { status: "unspecified" as const },
+        },
         deadLetterReason: "invalid_payload",
-        code: null,
-        message: errMsg,
-        errorType: errType,
-        details: { status: "unspecified" as const },
         nextEligibleAt: null,
       });
       return;
@@ -269,16 +254,18 @@ export function startQueueHandlerWorker<TRaw>(params: {
       }
 
       if (ttlExpired || (task.expiresAt && clock.now() >= task.expiresAt.getTime())) {
-        await backend.recordQueueAttemptFailure({
+        await backend.endQueueAttempt({
           queueName: queueMeta.name,
           messageId: task.id,
           attemptNumber: task.attemptNumber,
-          deadLetter: true,
+          ending: {
+            status: "failed",
+            code: null,
+            message: "Queue message TTL expired before acknowledgement",
+            errorType: "TtlExpiredError",
+            details: { status: "unspecified" as const },
+          },
           deadLetterReason: "ttl_expired",
-          code: null,
-          message: "Queue message TTL expired before acknowledgement",
-          errorType: "TtlExpiredError",
-          details: { status: "unspecified" as const },
           nextEligibleAt: null,
         });
         return;
@@ -328,19 +315,15 @@ export function startQueueHandlerWorker<TRaw>(params: {
         ttlExpired ||
         (task.expiresAt !== null && clock.now() >= task.expiresAt.getTime());
 
-      let deadLetter = false;
       let deadLetterReason: DeadLetterReason | null = null;
-
       if (isDeclared && err.deadLetter) {
-        deadLetter = true;
         deadLetterReason = "handler_reject";
       } else if (pastTtl) {
-        deadLetter = true;
         deadLetterReason = "ttl_expired";
       } else if (exhaustedAttempts) {
-        deadLetter = true;
         deadLetterReason = "max_attempts";
       }
+      const deadLetter = deadLetterReason !== null;
 
       const backoffSecs = Math.min(
         maxIntervalSeconds,
@@ -350,16 +333,18 @@ export function startQueueHandlerWorker<TRaw>(params: {
         ? null
         : new Date(clock.now() + Math.max(0, backoffSecs) * 1000);
 
-      await backend.recordQueueAttemptFailure({
+      await backend.endQueueAttempt({
         queueName: queueMeta.name,
         messageId: task.id,
         attemptNumber: task.attemptNumber,
-        deadLetter,
+        ending: {
+          status: "failed",
+          code: attemptCode,
+          message: attemptMessage,
+          errorType: attemptType,
+          details: attemptDetails,
+        },
         deadLetterReason,
-        code: attemptCode,
-        message: attemptMessage,
-        errorType: attemptType,
-        details: attemptDetails,
         nextEligibleAt,
       });
 
@@ -395,6 +380,10 @@ export function startQueueHandlerWorker<TRaw>(params: {
           workerId,
           leaseSeconds,
           available,
+          {
+            maxAttempts: options.retryPolicy?.maxAttempts ?? null,
+            totalTimeoutSeconds: null,
+          },
         );
         for (const [index, task] of claimed.entries()) {
           if (stopped) {

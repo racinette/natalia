@@ -4,13 +4,19 @@ import type {
   RequestCompensationRow,
   RequestCompensationStatus,
   RequestCompensationTerminalStatus,
+  RequestEscalation,
 } from "natalia";
-import type {
-  ClaimedRequestCompTask,
-  RequestCompStateSnapshot,
-  StorageBackend,
+import {
+  RETRY_LIMIT_ESCALATION,
+  type ClaimedRequestCompTask,
+  type RequestCompStateSnapshot,
+  type StorageBackend,
 } from "natalia/driver";
-import { LEASE_EXPIRED_FAILURE } from "natalia/driver";
+import {
+  ATTEMPT_ROW_COLUMNS,
+  attemptEndingColumns,
+  type StoredAttemptEnding,
+} from "./attempts";
 import {
   decodeJsonbValue,
   decodeSettledResult,
@@ -29,6 +35,8 @@ import {
 } from "./predicate-compiler";
 import {
   isNull,
+  limitsReached,
+  operatorEscalation,
   wakeOwningWorkflowForRequest,
   type SubqueryRow,
 } from "./requests";
@@ -44,7 +52,7 @@ type RequestCompensationMethods<TRaw> = Pick<
   | "fetchRequestCompState"
   | "claimEligibleRequestComps"
   | "completeRequestCompAttempt"
-  | "recordRequestCompAttemptFailure"
+  | "endRequestCompAttempt"
   | "renewRequestCompClaim"
   | "skipRequestComp"
   | "escalateRequestCompToManual"
@@ -101,6 +109,7 @@ const REQUEST_COMP_COLUMNS: TableColumnMap = {
     column: "r.skipped_at",
     scalarType: "timestamptz",
   },
+  escalation: { kind: "jsonb", column: "r.escalation", unset: "null" },
 };
 
 const REQ_COMP_LIVE_STATUSES = new Set(["pending", "running", "manual"]);
@@ -145,6 +154,7 @@ function requestCompRows(
     "completed_at",
     "manual_at",
     "skipped_at",
+    "escalation",
   ] as const;
   const live = db.selectFrom("comp_live").select(columns);
   const archive = db.selectFrom("comp_archive").select(columns);
@@ -172,6 +182,7 @@ function mapRequestCompRow(
     completedAt: toDateOrNull(row.completed_at),
     manualAt: toDateOrNull(row.manual_at),
     skippedAt: toDateOrNull(row.skipped_at),
+    escalation: (row.escalation as RequestEscalation | null) ?? null,
   };
   return pickProjected(full, fields);
 }
@@ -266,6 +277,7 @@ function archiveRequestComp(
       "completed_at",
       "manual_at",
       "skipped_at",
+      "escalation",
     ])
     .expression((eb) =>
       eb
@@ -289,54 +301,56 @@ function archiveRequestComp(
           ),
           "manual_at",
           timestampOrNull(status === "skipped" ? finishedAt : null).as("skipped_at"),
+          "escalation",
         ]),
     )
     .returning(["id", "workflow_id", "workflow_definition"]);
 }
 
-function moveRequestCompAttemptsToArchive(
+/** The stored columns of a compensation attempt, as moved to the archive. */
+const COMP_ATTEMPT_ROW = [
+  "comp_id",
+  "request_id",
+  "manual",
+  ...ATTEMPT_ROW_COLUMNS,
+] as const;
+
+/**
+ * Move a settling compensation's attempts to the archive, first ending the
+ * one still running, if any, as `runningAttempt` says.
+ */
+async function archiveCompAttempts(
+  exec: SqlExecutor,
   db: Kysely<RequestTables>,
   compId: string,
   finishedAt: RawBuilder<Date>,
-) {
-  return db
-    .with("moved", (qb) =>
-      qb
-        .deleteFrom("comp_attempts_live")
-        .where("comp_id", "=", compId)
-        .returningAll(),
-    )
-    .insertInto("comp_attempts_archive")
-    .columns([
-      "finished_at",
-      "comp_id",
-      "request_id",
-      "attempt_number",
-      "manual",
-      "code",
-      "message",
-      "error_type",
-      "details",
-      "started_at",
-      "failed_at",
-    ])
-    .expression((eb) =>
-      eb
-        .selectFrom("moved")
-        .select([
-          finishedAt.as("finished_at"),
-          "comp_id",
-          "request_id",
-          "attempt_number",
-          "manual",
-          "code",
-          "message",
-          "error_type",
-          "details",
-          "started_at",
-          "failed_at",
-        ]),
-    );
+  runningAttempt: StoredAttemptEnding,
+): Promise<void> {
+  await run(
+    exec,
+    db
+      .updateTable("comp_attempts_live")
+      .set(attemptEndingColumns(runningAttempt))
+      .where("comp_id", "=", compId)
+      .where("status", "=", "running"),
+  );
+  await run(
+    exec,
+    db
+      .with("moved", (qb) =>
+        qb
+          .deleteFrom("comp_attempts_live")
+          .where("comp_id", "=", compId)
+          .returningAll(),
+      )
+      .insertInto("comp_attempts_archive")
+      .columns(["finished_at", ...COMP_ATTEMPT_ROW])
+      .expression((eb) =>
+        eb
+          .selectFrom("moved")
+          .select([finishedAt.as("finished_at"), ...COMP_ATTEMPT_ROW]),
+      ),
+  );
 }
 
 /** Compensations of requests, and their handling by workers and operators. */
@@ -543,7 +557,7 @@ export function requestCompensationMethods<TRaw>(
      * due and running ones whose lease ran out, oldest first — and record the
      * start of an attempt for each before it is handled.
      */
-    async claimEligibleRequestComps(requestName, workerId, leaseSeconds, limit) {
+    async claimEligibleRequestComps(requestName, workerId, leaseSeconds, limit, limits) {
       if (limit <= 0) return [];
       const db = requestDb(ctx, requestName);
 
@@ -591,33 +605,57 @@ export function requestCompensationMethods<TRaw>(
           eb("c.payload", "is", null).as("payload_is_null"),
           "c.forward_info",
           "c.created_at",
+          now.as("now"),
         ]);
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
-        // An attempt still open on a claimed row was abandoned: its lease ran out.
+        // An attempt still running on a claimed row was abandoned: its lease
+        // ran out.
         await run(
           tx,
           db
             .updateTable("comp_attempts_live")
-            .set({
-              manual: false,
-              code: LEASE_EXPIRED_FAILURE.code,
-              message: LEASE_EXPIRED_FAILURE.message,
-              error_type: LEASE_EXPIRED_FAILURE.errorType,
-              details: jsonb(LEASE_EXPIRED_FAILURE.details),
-              failed_at: now,
-            })
+            .set(
+              attemptEndingColumns({
+                status: "interrupted",
+                interruption: "lease_expired",
+              }),
+            )
             .where("comp_id", "in", claimed.rows.map((row) => row.id))
-            .where("failed_at", "is", null),
+            .where("status", "=", "running"),
         );
+
+        // A compensation whose earlier attempts used up the limits goes to
+        // manual without another attempt.
+        const exhausted = claimed.rows.filter((row) =>
+          limitsReached(limits, Number(row.attempt_count) - 1, row.created_at, row.now),
+        );
+        if (exhausted.length > 0) {
+          await run(
+            tx,
+            db
+              .updateTable("comp_live")
+              .set((eb) => ({
+                status: "manual",
+                attempt_count: eb("attempt_count", "-", 1),
+                lease_owner: null,
+                lease_expires_at: null,
+                manual_at: eb.fn.coalesce("manual_at", now),
+                escalation: jsonb(RETRY_LIMIT_ESCALATION),
+              }))
+              .where("id", "in", exhausted.map((row) => row.id)),
+          );
+        }
+        const started = claimed.rows.filter((row) => !exhausted.includes(row));
+        if (started.length === 0) return [];
 
         await run(
           tx,
           db.insertInto("comp_attempts_live").values(
-            claimed.rows.map((row) => ({
+            started.map((row) => ({
               comp_id: row.id,
               request_id: row.request_id,
               attempt_number: Number(row.attempt_count),
@@ -627,7 +665,7 @@ export function requestCompensationMethods<TRaw>(
           ),
         );
 
-        return claimed.rows.map((row) => ({
+        return started.map((row) => ({
           id: row.id,
           requestId: row.request_id,
           requestName,
@@ -685,7 +723,7 @@ export function requestCompensationMethods<TRaw>(
         const comp = moved.rows[0];
         if (!comp) return false;
 
-        await run(tx, moveRequestCompAttemptsToArchive(db, compId, finishedAt));
+        await archiveCompAttempts(tx, db, compId, finishedAt, { status: "succeeded" });
         await wakeOwningWorkflowForRequest(
           ctx,
           tx,
@@ -698,24 +736,27 @@ export function requestCompensationMethods<TRaw>(
     },
 
     /**
-     * Record a failed attempt and release the compensation, either for
-     * redelivery at `nextEligibleAt` or to manual handling. Returns `false`
-     * if the compensation is no longer running on that attempt.
+     * End an attempt that did not succeed and release the compensation,
+     * either for redelivery at `nextEligibleAt` or to manual handling.
+     * Returns `false` if the compensation is no longer running on that
+     * attempt.
      */
-    async recordRequestCompAttemptFailure(input) {
+    async endRequestCompAttempt(input) {
       const db = requestDb(ctx, input.requestName);
+      const manual = input.escalation !== null;
 
       const release = db
         .updateTable("comp_live")
         .set((eb) => ({
-          status: input.escalateToManual ? "manual" : "pending",
+          status: manual ? "manual" : "pending",
           lease_owner: null,
           lease_expires_at: null,
           eligible_at: input.nextEligibleAt
             ? timestamptz(input.nextEligibleAt)
             : now,
-          ...(input.escalateToManual && {
+          ...(manual && {
             manual_at: eb.fn.coalesce("manual_at", now),
+            escalation: jsonb(input.escalation),
           }),
         }))
         .where("id", "=", input.compId)
@@ -723,25 +764,19 @@ export function requestCompensationMethods<TRaw>(
         .where("attempt_count", "=", input.attemptNumber)
         .returning("id");
 
-      const markAttemptFailed = db
+      const endAttempt = db
         .updateTable("comp_attempts_live")
-        .set({
-          manual: input.escalateToManual,
-          code: input.code,
-          message: input.message,
-          error_type: input.errorType,
-          details: jsonb(input.details),
-          failed_at: now,
-        })
+        .set({ ...attemptEndingColumns(input.ending), manual })
         .where("comp_id", "=", input.compId)
-        .where("attempt_number", "=", input.attemptNumber);
+        .where("attempt_number", "=", input.attemptNumber)
+        .where("status", "=", "running");
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const released = await run(tx, release);
         if (released.rowCount === 0) return false;
-        await run(tx, markAttemptFailed);
+        await run(tx, endAttempt);
         // Eligible at once: tell the workers rather than leave it to a poll.
-        if (!input.escalateToManual && input.nextEligibleAt === null) {
+        if (!manual && input.nextEligibleAt === null) {
           await notify(tx, ctx.channels.request("ntrc", input.requestName), input.compId);
         }
         return true;
@@ -773,7 +808,7 @@ export function requestCompensationMethods<TRaw>(
 
       const comp = moved.rows[0];
       if (comp) {
-        await run(exec, moveRequestCompAttemptsToArchive(db, comp.id, finishedAt));
+        await archiveCompAttempts(exec, db, comp.id, finishedAt, { status: "cancelled", cancelReason: "skipped" });
         await wakeOwningWorkflowForRequest(
           ctx,
           exec,
@@ -797,7 +832,7 @@ export function requestCompensationMethods<TRaw>(
 
     /**
      * Hand a live compensation over to manual handling, recording the
-     * escalation as a failed attempt, and tell its handler to abort.
+     * operator's escalation on it, and tell its handler to abort.
      */
     async escalateRequestCompToManual(raw, requestName, lookup, escalation) {
       const exec = ctx.execFor(raw);
@@ -813,6 +848,7 @@ export function requestCompensationMethods<TRaw>(
             lease_owner: null,
             lease_expires_at: null,
             manual_at: eb.fn.coalesce("manual_at", now),
+            escalation: jsonb(operatorEscalation(escalation)),
           }))
           .where(column, "=", value)
           .where("status", "!=", "manual")
@@ -821,34 +857,20 @@ export function requestCompensationMethods<TRaw>(
 
       const comp = updated.rows[0];
       if (comp) {
-        const last = await run(
-          exec,
-          db
-            .selectFrom("comp_attempts_live")
-            .select((eb) => eb.fn.max("attempt_number").as("attempt_number"))
-            .where("comp_id", "=", comp.id),
-        );
         await run(
           exec,
-          db.insertInto("comp_attempts_live").values({
-            comp_id: comp.id,
-            request_id: comp.request_id,
-            attempt_number: Number(last.rows[0]?.attempt_number ?? 0) + 1,
-            manual: true,
-            code: escalation.code,
-            message: escalation.message,
-            error_type: escalation.errorType,
-            details: jsonb(escalation.details),
-            started_at: now,
-            failed_at: now,
-          }),
+          db
+            .updateTable("comp_attempts_live")
+            .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
+            .where("comp_id", "=", comp.id)
+            .where("status", "=", "running"),
         );
 
         await notify(exec, ctx.channels.request("ntrca", requestName), comp.id);
         return { status: "manual" };
       }
 
-      // An already-manual compensation keeps its escalation and attempt history.
+      // An already-manual compensation keeps its first escalation.
       const manual = await run(
         exec,
         db

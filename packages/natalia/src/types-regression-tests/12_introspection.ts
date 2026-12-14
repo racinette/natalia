@@ -37,6 +37,7 @@ import type {
   RequestCompensationTerminalStatus,
   RequestCompensationUniqueHandleExternal,
   RequestHandlerAttempt,
+  RequestHandlerAttemptWhereTemplate,
   SkipOutcome,
   StepCompensationTerminalStatus,
   StreamReaderAccessorExternal,
@@ -922,7 +923,8 @@ type _ReqCompAttemptsNs = Assert<
   IsEqual<
     typeof reqCompHandle.attempts,
     OperatorAttemptsNamespaceExternal<
-      RequestHandlerAttempt<Record<string, never>>
+      RequestHandlerAttempt<Record<string, never>>,
+      RequestHandlerAttemptWhereTemplate
     >
   >
 >;

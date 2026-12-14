@@ -77,9 +77,14 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
         await eventually(() => (aborted ? true : undefined));
         assert.equal(started, 1);
 
-        // The attempt that was cut off stays in the cancelled request's history.
+        // The attempt that was cut off stays in the cancelled request's
+        // history, ended by the cancellation.
         const request = await approveRequest(engine, "cut-off");
         assert.equal(await request.attempts.count(), 1);
+        const attempt = await request.attempts.get(1).fetchRow();
+        assert.equal(attempt?.status, "cancelled");
+        assert.equal(attempt?.cancelReason, "request_cancelled");
+        assert.ok(attempt?.endedAt instanceof Date);
       });
     });
 
@@ -187,6 +192,9 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
         assert.equal(row?.status, "cancelled");
         assert.equal(row?.cancelledReason, "workflow_ended");
         await eventually(() => (aborted ? true : undefined));
+        const attempt = await request.attempts.get(1).fetchRow();
+        assert.equal(attempt?.status, "cancelled");
+        assert.equal(attempt?.cancelReason, "request_cancelled");
       });
     });
 
@@ -198,16 +206,17 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
         await approveRequestInStatus(engine, "handover", "claimed");
       });
 
-      // The abandoned attempt is closed as failed and the request is
+      // The abandoned attempt is recorded as interrupted and the request is
       // eligible again, so the next engine runs it at once rather than after
       // the lease.
       await withEngine(driver, async (engine) => {
         const request = await approveRequest(engine, "handover");
         assert.equal((await request.fetchRow())?.status, "pending");
         const abandoned = await request.attempts.get(1).fetchRow();
-        assert.ok(abandoned && abandoned.code === null);
-        assert.equal(abandoned.type, "WorkerShutdown");
-        assert.equal(abandoned.manual, false);
+        assert.equal(abandoned?.status, "interrupted");
+        assert.equal(abandoned?.interruption, "worker_shutdown");
+        assert.equal(abandoned?.error, null);
+        assert.equal(abandoned?.manual, false);
 
         engine.requests[APPROVE].registerHandler(async () => ({ code: "next-engine" }));
         const handle = engine.workflows.approvalWorkflow.get({ key: "handover" });
@@ -530,13 +539,19 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
         assert.equal((await request.fetchRow())?.status, "resolved");
 
         const all = await request.attempts.find({
-          fields: { attemptNumber: true, code: true, message: true },
+          fields: { attemptNumber: true, status: true, error: true },
         });
         assert.deepEqual(
-          all.map((a) => a.row).slice(0, 2),
+          all.map(({ row }) => ({
+            attemptNumber: row.attemptNumber,
+            status: row.status,
+            code: row.error?.code ?? null,
+            message: row.error?.message ?? null,
+          })),
           [
-            { attemptNumber: 1, code: "Busy", message: "first" },
-            { attemptNumber: 2, code: null, message: "second" },
+            { attemptNumber: 1, status: "failed", code: "Busy", message: "first" },
+            { attemptNumber: 2, status: "failed", code: null, message: "second" },
+            { attemptNumber: 3, status: "succeeded", code: null, message: null },
           ],
         );
         assert.deepEqual(
@@ -545,8 +560,9 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
         );
 
         assert.equal(await request.attempts.count(), 3);
-        assert.equal(await request.attempts.count((a) => eq(a.code, "Busy")), 1);
-        const busy = await request.attempts.find((a) => eq(a.code, "Busy"), {
+        assert.equal(await request.attempts.count((a) => eq(a.error.code, "Busy")), 1);
+        assert.equal(await request.attempts.count((a) => eq(a.status, "succeeded")), 1);
+        const busy = await request.attempts.find((a) => eq(a.error.code, "Busy"), {
           fields: { attemptNumber: true },
         });
         assert.deepEqual(

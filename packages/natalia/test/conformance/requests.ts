@@ -140,11 +140,18 @@ export function requestScenarios(target: ConformanceTarget): void {
         assert.equal(await request.attempts.count(), 3);
         const first = await request.attempts.get(1).fetchRow();
         assert.equal(first?.attemptNumber, 1);
-        assert.equal(first?.code, null);
-        assert.equal(first?.message, "boom 1");
+        assert.equal(first?.status, "failed");
+        assert.ok(first?.endedAt instanceof Date);
+        assert.deepEqual(first?.error, {
+          code: null,
+          type: "TypeError",
+          message: "boom 1",
+          details: { status: "unspecified" },
+        });
         assert.equal(first?.manual, false);
-        assert.deepEqual(first?.details, { status: "unspecified" });
-        assert.equal(first?.code === null ? first.type : undefined, "TypeError");
+        const last = await request.attempts.get(3).fetchRow();
+        assert.equal(last?.status, "succeeded");
+        assert.equal(last?.error, null);
       });
     });
 
@@ -168,8 +175,9 @@ export function requestScenarios(target: ConformanceTarget): void {
 
         const request = await approveRequest(engine, "busy-once");
         const first = await request.attempts.get(1).fetchRow();
-        assert.equal(first?.code, "Busy");
-        assert.equal(first?.message, "slow down");
+        assert.equal(first?.status, "failed");
+        assert.equal(first?.error?.code, "Busy");
+        assert.equal(first?.error?.message, "slow down");
         assert.equal(first?.manual, false);
       });
     });
@@ -211,12 +219,21 @@ export function requestScenarios(target: ConformanceTarget): void {
         assert.ok(row?.manualAt instanceof Date);
         assert.equal(row?.response, null);
 
+        assert.deepEqual(row?.escalation, {
+          source: "handler",
+          code: "Flagged",
+          type: null,
+          message: "suspected fraud",
+          details: { ok: true, status: "serialized", result: { score: 97 } },
+        });
+
         assert.equal(await request.attempts.count(), 1);
         const attempt = await request.attempts.get(1).fetchRow();
-        assert.equal(attempt?.code, "Flagged");
-        assert.equal(attempt?.message, "suspected fraud");
+        assert.equal(attempt?.status, "failed");
+        assert.equal(attempt?.error?.code, "Flagged");
+        assert.equal(attempt?.error?.message, "suspected fraud");
         assert.equal(attempt?.manual, true);
-        assert.deepEqual(attempt?.details, {
+        assert.deepEqual(attempt?.error?.details, {
           ok: true,
           status: "serialized",
           result: { score: 97 },
@@ -246,8 +263,11 @@ export function requestScenarios(target: ConformanceTarget): void {
         const first = await request.attempts.get(1).fetchRow();
         assert.equal(first?.manual, false);
         const last = await request.attempts.get(2).fetchRow();
-        assert.equal(last?.message, "failure 2");
+        assert.equal(last?.error?.message, "failure 2");
         assert.equal(last?.manual, true);
+        const row = await request.fetchRow();
+        assert.equal(row?.escalation?.source, "retry_limit");
+        assert.equal(row?.escalation?.message, "failure 2");
       });
     });
 
@@ -266,7 +286,7 @@ export function requestScenarios(target: ConformanceTarget): void {
         const request = await approveRequest(engine, "handover");
         await eventually(async () => {
           const first = await request.attempts.get(1).fetchRow();
-          return first?.message === "first handler fails" ? true : undefined;
+          return first?.error?.message === "first handler fails" ? true : undefined;
         });
         unregister();
 
@@ -514,6 +534,11 @@ export function requestScenarios(target: ConformanceTarget): void {
         const row = await request.fetchRow();
         assert.equal(row?.status, "manual");
         assert.ok(row?.manualAt instanceof Date);
+        // The attempt that was running ends with the request's move to manual.
+        const attempt = await request.attempts.get(1).fetchRow();
+        assert.equal(attempt?.status, "cancelled");
+        assert.equal(attempt?.cancelReason, "escalated");
+        assert.ok(attempt?.endedAt instanceof Date);
 
         // The workflow keeps waiting until the request is resolved.
         assert.deepEqual(await request.resolve({ code: "after-escalation" }), {
@@ -521,6 +546,33 @@ export function requestScenarios(target: ConformanceTarget): void {
         });
         const result = await handle.wait();
         assert.equal(result.ok && result.data.code, "after-escalation");
+      });
+    });
+
+    scenario("resolving a request while its handler runs aborts the handler and ends its attempt", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        let aborted = false;
+        engine.requests[APPROVE].registerHandler(async (ctx) => {
+          ctx.signal.addEventListener("abort", () => {
+            aborted = true;
+          });
+          return untilAborted(ctx.signal);
+        });
+        const { handle } = await engine.workflows.approvalWorkflow.start(
+          { key: "overridden" },
+          NO_METADATA,
+        );
+        const request = await approveRequestInStatus(engine, "overridden", "claimed");
+
+        assert.deepEqual(await request.resolve({ code: "by-operator" }), {
+          status: "resolved",
+        });
+        await eventually(() => (aborted ? true : undefined));
+        const result = await handle.wait();
+        assert.equal(result.ok && result.data.code, "by-operator");
+        const attempt = await request.attempts.get(1).fetchRow();
+        assert.equal(attempt?.status, "cancelled");
+        assert.equal(attempt?.cancelReason, "resolved");
       });
     });
 
@@ -545,7 +597,7 @@ export function requestScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("escalateToManual records the operator's escalation in the attempt history", async (driver) => {
+    scenario("escalateToManual records the operator's escalation on the request, not as an attempt", async (driver) => {
       await withEngine(driver, async (engine) => {
         await engine.workflows.approvalWorkflow.start({ key: "noted" }, NO_METADATA);
         const request = await approveRequest(engine, "noted");
@@ -555,26 +607,19 @@ export function requestScenarios(target: ConformanceTarget): void {
           details: { score: 80 },
         });
 
-        const attempts = await request.attempts.find({
-          fields: { attemptNumber: true, code: true, message: true, manual: true, details: true },
+        assert.deepEqual((await request.fetchRow())?.escalation, {
+          source: "operator",
+          code: "Flagged",
+          type: null,
+          message: "operator intervened",
+          details: { ok: true, status: "serialized", result: { score: 80 } },
         });
-        assert.deepEqual(
-          attempts.map((a) => a.row),
-          [
-            {
-              attemptNumber: 1,
-              code: "Flagged",
-              message: "operator intervened",
-              manual: true,
-              details: { ok: true, status: "serialized", result: { score: 80 } },
-            },
-          ],
-        );
+        assert.equal(await request.attempts.count(), 0);
       });
     });
 
     scenario(
-      "escalateToManual on an already-manual request leaves its attempt history unchanged",
+      "escalateToManual on an already-manual request keeps its first escalation",
       async (driver) => {
         await withEngine(driver, async (engine) => {
           await engine.workflows.approvalWorkflow.start({ key: "re-escalated" }, NO_METADATA);
@@ -585,8 +630,9 @@ export function requestScenarios(target: ConformanceTarget): void {
           assert.deepEqual(await request.escalateToManual({ message: "second escalation" }), {
             status: "manual",
           });
-          assert.equal(await request.attempts.count(), 1);
-          assert.deepEqual((await request.fetchRow())?.manualAt, manualAt);
+          const row = await request.fetchRow();
+          assert.equal(row?.escalation?.message, "first escalation");
+          assert.deepEqual(row?.manualAt, manualAt);
         });
       },
     );

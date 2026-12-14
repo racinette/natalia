@@ -130,7 +130,9 @@ WHERE id = $workflow_id
 -- If 0 rows updated: another worker holds the run; abort it locally.
 ```
 
-Queue messages, requests and request compensations are renewed the same way, fenced on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose lease ran out first closes the attempt left open on it as failed with `error_type = 'LeaseExpired'`.
+Queue messages, requests and request compensations are renewed the same way, fenced on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose lease ran out first ends the attempt still running on it with `status = 'interrupted'` and `interruption = 'lease_expired'`. If the claiming worker's retry limits are already used up, the same transaction exhausts the row instead of starting an attempt: it moves a message to the dead letters, or a request or compensation to `manual` with an `escalation` of source `retry_limit`.
+
+Each attempt row records `status` (`running`, `succeeded`, `failed`, `interrupted`, `cancelled`), `started_at` and `ended_at`; the error columns (`code`, `message`, `error_type`, `details`) are set on a failed attempt, `interruption` on an interrupted one, and `cancel_reason` on a cancelled one. Rows are kept for every attempt, successful ones included, and move to the archive with the row they belong to. An attempt still running when its request is cancelled, resolved, escalated or skipped is ended as `cancelled` in the same transaction.
 
 ---
 

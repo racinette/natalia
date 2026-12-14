@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { defineStep, defineWorkflow, defineWorkflowHeader } from "../workflow";
-import type { ErrorValue, ExplicitError, Failure, FailureInfo } from "../types";
+import type { ErrorValue, ExplicitError, FailureInfo } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
 import { amountIdentity, idArgIdentity } from "./test-identity";
 
@@ -192,24 +192,6 @@ type _UnionDiscriminatesByCode = Assert<
 // `FailureInfo<TErrors>` is `ErrorValue<TErrors>`.
 type _FailureInfoIsErrorValue = Assert<
   IsEqual<FailureInfo<WorkflowErrorMap>, ErrorValue<WorkflowErrorMap>>
->;
-
-// =============================================================================
-// `Failure` BASE RECORD — captured single throw on retry attempts.
-// Has no `attemptNumber` field; `Attempt extends Failure` adds it (step 05).
-// =============================================================================
-
-const _failure: Failure = {
-  startedAt: new Date(),
-  failedAt: new Date(),
-  message: null,
-  type: null,
-  details: undefined,
-};
-void _failure;
-
-type _FailureDoesNotRequireAttempt = Assert<
-  "attemptNumber" extends keyof Failure ? false : true
 >;
 
 // =============================================================================

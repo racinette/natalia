@@ -1,15 +1,19 @@
-import { WORKER_LOST_FAILURE } from "../../internal/abandoned-attempts";
 import { evaluatePredicateInMemory } from "../../internal/predicate-eval";
-import type {
-  StorageBackend,
-  StorageSchemaCatalog,
-  TopicConsumerState,
-  TopicFetchedRecord,
-  WorkflowOutboundCommand,
+import {
+  RETRY_LIMIT_ERROR,
+  type AttemptEnding,
+  type StorageBackend,
+  type StorageSchemaCatalog,
+  type TopicConsumerState,
+  type TopicFetchedRecord,
+  type WorkflowOutboundCommand,
 } from "../../internal/storage-backend";
 import { deriveStableInt32 } from "../../internal/stable-hash";
 import type {
-  Attempt,
+  AttemptInterruption,
+  AttemptStatus,
+  JsonInput,
+  TopicConsumerAttempt,
   TopicConsumerRow,
   TopicConsumerStatus,
   WorkflowErrorEnvelope,
@@ -58,11 +62,10 @@ interface TopicConsumerRecord {
     toXid: number;
     toId: number;
     number: number;
-    startedAt: number;
     /** When the first attempt at this position started. */
     firstStartedAt: number;
-    /** Started and not yet failed: its outcome is not recorded. */
-    open: boolean;
+    /** Its row in `attempts`. */
+    rowId: number;
   } | null;
 }
 
@@ -74,11 +77,14 @@ interface TopicAttemptRow {
   toXid: number;
   toId: number;
   attemptNumber: number;
+  status: Exclude<AttemptStatus, "cancelled">;
+  startedAt: number;
+  endedAt: number | null;
+  /** The error fields are set when `status` is `failed`. */
   errorType: string | null;
   errorMessage: string | null;
   errorDetails: unknown;
-  startedAt: number;
-  failedAt: number;
+  interruption: AttemptInterruption | null;
 }
 
 interface TopicTables {
@@ -137,22 +143,81 @@ function mapConsumerState(row: TopicConsumerRecord): TopicConsumerState {
   };
 }
 
-function mapAttemptRow(row: TopicAttemptRow): Attempt {
+function mapAttemptRow(row: TopicAttemptRow): TopicConsumerAttempt {
   return {
     attemptNumber: row.attemptNumber,
+    status: row.status,
     startedAt: new Date(row.startedAt),
-    failedAt: new Date(row.failedAt),
-    message: row.errorMessage,
-    type: row.errorType,
-    details: jsonClone(row.errorDetails) as Attempt["details"],
+    endedAt: row.endedAt === null ? null : new Date(row.endedAt),
+    error:
+      row.status === "failed"
+        ? {
+            type: row.errorType,
+            message: row.errorMessage,
+            details: jsonClone(row.errorDetails) as JsonInput | undefined,
+          }
+        : null,
+    interruption: row.interruption,
   };
+}
+
+/** End a topic attempt row that is still running. */
+function endTopicAttemptRow(
+  row: TopicAttemptRow | undefined,
+  ending:
+    | AttemptEnding
+    | { readonly status: "succeeded" }
+    | { readonly status: "interrupted"; readonly interruption: AttemptInterruption },
+  now: number,
+): void {
+  if (!row || row.status !== "running") return;
+  row.status = ending.status;
+  row.endedAt = now;
+  if (ending.status === "failed") {
+    row.errorType = ending.errorType;
+    row.errorMessage = ending.message;
+    row.errorDetails = jsonClone(ending.details);
+  }
+  row.interruption = ending.status === "interrupted" ? ending.interruption : null;
+}
+
+/** The row of a consumer's latest attempt, if it is attempt `attemptNumber`. */
+function latestAttemptRow(
+  t: TopicTables,
+  consumer: TopicConsumerRecord,
+  attemptNumber?: number,
+): TopicAttemptRow | undefined {
+  const latest = consumer.attempt;
+  if (!latest) return undefined;
+  if (attemptNumber !== undefined && latest.number !== attemptNumber) return undefined;
+  return t.attempts.find((row) => row.id === latest.rowId);
+}
+
+/** Skip a consumer past `(toXid, toId)`, or halt it there with `error`. */
+function applyTopicDisposition(
+  consumer: TopicConsumerRecord,
+  disposition: "retry" | "skip" | "halt",
+  toXid: number,
+  toId: number,
+  error: WorkflowErrorEnvelope,
+  now: number,
+): void {
+  if (disposition === "skip") {
+    resetConsumerCursor(consumer, toXid, toId, now);
+  } else if (disposition === "halt") {
+    consumer.status = "halted";
+    consumer.lastError = jsonClone(error);
+    consumer.haltedToXid = toXid;
+    consumer.haltedToId = toId;
+    consumer.updatedAt = now;
+  }
 }
 
 function mappedAttempts(
   store: MemoryStore,
   topicName: string,
   consumerName: string,
-): Attempt[] {
+): TopicConsumerAttempt[] {
   return topicTables(store, topicName)
     .attempts.filter((row) => row.consumerName === consumerName)
     .map(mapAttemptRow);
@@ -215,7 +280,7 @@ type TopicOps = Pick<
   | "checkAndHandleTopicOffsetExpiry"
   | "fetchNextTopicRecords"
   | "commitTopicConsumerCursor"
-  | "recordTopicConsumerAttemptFailure"
+  | "endTopicConsumerAttempt"
   | "startTopicConsumerAttempt"
   | "skipTopicConsumer"
   | "deleteTopicConsumer"
@@ -268,7 +333,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
 
     async findTopicAttempts(raw, topicName, consumerName, query) {
       await store.enter(raw);
-      const idOf = new Map<Attempt, number>();
+      const idOf = new Map<TopicConsumerAttempt, number>();
       for (const stored of topicTables(store, topicName).attempts) {
         if (stored.consumerName === consumerName) {
           idOf.set(mapAttemptRow(stored), stored.id);
@@ -437,9 +502,17 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       };
     },
 
-    async commitTopicConsumerCursor(topicName, consumerName, xid, id) {
+    async commitTopicConsumerCursor(topicName, consumerName, xid, id, succeededAttempt) {
       await store.enter();
-      const consumer = topicTables(store, topicName).consumers.get(consumerName);
+      const t = topicTables(store, topicName);
+      const consumer = t.consumers.get(consumerName);
+      if (consumer && succeededAttempt !== null) {
+        endTopicAttemptRow(
+          latestAttemptRow(t, consumer, succeededAttempt),
+          { status: "succeeded" },
+          store.nowMs(),
+        );
+      }
       const nextXid = Number(xid);
       if (
         !consumer ||
@@ -461,85 +534,106 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       if (!consumer) return null;
 
       const now = store.nowMs();
+      // An attempt still running was abandoned by a worker that stopped
+      // without recording an outcome.
+      endTopicAttemptRow(
+        latestAttemptRow(t, consumer),
+        { status: "interrupted", interruption: "worker_lost" },
+        now,
+      );
+
       const fromXid = Number(input.fromXid);
+      const toXid = Number(input.toXid);
       const previous = consumer.attempt;
       const samePosition =
         previous !== null &&
         previous.fromXid === fromXid &&
         previous.fromId === input.fromId;
-      if (previous && samePosition && previous.open) {
-        t.attempts.push({
-          id: store.nextSeq(`topic:${input.topicName}:attempt_id`),
-          consumerName: input.consumerName,
-          fromXid: previous.fromXid,
-          fromId: previous.fromId,
-          toXid: previous.toXid,
-          toId: previous.toId,
-          attemptNumber: previous.number,
-          errorType: WORKER_LOST_FAILURE.errorType,
-          errorMessage: WORKER_LOST_FAILURE.message,
-          errorDetails: jsonClone(WORKER_LOST_FAILURE.details),
-          startedAt: previous.startedAt,
-          failedAt: now,
-        });
-      }
+      const attemptsSoFar = previous && samePosition ? previous.number : 0;
       const firstStartedAt =
         previous && samePosition ? previous.firstStartedAt : now;
+
+      const { maxAttempts, totalTimeoutSeconds } = input.limits;
+      const exhausted =
+        attemptsSoFar >= 1 &&
+        ((maxAttempts !== null && attemptsSoFar >= maxAttempts) ||
+          (totalTimeoutSeconds !== null &&
+            now - firstStartedAt >= totalTimeoutSeconds * 1000));
+      if (exhausted) {
+        applyTopicDisposition(
+          consumer,
+          input.onRetriesExhausted,
+          toXid,
+          input.toId,
+          RETRY_LIMIT_ERROR,
+          now,
+        );
+        return { kind: "exhausted", disposition: input.onRetriesExhausted };
+      }
+
+      const rowId = store.nextSeq(`topic:${input.topicName}:attempt_id`);
+      const attemptNumber = attemptsSoFar + 1;
+      t.attempts.push({
+        id: rowId,
+        consumerName: input.consumerName,
+        fromXid,
+        fromId: input.fromId,
+        toXid,
+        toId: input.toId,
+        attemptNumber,
+        status: "running",
+        startedAt: now,
+        endedAt: null,
+        errorType: null,
+        errorMessage: null,
+        errorDetails: undefined,
+        interruption: null,
+      });
       consumer.attempt = {
         fromXid,
         fromId: input.fromId,
-        toXid: Number(input.toXid),
+        toXid,
         toId: input.toId,
-        number: previous && samePosition ? previous.number + 1 : 1,
-        startedAt: now,
+        number: attemptNumber,
         firstStartedAt,
-        open: true,
+        rowId,
       };
       return {
-        attemptNumber: consumer.attempt.number,
+        kind: "started",
+        attemptNumber,
         startedAt: new Date(now),
         elapsedMs: now - firstStartedAt,
       };
     },
 
-    async recordTopicConsumerAttemptFailure(input) {
+    async endTopicConsumerAttempt(input) {
       await store.enter();
       const t = topicTables(store, input.topicName);
       const consumer = t.consumers.get(input.consumerName);
       if (!consumer) return false;
 
       const now = store.nowMs();
-      if (consumer.attempt && consumer.attempt.number === input.attemptNumber) {
-        consumer.attempt.open = false;
-      }
-      const toXid = Number(input.toXid);
-      t.attempts.push({
-        id: store.nextSeq(`topic:${input.topicName}:attempt_id`),
-        consumerName: input.consumerName,
-        fromXid: Number(input.fromXid),
-        fromId: input.fromId,
-        toXid,
-        toId: input.toId,
-        attemptNumber: input.attemptNumber,
-        errorType: input.errorType,
-        errorMessage: input.errorMessage,
-        errorDetails: jsonClone(input.errorDetails),
-        startedAt: input.startedAt.getTime(),
-        failedAt: now,
-      });
-
-      if (input.disposition === "skip") {
-        resetConsumerCursor(consumer, toXid, input.toId, now);
-      } else if (input.disposition === "halt") {
-        consumer.status = "halted";
-        consumer.lastError = jsonClone<WorkflowErrorEnvelope>({
-          type: input.errorType,
-          message: input.errorMessage,
-          details: input.errorDetails as WorkflowErrorEnvelope["details"],
-        });
-        consumer.haltedToXid = toXid;
-        consumer.haltedToId = input.toId;
-        consumer.updatedAt = now;
+      endTopicAttemptRow(
+        latestAttemptRow(t, consumer, input.attemptNumber),
+        input.ending,
+        now,
+      );
+      const batch = consumer.attempt;
+      if (batch && batch.number === input.attemptNumber) {
+        applyTopicDisposition(
+          consumer,
+          input.disposition,
+          batch.toXid,
+          batch.toId,
+          input.ending.status === "failed"
+            ? {
+                type: input.ending.errorType,
+                message: input.ending.message,
+                details: input.ending.details as WorkflowErrorEnvelope["details"],
+              }
+            : RETRY_LIMIT_ERROR,
+          now,
+        );
       }
       return true;
     },

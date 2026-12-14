@@ -30,10 +30,8 @@ export function deadLetterScenarios(target: ConformanceTarget): void {
           sort: [{ path: "attemptNumber", direction: "asc" }],
           fields: {
             attemptNumber: true,
-            code: true,
-            message: true,
-            type: true,
-            details: true,
+            status: true,
+            error: true,
             deadLetter: true,
           },
         });
@@ -41,10 +39,13 @@ export function deadLetterScenarios(target: ConformanceTarget): void {
           attempts.map((a) => a.row),
           [1, 2, 3].map((n) => ({
             attemptNumber: n,
-            code: null,
-            message: `boom ${n}`,
-            type: "TypeError",
-            details: { status: "unspecified" },
+            status: "failed",
+            error: {
+              code: null,
+              type: "TypeError",
+              message: `boom ${n}`,
+              details: { status: "unspecified" },
+            },
             deadLetter: n === 3,
           })),
         );
@@ -64,20 +65,20 @@ export function deadLetterScenarios(target: ConformanceTarget): void {
         await enqueue(engine, "attempt-ids", [{ id: "a" }]);
         const deadLetter = await onlyDeadLetter(engine);
         const found = await deadLetter.attempts.find({
-          fields: { attemptNumber: true, message: true },
+          fields: { attemptNumber: true, error: true },
         });
         assert.equal(found.length, 3);
         for (const attempt of found) {
           const row = await deadLetter.attempts.get(attempt.id).fetchRow();
           assert.equal(row?.attemptNumber, attempt.row.attemptNumber);
-          assert.equal(row?.message, attempt.row.message);
+          assert.deepEqual(row?.error, attempt.row.error);
           assert.deepEqual(await attempt.fetchRow(), row);
         }
         const failed = await deadLetter.attempts.find(({ attemptNumber }) =>
           eq(attemptNumber, 2),
         );
         assert.equal(failed.length, 1);
-        assert.equal((await failed[0]!.fetchRow())?.message, "boom 2");
+        assert.equal((await failed[0]!.fetchRow())?.error?.message, "boom 2");
         assert.equal(await deadLetter.attempts.get(99).fetchRow(), undefined);
       });
     });

@@ -8,9 +8,12 @@ import {
   defineWorkflow,
 } from "../workflow";
 import type {
-  Attempt,
+  AttemptErrorWhereTemplate,
+  AttemptFailure,
+  StepAttempt,
   AttemptHandle,
-  AttemptWhereTemplate,
+  RequestAttemptCancelReason,
+  StepAttemptWhereTemplate,
   CompensationBlockRow,
   CompensationId,
   CompensationInfo,
@@ -113,13 +116,13 @@ const chargeStep = defineStep({
         type _CompletedAttempts = Assert<
           IsEqual<
             typeof ctx.info.attempts,
-            HandlerAttemptsReadNamespace<Attempt>
+            HandlerAttemptsReadNamespace<StepAttempt>
           >
         >;
         void (0 as unknown as _CompletedAttempts);
 
         const rows = await ctx.info.attempts.find({
-          fields: { attemptNumber: true, type: true },
+          fields: { attemptNumber: true, status: true, error: true },
         });
         void rows[0]?.attemptNumber;
       }
@@ -164,14 +167,30 @@ declare const workflowHandle: WorkflowHandleExternal<typeof aiuWorkflow>;
 // ROW TYPES + WHERE TEMPLATES
 // =============================================================================
 
-declare const _attemptRow: Attempt;
+declare const _attemptRow: StepAttempt;
 type _AttemptFields = Assert<
   IsEqual<
-    keyof Attempt,
-    "attemptNumber" | "startedAt" | "failedAt" | "message" | "type" | "details"
+    keyof StepAttempt,
+    | "attemptNumber"
+    | "status"
+    | "startedAt"
+    | "endedAt"
+    | "error"
+    | "interruption"
+    | "cancelReason"
   >
 >;
-type _AttemptWhere = Assert<IsEqual<AttemptWhereTemplate, Attempt>>;
+type _AttemptStatus = Assert<
+  IsEqual<
+    StepAttempt["status"],
+    "running" | "succeeded" | "failed" | "interrupted" | "cancelled"
+  >
+>;
+// An attempt is not a failure: its error is absent unless it failed.
+type _AttemptError = Assert<
+  IsEqual<StepAttempt["error"], AttemptFailure | null>
+>;
+type _AttemptWhere = Assert<IsEqual<StepAttemptWhereTemplate, StepAttempt>>;
 
 declare const _requestAttempt: RequestHandlerAttempt<_ForwardErrors>;
 type _RequestAttemptHasAttempt = Assert<
@@ -180,10 +199,23 @@ type _RequestAttemptHasAttempt = Assert<
 type _RequestAttemptHasManual = Assert<
   "manual" extends keyof typeof _requestAttempt ? true : false
 >;
+type _RequestAttemptCancelReason = Assert<
+  IsEqual<
+    (typeof _requestAttempt)["cancelReason"],
+    RequestAttemptCancelReason | null
+  >
+>;
+// Queries see every error kind's fields; rows keep the declared/unhandled split.
 type _RequestAttemptWhere = Assert<
   IsEqual<
-    RequestHandlerAttemptWhereTemplate<_ForwardErrors>,
-    RequestHandlerAttempt<_ForwardErrors>
+    keyof RequestHandlerAttemptWhereTemplate,
+    keyof RequestHandlerAttempt<_ForwardErrors>
+  >
+>;
+type _RequestAttemptWhereError = Assert<
+  IsEqual<
+    RequestHandlerAttemptWhereTemplate["error"],
+    AttemptErrorWhereTemplate | null
   >
 >;
 
@@ -195,12 +227,13 @@ type _QueueAttemptHasDeadLetter = Assert<
   "deadLetter" extends keyof typeof _queueAttempt ? true : false
 >;
 type _QueueAttemptWhere = Assert<
+  IsEqual<keyof QueueHandlerAttemptWhereTemplate, keyof typeof _queueAttempt>
+>;
+// Queue attempts are never cancelled.
+type _QueueAttemptStatus = Assert<
   IsEqual<
-    QueueHandlerAttemptWhereTemplate<{
-      ProviderDown: true;
-      Rejected: z.ZodObject<{ reason: z.ZodString }>;
-    }>,
-    typeof _queueAttempt
+    (typeof _queueAttempt)["status"],
+    "running" | "succeeded" | "failed" | "interrupted"
   >
 >;
 
@@ -226,36 +259,36 @@ type _HaltRecordFields = Assert<
 // HANDLER-RUNTIME ATTEMPT READ NAMESPACE — every method + overload.
 // =============================================================================
 
-declare const handlerAttempts: HandlerAttemptsReadNamespace<Attempt>;
+declare const handlerAttempts: HandlerAttemptsReadNamespace<StepAttempt>;
 
 async function _exerciseHandlerAttemptsNamespace(): Promise<void> {
   const _byNumber = await handlerAttempts.get(1);
-  type _Get = Assert<IsEqual<typeof _byNumber, Attempt | undefined>>;
+  type _Get = Assert<IsEqual<typeof _byNumber, StepAttempt | undefined>>;
 
   const _byNumberMasked = await handlerAttempts.get(1, {
-    type: true,
+    status: true,
     attemptNumber: true,
   });
   type _GetMasked = Assert<
     IsEqual<
       typeof _byNumberMasked,
-      Pick<Attempt, "type" | "attemptNumber"> | undefined
+      Pick<StepAttempt, "status" | "attemptNumber"> | undefined
     >
   >;
 
   const _filtered = await handlerAttempts.find(({ attemptNumber }) =>
     gt(attemptNumber, 1),
   );
-  type _FindFiltered = Assert<IsEqual<typeof _filtered, readonly Attempt[]>>;
+  type _FindFiltered = Assert<IsEqual<typeof _filtered, readonly StepAttempt[]>>;
 
   const _filteredMasked = await handlerAttempts.find(
-    ({ type }) => eq(type, "NetworkError"),
-    { fields: { message: true, failedAt: true } },
+    ({ error }) => eq(error.type, "NetworkError"),
+    { fields: { error: true, endedAt: true } },
   );
   type _FindMasked = Assert<
     IsEqual<
       typeof _filteredMasked,
-      readonly Pick<Attempt, "message" | "failedAt">[]
+      readonly Pick<StepAttempt, "error" | "endedAt">[]
     >
   >;
 
@@ -263,24 +296,24 @@ async function _exerciseHandlerAttemptsNamespace(): Promise<void> {
     sort: [{ path: "attemptNumber", direction: "desc" }],
     limit: 3,
   });
-  type _FindMany = Assert<IsEqual<typeof _many, readonly Attempt[]>>;
+  type _FindMany = Assert<IsEqual<typeof _many, readonly StepAttempt[]>>;
 
   const _manyMasked = await handlerAttempts.find({
-    fields: { type: true },
+    fields: { status: true },
     sort: [{ path: "attemptNumber", direction: "asc" }],
   });
   type _FindManyMasked = Assert<
-    IsEqual<typeof _manyMasked, readonly Pick<Attempt, "type">[]>
+    IsEqual<typeof _manyMasked, readonly Pick<StepAttempt, "status">[]>
   >;
 
   const _viaTrue = await handlerAttempts.find(whereTrue);
-  type _ViaTrue = Assert<IsEqual<typeof _viaTrue, readonly Attempt[]>>;
+  type _ViaTrue = Assert<IsEqual<typeof _viaTrue, readonly StepAttempt[]>>;
 
   const _unscoped = await handlerAttempts.find();
-  type _UnscopedFind = Assert<IsEqual<typeof _unscoped, readonly Attempt[]>>;
+  type _UnscopedFind = Assert<IsEqual<typeof _unscoped, readonly StepAttempt[]>>;
 
   for (const row of await handlerAttempts.find()) {
-    type _IterRow = Assert<IsEqual<typeof row, Attempt>>;
+    type _IterRow = Assert<IsEqual<typeof row, StepAttempt>>;
     void row.attemptNumber;
   }
 
@@ -301,18 +334,19 @@ async function _exerciseHandlerAttemptsNamespace(): Promise<void> {
 void _exerciseHandlerAttemptsNamespace;
 
 declare const handlerRequestAttempts: HandlerAttemptsReadNamespace<
-  RequestHandlerAttempt<_ForwardErrors>
+  RequestHandlerAttempt<_ForwardErrors>,
+  RequestHandlerAttemptWhereTemplate
 >;
 
 async function _exerciseHandlerRequestAttempts(): Promise<void> {
   const _rows = await handlerRequestAttempts.find(
-    ({ code, manual }) => and(eq(manual, true), eq(code, "ForwardFail")),
-    { fields: { message: true, code: true } },
+    ({ error, manual }) => and(eq(manual, true), eq(error.code, "ForwardFail")),
+    { fields: { status: true, error: true } },
   );
   type _Row = Assert<
     IsEqual<
       (typeof _rows)[number],
-      Pick<RequestHandlerAttempt<_ForwardErrors>, "message" | "code">
+      Pick<RequestHandlerAttempt<_ForwardErrors>, "status" | "error">
     >
   >;
   void (0 as unknown as _Row);
@@ -323,29 +357,29 @@ void _exerciseHandlerRequestAttempts;
 // OPERATOR ATTEMPT NAMESPACE — every method + overload + AttemptHandle.
 // =============================================================================
 
-declare const operatorAttempts: OperatorAttemptsNamespaceExternal<Attempt>;
+declare const operatorAttempts: OperatorAttemptsNamespaceExternal<StepAttempt>;
 
 async function _exerciseOperatorAttemptsNamespace(): Promise<void> {
   const syncHandle = operatorAttempts.get(3);
-  type _SyncGet = Assert<IsEqual<typeof syncHandle, AttemptHandle<Attempt>>>;
+  type _SyncGet = Assert<IsEqual<typeof syncHandle, AttemptHandle<StepAttempt>>>;
 
   // @ts-expect-error get is identity-only; prefetch via find fields
-  void operatorAttempts.get(3, { type: true, message: true });
+  void operatorAttempts.get(3, { status: true, error: true });
 
   const _handlesByQuery = await operatorAttempts.find(({ attemptNumber }) =>
     eq(attemptNumber, 2),
   );
   type _FindHandles = Assert<
-    IsEqual<typeof _handlesByQuery, readonly AttemptHandle<Attempt>[]>
+    IsEqual<typeof _handlesByQuery, readonly AttemptHandle<StepAttempt>[]>
   >;
 
   const _handlesWithRow = await operatorAttempts.find({
-    fields: { failedAt: true },
+    fields: { endedAt: true },
   });
   type _FindWithRow = Assert<
     IsEqual<
       (typeof _handlesWithRow)[number],
-      HandleWithRow<AttemptHandle<Attempt>, Pick<Attempt, "failedAt">>
+      HandleWithRow<AttemptHandle<StepAttempt>, Pick<StepAttempt, "endedAt">>
     >
   >;
 
@@ -353,24 +387,24 @@ async function _exerciseOperatorAttemptsNamespace(): Promise<void> {
     limit: 5,
   });
   type _FindHandlesLimited = Assert<
-    IsEqual<typeof _handles, readonly AttemptHandle<Attempt>[]>
+    IsEqual<typeof _handles, readonly AttemptHandle<StepAttempt>[]>
   >;
 
   const _handlesWithRow2 = await operatorAttempts.find({
-    fields: { type: true },
+    fields: { status: true },
   });
   type _FindManyWithRow = Assert<
     IsEqual<
       (typeof _handlesWithRow2)[number],
-      HandleWithRow<AttemptHandle<Attempt>, Pick<Attempt, "type">>
+      HandleWithRow<AttemptHandle<StepAttempt>, Pick<StepAttempt, "status">>
     >
   >;
 
   for (const handle of await operatorAttempts.find()) {
-    type _IterHandle = Assert<IsEqual<typeof handle, AttemptHandle<Attempt>>>;
+    type _IterHandle = Assert<IsEqual<typeof handle, AttemptHandle<StepAttempt>>>;
     const _row = await handle.fetchRow({ fields: { startedAt: true } });
     type _Fetch = Assert<
-      IsEqual<typeof _row, Pick<Attempt, "startedAt"> | undefined>
+      IsEqual<typeof _row, Pick<StepAttempt, "startedAt"> | undefined>
     >;
     void (0 as unknown as _Fetch);
   }
@@ -379,7 +413,7 @@ async function _exerciseOperatorAttemptsNamespace(): Promise<void> {
   type _Count = Assert<IsEqual<typeof _total, number>>;
 
   type _EntityHandleAlias = Assert<
-    IsEqual<AttemptHandle<Attempt>, EntityHandle<Attempt, number>>
+    IsEqual<AttemptHandle<StepAttempt>, EntityHandle<StepAttempt, number>>
   >;
   void (0 as unknown as _EntityHandleAlias);
 
@@ -390,7 +424,7 @@ async function _exerciseOperatorAttemptsNamespace(): Promise<void> {
     fields: { attemptNumber: true },
   });
   type _FetchRowMasked = Assert<
-    IsEqual<typeof _freshRow, Pick<Attempt, "attemptNumber"> | undefined>
+    IsEqual<typeof _freshRow, Pick<StepAttempt, "attemptNumber"> | undefined>
   >;
   void (0 as unknown as _FetchRowMasked);
 }
@@ -503,15 +537,16 @@ async function _exerciseForwardRequestHandles(): Promise<void> {
     IsEqual<
       typeof compHandle.attempts,
       OperatorAttemptsNamespaceExternal<
-        RequestHandlerAttempt<InferRequestErrors<typeof compensableRequest>>
+        RequestHandlerAttempt<InferRequestErrors<typeof compensableRequest>>,
+        RequestHandlerAttemptWhereTemplate
       >
     >
   >;
   void (0 as unknown as _ForwardAttemptsNs);
 
   await compHandle.attempts.find(
-    ({ code }) => eq(code, "ForwardFail"),
-    { fields: { manual: true, message: true } },
+    ({ error }) => eq(error.code, "ForwardFail"),
+    { fields: { manual: true, error: true } },
   );
 
   await compHandle.compensation.fetchRow({
@@ -536,14 +571,15 @@ async function _exerciseForwardRequestHandles(): Promise<void> {
       OperatorAttemptsNamespaceExternal<
         RequestHandlerAttempt<
           InferRequestCompensationErrors<typeof compensableRequest>
-        >
+        >,
+        RequestHandlerAttemptWhereTemplate
       >
     >
   >;
   void (0 as unknown as _CompAttemptsUseCompErrors);
 
   await compHandle.compensation.attempts.find(
-    ({ code }) => eq(code, "CompFail"),
+    ({ error }) => eq(error.code, "CompFail"),
   );
 
   const plainId = "req-2" as RequestId<"aiuPlainRequest">;
@@ -573,7 +609,8 @@ type _CompletedHasResponse = Assert<
   Extract<_ForwardInfoCompleted, { status: "completed" }> extends {
     response: { ok: boolean };
     attempts: HandlerAttemptsReadNamespace<
-      RequestHandlerAttempt<InferRequestErrors<typeof compensableRequest>>
+      RequestHandlerAttempt<InferRequestErrors<typeof compensableRequest>>,
+      RequestHandlerAttemptWhereTemplate
     >;
   }
     ? true
@@ -597,7 +634,8 @@ type _ForwardInfoCancelledAttempts = Assert<
   IsEqual<
     _ForwardInfoCancelled["attempts"],
     HandlerAttemptsReadNamespace<
-      RequestHandlerAttempt<InferRequestErrors<typeof compensableRequest>>
+      RequestHandlerAttempt<InferRequestErrors<typeof compensableRequest>>,
+      RequestHandlerAttemptWhereTemplate
     >
   >
 >;
@@ -622,7 +660,7 @@ client.requests.aiuCompensableRequest.registerHandler(
         if (ctx.forward.status === "completed") {
           void ctx.forward.response.ok;
           await ctx.forward.attempts.find({
-            fields: { code: true },
+            fields: { error: true },
           });
           return { undone: !ctx.forward.response.ok };
         }
@@ -664,7 +702,8 @@ async function _exerciseDeadLetterAttempts(): Promise<void> {
     IsEqual<
       typeof handle.attempts,
       OperatorAttemptsNamespaceExternal<
-        QueueHandlerAttempt<InferRequestErrors<typeof emailQueue>>
+        QueueHandlerAttempt<InferRequestErrors<typeof emailQueue>>,
+        QueueHandlerAttemptWhereTemplate
       >
     >
   >;
@@ -747,7 +786,7 @@ type _StepCompInfoCompleted = Extract<
 type _StepCompInfoAttempts = Assert<
   IsEqual<
     _StepCompInfoCompleted["attempts"],
-    HandlerAttemptsReadNamespace<Attempt>
+    HandlerAttemptsReadNamespace<StepAttempt>
   >
 >;
 
@@ -758,7 +797,7 @@ type _StepCompInfoCancelled = Extract<
 type _StepCancelledAttempts = Assert<
   IsEqual<
     _StepCompInfoCancelled["attempts"],
-    HandlerAttemptsReadNamespace<Attempt>
+    HandlerAttemptsReadNamespace<StepAttempt>
   >
 >;
 type _StepCancelledReason = Assert<
@@ -814,7 +853,7 @@ async function _exerciseClientCompensationNamespaces(): Promise<void> {
     void found.id;
     await found.fetchRow({ fields: { status: true } });
     await found.attempts.find(
-      ({ code }) => eq(code, "CompFail"),
+      ({ error }) => eq(error.code, "CompFail"),
     );
   }
 

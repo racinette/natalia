@@ -92,7 +92,7 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
             reason:
               ctx.info.status === "cancelled" ? ctx.info.reason : undefined,
             attemptCount: count,
-            firstMsg: first?.message,
+            firstMsg: first?.error?.message,
             latestAttemptNum: filtered[0]?.attemptNumber,
           });
           return { reconciled: true };
@@ -1009,7 +1009,8 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
         const retryAttCount = await retriedReqs[0]!.attempts.count();
         assert.equal(retryAttCount, 2);
         const att1 = await retriedReqs[0]!.attempts.get(1).fetchRow();
-        assert.equal(att1?.code, "rateLimited");
+        assert.equal(att1?.status, "failed");
+        assert.equal(att1?.error?.code, "rateLimited");
         assert.equal(att1?.manual, false);
 
         // 3. Handler throws { manual: true } -> parks at manual -> adoptSession atomic resolve!
@@ -1034,10 +1035,10 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
         });
         assert.ok(manualReq);
         const manualAtt = await manualReq.attempts.get(1).fetchRow();
-        assert.equal(manualAtt?.code, "fraudFlag");
+        assert.equal(manualAtt?.error?.code, "fraudFlag");
         assert.equal(manualAtt?.manual, true);
-        if (manualAtt?.code === "fraudFlag") {
-          assert.deepEqual(manualAtt.details, {
+        if (manualAtt?.error?.code === "fraudFlag") {
+          assert.deepEqual(manualAtt.error.details, {
             ok: true,
             status: "serialized",
             result: { score: 97 },
@@ -1379,10 +1380,10 @@ describe("Slice 4 — Compensations (steps & child sagas) and requests", () => {
         const compAttCount = await compHandle.attempts.count();
         assert.equal(compAttCount, 2);
         const compAtt2 = await compHandle.attempts.get(2).fetchRow();
-        assert.equal(compAtt2?.code, "seatLockBusy");
+        assert.equal(compAtt2?.error?.code, "seatLockBusy");
         assert.equal(compAtt2?.manual, true);
-        if (compAtt2?.code === "seatLockBusy") {
-          assert.deepEqual(compAtt2.details, {
+        if (compAtt2?.error?.code === "seatLockBusy") {
+          assert.deepEqual(compAtt2.error.details, {
             ok: true,
             status: "serialized",
             result: { lockId: "L-7" },

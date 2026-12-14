@@ -1,8 +1,4 @@
 import { randomUUID } from "node:crypto";
-import {
-  RETRIES_EXHAUSTED_FAILURE,
-  WORKER_SHUTDOWN_FAILURE,
-} from "./abandoned-attempts";
 import type {
   HandlerAttemptFindOptions,
   HandlerAttemptsReadNamespace,
@@ -12,6 +8,7 @@ import type {
   RequestHandlerRetryPolicy,
   RequestCompensationRetryOptions,
   StorageDriver,
+  RequestEscalation,
 } from "../types";
 import { RequestHandlerDeclaredError } from "../types/results";
 import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
@@ -275,29 +272,15 @@ export function startRequestHandlerWorker<TRaw>(params: {
   // --- Forward request runner ---
   // A claim this worker abandons at shutdown is handed back at once
   // instead of waiting out its lease.
-  /**
-   * Whether the retry limit was already reached before `attemptNumber`
-   * started: every earlier attempt, interrupted ones included, counts.
-   */
-  const limitReachedBefore = (
-    attemptNumber: number,
-    createdAt: Date,
-    maxAttempts: number | null,
-    totalTimeoutSeconds: number | undefined,
-  ): boolean =>
-    (maxAttempts !== null && attemptNumber > maxAttempts) ||
-    (totalTimeoutSeconds !== undefined &&
-      attemptNumber > 1 &&
-      clock.now() - createdAt.getTime() >= totalTimeoutSeconds * 1000);
-
   const releaseForwardClaim = (task: ClaimedRequestTask): Promise<void> =>
     backend
-      .recordRequestAttemptFailure({
+      .endRequestAttempt({
         requestName: requestMeta.name,
         requestId: task.id,
         attemptNumber: task.attemptNumber,
-        escalateToManual: false,
-        ...WORKER_SHUTDOWN_FAILURE,
+        ending: { status: "interrupted", interruption: "worker_shutdown" },
+        escalation: null,
+        nextEligibleAt: null,
       })
       .then(
         () => undefined,
@@ -315,20 +298,6 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
     const totalTimeoutSeconds = policy.totalTimeoutSeconds;
-
-    // An interrupted attempt used up the limit: escalate without running.
-    if (
-      limitReachedBefore(task.attemptNumber, task.createdAt, maxAttempts, totalTimeoutSeconds)
-    ) {
-      await backend.recordRequestAttemptFailure({
-        requestName: requestMeta.name,
-        requestId: task.id,
-        attemptNumber: task.attemptNumber,
-        escalateToManual: true,
-        ...RETRIES_EXHAUSTED_FAILURE,
-      });
-      return;
-    }
 
     let timedOutPerAttempt = false;
     const timers: ClockTimerHandle[] = [];
@@ -431,10 +400,19 @@ export function startRequestHandlerWorker<TRaw>(params: {
       const exceededTotalTimeout =
         totalTimeoutSeconds !== undefined &&
         clock.now() - task.createdAt.getTime() >= totalTimeoutSeconds * 1000;
-      const escalateToManual =
-        (isDeclared && err.manual) ||
-        exhaustedAttempts ||
-        exceededTotalTimeout;
+      const failure = {
+        code: attemptCode,
+        type: attemptType,
+        message: attemptMessage,
+        details: attemptDetails,
+      };
+      const escalation: RequestEscalation | null =
+        isDeclared && err.manual
+          ? { source: "handler", ...failure }
+          : exhaustedAttempts || exceededTotalTimeout
+            ? { source: "retry_limit", ...failure }
+            : null;
+      const escalateToManual = escalation !== null;
 
       const backoffSecs = Math.min(
         maxIntervalSeconds,
@@ -444,15 +422,18 @@ export function startRequestHandlerWorker<TRaw>(params: {
         ? null
         : new Date(clock.now() + Math.max(0, backoffSecs) * 1000);
 
-      await backend.recordRequestAttemptFailure({
+      await backend.endRequestAttempt({
         requestName: requestMeta.name,
         requestId: task.id,
         attemptNumber: task.attemptNumber,
-        escalateToManual,
-        code: attemptCode,
-        message: attemptMessage,
-        errorType: attemptType,
-        details: attemptDetails,
+        ending: {
+          status: "failed",
+          code: attemptCode,
+          message: attemptMessage,
+          errorType: attemptType,
+          details: attemptDetails,
+        },
+        escalation,
         nextEligibleAt,
       });
 
@@ -479,11 +460,16 @@ export function startRequestHandlerWorker<TRaw>(params: {
         const available = maxConcurrent - activeForward.size;
         if (available <= 0 || stopped) return;
 
+        const policy = options?.retryPolicy;
         const claimed = await backend.claimEligibleRequests(
           requestMeta.name,
           workerId,
           leaseSeconds,
           available,
+          {
+            maxAttempts: policy?.maxAttempts ?? null,
+            totalTimeoutSeconds: policy?.totalTimeoutSeconds ?? null,
+          },
         );
         for (const [index, task] of claimed.entries()) {
           if (stopped) {
@@ -534,12 +520,13 @@ export function startRequestHandlerWorker<TRaw>(params: {
   // instead of waiting out its lease.
   const releaseCompClaim = (task: ClaimedRequestCompTask): Promise<void> =>
     backend
-      .recordRequestCompAttemptFailure({
+      .endRequestCompAttempt({
         requestName: requestMeta.name,
         compId: task.id,
         attemptNumber: task.attemptNumber,
-        escalateToManual: false,
-        ...WORKER_SHUTDOWN_FAILURE,
+        ending: { status: "interrupted", interruption: "worker_shutdown" },
+        escalation: null,
+        nextEligibleAt: null,
       })
       .then(
         () => undefined,
@@ -558,25 +545,6 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
     const totalTimeoutSeconds = policy.totalTimeoutSeconds;
-
-    // An interrupted attempt used up the limit: escalate without running.
-    if (
-      limitReachedBefore(
-        task.attemptNumber,
-        task.createdAt,
-        maxAttempts ?? null,
-        totalTimeoutSeconds,
-      )
-    ) {
-      await backend.recordRequestCompAttemptFailure({
-        requestName: requestMeta.name,
-        compId: task.id,
-        attemptNumber: task.attemptNumber,
-        escalateToManual: true,
-        ...RETRIES_EXHAUSTED_FAILURE,
-      });
-      return;
-    }
 
     let timedOutPerAttempt = false;
     const timers: ClockTimerHandle[] = [];
@@ -706,10 +674,19 @@ export function startRequestHandlerWorker<TRaw>(params: {
       const exceededTotalTimeout =
         totalTimeoutSeconds !== undefined &&
         clock.now() - task.createdAt.getTime() >= totalTimeoutSeconds * 1000;
-      const escalateToManual =
-        (isDeclared && err.manual) ||
-        exhaustedAttempts ||
-        exceededTotalTimeout;
+      const failure = {
+        code: attemptCode,
+        type: attemptType,
+        message: attemptMessage,
+        details: attemptDetails,
+      };
+      const escalation: RequestEscalation | null =
+        isDeclared && err.manual
+          ? { source: "handler", ...failure }
+          : exhaustedAttempts || exceededTotalTimeout
+            ? { source: "retry_limit", ...failure }
+            : null;
+      const escalateToManual = escalation !== null;
 
       const backoffSecs = Math.min(
         maxIntervalSeconds,
@@ -719,15 +696,18 @@ export function startRequestHandlerWorker<TRaw>(params: {
         ? null
         : new Date(clock.now() + Math.max(0, backoffSecs) * 1000);
 
-      await backend.recordRequestCompAttemptFailure({
+      await backend.endRequestCompAttempt({
         requestName: requestMeta.name,
         compId: task.id,
         attemptNumber: task.attemptNumber,
-        escalateToManual,
-        code: attemptCode,
-        message: attemptMessage,
-        errorType: attemptType,
-        details: attemptDetails,
+        ending: {
+          status: "failed",
+          code: attemptCode,
+          message: attemptMessage,
+          errorType: attemptType,
+          details: attemptDetails,
+        },
+        escalation,
         nextEligibleAt,
       });
 
@@ -754,11 +734,16 @@ export function startRequestHandlerWorker<TRaw>(params: {
         const available = compMaxConcurrent - activeComp.size;
         if (available <= 0 || stopped) return;
 
+        const policy = options?.compensation?.retryPolicy;
         const claimed = await backend.claimEligibleRequestComps(
           requestMeta.name,
           workerId,
           leaseSeconds,
           available,
+          {
+            maxAttempts: policy?.maxAttempts ?? null,
+            totalTimeoutSeconds: policy?.totalTimeoutSeconds ?? null,
+          },
         );
         for (const [index, task] of claimed.entries()) {
           if (stopped) {

@@ -2,81 +2,93 @@ import { z } from "zod";
 import { whereTrue } from "../search";
 import { AttemptError, defineStep } from "../workflow";
 import type {
-  Attempt,
+  AttemptFailure,
   AttemptHandle,
-  Failure,
   HandlerAttemptsReadNamespace,
   JsonInput,
   OperatorAttemptsNamespaceExternal,
+  StepAttempt,
   StepExecuteContext,
 } from "../types";
 import type { Assert, IsEqual } from "./type-assertions";
 
 // =============================================================================
-// `Failure` BASE RECORD
+// `StepAttempt` RECORD — every attempt has a status; failure info is set only
+// on a failed one.
 // =============================================================================
 
-const failure: Failure = {
-  startedAt: new Date(),
-  failedAt: new Date(),
-  message: null,
-  type: null,
-  details: undefined,
-};
-void failure;
-
-type _FailureDoesNotRequireAttempt = Assert<
-  "attemptNumber" extends keyof Failure ? false : true
->;
-
-// =============================================================================
-// `Attempt` RECORD
-// =============================================================================
-
-const attempt: Attempt = {
-  ...failure,
+const running: StepAttempt = {
   attemptNumber: 1,
+  status: "running",
+  startedAt: new Date(),
+  endedAt: null,
+  error: null,
+  interruption: null,
+  cancelReason: null,
 };
-void attempt;
+void running;
 
-type _AttemptExtendsFailure = Assert<Attempt extends Failure ? true : false>;
-type _AttemptShape = Assert<
+const failed: StepAttempt = {
+  attemptNumber: 2,
+  status: "failed",
+  startedAt: new Date(),
+  endedAt: new Date(),
+  error: { type: "NetworkError", message: "reset", details: undefined },
+  interruption: null,
+  cancelReason: null,
+};
+void failed;
+
+const interrupted: StepAttempt = {
+  attemptNumber: 3,
+  status: "interrupted",
+  startedAt: new Date(),
+  endedAt: new Date(),
+  error: null,
+  interruption: "lease_expired",
+  cancelReason: null,
+};
+void interrupted;
+
+type _AttemptFailureShape = Assert<
   IsEqual<
-    Pick<Attempt, "attemptNumber" | "message" | "type" | "details">,
+    AttemptFailure,
     {
-      readonly attemptNumber: number;
-      readonly message: string | null;
       readonly type: string | null;
+      readonly message: string | null;
       readonly details: JsonInput | undefined;
     }
   >
+>;
+type _AttemptIsNotAFailure = Assert<
+  StepAttempt extends AttemptFailure ? false : true
 >;
 
 // =============================================================================
 // HANDLER-RUNTIME ATTEMPT READ NAMESPACE — row materialization.
 // =============================================================================
 
-declare const handlerAttempts: HandlerAttemptsReadNamespace<Attempt>;
+declare const handlerAttempts: HandlerAttemptsReadNamespace<StepAttempt>;
 
 async function inspectHandlerAttempts(): Promise<void> {
   const _all = await handlerAttempts.find();
-  type _All = Assert<IsEqual<typeof _all, readonly Attempt[]>>;
+  type _All = Assert<IsEqual<typeof _all, readonly StepAttempt[]>>;
 
   const _projected = await handlerAttempts.find({
-    fields: { type: true },
+    fields: { status: true },
   });
   type _Projected = Assert<
-    IsEqual<typeof _projected, readonly Pick<Attempt, "type">[]>
+    IsEqual<typeof _projected, readonly Pick<StepAttempt, "status">[]>
   >;
 
   const _count = await handlerAttempts.count();
   type _Count = Assert<IsEqual<typeof _count, number>>;
 
   const _viaTrue = await handlerAttempts.find(whereTrue);
-  type _ViaTrue = Assert<IsEqual<typeof _viaTrue, readonly Attempt[]>>;
+  type _ViaTrue = Assert<IsEqual<typeof _viaTrue, readonly StepAttempt[]>>;
 
   for (const _item of await handlerAttempts.find()) {
-    type _Item = Assert<IsEqual<typeof _item, Attempt>>;
+    type _Item = Assert<IsEqual<typeof _item, StepAttempt>>;
   }
 }
 void inspectHandlerAttempts;
@@ -85,21 +97,21 @@ void inspectHandlerAttempts;
 // OPERATOR ATTEMPT NAMESPACE — handle materialization.
 // =============================================================================
 
-declare const operatorAttempts: OperatorAttemptsNamespaceExternal<Attempt>;
+declare const operatorAttempts: OperatorAttemptsNamespaceExternal<StepAttempt>;
 
 async function inspectOperatorAttempts(): Promise<void> {
   const _handles = await operatorAttempts.find({
-    fields: { type: true },
+    fields: { status: true },
   });
   type _HandleRow = Assert<
     IsEqual<
       (typeof _handles)[number],
-      AttemptHandle<Attempt> & { readonly row: Pick<Attempt, "type"> }
+      AttemptHandle<StepAttempt> & { readonly row: Pick<StepAttempt, "status"> }
     >
   >;
 
   const _syncHandle = operatorAttempts.get(1);
-  type _SyncHandle = Assert<IsEqual<typeof _syncHandle, AttemptHandle<Attempt>>>;
+  type _SyncHandle = Assert<IsEqual<typeof _syncHandle, AttemptHandle<StepAttempt>>>;
 }
 void inspectOperatorAttempts;
 
@@ -159,3 +171,7 @@ defineStep({
 
 // @ts-expect-error AttemptAccessor was removed in favour of attempt namespaces
 import type { AttemptAccessor as _RemovedAttemptAccessor } from "../types";
+// @ts-expect-error attempts are not failures: use StepAttempt and AttemptFailure
+import type { Failure as _RemovedFailure } from "../types";
+// @ts-expect-error attempt rows are typed per primitive (StepAttempt, ...)
+import type { Attempt as _RemovedAttempt } from "../types";

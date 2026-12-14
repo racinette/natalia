@@ -330,6 +330,10 @@ function triggerScenarios(target: ConformanceTarget): void {
               label: ctx.args.label,
               status: ctx.info.status,
               reason: ctx.info.status === "cancelled" ? ctx.info.reason : null,
+              attempts: (await ctx.info.attempts.find()).map((attempt) => ({
+                status: attempt.status,
+                cancelReason: attempt.cancelReason,
+              })),
             });
           },
         },
@@ -361,7 +365,15 @@ function triggerScenarios(target: ConformanceTarget): void {
           status: "completed",
           data: { undoneBeforeReturn: 1 },
         });
-        assert.deepEqual(seen, [{ label: "a", status: "cancelled", reason: "scope_exit" }]);
+        assert.deepEqual(seen, [
+          {
+            label: "a",
+            status: "cancelled",
+            reason: "scope_exit",
+            // The attempt in flight ends with its scope.
+            attempts: [{ status: "cancelled", cancelReason: "scope_exit" }],
+          },
+        ]);
       } finally {
         await engine.shutdown();
       }
@@ -501,7 +513,7 @@ function triggerScenarios(target: ConformanceTarget): void {
             );
             seen.push({
               count: await ctx.info.attempts.count(),
-              firstMessage: first?.message,
+              firstMessage: first?.error?.message,
               fromSecond: fromSecond.map((attempt) => attempt.attemptNumber),
             });
           },

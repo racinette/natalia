@@ -300,7 +300,8 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   resolved_at           TIMESTAMPTZ,
   manual_at             TIMESTAMPTZ,
   cancelled_at          TIMESTAMPTZ,
-  deadline_at           TIMESTAMPTZ
+  deadline_at           TIMESTAMPTZ,
+  escalation            JSONB
 ) WITH (fillfactor = 70);
 
 CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
@@ -320,7 +321,8 @@ CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
   resolved_at           TIMESTAMPTZ,
   manual_at             TIMESTAMPTZ,
   cancelled_at          TIMESTAMPTZ,
-  deadline_at           TIMESTAMPTZ
+  deadline_at           TIMESTAMPTZ,
+  escalation            JSONB
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.archive)} (id);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON ${q(t.archive)} (finished_at);
@@ -334,7 +336,10 @@ CREATE TABLE IF NOT EXISTS ${q(t.attemptsLive)} (
   error_type      TEXT,
   details         JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  failed_at       TIMESTAMPTZ
+  status          TEXT NOT NULL DEFAULT 'running',
+  ended_at        TIMESTAMPTZ,
+  interruption    TEXT,
+  cancel_reason   TEXT
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsLive}_req_idx`)} ON ${q(t.attemptsLive)} (request_id, attempt_number);
 
@@ -348,7 +353,10 @@ CREATE TABLE IF NOT EXISTS ${q(t.attemptsArchive)} (
   error_type      TEXT,
   details         JSONB,
   started_at      TIMESTAMPTZ NOT NULL,
-  failed_at       TIMESTAMPTZ
+  status          TEXT NOT NULL DEFAULT 'running',
+  ended_at        TIMESTAMPTZ,
+  interruption    TEXT,
+  cancel_reason   TEXT
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsArchive}_req_idx`)} ON ${q(t.attemptsArchive)} (request_id, attempt_number);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsArchive}_finished_idx`)} ON ${q(t.attemptsArchive)} (finished_at);
@@ -371,7 +379,8 @@ CREATE TABLE IF NOT EXISTS ${q(t.compLive)} (
   started_at            TIMESTAMPTZ,
   completed_at          TIMESTAMPTZ,
   manual_at             TIMESTAMPTZ,
-  skipped_at            TIMESTAMPTZ
+  skipped_at            TIMESTAMPTZ,
+  escalation            JSONB
 ) WITH (fillfactor = 70);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compLive}_wf_idx`)} ON ${q(t.compLive)} (workflow_id);
 
@@ -391,7 +400,8 @@ CREATE TABLE IF NOT EXISTS ${q(t.compArchive)} (
   started_at            TIMESTAMPTZ,
   completed_at          TIMESTAMPTZ,
   manual_at             TIMESTAMPTZ,
-  skipped_at            TIMESTAMPTZ
+  skipped_at            TIMESTAMPTZ,
+  escalation            JSONB
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_id_idx`)} ON ${q(t.compArchive)} (id);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_req_idx`)} ON ${q(t.compArchive)} (request_id);
@@ -408,7 +418,10 @@ CREATE TABLE IF NOT EXISTS ${q(t.compAttemptsLive)} (
   error_type      TEXT,
   details         JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  failed_at       TIMESTAMPTZ
+  status          TEXT NOT NULL DEFAULT 'running',
+  ended_at        TIMESTAMPTZ,
+  interruption    TEXT,
+  cancel_reason   TEXT
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compAttemptsLive}_comp_idx`)} ON ${q(t.compAttemptsLive)} (comp_id, attempt_number);
 
@@ -423,7 +436,10 @@ CREATE TABLE IF NOT EXISTS ${q(t.compAttemptsArchive)} (
   error_type      TEXT,
   details         JSONB,
   started_at      TIMESTAMPTZ NOT NULL,
-  failed_at       TIMESTAMPTZ
+  status          TEXT NOT NULL DEFAULT 'running',
+  ended_at        TIMESTAMPTZ,
+  interruption    TEXT,
+  cancel_reason   TEXT
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compAttemptsArchive}_comp_idx`)} ON ${q(t.compAttemptsArchive)} (comp_id, attempt_number);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compAttemptsArchive}_finished_idx`)} ON ${q(t.compAttemptsArchive)} (finished_at);
@@ -480,7 +496,10 @@ CREATE TABLE IF NOT EXISTS ${q(t.attemptsLive)} (
   error_type      TEXT,
   details         JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  failed_at       TIMESTAMPTZ
+  status          TEXT NOT NULL DEFAULT 'running',
+  ended_at        TIMESTAMPTZ,
+  interruption    TEXT,
+  cancel_reason   TEXT
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsLive}_msg_idx`)} ON ${q(t.attemptsLive)} (message_id, attempt_number);
 
@@ -494,7 +513,10 @@ CREATE TABLE IF NOT EXISTS ${q(t.attemptsArchive)} (
   error_type      TEXT,
   details         JSONB,
   started_at      TIMESTAMPTZ NOT NULL,
-  failed_at       TIMESTAMPTZ
+  status          TEXT NOT NULL DEFAULT 'running',
+  ended_at        TIMESTAMPTZ,
+  interruption    TEXT,
+  cancel_reason   TEXT
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsArchive}_msg_idx`)} ON ${q(t.attemptsArchive)} (message_id, attempt_number);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsArchive}_finished_idx`)} ON ${q(t.attemptsArchive)} (finished_at);
@@ -531,9 +553,8 @@ CREATE TABLE IF NOT EXISTS ${q(t.consumers)} (
   attempt_to_xid      xid8,
   attempt_to_id       BIGINT,
   attempt_number      INT NOT NULL DEFAULT 0,
-  attempt_started_at  TIMESTAMPTZ,
   first_attempt_at    TIMESTAMPTZ,
-  attempt_open        BOOLEAN NOT NULL DEFAULT FALSE
+  attempt_id          BIGINT
 ) WITH (fillfactor = 50);
 
 CREATE TABLE IF NOT EXISTS ${q(t.meta)} (
@@ -555,7 +576,9 @@ CREATE TABLE IF NOT EXISTS ${q(t.attempts)} (
   error_message   TEXT,
   error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  failed_at       TIMESTAMPTZ NOT NULL
+  status          TEXT NOT NULL DEFAULT 'running',
+  ended_at        TIMESTAMPTZ,
+  interruption    TEXT
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attempts}_consumer_idx`)} ON ${q(t.attempts)} (consumer_name, attempt_number);
 `;

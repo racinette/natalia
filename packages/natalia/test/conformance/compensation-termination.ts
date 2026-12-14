@@ -116,7 +116,10 @@ export function terminationScenarios(target: ConformanceTarget): void {
               label: ctx.args.label,
               status: ctx.info.status,
               reason: ctx.info.status === "cancelled" ? ctx.info.reason : null,
-              attempts: await ctx.info.attempts.count(),
+              attempts: (await ctx.info.attempts.find()).map((attempt) => ({
+                status: attempt.status,
+                cancelReason: attempt.cancelReason,
+              })),
             });
           },
         },
@@ -142,7 +145,13 @@ export function terminationScenarios(target: ConformanceTarget): void {
         const result = await handle.wait({ signal: AbortSignal.timeout(2000) });
         assert.equal(result.status, "terminated");
         assert.deepEqual(seen, [
-          { label: "a", status: "cancelled", reason: "workflow_ended", attempts: 1 },
+          {
+            label: "a",
+            status: "cancelled",
+            reason: "workflow_ended",
+            // The attempt in flight ends with the workflow.
+            attempts: [{ status: "cancelled", cancelReason: "workflow_ended" }],
+          },
         ]);
       } finally {
         await engine.shutdown();

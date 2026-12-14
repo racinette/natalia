@@ -127,9 +127,9 @@ const deadLetters = await client.queues.sendInvoiceEmail.deadLetters.find(
 
 for (const dl of deadLetters) {
   const failedAttempts = await dl.attempts.find(
-    (a) => eq(a.deadLetter, false),
+    (a) => eq(a.status, "failed"),
     {
-      fields: { attemptNumber: true, code: true, message: true },
+      fields: { attemptNumber: true, error: true },
       sort: [{ path: "attemptNumber", direction: "desc" }],
     },
   );
@@ -137,7 +137,7 @@ for (const dl of deadLetters) {
 }
 ```
 
-Inside step compensation `ctx.info.attempts` and request compensation `ctx.forward.attempts`, `.get` and `.find` return plain attempt row snapshots directly (`Promise<Attempt | undefined>` and `Promise<readonly Attempt[]>`) rather than operator handles because historical forward attempts are immutable observations.
+Inside step compensation `ctx.info.attempts` and request compensation `ctx.forward.attempts`, `.get` and `.find` return plain attempt row snapshots directly (`Promise<StepAttempt | undefined>` and `Promise<readonly StepAttempt[]>` for steps) rather than operator handles because historical forward attempts are immutable observations. Attempt rows are described in [What an attempt records](./retries.md#what-an-attempt-records).
 
 ## Predicate DSL (`natalia/search`)
 
@@ -231,4 +231,4 @@ Field refs address every key as one segment, including a key that contains a dot
 | `wfHandle.halts` / `compHandle.halts` | Halt number (`number`) | `HaltRecord` |
 | `reqHandle.attempts` / `reqCompHandle.attempts` | Attempt number (`number`) | `RequestHandlerAttempt<TErrors>` |
 | `deadLetterHandle.attempts` | Attempt number (`number`) | `QueueHandlerAttempt<TErrors>` |
-| `topicConsumerHandle.attempts` | Attempt number (`number`) | `Attempt` |
+| `topicConsumerHandle.attempts` | Attempt id (`number`) | `TopicConsumerAttempt` |

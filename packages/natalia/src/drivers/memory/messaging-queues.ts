@@ -1,4 +1,3 @@
-import { LEASE_EXPIRED_FAILURE } from "../../internal/abandoned-attempts";
 import type {
   ClaimedQueueTask,
   StorageBackend,
@@ -11,6 +10,13 @@ import type {
   DeadLetterRow,
   QueueHandlerAttempt,
 } from "../../types";
+import {
+  attemptRowBase,
+  endStoredAttempt,
+  runningAttemptColumns,
+  type StoredAttemptColumns,
+  type StoredAttemptEnding,
+} from "./attempts";
 import { compareText, removeBatch } from "./messaging-shared";
 import {
   countRows,
@@ -60,18 +66,11 @@ interface QueueDeadLetterRow {
   createdAt: number;
 }
 
-interface QueueAttemptRow {
+interface QueueAttemptRow extends StoredAttemptColumns {
   /** Set only on rows of `attemptsArchive`. */
   finishedAt: number | null;
   messageId: string;
-  attemptNumber: number;
   deadLetter: boolean;
-  code: string | null;
-  message: string | null;
-  errorType: string | null;
-  details: unknown;
-  startedAt: number;
-  failedAt: number | null;
 }
 
 interface QueueTables {
@@ -115,52 +114,12 @@ function mappedDeadLetters(store: MemoryStore, queueName: string): DeadLetterRow
   );
 }
 
-/**
- * Queryable view of an attempt row: predicates and sorts see the stored
- * columns (as the SQL does), not the public `QueueHandlerAttempt` union.
- */
-interface QueueAttemptQueryRow {
-  readonly attemptNumber: number;
-  readonly deadLetter: boolean;
-  readonly code: string | null;
-  readonly message: string | null;
-  readonly type: string | null;
-  readonly details: unknown;
-}
-
-function toAttemptQueryRow(row: QueueAttemptRow): QueueAttemptQueryRow {
+function mapQueueAttemptRow(row: QueueAttemptRow): QueueHandlerAttempt {
+  // The shape of `error.details` depends on the queue's declared errors.
   return {
-    attemptNumber: row.attemptNumber,
+    ...attemptRowBase(row),
     deadLetter: row.deadLetter,
-    code: row.code,
-    message: row.message,
-    type: row.errorType,
-    details: jsonClone(row.details),
-  };
-}
-
-function mapQueueAttemptRow(
-  row: QueueAttemptQueryRow,
-  fields?: Readonly<Record<string, true | undefined>>,
-): Partial<QueueHandlerAttempt> {
-  const full: QueueHandlerAttempt =
-    row.code === null
-      ? {
-          attemptNumber: row.attemptNumber,
-          deadLetter: row.deadLetter,
-          code: null,
-          message: row.message,
-          type: row.type,
-          details: { status: "unspecified" },
-        }
-      : ({
-          attemptNumber: row.attemptNumber,
-          deadLetter: row.deadLetter,
-          code: row.code,
-          message: row.message ?? "",
-          details: row.details,
-        } as unknown as QueueHandlerAttempt);
-  return projectRow(full, fields);
+  } as QueueHandlerAttempt;
 }
 
 /** `attempts_live UNION ALL attempts_archive` restricted to one message. */
@@ -168,11 +127,43 @@ function attemptQueryRows(
   store: MemoryStore,
   queueName: string,
   messageId: string,
-): QueueAttemptQueryRow[] {
+): QueueHandlerAttempt[] {
   const t = queueTables(store, queueName);
   return [...t.attemptsLive, ...t.attemptsArchive]
     .filter((row) => row.messageId === messageId)
-    .map(toAttemptQueryRow);
+    .map(mapQueueAttemptRow);
+}
+
+/** End the attempt `attemptNumber` of a message, if it is still running. */
+function endQueueAttemptRow(
+  t: QueueTables,
+  messageId: string,
+  attemptNumber: number,
+  ending: StoredAttemptEnding,
+  now: number,
+): void {
+  for (const att of t.attemptsLive) {
+    if (
+      att.messageId === messageId &&
+      att.attemptNumber === attemptNumber &&
+      att.status === "running"
+    ) {
+      endStoredAttempt(att, ending, now);
+    }
+  }
+}
+
+/** Move a message's attempts to the archive, as the message settles. */
+function archiveQueueAttempts(t: QueueTables, messageId: string, now: number): void {
+  const remaining: QueueAttemptRow[] = [];
+  for (const att of t.attemptsLive) {
+    if (att.messageId === messageId) {
+      t.attemptsArchive.push({ ...att, finishedAt: now });
+    } else {
+      remaining.push(att);
+    }
+  }
+  t.attemptsLive = remaining;
 }
 
 // =============================================================================
@@ -273,7 +264,7 @@ type QueueOps = Pick<
   | "expireOverdueQueueMessages"
   | "claimEligibleQueueMessages"
   | "completeQueueMessageAttempt"
-  | "recordQueueAttemptFailure"
+  | "endQueueAttempt"
   | "renewQueueClaim"
   | "retryDeadLetter"
   | "purgeDeadLetter"
@@ -321,7 +312,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       const row = attemptQueryRows(store, queueName, messageId).find(
         (r) => r.attemptNumber === attemptNumber,
       );
-      return row ? mapQueueAttemptRow(row, fields) : undefined;
+      return row ? projectRow(row, fields) : undefined;
     },
 
     async findQueueAttempts(raw, queueName, messageId, query) {
@@ -333,7 +324,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       );
       return rows.map((row) => ({
         id: row.attemptNumber,
-        row: query.fields ? mapQueueAttemptRow(row, query.fields) : {},
+        row: query.fields ? projectRow(row, query.fields) : {},
       }));
     },
 
@@ -359,7 +350,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       return count;
     },
 
-    async claimEligibleQueueMessages(queueName, workerId, leaseSeconds, limit) {
+    async claimEligibleQueueMessages(queueName, workerId, leaseSeconds, limit, limits) {
       await store.enter();
       if (limit <= 0) return [];
       const t = queueTables(store, queueName);
@@ -383,14 +374,18 @@ export function createQueueOps(store: MemoryStore): QueueOps {
 
       const tasks: ClaimedQueueTask[] = [];
       for (const msg of candidates) {
-        // An attempt still open here was abandoned: its lease ran out.
-        for (const att of t.attemptsLive) {
-          if (att.messageId !== msg.id || att.failedAt !== null) continue;
-          att.code = LEASE_EXPIRED_FAILURE.code;
-          att.message = LEASE_EXPIRED_FAILURE.message;
-          att.errorType = LEASE_EXPIRED_FAILURE.errorType;
-          att.details = jsonClone(LEASE_EXPIRED_FAILURE.details);
-          att.failedAt = now;
+        // An attempt still running here was abandoned: its lease ran out.
+        endQueueAttemptRow(
+          t,
+          msg.id,
+          msg.attemptCount,
+          { status: "interrupted", interruption: "lease_expired" },
+          now,
+        );
+        // Its earlier attempts (the last one interrupted) used up the limit.
+        if (limits.maxAttempts !== null && msg.cycleAttempts >= limits.maxAttempts) {
+          moveToDeadLetters(t, msg, "max_attempts", now);
+          continue;
         }
         msg.attemptCount += 1;
         msg.cycleAttempts += 1;
@@ -400,16 +395,10 @@ export function createQueueOps(store: MemoryStore): QueueOps {
 
         // Write-ahead attempt row before the handler executes.
         t.attemptsLive.push({
+          ...runningAttemptColumns(msg.attemptCount, now),
           finishedAt: null,
           messageId: msg.id,
-          attemptNumber: msg.attemptCount,
           deadLetter: false,
-          code: null,
-          message: null,
-          errorType: null,
-          details: undefined,
-          startedAt: now,
-          failedAt: null,
         });
         tasks.push({
           id: msg.id,
@@ -432,6 +421,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       if (!msg || msg.attemptCount !== attemptNumber) return false;
 
       const finishedAt = store.nowMs();
+      endQueueAttemptRow(t, messageId, attemptNumber, { status: "succeeded" }, finishedAt);
       t.live.delete(messageId);
       t.archive.push({
         finishedAt,
@@ -442,16 +432,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         createdAt: msg.createdAt,
       });
 
-      // Drop the successful attempt row (it never failed); archive prior failures.
-      const remaining: QueueAttemptRow[] = [];
-      for (const att of t.attemptsLive) {
-        if (att.messageId !== messageId) {
-          remaining.push(att);
-        } else if (att.attemptNumber !== attemptNumber || att.failedAt !== null) {
-          t.attemptsArchive.push({ ...att, finishedAt });
-        }
-      }
-      t.attemptsLive = remaining;
+      archiveQueueAttempts(t, messageId, finishedAt);
       return true;
     },
 
@@ -466,7 +447,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       return true;
     },
 
-    async recordQueueAttemptFailure(input) {
+    async endQueueAttempt(input) {
       await store.enter();
       const t = queueTables(store, input.queueName);
       const now = store.nowMs();
@@ -474,22 +455,19 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       for (const att of t.attemptsLive) {
         if (
           att.messageId === input.messageId &&
-          att.attemptNumber === input.attemptNumber
+          att.attemptNumber === input.attemptNumber &&
+          att.status === "running"
         ) {
-          att.deadLetter = input.deadLetter;
-          att.code = input.code;
-          att.message = input.message;
-          att.errorType = input.errorType;
-          att.details = jsonClone(input.details);
-          att.failedAt = now;
+          endStoredAttempt(att, input.ending, now);
+          att.deadLetter = input.deadLetterReason !== null;
         }
       }
 
       const msg = t.live.get(input.messageId);
       if (!msg || msg.attemptCount !== input.attemptNumber) return false;
 
-      if (input.deadLetter) {
-        return moveToDeadLetters(t, msg, input.deadLetterReason ?? "max_attempts", now);
+      if (input.deadLetterReason !== null) {
+        return moveToDeadLetters(t, msg, input.deadLetterReason, now);
       }
 
       msg.leaseOwner = null;

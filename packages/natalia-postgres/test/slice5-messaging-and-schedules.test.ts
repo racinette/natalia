@@ -318,10 +318,10 @@ describe("Slice 5: Queues, Topics, Schedules, and ctx.ticks", () => {
       assert.equal(rejectDls[0]!.row.payload.id, "reject-1");
       assert.equal(rejectDls[0]!.row.attemptCount, 1);
       const rejectAtts = await rejectDls[0]!.attempts.find({
-        fields: { attemptNumber: true, code: true, deadLetter: true },
+        fields: { attemptNumber: true, error: true, deadLetter: true },
       });
       assert.equal(rejectAtts.length, 1);
-      assert.equal(rejectAtts[0]!.row.code, "UnsupportedTemplate");
+      assert.equal(rejectAtts[0]!.row.error?.code, "UnsupportedTemplate");
       assert.equal(rejectAtts[0]!.row.deadLetter, true);
 
       const exhaustDls = await engine.queues.notifications.deadLetters.find(

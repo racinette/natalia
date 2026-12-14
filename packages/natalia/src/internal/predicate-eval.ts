@@ -1,5 +1,5 @@
 import type {
-  Attempt,
+  StepAttempt,
   FieldsMask,
   HandlerAttemptFindOptions,
   HandlerAttemptsReadNamespace,
@@ -228,42 +228,42 @@ export function sortRowsInMemory<TRow>(
 }
 
 /**
- * In-memory `HandlerAttemptsReadNamespace<Attempt>` backed by an immutable
+ * In-memory `HandlerAttemptsReadNamespace<StepAttempt>` backed by an immutable
  * snapshot of persisted forward step attempts (`ctx.info.attempts` inside
  * step compensation `undo`).
  */
 export function createStepAttemptsReadNamespace(
-  attempts: readonly Attempt[],
-): HandlerAttemptsReadNamespace<Attempt> {
+  attempts: readonly StepAttempt[],
+): HandlerAttemptsReadNamespace<StepAttempt> {
   const ordered = [...attempts].sort(
     (a, b) => a.attemptNumber - b.attemptNumber,
   );
 
-  const getFn = async <F extends FieldsMask<Attempt>>(
+  const getFn = async <F extends FieldsMask<StepAttempt>>(
     attemptNumber: number,
     fields?: F,
-  ): Promise<Attempt | Pick<Attempt, ProjectedKeys<Attempt, F>> | undefined> => {
+  ): Promise<StepAttempt | Pick<StepAttempt, ProjectedKeys<StepAttempt, F>> | undefined> => {
     const found = ordered.find((a) => a.attemptNumber === attemptNumber);
     if (!found) return undefined;
     return projectRowFields(
       found as unknown as Record<string, unknown>,
       fields as Readonly<Record<string, true | undefined>> | undefined,
-    ) as unknown as Attempt;
+    ) as unknown as StepAttempt;
   };
 
   const findFn = async (
     arg0?:
-      | QueryPredicate<Attempt>
-      | (HandlerAttemptFindOptions<Attempt> & {
+      | QueryPredicate<StepAttempt>
+      | (HandlerAttemptFindOptions<StepAttempt> & {
           readonly fields?: Readonly<Record<string, true | undefined>>;
         }),
-    arg1?: HandlerAttemptFindOptions<Attempt> & {
+    arg1?: HandlerAttemptFindOptions<StepAttempt> & {
       readonly fields?: Readonly<Record<string, true | undefined>>;
     },
   ): Promise<readonly unknown[]> => {
     let pred: Predicate | true | undefined;
     let opts:
-      | (HandlerAttemptFindOptions<Attempt> & {
+      | (HandlerAttemptFindOptions<StepAttempt> & {
           readonly fields?: Readonly<Record<string, true | undefined>>;
         })
       | undefined;
@@ -293,7 +293,7 @@ export function createStepAttemptsReadNamespace(
   };
 
   const countFn = async (
-    arg0?: QueryPredicate<Attempt> | HandlerAttemptFindOptions<Attempt>,
+    arg0?: QueryPredicate<StepAttempt> | HandlerAttemptFindOptions<StepAttempt>,
   ): Promise<number> => {
     const pred =
       typeof arg0 === "function"
@@ -303,8 +303,8 @@ export function createStepAttemptsReadNamespace(
   };
 
   return {
-    get: getFn as HandlerAttemptsReadNamespace<Attempt>["get"],
-    find: findFn as HandlerAttemptsReadNamespace<Attempt>["find"],
-    count: countFn as HandlerAttemptsReadNamespace<Attempt>["count"],
+    get: getFn as HandlerAttemptsReadNamespace<StepAttempt>["get"],
+    find: findFn as HandlerAttemptsReadNamespace<StepAttempt>["find"],
+    count: countFn as HandlerAttemptsReadNamespace<StepAttempt>["count"],
   };
 }

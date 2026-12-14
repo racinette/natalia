@@ -923,8 +923,8 @@ describe("Slice 1 — Storage foundation, DDL invariants, sessions, and search S
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${reqTables.attemptsLive}"
-       (request_id, attempt_number, manual, code, message, details)
-       VALUES ('req-1', 1, TRUE, 'ReviewerOffline', 'escalated', $1::jsonb)`,
+       (request_id, attempt_number, status, ended_at, manual, code, message, details)
+       VALUES ('req-1', 1, 'failed', NOW(), TRUE, 'ReviewerOffline', 'escalated', $1::jsonb)`,
       [
         JSON.stringify({
           ok: true,
@@ -950,8 +950,8 @@ describe("Slice 1 — Storage foundation, DDL invariants, sessions, and search S
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${qTables.attemptsArchive}"
-       (finished_at, message_id, attempt_number, dead_letter, code, message, started_at)
-       VALUES (NOW(), 'dl-1', 1, FALSE, NULL, 'socket hang up', NOW())`,
+       (finished_at, message_id, attempt_number, status, ended_at, dead_letter, code, message, started_at)
+       VALUES (NOW(), 'dl-1', 1, 'failed', NOW(), FALSE, NULL, 'socket hang up', NOW())`,
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${tTables.consumers}"
@@ -960,8 +960,8 @@ describe("Slice 1 — Storage foundation, DDL invariants, sessions, and search S
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${tTables.attempts}"
-       (consumer_name, from_xid, from_id, to_xid, to_id, attempt_number, error_type, error_message, failed_at)
-       VALUES ('warehouse-proj', '1'::xid8, 19, '1'::xid8, 20, 1, 'Error', 'warehouse down', NOW())`,
+       (consumer_name, from_xid, from_id, to_xid, to_id, attempt_number, status, ended_at, error_type, error_message)
+       VALUES ('warehouse-proj', '1'::xid8, 19, '1'::xid8, 20, 1, 'failed', NOW(), 'Error', 'warehouse down')`,
     );
 
     // Query every nested namespace!
@@ -1022,10 +1022,10 @@ describe("Slice 1 — Storage foundation, DDL invariants, sessions, and search S
     assert.equal(deadLetters.length, 1);
     assert.equal(deadLetters[0]!.row.reason, "max_attempts");
     const dlAttempts = await deadLetters[0]!.attempts.find({
-      fields: { attemptNumber: true, message: true },
+      fields: { attemptNumber: true, error: true },
     });
     assert.equal(dlAttempts.length, 1);
-    assert.equal(dlAttempts[0]!.row.message, "socket hang up");
+    assert.equal(dlAttempts[0]!.row.error?.message, "socket hang up");
 
     const consumers = await client.topics.orderAudit.consumers.find(
       (c) => eq(c.status, "halted"),

@@ -80,7 +80,7 @@ const unsub = client.topics.orderEvents.registerConsumer(
 ```
 
 - `filter` uses the `natalia/search` predicate DSL over `{ record, metadata }` and compiles directly to SQL in PostgreSQL; non-matching records advance the consumer's cursor without invoking the handler.
-- Delivery is at least once. Each attempt is recorded before the handler runs, so attempts at a record are numbered across workers: when a worker stops during an attempt it is recorded as failed with `type: "WorkerShutdown"`, and when a worker dies the next worker to hold the consumer records it as `type: "WorkerLost"` and delivers the record again. `consumer.attempts` lists failed attempts. See [Retries and limits](../retries.md).
+- Delivery is at least once. Each attempt is recorded before the handler runs, so attempts at a record are numbered across workers: when a worker stops during an attempt it is recorded with `interruption: "worker_shutdown"`, and when a worker dies the next worker to hold the consumer records it with `interruption: "worker_lost"` and delivers the record again. `consumer.attempts` lists every attempt, successful ones included. See [What an attempt records](../retries.md#what-an-attempt-records).
 - Each consumer declares its own `errors` map. Throwing `ctx.errors.X(..., { action })` selects `"retry"` (record attempt and retry per `retryPolicy`), `"skip"` (advance cursor past this record/batch), or `"halt"` (transition consumer to `status: "halted"` for operator inspection).
 
 ### Batch consumers (`registerBatchConsumer`)
@@ -133,7 +133,7 @@ await client.topics.orderEvents.consumers.get("legacy-sync").delete();
 | Status | Meaning |
 | --- | --- |
 | `active` | Eligible to fetch and process records. |
-| `halted` | Paused after `action: "halt"` or `onRetriesExhausted: "halt"` (`lastError` populated). |
+| `halted` | Paused after `action: "halt"` or `onRetriesExhausted: "halt"` (`lastError` populated: the error that exhausted the batch, or `type: "RetryLimitReached"` when the limits were reached before another attempt could start). |
 | `offset_expired` | Paused because records after the consumer's cursor expired while `onOffsetExpired: "halt"`. |
 
 ### Disposition options

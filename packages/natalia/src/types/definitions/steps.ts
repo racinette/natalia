@@ -1,5 +1,9 @@
 import type { StandardSchemaV1 } from "../standard-schema";
-import type { Attempt, RequestHandlerAttempt } from "../results";
+import type {
+  RequestHandlerAttempt,
+  RequestHandlerAttemptWhereTemplate,
+  StepAttempt,
+} from "../results";
 import type { ErrorDefinitions } from "./errors";
 import type { HandlerAttemptsReadNamespace } from "../introspection";
 import type { JsonSchemaConstraint } from "../json-input";
@@ -107,12 +111,12 @@ export type CompensationInfo<TResult> =
   | {
       readonly status: "completed";
       readonly result: TResult;
-      readonly attempts: HandlerAttemptsReadNamespace<Attempt>;
+      readonly attempts: HandlerAttemptsReadNamespace<StepAttempt>;
     }
   | {
       readonly status: "cancelled";
       readonly reason: StepCancellationReason;
-      readonly attempts: HandlerAttemptsReadNamespace<Attempt>;
+      readonly attempts: HandlerAttemptsReadNamespace<StepAttempt>;
     };
 
 /**
@@ -130,14 +134,16 @@ export type RequestCompensationInfo<
       readonly status: "completed";
       readonly response: TResponse;
       readonly attempts: HandlerAttemptsReadNamespace<
-        RequestHandlerAttempt<TForwardErrors>
+        RequestHandlerAttempt<TForwardErrors>,
+        RequestHandlerAttemptWhereTemplate
       >;
     }
   | {
       readonly status: "cancelled";
       readonly reason: RequestCancellationReason;
       readonly attempts: HandlerAttemptsReadNamespace<
-        RequestHandlerAttempt<TForwardErrors>
+        RequestHandlerAttempt<TForwardErrors>,
+        RequestHandlerAttemptWhereTemplate
       >;
     };
 

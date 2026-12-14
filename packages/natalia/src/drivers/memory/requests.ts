@@ -1,13 +1,14 @@
-import { LEASE_EXPIRED_FAILURE } from "../../internal/abandoned-attempts";
-import type {
-  BackendQuerySpec,
-  ClaimedRequestCompTask,
-  ClaimedRequestTask,
-  RequestCompStateSnapshot,
-  RequestManualEscalationRecord,
-  RequestStateSnapshot,
-  StorageBackend,
-  StorageSchemaCatalog,
+import {
+  RETRY_LIMIT_ESCALATION,
+  type AttemptLimits,
+  type BackendQuerySpec,
+  type ClaimedRequestCompTask,
+  type ClaimedRequestTask,
+  type RequestCompStateSnapshot,
+  type RequestManualEscalationRecord,
+  type RequestStateSnapshot,
+  type StorageBackend,
+  type StorageSchemaCatalog,
 } from "../../internal/storage-backend";
 import type {
   Predicate,
@@ -16,11 +17,19 @@ import type {
   RequestCompensationRow,
   RequestCompensationStatus,
   RequestCompensationTerminalStatus,
+  RequestEscalation,
   RequestHandlerAttempt,
   RequestId,
   RequestRow,
   RequestStatus,
 } from "../../types";
+import {
+  attemptRowBase,
+  endStoredAttempt,
+  runningAttemptColumns,
+  type StoredAttemptColumns,
+  type StoredAttemptEnding,
+} from "./attempts";
 import {
   MEMORY_CHANNELS,
   countRows,
@@ -46,7 +55,7 @@ type RequestOpName =
   | "claimEligibleRequests"
   | "completeRequestAttempt"
   | "renewRequestClaim"
-  | "recordRequestAttemptFailure"
+  | "endRequestAttempt"
   | "cancelRequest"
   | "resolveRequest"
   | "escalateRequestToManual"
@@ -58,7 +67,7 @@ type RequestOpName =
   | "claimEligibleRequestComps"
   | "completeRequestCompAttempt"
   | "renewRequestCompClaim"
-  | "recordRequestCompAttemptFailure"
+  | "endRequestCompAttempt"
   | "skipRequestComp"
   | "escalateRequestCompToManual"
   | "subscribeRequestCompNotify"
@@ -95,6 +104,7 @@ interface RequestRecord {
   manualAt: number | null;
   cancelledAt: number | null;
   deadlineAt: number | null;
+  escalation: RequestEscalation | null;
   finishedAt: number | null;
 }
 
@@ -118,20 +128,14 @@ interface RequestCompRecord {
   completedAt: number | null;
   manualAt: number | null;
   skippedAt: number | null;
+  escalation: RequestEscalation | null;
   finishedAt: number | null;
 }
 
 /** Row of the request attempts and request-compensation attempts tables. */
-interface AttemptRecord {
+interface AttemptRecord extends StoredAttemptColumns {
   requestId: string;
-  attemptNumber: number;
   manual: boolean;
-  code: string | null;
-  message: string | null;
-  errorType: string | null;
-  details: unknown;
-  startedAt: number;
-  failedAt: number | null;
   finishedAt: number | null;
 }
 
@@ -162,16 +166,6 @@ type CompParentFilter = {
   readonly workflowId?: string;
   readonly idempotencyKey?: string;
 };
-
-/** Queryable shape of an attempt row (the columns of `REQUEST_ATTEMPT_COLUMNS`). */
-interface AttemptView {
-  attemptNumber: number;
-  manual: boolean;
-  code: string | null;
-  message: string | null;
-  type: string | null;
-  details: unknown;
-}
 
 function allRequestTables(store: MemoryStore): Map<string, RequestTables> {
   return store.state("req:tables", () => new Map<string, RequestTables>())();
@@ -249,6 +243,7 @@ function toRequestRow(requestName: string, r: RequestRecord): RequestRow {
     manualAt: dateOrNull(r.manualAt),
     cancelledAt: dateOrNull(r.cancelledAt),
     deadlineAt: dateOrNull(r.deadlineAt),
+    escalation: jsonClone(r.escalation),
   };
 }
 
@@ -267,39 +262,17 @@ function toRequestCompRow(
     completedAt: dateOrNull(c.completedAt),
     manualAt: dateOrNull(c.manualAt),
     skippedAt: dateOrNull(c.skippedAt),
+    escalation: jsonClone(c.escalation),
   };
 }
 
-function toAttemptView(a: AttemptRecord): AttemptView {
+function toAttemptRow(a: AttemptRecord): RequestHandlerAttempt {
+  // The shape of `error.details` depends on the request's declared errors.
   return {
-    attemptNumber: a.attemptNumber,
+    ...attemptRowBase(a),
     manual: a.manual,
-    code: a.code,
-    message: a.message,
-    type: a.errorType,
-    details: jsonClone(a.details),
-  };
-}
-
-function toAttemptRow(v: AttemptView): RequestHandlerAttempt {
-  if (v.code === null) {
-    return {
-      attemptNumber: v.attemptNumber,
-      manual: v.manual,
-      code: null,
-      message: v.message,
-      type: v.type,
-      details: { status: "unspecified" },
-    };
-  }
-  const declared = {
-    attemptNumber: v.attemptNumber,
-    manual: v.manual,
-    code: v.code,
-    message: v.message ?? "",
-    details: v.details,
-  };
-  return declared as unknown as RequestHandlerAttempt;
+    cancelReason: a.cancelReason,
+  } as RequestHandlerAttempt;
 }
 
 function toRequestSnapshot(r: RequestRecord): RequestStateSnapshot {
@@ -358,8 +331,8 @@ function scopedComps(
   return comps.sort(compFindOrder);
 }
 
-/** Live then archived attempts of one owner, as queryable views. */
-function attemptViews(t: RequestTables, owner: AttemptOwner): AttemptView[] {
+/** Live then archived attempts of one owner, as attempt rows. */
+function attemptRows(t: RequestTables, owner: AttemptOwner): RequestHandlerAttempt[] {
   let records: AttemptRecord[];
   if (owner.requestId !== undefined) {
     records = [
@@ -382,7 +355,7 @@ function attemptViews(t: RequestTables, owner: AttemptOwner): AttemptView[] {
     }
   }
   return records
-    .map(toAttemptView)
+    .map(toAttemptRow)
     .sort((a, b) => a.attemptNumber - b.attemptNumber);
 }
 
@@ -396,74 +369,65 @@ function startAttempt(
   else table.set(ownerId, [attempt]);
 }
 
-function recordAttemptFailure(
+/** End the running attempt of `ownerId`, if it has one. */
+function endRunningAttempt(
   table: AttemptTable,
   ownerId: string,
-  attemptNumber: number,
-  failure: {
-    readonly escalateToManual: boolean;
-    readonly code: string | null;
-    readonly message: string | null;
-    readonly errorType: string | null;
-    readonly details: unknown;
-  },
+  ending: StoredAttemptEnding,
   now: number,
 ): void {
   for (const attempt of table.get(ownerId) ?? []) {
-    if (attempt.attemptNumber !== attemptNumber) continue;
-    attempt.manual = failure.escalateToManual;
-    attempt.code = failure.code;
-    attempt.message = failure.message;
-    attempt.errorType = failure.errorType;
-    attempt.details = jsonClone(failure.details);
-    attempt.failedAt = now;
+    if (attempt.status === "running") endStoredAttempt(attempt, ending, now);
   }
 }
 
 /**
- * Close the attempts a worker left open: ones it started and never recorded
- * an outcome for, because its lease ran out first.
+ * Whether work with `attemptCount` attempts behind it, created at
+ * `createdAt`, already reached the claiming worker's limits.
  */
-function closeAbandonedAttempts(
+function limitsReached(
+  limits: AttemptLimits,
+  attemptCount: number,
+  createdAt: number,
+  now: number,
+): boolean {
+  return (
+    (limits.maxAttempts !== null && attemptCount >= limits.maxAttempts) ||
+    (limits.totalTimeoutSeconds !== null &&
+      attemptCount >= 1 &&
+      now - createdAt >= limits.totalTimeoutSeconds * 1000)
+  );
+}
+
+/** End attempt `attemptNumber` of `ownerId`, if it is still running. */
+function endAttemptOf(
   table: AttemptTable,
   ownerId: string,
+  attemptNumber: number,
+  ending: StoredAttemptEnding,
+  manual: boolean,
   now: number,
 ): void {
   for (const attempt of table.get(ownerId) ?? []) {
-    if (attempt.failedAt !== null) continue;
-    attempt.manual = false;
-    attempt.code = LEASE_EXPIRED_FAILURE.code;
-    attempt.message = LEASE_EXPIRED_FAILURE.message;
-    attempt.errorType = LEASE_EXPIRED_FAILURE.errorType;
-    attempt.details = jsonClone(LEASE_EXPIRED_FAILURE.details);
-    attempt.failedAt = now;
+    if (attempt.attemptNumber !== attemptNumber || attempt.status !== "running") {
+      continue;
+    }
+    endStoredAttempt(attempt, ending, now);
+    attempt.manual = manual;
   }
 }
 
-/** Append the operator's manual-escalation attempt (`MAX(attempt_number) + 1`). */
-function recordManualEscalation(
-  table: AttemptTable,
-  ownerId: string,
-  requestId: string,
+/** The escalation an operator's move to manual records. */
+function operatorEscalation(
   escalation: RequestManualEscalationRecord,
-  now: number,
-): void {
-  const last = (table.get(ownerId) ?? []).reduce(
-    (max, a) => Math.max(max, a.attemptNumber),
-    0,
-  );
-  startAttempt(table, ownerId, {
-    requestId,
-    attemptNumber: last + 1,
-    manual: true,
+): RequestEscalation {
+  return {
+    source: "operator",
     code: escalation.code,
+    type: escalation.errorType,
     message: escalation.message,
-    errorType: escalation.errorType,
     details: jsonClone(escalation.details),
-    startedAt: now,
-    failedAt: now,
-    finishedAt: null,
-  });
+  };
 }
 
 function archiveAttempts(
@@ -489,7 +453,9 @@ function archiveRequest(
   outcome:
     | { readonly status: "resolved"; readonly response: unknown; readonly responseDefined: boolean }
     | { readonly status: "cancelled"; readonly reason: RequestCancellationReason },
+  runningAttempt: StoredAttemptEnding,
 ): void {
+  endRunningAttempt(t.attemptsLive, r.id, runningAttempt, finishedAt);
   t.live.delete(r.id);
   r.finishedAt = finishedAt;
   r.leaseOwner = null;
@@ -520,7 +486,9 @@ function archiveComp(
   status: RequestCompensationTerminalStatus,
   result: unknown,
   resultDefined: boolean,
+  runningAttempt: StoredAttemptEnding,
 ): void {
+  endRunningAttempt(t.compAttemptsLive, c.id, runningAttempt, finishedAt);
   t.compLive.delete(c.id);
   c.finishedAt = finishedAt;
   c.leaseOwner = null;
@@ -558,10 +526,13 @@ export function createRequestOps(
     for (const [requestName, t] of allRequestTables(store)) {
       for (const r of [...t.live.values()]) {
         if (r.workflowId !== workflowId) continue;
-        archiveRequest(t, r, finishedAt.getTime(), {
-          status: "cancelled",
-          reason: "workflow_ended",
-        });
+        archiveRequest(
+          t,
+          r,
+          finishedAt.getTime(),
+          { status: "cancelled", reason: "workflow_ended" },
+          { status: "cancelled", cancelReason: "request_cancelled" },
+        );
         store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
         store.notify(MEMORY_CHANNELS.requestSettlement(requestName), r.id);
       }
@@ -634,25 +605,25 @@ export function createRequestOps(
 
     async fetchRequestAttemptRow(raw, requestName, owner, attemptNumber, fields) {
       await store.enter(raw);
-      const view = attemptViews(tablesOf(store, requestName), owner).find(
+      const row = attemptRows(tablesOf(store, requestName), owner).find(
         (v) => v.attemptNumber === attemptNumber,
       );
-      return view ? projectRow(toAttemptRow(view), fields) : undefined;
+      return row ? projectRow(row, fields) : undefined;
     },
 
     async findRequestAttempts(raw, requestName, owner, query) {
       await store.enter(raw);
       // Predicates and sorts address the raw columns, not the mapped attempt.
-      const views = attemptViews(tablesOf(store, requestName), owner);
+      const views = attemptRows(tablesOf(store, requestName), owner);
       return queryRows(views, query).map((view) => ({
         id: view.attemptNumber,
-        row: query.fields ? projectRow(toAttemptRow(view), query.fields) : {},
+        row: query.fields ? projectRow(view, query.fields) : {},
       }));
     },
 
     async countRequestAttempts(raw, requestName, owner, where) {
       await store.enter(raw);
-      return countRows(attemptViews(tablesOf(store, requestName), owner), where);
+      return countRows(attemptRows(tablesOf(store, requestName), owner), where);
     },
 
     // --- Requests runtime & operator actions --------------------------------
@@ -687,6 +658,7 @@ export function createRequestOps(
           manualAt: null,
           cancelledAt: null,
           deadlineAt: input.deadlineAt ? input.deadlineAt.getTime() : null,
+          escalation: null,
           finishedAt: null,
         };
         t.live.set(r.id, r);
@@ -702,7 +674,7 @@ export function createRequestOps(
       return r ? toRequestSnapshot(r) : null;
     },
 
-    async claimEligibleRequests(requestName, workerId, leaseSeconds, limit) {
+    async claimEligibleRequests(requestName, workerId, leaseSeconds, limit, limits) {
       await store.enter();
       if (limit <= 0) return [];
       const t = tablesOf(store, requestName);
@@ -721,7 +693,21 @@ export function createRequestOps(
 
       const tasks: ClaimedRequestTask[] = [];
       for (const r of candidates) {
-        closeAbandonedAttempts(t.attemptsLive, r.id, now);
+        // An attempt still running here was abandoned: its lease ran out.
+        endRunningAttempt(
+          t.attemptsLive,
+          r.id,
+          { status: "interrupted", interruption: "lease_expired" },
+          now,
+        );
+        if (limitsReached(limits, r.attemptCount, r.createdAt, now)) {
+          r.status = "manual";
+          r.leaseOwner = null;
+          r.leaseExpiresAt = null;
+          r.manualAt ??= now;
+          r.escalation = RETRY_LIMIT_ESCALATION;
+          continue;
+        }
         r.status = "claimed";
         r.attemptCount += 1;
         r.leaseOwner = workerId;
@@ -729,15 +715,9 @@ export function createRequestOps(
         r.claimedAt ??= now;
         // Write-ahead attempt start, before the task reaches the worker.
         startAttempt(t.attemptsLive, r.id, {
+          ...runningAttemptColumns(r.attemptCount, now),
           requestId: r.id,
-          attemptNumber: r.attemptCount,
           manual: false,
-          code: null,
-          message: null,
-          errorType: null,
-          details: undefined,
-          startedAt: now,
-          failedAt: null,
           finishedAt: null,
         });
         // The stale claim becomes reclaimable once the lease expires.
@@ -773,11 +753,13 @@ export function createRequestOps(
       if (!r || r.status !== "claimed" || r.attemptCount !== attemptNumber) {
         return false;
       }
-      archiveRequest(t, r, store.nowMs(), {
-        status: "resolved",
-        response,
-        responseDefined,
-      });
+      archiveRequest(
+        t,
+        r,
+        store.nowMs(),
+        { status: "resolved", response, responseDefined },
+        { status: "succeeded" },
+      );
       wakeOwningWorkflow(store, r.workflowDefinition, r.workflowId);
       store.notify(MEMORY_CHANNELS.requestSettlement(requestName), requestId);
       return true;
@@ -798,7 +780,7 @@ export function createRequestOps(
       return true;
     },
 
-    async recordRequestAttemptFailure(input) {
+    async endRequestAttempt(input) {
       await store.enter();
       const t = tablesOf(store, input.requestName);
       const r = t.live.get(input.requestId);
@@ -806,12 +788,16 @@ export function createRequestOps(
         return false;
       }
       const now = store.nowMs();
-      r.status = input.escalateToManual ? "manual" : "pending";
+      const manual = input.escalation !== null;
+      r.status = manual ? "manual" : "pending";
       r.leaseOwner = null;
       r.leaseExpiresAt = null;
       r.eligibleAt = input.nextEligibleAt ? input.nextEligibleAt.getTime() : now;
-      if (input.escalateToManual) r.manualAt ??= now;
-      recordAttemptFailure(t.attemptsLive, r.id, input.attemptNumber, input, now);
+      if (manual) {
+        r.manualAt ??= now;
+        r.escalation = jsonClone(input.escalation);
+      }
+      endAttemptOf(t.attemptsLive, r.id, input.attemptNumber, input.ending, manual, now);
       if (r.status === "pending") {
         store.notifyAt(
           new Date(r.eligibleAt),
@@ -827,7 +813,13 @@ export function createRequestOps(
       const t = tablesOf(store, requestName);
       const r = t.live.get(requestId);
       if (r) {
-        archiveRequest(t, r, store.nowMs(), { status: "cancelled", reason });
+        archiveRequest(
+          t,
+          r,
+          store.nowMs(),
+          { status: "cancelled", reason },
+          { status: "cancelled", cancelReason: "request_cancelled" },
+        );
         store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
         store.notify(MEMORY_CHANNELS.requestSettlement(requestName), requestId);
         return { status: "cancelled", attemptCount: r.attemptCount };
@@ -850,11 +842,13 @@ export function createRequestOps(
       const t = tablesOf(store, requestName);
       const r = t.live.get(requestId);
       if (r) {
-        archiveRequest(t, r, store.nowMs(), {
-          status: "resolved",
-          response,
-          responseDefined,
-        });
+        archiveRequest(
+          t,
+          r,
+          store.nowMs(),
+          { status: "resolved", response, responseDefined },
+          { status: "cancelled", cancelReason: "resolved" },
+        );
         wakeOwningWorkflow(store, r.workflowDefinition, r.workflowId);
         store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
         store.notify(MEMORY_CHANNELS.requestSettlement(requestName), requestId);
@@ -880,7 +874,8 @@ export function createRequestOps(
         r.leaseOwner = null;
         r.leaseExpiresAt = null;
         r.manualAt ??= now;
-        recordManualEscalation(t.attemptsLive, r.id, r.id, escalation, now);
+        r.escalation = operatorEscalation(escalation);
+        endRunningAttempt(t.attemptsLive, r.id, { status: "cancelled", cancelReason: "escalated" }, now);
         store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
         return { status: "manual" };
       }
@@ -947,6 +942,7 @@ export function createRequestOps(
           completedAt: null,
           manualAt: null,
           skippedAt: null,
+          escalation: null,
           finishedAt: null,
         };
         t.compLive.set(c.id, c);
@@ -963,7 +959,7 @@ export function createRequestOps(
       return c ? toCompSnapshot(c) : null;
     },
 
-    async claimEligibleRequestComps(requestName, workerId, leaseSeconds, limit) {
+    async claimEligibleRequestComps(requestName, workerId, leaseSeconds, limit, limits) {
       await store.enter();
       if (limit <= 0) return [];
       const t = tablesOf(store, requestName);
@@ -981,22 +977,30 @@ export function createRequestOps(
 
       const tasks: ClaimedRequestCompTask[] = [];
       for (const c of candidates) {
-        closeAbandonedAttempts(t.compAttemptsLive, c.id, now);
+        // An attempt still running here was abandoned: its lease ran out.
+        endRunningAttempt(
+          t.compAttemptsLive,
+          c.id,
+          { status: "interrupted", interruption: "lease_expired" },
+          now,
+        );
+        if (limitsReached(limits, c.attemptCount, c.createdAt, now)) {
+          c.status = "manual";
+          c.leaseOwner = null;
+          c.leaseExpiresAt = null;
+          c.manualAt ??= now;
+          c.escalation = RETRY_LIMIT_ESCALATION;
+          continue;
+        }
         c.status = "running";
         c.attemptCount += 1;
         c.leaseOwner = workerId;
         c.leaseExpiresAt = now + leaseSeconds * 1000;
         c.startedAt ??= now;
         startAttempt(t.compAttemptsLive, c.id, {
+          ...runningAttemptColumns(c.attemptCount, now),
           requestId: c.requestId,
-          attemptNumber: c.attemptCount,
           manual: false,
-          code: null,
-          message: null,
-          errorType: null,
-          details: undefined,
-          startedAt: now,
-          failedAt: null,
           finishedAt: null,
         });
         store.notifyAt(
@@ -1047,13 +1051,15 @@ export function createRequestOps(
       if (!c || c.status !== "running" || c.attemptCount !== attemptNumber) {
         return false;
       }
-      archiveComp(t, c, store.nowMs(), "completed", result, resultDefined);
+      archiveComp(t, c, store.nowMs(), "completed", result, resultDefined, {
+        status: "succeeded",
+      });
       wakeOwningWorkflow(store, c.workflowDefinition, c.workflowId);
       store.notify(MEMORY_CHANNELS.requestCompSettlement(requestName), compId);
       return true;
     },
 
-    async recordRequestCompAttemptFailure(input) {
+    async endRequestCompAttempt(input) {
       await store.enter();
       const t = tablesOf(store, input.requestName);
       const c = t.compLive.get(input.compId);
@@ -1061,12 +1067,16 @@ export function createRequestOps(
         return false;
       }
       const now = store.nowMs();
-      c.status = input.escalateToManual ? "manual" : "pending";
+      const manual = input.escalation !== null;
+      c.status = manual ? "manual" : "pending";
       c.leaseOwner = null;
       c.leaseExpiresAt = null;
       c.eligibleAt = input.nextEligibleAt ? input.nextEligibleAt.getTime() : now;
-      if (input.escalateToManual) c.manualAt ??= now;
-      recordAttemptFailure(t.compAttemptsLive, c.id, input.attemptNumber, input, now);
+      if (manual) {
+        c.manualAt ??= now;
+        c.escalation = jsonClone(input.escalation);
+      }
+      endAttemptOf(t.compAttemptsLive, c.id, input.attemptNumber, input.ending, manual, now);
       if (c.status === "pending") {
         store.notifyAt(
           new Date(c.eligibleAt),
@@ -1084,7 +1094,7 @@ export function createRequestOps(
       if (compId === undefined) return { status: "not_found" };
       const c = t.compLive.get(compId);
       if (c) {
-        archiveComp(t, c, store.nowMs(), "skipped", result, resultDefined);
+        archiveComp(t, c, store.nowMs(), "skipped", result, resultDefined, { status: "cancelled", cancelReason: "skipped" });
         wakeOwningWorkflow(store, c.workflowDefinition, c.workflowId);
         store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), c.id);
         store.notify(MEMORY_CHANNELS.requestCompSettlement(requestName), c.id);
@@ -1112,7 +1122,8 @@ export function createRequestOps(
         c.leaseOwner = null;
         c.leaseExpiresAt = null;
         c.manualAt ??= now;
-        recordManualEscalation(t.compAttemptsLive, c.id, c.requestId, escalation, now);
+        c.escalation = operatorEscalation(escalation);
+        endRunningAttempt(t.compAttemptsLive, c.id, { status: "cancelled", cancelReason: "escalated" }, now);
         store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), c.id);
         return { status: "manual" };
       }

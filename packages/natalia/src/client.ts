@@ -4,7 +4,6 @@ import type {
   AttachedChildWorkflowExternalHandle,
   AttachedChildWorkflowId,
   AttachedChildWorkflowNamespaceExternal,
-  Attempt,
   AttemptHandle,
   BoundOperatorSession,
   ClientMode,
@@ -27,6 +26,7 @@ import type {
   Predicate,
   QueryPredicate,
   QueueHandlerAttempt,
+  QueueHandlerAttemptWhereTemplate,
   QueueHandlerRegistrationOptions,
   QueueNamespaceExternal,
   RequestCompensationInstanceId,
@@ -34,6 +34,7 @@ import type {
   RequestCompensationRow,
   RequestCompensationUniqueHandleExternal,
   RequestHandlerAttempt,
+  RequestHandlerAttemptWhereTemplate,
   RequestHandleExternal,
   RequestId,
   RequestNamespaceExternal,
@@ -60,6 +61,7 @@ import type {
   WorkflowHandleExternal,
   WorkflowId,
   WorkflowRow,
+  TopicConsumerAttempt,
 } from "./types";
 import type { StandardSchemaV1 } from "./types/standard-schema";
 import { createWhereScopeProxy, resolveSortOption } from "./types/search-query";
@@ -2038,7 +2040,7 @@ export abstract class AbstractWorkflowClient<
     },
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
-  ): OperatorAttemptsNamespaceExternal<RequestHandlerAttempt> {
+  ): OperatorAttemptsNamespaceExternal<RequestHandlerAttempt, RequestHandlerAttemptWhereTemplate> {
     const makeAttemptHandle = (
       attemptNumber: number,
     ): AttemptHandle<RequestHandlerAttempt> => ({
@@ -2081,7 +2083,7 @@ export abstract class AbstractWorkflowClient<
             ),
           );
         });
-      }) as unknown as OperatorAttemptsNamespaceExternal<RequestHandlerAttempt>["find"],
+      }) as unknown as OperatorAttemptsNamespaceExternal<RequestHandlerAttempt, RequestHandlerAttemptWhereTemplate>["find"],
       count: async (arg0?: unknown) => {
         const where = parseCountArgument(arg0 as never);
         return runTx((backend, raw) =>
@@ -2431,7 +2433,7 @@ export abstract class AbstractWorkflowClient<
     messageId: string,
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
-  ): OperatorAttemptsNamespaceExternal<QueueHandlerAttempt> {
+  ): OperatorAttemptsNamespaceExternal<QueueHandlerAttempt, QueueHandlerAttemptWhereTemplate> {
     const makeAttemptHandle = (
       attemptNumber: number,
     ): AttemptHandle<QueueHandlerAttempt> => ({
@@ -2474,7 +2476,7 @@ export abstract class AbstractWorkflowClient<
             ),
           );
         });
-      }) as unknown as OperatorAttemptsNamespaceExternal<QueueHandlerAttempt>["find"],
+      }) as unknown as OperatorAttemptsNamespaceExternal<QueueHandlerAttempt, QueueHandlerAttemptWhereTemplate>["find"],
       count: async (arg0?: unknown) => {
         const where = parseCountArgument(arg0 as never);
         return runTx((backend, raw) =>
@@ -2623,10 +2625,10 @@ export abstract class AbstractWorkflowClient<
     consumerName: string,
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
-  ): OperatorAttemptsNamespaceExternal<Attempt> {
-    const makeHandle = (attemptId: number): AttemptHandle<Attempt> => ({
+  ): OperatorAttemptsNamespaceExternal<TopicConsumerAttempt> {
+    const makeHandle = (attemptId: number): AttemptHandle<TopicConsumerAttempt> => ({
       id: attemptId,
-      fetchRow: (async (opts?: FetchRowOptions<Attempt>) => {
+      fetchRow: (async (opts?: FetchRowOptions<TopicConsumerAttempt>) => {
         return runTx((backend, raw) =>
           backend.fetchTopicAttemptRow(
             raw,
@@ -2636,7 +2638,7 @@ export abstract class AbstractWorkflowClient<
             opts?.fields,
           ),
         );
-      }) as AttemptHandle<Attempt>["fetchRow"],
+      }) as AttemptHandle<TopicConsumerAttempt>["fetchRow"],
     });
 
     return {
@@ -2664,7 +2666,7 @@ export abstract class AbstractWorkflowClient<
             ),
           );
         });
-      }) as unknown as OperatorAttemptsNamespaceExternal<Attempt>["find"],
+      }) as unknown as OperatorAttemptsNamespaceExternal<TopicConsumerAttempt>["find"],
       count: async (arg0?: unknown) => {
         const where = parseCountArgument(arg0 as never);
         return runTx((backend, raw) =>

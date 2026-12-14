@@ -188,7 +188,8 @@ export type HaltHandle = EntityHandle<HaltRecord, number>;
  */
 export type OperatorAttemptsNamespaceExternal<
   TRow extends WhereTemplateRecord,
-> = QueryableNamespace<AttemptHandle<TRow>, TRow, TRow, number>;
+  TWhereTemplate extends WhereTemplateRecord = TRow,
+> = QueryableNamespace<AttemptHandle<TRow>, TWhereTemplate, TRow, number>;
 
 // =============================================================================
 // HANDLER-RUNTIME ATTEMPT READ NAMESPACE — row materialization (no handles).
@@ -212,6 +213,7 @@ export interface HandlerAttemptFindOptions<
  */
 export interface HandlerAttemptsReadNamespace<
   TRow extends WhereTemplateRecord,
+  TWhereTemplate extends WhereTemplateRecord = TRow,
 > {
   get(attemptNumber: number): Promise<TRow | undefined>;
   get<F extends FieldsMask<TRow>>(
@@ -220,20 +222,20 @@ export interface HandlerAttemptsReadNamespace<
   ): Promise<Pick<TRow, ProjectedKeys<TRow, F>> | undefined>;
 
   find(
-    query: QueryPredicate<TRow>,
-    opts?: HandlerAttemptFindOptions<TRow>,
+    query: QueryPredicate<TWhereTemplate>,
+    opts?: HandlerAttemptFindOptions<TWhereTemplate>,
   ): FindResult<TRow>;
   find<F extends FieldsMask<TRow>>(
-    query: QueryPredicate<TRow>,
-    opts: HandlerAttemptFindOptions<TRow> & { readonly fields: F },
+    query: QueryPredicate<TWhereTemplate>,
+    opts: HandlerAttemptFindOptions<TWhereTemplate> & { readonly fields: F },
   ): FindResult<Pick<TRow, ProjectedKeys<TRow, F>>>;
   find(
-    opts?: HandlerAttemptFindOptions<TRow>,
+    opts?: HandlerAttemptFindOptions<TWhereTemplate>,
   ): FindResult<TRow>;
   find<F extends FieldsMask<TRow>>(
-    opts: HandlerAttemptFindOptions<TRow> & { readonly fields: F },
+    opts: HandlerAttemptFindOptions<TWhereTemplate> & { readonly fields: F },
   ): FindResult<Pick<TRow, ProjectedKeys<TRow, F>>>;
 
-  count(query: QueryPredicate<TRow>): Promise<number>;
-  count(opts?: HandlerAttemptFindOptions<TRow>): Promise<number>;
+  count(query: QueryPredicate<TWhereTemplate>): Promise<number>;
+  count(opts?: HandlerAttemptFindOptions<TWhereTemplate>): Promise<number>;
 }

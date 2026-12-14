@@ -110,10 +110,10 @@ When the workflow that issued a request ends while the request is still open (a 
 Forward handlers receive `{ payload, signal, errors }`:
 
 - `return response` resolves the request (`status: "resolved"`). Business rejections belong in `return` (for example `{ decision: "reject", note: "Policy violation" }`).
-- `throw ctx.errors.X(..., { manual: true })` parks the invocation at `status: "manual"` with structured escalation metadata.
-- `throw ctx.errors.X(..., { manual: false })` or an unhandled throw records a failed attempt and retries per `retryPolicy`, without limit unless one is set: once `totalTimeoutSeconds` have passed since the request was created, or the optional `maxAttempts` cap is reached, the request moves to `status: "manual"`. See [Retries and limits](../retries.md).
-- When the engine shuts down, a running handler's `signal` aborts and its attempt is recorded as failed with `type: "WorkerShutdown"`. The request (or request compensation) goes back to `pending`, eligible at once, for the next engine, without backoff. The attempt still counts as started for compensation eligibility.
-- A claimed request (or request compensation) is leased to its engine for the engine's `leaseSeconds` (default 30), and the engine renews the lease while the handler runs, so a handler may take longer than the lease. If its engine stops renewing (the process crashed), another engine claims it once the lease runs out; the abandoned attempt is then recorded as failed with `type: "LeaseExpired"`. Interrupted attempts count toward `maxAttempts` (see [Retries and limits](../retries.md)). A handler must therefore tolerate running again for the same request.
+- `throw ctx.errors.X(..., { manual: true })` parks the invocation at `status: "manual"`. The request row's `escalation` records why: `source: "handler"` with the error's `code`, `message` and `details`.
+- `throw ctx.errors.X(..., { manual: false })` or an unhandled throw records a failed attempt and retries per `retryPolicy`, without limit unless one is set: once `totalTimeoutSeconds` have passed since the request was created, or the optional `maxAttempts` cap is reached, the request moves to `status: "manual"` with `escalation.source: "retry_limit"`. An operator's `escalateToManual(input)` records `escalation.source: "operator"` with the input's `code`, `message` and `details`; it is kept on the request, not added to its attempts. See [Retries and limits](../retries.md).
+- When the engine shuts down, a running handler's `signal` aborts and its attempt is recorded as `status: "interrupted"` with `interruption: "worker_shutdown"`. The request (or request compensation) goes back to `pending`, eligible at once, for the next engine, without backoff. The attempt still counts as started for compensation eligibility.
+- A claimed request (or request compensation) is leased to its engine for the engine's `leaseSeconds` (default 30), and the engine renews the lease while the handler runs, so a handler may take longer than the lease. If its engine stops renewing (the process crashed), another engine claims it once the lease runs out; the abandoned attempt is then recorded with `interruption: "lease_expired"`. Interrupted attempts count toward `maxAttempts` (see [Retries and limits](../retries.md)). A handler must therefore tolerate running again for the same request.
 
 Manual requests can be queried and resolved on `client.requests.<definitionName>` (or `s.requests.<definitionName>` inside a session):
 
@@ -133,7 +133,7 @@ await client.session(async (s) => {
 });
 ```
 
-`resolve(response)` and `escalateToManual(input)` both abort any in-flight handler attempt and return `{ status: "resolved" | "manual" }`, `{ status: "already_terminal", current: "resolved" | "cancelled" }`, or `{ status: "not_found" }`. See [Resolving requests asynchronously](../resolving-requests-asynchronously.md) for atomic resolution patterns with `adoptSession`.
+`resolve(response)` and `escalateToManual(input)` both abort any in-flight handler attempt, which is recorded as `status: "cancelled"` (`cancelReason: "resolved"` or `"escalated"`), and return `{ status: "resolved" | "manual" }`, `{ status: "already_terminal", current: "resolved" | "cancelled" }`, or `{ status: "not_found" }`. See [Resolving requests asynchronously](../resolving-requests-asynchronously.md) for atomic resolution patterns with `adoptSession`.
 
 ## Write-ahead attempts and request compensation
 

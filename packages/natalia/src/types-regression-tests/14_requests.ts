@@ -8,7 +8,7 @@ import {
 } from "../workflow";
 import type {
   BaseError,
-  DeclaredRequestHandlerAttempt,
+  DeclaredRequestHandlerAttemptError,
   FindResult,
   HandleWithRow,
   HandlerAttemptsReadNamespace,
@@ -18,6 +18,7 @@ import type {
   RequestCompensationUniqueHandleExternal,
   RequestEscalateToManualOutcome,
   RequestHandlerAttempt,
+  RequestHandlerAttemptWhereTemplate,
   RequestHandlerAttemptDetails,
   RequestHandlerContext,
   RequestHandlerRegistrationOptions,
@@ -29,7 +30,7 @@ import type {
   RequestNamespaceExternal,
   RequestRow,
   RetentionValue,
-  UnhandledRequestHandlerAttempt,
+  UnhandledHandlerAttemptError,
   Unsubscribe,
 } from "../types";
 import type { RequestId } from "../types/schema";
@@ -186,14 +187,13 @@ type _DetailsShape = Assert<
 
 type _DeclaredTrueAttempt = Assert<
   IsEqual<
-    DeclaredRequestHandlerAttempt<
+    DeclaredRequestHandlerAttemptError<
       InferRequestErrors<typeof approvalRequest>,
       "NeedsHumanReview"
     >,
     {
-      readonly attemptNumber: number;
-      readonly manual: boolean;
       readonly code: "NeedsHumanReview";
+      readonly type: null;
       readonly message: string;
       readonly details: undefined;
     }
@@ -202,13 +202,11 @@ type _DeclaredTrueAttempt = Assert<
 
 type _UnhandledAttempt = Assert<
   IsEqual<
-    UnhandledRequestHandlerAttempt,
+    UnhandledHandlerAttemptError,
     {
-      readonly attemptNumber: number;
-      readonly manual: boolean;
       readonly code: null;
-      readonly message: string | null;
       readonly type: string | null;
+      readonly message: string | null;
       readonly details: { readonly status: "unspecified" };
     }
   >
@@ -363,18 +361,19 @@ noErrorsClient.requests.noErrorsRequestAcceptance.registerHandler(
   { retryPolicy: { maxAttempts: 1 } },
 );
 
-type _RequestHandlerAttemptUnion = Assert<
+type _RequestHandlerAttemptErrorUnion = Assert<
   IsEqual<
-    RequestHandlerAttempt<InferRequestErrors<typeof approvalRequest>>,
-    | DeclaredRequestHandlerAttempt<
+    RequestHandlerAttempt<InferRequestErrors<typeof approvalRequest>>["error"],
+    | DeclaredRequestHandlerAttemptError<
         InferRequestErrors<typeof approvalRequest>,
         "NeedsHumanReview"
       >
-    | DeclaredRequestHandlerAttempt<
+    | DeclaredRequestHandlerAttemptError<
         InferRequestErrors<typeof approvalRequest>,
         "RulesEngineRejected"
       >
-    | UnhandledRequestHandlerAttempt
+    | UnhandledHandlerAttemptError
+    | null
   >
 >;
 
@@ -633,7 +632,8 @@ async function manualResolution(): Promise<void> {
     IsEqual<
       typeof requestHandle.attempts,
       OperatorAttemptsNamespaceExternal<
-        RequestHandlerAttempt<InferRequestErrors<typeof approvalRequest>>
+        RequestHandlerAttempt<InferRequestErrors<typeof approvalRequest>>,
+        RequestHandlerAttemptWhereTemplate
       >
     >
   >;
