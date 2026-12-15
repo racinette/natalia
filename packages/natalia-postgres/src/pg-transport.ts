@@ -1,0 +1,567 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { Pool, PoolClient } from "pg";
+import {
+  reportingMissingSchema,
+  type SqlExecutor,
+  type SqlQueryResult,
+  type SqlTransport,
+} from "./sql-transport";
+
+/** Default for `PgTransportOptions.livenessTimeoutMs`. */
+export const DEFAULT_LIVENESS_TIMEOUT_MS = 30_000;
+
+/** Default for `PgTransportOptions.lockTimeoutMs`. */
+export const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
+
+export interface PgTransportOptions {
+  /**
+   * How long the connection may go without a sign of life before the server
+   * ends it, releasing its locks. The transport sends a heartbeat every third
+   * of it, and ends the connection by itself once a sixth of it is left
+   * without a reply, before the server can.
+   */
+  readonly livenessTimeoutMs?: number;
+  /** How long a statement on the connection waits for a lock (`lock_timeout`). */
+  readonly lockTimeoutMs?: number;
+}
+
+/** Backoff for reconnecting a lost connection that has listeners. */
+const RECONNECT_MIN_MS = 100;
+const RECONNECT_MAX_MS = 5_000;
+
+/** The most operations committed together. */
+const MAX_BATCH = 64;
+
+/** How often an operation that lost a lock conflict is tried again. */
+const MAX_CONTENTION_RETRIES = 5;
+
+/** SQLSTATEs of a lock conflict: `deadlock_detected`, `lock_not_available`. */
+const CONTENTION = new Set(["40P01", "55P03"]);
+
+/** How often a batch whose connection was lost is tried again. */
+const MAX_CONNECTION_RETRIES = 3;
+
+/** How long to wait for a lost connection's last transaction to end. */
+const XACT_STATUS_WAIT_MS = 10_000;
+
+/**
+ * Whether `err` means the connection was lost: a connection exception, the
+ * server ending the session (shutdown, termination, a session timeout), or
+ * the socket closing.
+ */
+function isConnectionLoss(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === "string") {
+    return code.startsWith("08") || ["57P01", "57P02", "57P03", "57P05", "25P03"].includes(code);
+  }
+  const message = err instanceof Error ? err.message : "";
+  return /Connection terminated|connection is closed|ECONNRESET|EPIPE|went without a reply/i.test(message);
+}
+
+/** Not known to be committed or not: the connection was lost during COMMIT. */
+interface InDoubt {
+  readonly xid: string;
+  readonly settle: () => void;
+  readonly retry: () => void;
+}
+
+/**
+ * The session settings of the connection: every state of the session is
+ * bounded by `timeoutMs` (idle, idle in a transaction, running a query, which
+ * the server checks the client is still there for, and sending
+ * unacknowledged data), and lock waits by `lockTimeoutMs`.
+ */
+function sessionSettings(timeoutMs: number, lockTimeoutMs: number): string {
+  const checkMs = Math.max(1000, Math.floor(timeoutMs / 3));
+  return [
+    `SET idle_session_timeout = ${timeoutMs}`,
+    `SET idle_in_transaction_session_timeout = ${timeoutMs}`,
+    `SET client_connection_check_interval = ${checkMs}`,
+    `SET tcp_user_timeout = ${timeoutMs}`,
+    `SET lock_timeout = ${lockTimeoutMs}`,
+  ].join("; ");
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+function pgExecutor(client: {
+  query(text: string, values?: unknown[]): Promise<{ rows: unknown[]; rowCount: number | null }>;
+}): SqlExecutor {
+  return {
+    async query<TRow = Record<string, unknown>>(
+      sql: string,
+      params?: readonly unknown[],
+    ): Promise<SqlQueryResult<TRow>> {
+      const res = await reportingMissingSchema(() =>
+        params && params.length > 0 ? client.query(sql, [...params]) : client.query(sql),
+      );
+      return { rows: res.rows as TRow[], rowCount: res.rowCount ?? res.rows.length };
+    },
+    async execMulti(sql: string): Promise<void> {
+      await client.query(sql);
+    },
+  };
+}
+
+/** A unit of work on the connection. */
+interface Operation {
+  /** Run inside the batch's transaction, under a savepoint of its own. */
+  readonly transactional: boolean;
+  run(client: PoolClient, exec: SqlExecutor): Promise<unknown>;
+  resolve(value: unknown): void;
+  reject(err: unknown): void;
+  retries: number;
+  connectionRetries: number;
+}
+
+/** Set while an operation runs: the connection is busy with it. */
+const runningOperation = new AsyncLocalStorage<true>();
+
+/**
+ * A SQL transport for `pg` that does all of the driver's own work over one
+ * connection, taken from `pool` and kept: its reads and writes, its session
+ * advisory locks and its LISTENs. Work waiting for the connection is
+ * committed together, in one transaction with a savepoint per operation;
+ * each result is released once the transaction commits. The connection
+ * carries a heartbeat, and the server ends it if it goes quiet for the
+ * liveness timeout; a lost connection loses its locks, which is how the
+ * driver's workers learn they are lost.
+ *
+ * Operator sessions (`session`) are transactions on connections of their
+ * own from `pool`, since they run the caller's code.
+ */
+export function createPgPoolTransport(
+  pool: Pool,
+  options: PgTransportOptions = {},
+): SqlTransport<PoolClient> {
+  const livenessTimeoutMs = options.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS;
+  if (!Number.isInteger(livenessTimeoutMs) || livenessTimeoutMs < 3000) {
+    throw new RangeError("livenessTimeoutMs must be an integer of at least 3000");
+  }
+  const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+  const heartbeatMs = Math.floor(livenessTimeoutMs / 3);
+  const fenceAfterMs = livenessTimeoutMs - Math.floor(livenessTimeoutMs / 6);
+
+  /** Held locks, with what to call if the connection is lost. */
+  const heldLocks = new Map<string, (() => void) | undefined>();
+  const channelSubscribers = new Map<string, Set<(payload: string) => void>>();
+  const queue: Operation[] = [];
+  const inDoubt: InDoubt[] = [];
+  let draining = false;
+  let closed = false;
+
+  let connection: { client: PoolClient; end(err?: Error): void } | null = null;
+  let connecting: Promise<PoolClient> | null = null;
+  /** The connection was lost with listeners on it: notifications may be gone. */
+  let lostWhileListening = false;
+  let reconnectTimer: NodeJS.Timeout | null = null;
+  let reconnectDelayMs = RECONNECT_MIN_MS;
+
+  const quoteChannel = (channel: string) => `"${channel.replaceAll('"', '""')}"`;
+
+  const scheduleReconnect = () => {
+    if (reconnectTimer || closed || channelSubscribers.size === 0) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect().catch(() => {
+        reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_MS);
+        scheduleReconnect();
+      });
+    }, reconnectDelayMs);
+    reconnectTimer.unref();
+  };
+
+  const connect = (): Promise<PoolClient> => {
+    if (connection) return Promise.resolve(connection.client);
+    connecting ??= (async () => {
+      const client = await pool.connect();
+      let ended = false;
+      let heartbeat: NodeJS.Timeout | undefined = undefined;
+      let fence: NodeJS.Timeout | undefined = undefined;
+      let lastActivityAt = Date.now();
+
+      // Ends the connection for good, and its locks with it. The client is
+      // destroyed rather than returned to the pool, where its session
+      // settings would end it while idle.
+      const end = (err?: Error) => {
+        if (ended) return;
+        ended = true;
+        clearInterval(heartbeat);
+        clearTimeout(fence);
+        client.release(err ?? true);
+        if (connection?.client !== client) return;
+        connection = null;
+        const lost = [...heldLocks.values()];
+        heldLocks.clear();
+        for (const onLost of lost) onLost?.();
+        if (channelSubscribers.size > 0 && !closed) {
+          lostWhileListening = true;
+          scheduleReconnect();
+        }
+      };
+      // An unhandled "error" would crash the process.
+      client.on("error", (err) => end(err));
+      client.on("end", () => end());
+      client.on("notification", (msg) => {
+        const subs = channelSubscribers.get(msg.channel);
+        if (!subs) return;
+        for (const callback of [...subs]) callback(msg.payload ?? "");
+      });
+
+      // The server ends the session `livenessTimeoutMs` after it last
+      // answered, which is after the statement it answered was sent: ending
+      // it here that long after the send, less a margin, stops this side
+      // first.
+      const answered = (sentAt: number) => {
+        if (ended) return;
+        clearTimeout(fence);
+        fence = setTimeout(
+          () => end(new Error("The connection went without a reply for too long")),
+          Math.max(0, sentAt + fenceAfterMs - Date.now()),
+        );
+        fence.unref();
+      };
+      const originalQuery = client.query.bind(client) as (
+        text: string,
+        values?: unknown[],
+      ) => Promise<{ rows: unknown[]; rowCount: number | null }>;
+      const timedQuery = async (text: string, values?: unknown[]) => {
+        const sentAt = Date.now();
+        lastActivityAt = sentAt;
+        const res = await originalQuery(text, values);
+        answered(sentAt);
+        return res;
+      };
+      (client as { query: unknown }).query = timedQuery;
+
+      try {
+        await client.query(sessionSettings(livenessTimeoutMs, lockTimeoutMs));
+        for (const channel of channelSubscribers.keys()) {
+          await client.query(`LISTEN ${quoteChannel(channel)}`);
+        }
+      } catch (err) {
+        end(toError(err));
+        throw err;
+      }
+      if (ended) throw new Error("The connection ended while it was being set up");
+
+      connection = { client, end };
+      reconnectDelayMs = RECONNECT_MIN_MS;
+      // Only a quiet connection needs a heartbeat: any statement is one.
+      heartbeat = setInterval(() => {
+        if (Date.now() - lastActivityAt < heartbeatMs) return;
+        lastActivityAt = Date.now();
+        enqueue(false, (c) => c.query("SELECT 1")).catch(() => undefined);
+      }, Math.max(250, Math.floor(heartbeatMs / 4)));
+      heartbeat.unref();
+      if (lostWhileListening) {
+        lostWhileListening = false;
+        for (const subs of channelSubscribers.values()) {
+          for (const callback of [...subs]) callback("");
+        }
+      }
+      return client;
+    })().finally(() => {
+      connecting = null;
+    });
+    return connecting;
+  };
+
+  /** Treat `client` as lost, if it is still the connection. */
+  const loseConnection = (client: PoolClient, err: unknown) => {
+    if (connection?.client === client) connection.end(toError(err));
+  };
+
+  /**
+   * Run `batch` on `client`. Transactional operations share one transaction,
+   * each under a savepoint, so one failing leaves the others; the rest run
+   * alone. Operations that lost a lock conflict go back to the queue.
+   */
+  const runBatch = async (client: PoolClient, batch: Operation[]): Promise<void> => {
+    const exec = pgExecutor(client);
+    if (!batch[0]!.transactional) {
+      const op = batch[0]!;
+      try {
+        op.resolve(await runningOperation.run(true, () => op.run(client, exec)));
+      } catch (err) {
+        if (isConnectionLoss(err) && op.connectionRetries < MAX_CONNECTION_RETRIES) {
+          loseConnection(client, err);
+          op.connectionRetries += 1;
+          queue.unshift(op);
+        } else {
+          op.reject(err);
+        }
+      }
+      return;
+    }
+    const outcomes: Array<{ ok: true; value: unknown } | { ok: false; err: unknown }> = [];
+    const retry: Operation[] = [];
+    const settled: Operation[] = [];
+    const settle = () => {
+      settled.forEach((op, i) => {
+        const outcome = outcomes[i]!;
+        if (outcome.ok) op.resolve(outcome.value);
+        else op.reject(outcome.err);
+      });
+      queue.unshift(...retry);
+    };
+    let xid: string | null = null;
+    let commitSent = false;
+    try {
+      await client.query("BEGIN");
+      for (const op of batch) {
+        await client.query("SAVEPOINT natalia_op");
+        try {
+          const value = await runningOperation.run(true, () => op.run(client, exec));
+          await client.query("RELEASE SAVEPOINT natalia_op");
+          settled.push(op);
+          outcomes.push({ ok: true, value });
+        } catch (err) {
+          if (isConnectionLoss(err)) throw err;
+          await client.query("ROLLBACK TO SAVEPOINT natalia_op");
+          await client.query("RELEASE SAVEPOINT natalia_op");
+          const code = (err as { code?: unknown } | null)?.code;
+          if (typeof code === "string" && CONTENTION.has(code) && op.retries < MAX_CONTENTION_RETRIES) {
+            op.retries += 1;
+            retry.push(op);
+          } else {
+            settled.push(op);
+            outcomes.push({ ok: false, err });
+          }
+        }
+      }
+      // A batch that wrote has a transaction id: if the connection is lost
+      // while committing, the id tells whether the commit happened.
+      const res = await client.query<{ xid: string | null }>(
+        "SELECT pg_current_xact_id_if_assigned()::text AS xid",
+      );
+      xid = res.rows[0]?.xid ?? null;
+      commitSent = true;
+      await client.query("COMMIT");
+    } catch (err) {
+      if (!isConnectionLoss(err)) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        for (const op of batch) op.reject(err);
+        return;
+      }
+      loseConnection(client, err);
+      const again = () => {
+        const exhausted = batch.filter((op) => op.connectionRetries >= MAX_CONNECTION_RETRIES);
+        for (const op of exhausted) op.reject(err);
+        const retried = batch.filter((op) => op.connectionRetries < MAX_CONNECTION_RETRIES);
+        for (const op of retried) {
+          op.connectionRetries += 1;
+          op.retries = 0;
+        }
+        queue.unshift(...retried);
+      };
+      if (commitSent && xid !== null) {
+        inDoubt.push({ xid, settle, retry: again });
+      } else {
+        // Nothing of the batch was committed.
+        again();
+      }
+      return;
+    }
+    settle();
+  };
+
+  /**
+   * Settle the batches whose connection was lost while they committed: each
+   * one's results stand if its transaction committed, and it runs again if
+   * not. Waits while the transaction is still in progress on the server.
+   */
+  const resolveInDoubt = async (client: PoolClient): Promise<void> => {
+    const deadline = Date.now() + XACT_STATUS_WAIT_MS;
+    while (inDoubt.length > 0) {
+      const batch = inDoubt[0]!;
+      const res = await client.query<{ status: string | null }>(
+        "SELECT pg_xact_status($1::xid8) AS status",
+        [batch.xid],
+      );
+      const status = res.rows[0]?.status;
+      if (status === "in progress" && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        continue;
+      }
+      inDoubt.shift();
+      if (status === "committed") batch.settle();
+      else batch.retry();
+    }
+  };
+
+  const drain = async () => {
+    if (draining) return;
+    draining = true;
+    try {
+      let losses = 0;
+      while (queue.length > 0 || inDoubt.length > 0) {
+        let client: PoolClient | null = null;
+        try {
+          client = await connect();
+          await resolveInDoubt(client);
+        } catch (err) {
+          if (client !== null && isConnectionLoss(err)) {
+            loseConnection(client, err);
+            if (++losses <= MAX_CONNECTION_RETRIES) continue;
+          }
+          // Without a connection, nothing waiting can run.
+          for (const batch of inDoubt.splice(0)) batch.retry();
+          for (const op of queue.splice(0)) op.reject(err);
+          return;
+        }
+        losses = 0;
+        if (queue.length === 0) break;
+        // A bare operation runs alone; transactional ones run together.
+        const batch = queue[0]!.transactional
+          ? takeWhile(queue, (op) => op.transactional, MAX_BATCH)
+          : queue.splice(0, 1);
+        await runBatch(client, batch);
+      }
+    } finally {
+      draining = false;
+    }
+  };
+
+  const enqueue = <R>(
+    transactional: boolean,
+    run: (client: PoolClient, exec: SqlExecutor) => Promise<R>,
+  ): Promise<R> => {
+    if (runningOperation.getStore()) {
+      return Promise.reject(
+        new Error("A database call was made from inside another one on the same connection"),
+      );
+    }
+    if (closed) return Promise.reject(new Error("The transport is closed"));
+    return new Promise<R>((resolve, reject) => {
+      queue.push({
+        transactional,
+        run,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        retries: 0,
+        connectionRetries: 0,
+      });
+      void drain();
+    });
+  };
+
+  return {
+    query<TRow = Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+      return enqueue(true, (_client, exec) => exec.query<TRow>(sql, params));
+    },
+
+    execMulti(sql: string) {
+      return enqueue(true, (_client, exec) => exec.execMulti(sql));
+    },
+
+    transaction<R>(fn: (raw: PoolClient, tx: SqlExecutor) => Promise<R>): Promise<R> {
+      return enqueue(true, (client, exec) => fn(client, exec));
+    },
+
+    async session<R>(fn: (raw: PoolClient, tx: SqlExecutor) => Promise<R>): Promise<R> {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await fn(client, pgExecutor(client));
+        await client.query("COMMIT");
+        return result;
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+
+    executorFromRaw(raw: PoolClient): SqlExecutor {
+      return pgExecutor(raw);
+    },
+
+    async listen(channel, callback) {
+      let subs = channelSubscribers.get(channel);
+      const isFirst = !subs;
+      if (!subs) {
+        subs = new Set();
+        channelSubscribers.set(channel, subs);
+      }
+      subs.add(callback);
+      if (isFirst) {
+        try {
+          await enqueue(false, (client) => client.query(`LISTEN ${quoteChannel(channel)}`));
+        } catch (err) {
+          subs.delete(callback);
+          if (subs.size === 0) channelSubscribers.delete(channel);
+          throw err;
+        }
+      }
+      return async () => {
+        const current = channelSubscribers.get(channel);
+        if (!current?.delete(callback) || current.size > 0) return;
+        channelSubscribers.delete(channel);
+        if (connection) {
+          await enqueue(false, (client) =>
+            client.query(`UNLISTEN ${quoteChannel(channel)}`),
+          ).catch(() => undefined);
+        }
+      };
+    },
+
+    async acquireAdvisoryLock(namespace, key, onLost) {
+      const lockKey = `${namespace}:${key}`;
+      if (heldLocks.has(lockKey)) return null;
+      heldLocks.set(lockKey, onLost);
+      let locked: boolean;
+      try {
+        locked = await enqueue(false, async (client) => {
+          const res = await client.query<{ locked: boolean }>(
+            "SELECT pg_try_advisory_lock($1::int, $2::int) AS locked",
+            [namespace, key],
+          );
+          return res.rows[0]?.locked === true;
+        });
+      } catch (err) {
+        heldLocks.delete(lockKey);
+        throw err;
+      }
+      if (!locked) {
+        heldLocks.delete(lockKey);
+        return null;
+      }
+      let released = false;
+      return async () => {
+        if (released) return;
+        released = true;
+        if (!heldLocks.delete(lockKey) || !connection) return;
+        await enqueue(false, (client) =>
+          client.query("SELECT pg_advisory_unlock($1::int, $2::int)", [namespace, key]),
+        ).catch(() => undefined);
+      };
+    },
+
+    async close(): Promise<void> {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      channelSubscribers.clear();
+      if (connection) {
+        await enqueue(false, (client) => client.query("SELECT pg_advisory_unlock_all()")).catch(
+          () => undefined,
+        );
+      }
+      closed = true;
+      heldLocks.clear();
+      connection?.end();
+    },
+  };
+}
+
+/** Remove and return the leading elements of `items` that satisfy `test`, at most `max`. */
+function takeWhile<T>(items: T[], test: (item: T) => boolean, max: number): T[] {
+  let n = 0;
+  while (n < items.length && n < max && test(items[n]!)) n++;
+  return items.splice(0, n);
+}

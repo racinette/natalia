@@ -9,7 +9,7 @@ Waits inside a running workflow (a sleep, a channel `receive`, a request, a chil
 
 ## The fallback wake
 
-A notification can still be lost, for example while a dropped connection reconnects. On PostgreSQL the driver reconnects a lost listening connection by itself and then tells every subscriber to look again, so nothing waits on the next notification to find what was missed.
+A notification can still be lost, for example while a dropped connection reconnects. On PostgreSQL the driver reconnects a lost connection by itself and then tells every subscriber to look again, so nothing waits on the next notification to find what was missed.
 
 Beyond that, the engine and its workers re-read storage every `polling.fallbackIntervalMs` (default 10 seconds). This bounds how late work runs when a notification is lost some other way. It is also how engines notice that another engine died, which nothing announces: each engine registers as a worker while it runs, and at most once per fallback interval it removes the registrations of workers that are gone (on PostgreSQL, those whose session lock nobody holds) and announces what they held to every engine. A standby topic consumer notices that the instance holding the consumer died the same way.
 

@@ -15,6 +15,7 @@ import {
 } from "natalia";
 import { createPostgresDriver } from "../../src";
 import { TableNaming } from "../../src";
+import { workerLockNamespace } from "../../src/workers";
 
 const naming = new TableNaming();
 const queueTableNames = (name: string) => naming.queueTableNames(name);
@@ -617,7 +618,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     }
   });
 
-  it("6. Reconnects a dropped listening connection and catches up on what it missed", async () => {
+  it("6. Reconnects a dropped connection and catches up on what it missed", async () => {
     const schemaName = uniqueSchema("relisten");
     const appName = `nt-relisten-${randomUUID().slice(0, 8)}`;
     const adminPool = new Pool({ connectionString: CONNECTION_STRING });
@@ -657,13 +658,16 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         return row?.status === "running";
       });
 
-      // Drop the engine's listening connection, as a network fault would.
+      // Drop the engine's connection, the one holding its worker lock, as a
+      // network fault would.
       const killed = await adminPool.query<{ pid: number }>(
-        `SELECT pg_terminate_backend(pid) AS pid FROM pg_stat_activity
-         WHERE application_name = $1 AND query ILIKE 'LISTEN%'`,
-        [appName],
+        `SELECT pg_terminate_backend(a.pid) AS pid
+         FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+         WHERE a.application_name = $1 AND l.locktype = 'advisory'
+           AND l.classid = $2::oid AND l.objsubid = 2`,
+        [appName, workerLockNamespace(schemaName)],
       );
-      assert.ok(killed.rows.length >= 1, "found the listening connection");
+      assert.equal(killed.rows.length, 1, "found the engine's connection");
 
       // Announced while the engine may not be listening: the catch-up after
       // reconnecting must still deliver them.

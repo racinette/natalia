@@ -119,14 +119,23 @@ Because `UPDATE wf_order_live` acquires the row lock and validates `lease_epoch`
 
 Queue messages, requests and request compensations are fenced the same way on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose worker was reaped first ends the attempt still running on it with `status = 'interrupted'` and `interruption = 'worker_lost'`. If the claiming worker's retry limits are already used up, the same transaction exhausts the row instead of starting an attempt: it moves a message to the dead letters, or a request or compensation to `manual` with an `escalation` of source `retry_limit`.
 
+### The driver's connection
+
+A driver does all of its own work over one connection, taken from its pool and kept: reads and writes, the workers' session advisory locks, `LISTEN`, and a heartbeat. Because a worker's lock and its writes share the connection, a worker whose connection is gone can write nothing more under its registration.
+
+- **Group commit.** Operations waiting for the connection run together in one transaction, each under a `SAVEPOINT`. An operation that fails is rolled back to its savepoint alone; one that hits a deadlock or `lock_timeout` (5 s) is rolled back and queued for the next batch. Each result is released once the transaction commits. Advisory locks, `LISTEN` and the heartbeat run outside transactions, one at a time.
+- **Liveness.** The connection sets `idle_session_timeout`, `idle_in_transaction_session_timeout`, `client_connection_check_interval` and `tcp_user_timeout` from the liveness timeout (30 s by default), so the server ends it when it goes quiet. It sends `SELECT 1` when it has been quiet for a third of the timeout. The driver ends the connection itself, losing its workers, once five sixths of the timeout pass after a statement was sent without a reply: before the server can end the session and other engines take its work over.
+- **A lost connection.** A batch whose connection is lost before `COMMIT` is sent committed nothing and runs again on a new connection. Before `COMMIT`, the batch reads `pg_current_xact_id_if_assigned()`; if the connection is lost during `COMMIT`, the driver asks `pg_xact_status` on the new connection, keeps the batch's results if it committed and runs it again if not.
+- **Operator sessions.** `driver.session(fn)` runs the caller's code, so it runs in a transaction on a pool connection of its own.
+
 ### Worker registration
 
 What a worker claims stays its own for as long as the worker is registered; nothing expires and nothing is renewed. `natalia_workers` (`id`, `lock_key`, `registered_at`) holds one row per registered worker, one per schema:
 
-- **Registering.** A worker takes a key from `natalia_workers_lock_key_seq` and the session advisory lock `(namespace, lock_key)` on the driver's lock connection, where the namespace is a hash of the schema name (lock keys are per schema, advisory locks per database), and only then inserts its row, so a registration whose lock is free always belongs to a worker that is gone. A key whose lock is still held (the sequence wraps) is skipped.
+- **Registering.** A worker takes a key from `natalia_workers_lock_key_seq` and the session advisory lock `(namespace, lock_key)` on the driver's connection, where the namespace is a hash of the schema name (lock keys are per schema, advisory locks per database), and only then inserts its row, so a registration whose lock is free always belongs to a worker that is gone. A key whose lock is still held (the sequence wraps) is skipped.
 - **Holding.** A row is held while `lease_owner` names a registered worker: `EXISTS (SELECT 1 FROM natalia_workers w WHERE w.id = lease_owner)`. Claims, deadline sweeps, inbox decisions and due times all use this test.
 - **Reaping.** On each pass over its work, an engine and each queue and request worker (at most once per fallback interval) deletes the registrations whose lock nobody holds in `pg_locks`, and sends `pg_notify` on the schema's worker channel. Every driver listening on the schema then calls all its subscribers with an empty payload, so they look again at the work the lost workers held.
-- **Leaving.** A worker that shuts down deletes its row, announces it on the worker channel and releases its lock. If its lock connection is lost, the worker is told it is lost, stops its runs, and registers anew before claiming again.
+- **Leaving.** A worker that shuts down deletes its row, announces it on the worker channel and releases its lock. If the driver's connection is lost, the worker is told it is lost, stops its runs, registers anew, and reaps its old registration before claiming again.
 
 Each attempt row records `status` (`running`, `succeeded`, `failed`, `interrupted`, `cancelled`), `started_at` and `ended_at`; the error columns (`code`, `message`, `error_type`, `details`) are set on a failed attempt, `interruption` on an interrupted one, and `cancel_reason` on a cancelled one. Rows are kept for every attempt, successful ones included, and move to the archive with the row they belong to. An attempt still running when its request is cancelled, resolved, escalated or skipped is ended as `cancelled` in the same transaction.
 
@@ -254,7 +263,7 @@ The holder applies its inbox at the start of every tick, between batches, and wh
 
 ## Notifications and Due Times
 
-Each driver keeps one connection for `LISTEN`. A write that makes work available sends `pg_notify` in its transaction, so the notification is delivered when the write commits. If the listening connection is lost (a network fault, a server restart, `pg_terminate_backend`), the driver reconnects with a backoff from 100 ms to 5 s, issues `LISTEN` for every channel again, and then calls every subscriber with an empty payload: notifications sent while it was disconnected are gone, and subscribers look again at what they wait on.
+A driver listens on its connection. A write that makes work available sends `pg_notify` in its transaction, so the notification is delivered when the write commits. If the connection is lost (a network fault, a server restart, `pg_terminate_backend`) while channels are listened on, the driver reconnects with a backoff from 100 ms to 5 s, issues `LISTEN` for every channel again, and then calls every subscriber with an empty payload: notifications sent while it was disconnected are gone, and subscribers look again at what they wait on.
 
 Work that becomes due by time alone is found with `nextDueAt`: the earliest future time, over a definition's live rows, at which a row becomes claimable or expires, using the claim's own conditions. Rows a registered worker holds are left out; when a worker is reaped, the worker channel announces what it held:
 

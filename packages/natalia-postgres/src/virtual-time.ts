@@ -145,6 +145,15 @@ export function onVirtualTime<TRaw>(
     return result;
   };
 
+  /** `fn`, run at one instant of the clock for the whole transaction. */
+  const atOneInstant =
+    <R>(fn: (raw: TRaw, tx: SqlExecutor) => Promise<R>) =>
+    (raw: TRaw, tx: SqlExecutor): Promise<R> => {
+      const instant = clock.date();
+      if (typeof raw === "object" && raw !== null) instantByRaw.set(raw, instant);
+      return fn(raw, executorAt(tx, () => instant));
+    };
+
   return {
     query<TRow = Record<string, unknown>>(
       sqlText: string,
@@ -160,13 +169,10 @@ export function onVirtualTime<TRaw>(
       await transport.execMulti(sqlText);
     },
     transaction<R>(fn: (raw: TRaw, tx: SqlExecutor) => Promise<R>): Promise<R> {
-      return afterward(
-        transport.transaction((raw, tx) => {
-          const instant = clock.date();
-          if (typeof raw === "object" && raw !== null) instantByRaw.set(raw, instant);
-          return fn(raw, executorAt(tx, () => instant));
-        }),
-      );
+      return afterward(transport.transaction(atOneInstant(fn)));
+    },
+    session<R>(fn: (raw: TRaw, tx: SqlExecutor) => Promise<R>): Promise<R> {
+      return afterward(transport.session(atOneInstant(fn)));
     },
     executorFromRaw(raw: TRaw): SqlExecutor {
       const exec = transport.executorFromRaw(raw);

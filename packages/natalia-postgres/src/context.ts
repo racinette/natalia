@@ -141,6 +141,7 @@ function lookingAgainOnReap<TRaw>(
     query: (sql, params) => transport.query(sql, params),
     execMulti: (sql) => transport.execMulti(sql),
     transaction: (fn) => transport.transaction(fn),
+    session: (fn) => transport.session(fn),
     executorFromRaw: (raw) => transport.executorFromRaw(raw),
     acquireAdvisoryLock: (namespace, key, onLost) =>
       transport.acquireAdvisoryLock(namespace, key, onLost),

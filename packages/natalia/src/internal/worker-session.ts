@@ -10,7 +10,8 @@ export interface ActiveWorker {
 /**
  * The worker registration of one client or engine, shared by all of its
  * workers. It is taken on first use and taken again, under a new id, after it
- * is lost. Peers that are gone are reaped at most once per fallback interval.
+ * is lost. Peers that are gone are reaped at most once per fallback interval,
+ * and on the first pass after this session's own registration is lost.
  */
 export class WorkerSession {
   private current: Promise<{
@@ -34,6 +35,9 @@ export class WorkerSession {
         const lost = new AbortController();
         registration.onLost(() => {
           if (this.current === pending) this.current = null;
+          // The lost registration holds work until it is reaped: reap on
+          // the next pass instead of waiting out the interval.
+          this.lastReapMs = Number.NEGATIVE_INFINITY;
           lost.abort();
         });
         return {

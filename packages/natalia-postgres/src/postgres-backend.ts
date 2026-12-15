@@ -181,7 +181,7 @@ export function createSqlStorageDriver<TRaw>(
     async session<R>(
       fn: (session: OperatorSession<TRaw, "engine">) => Promise<R>,
     ): Promise<R> {
-      return transport.transaction(async (raw) => {
+      return transport.session(async (raw) => {
         let closed = false;
         const opSession = createGuardedOperatorSession(
           raw,

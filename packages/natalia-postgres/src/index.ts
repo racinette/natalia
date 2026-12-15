@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import type { BackendStorageDriver, RuntimeClock } from "natalia/driver";
-import { createPgPoolTransport } from "./sql-transport";
+import { createPgPoolTransport } from "./pg-transport";
 import { createSqlStorageDriver } from "./postgres-backend";
 import type { TableNameOverrides } from "./table-names";
 

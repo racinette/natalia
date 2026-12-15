@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createServer, connect, type Socket } from "node:net";
+import { describe, it } from "node:test";
+import { Pool } from "pg";
+import { createPgPoolTransport } from "../../src/pg-transport";
+
+const CONNECTION_STRING =
+  process.env.NATALIA_TEST_PG_URL ??
+  process.env.DATABASE_URL ??
+  "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+
+/**
+ * A TCP proxy to the test database that can cut a connection right after
+ * forwarding a COMMIT, before the server's reply gets back: the client cannot
+ * tell whether it committed.
+ */
+async function startCuttingProxy(): Promise<{
+  readonly connectionString: string;
+  cutAfterNextCommit(): void;
+  close(): Promise<void>;
+}> {
+  const target = new URL(CONNECTION_STRING);
+  const sockets = new Set<Socket>();
+  let cutArmed = false;
+  const server = createServer((client) => {
+    const upstream = connect(Number(target.port || 5432), target.hostname);
+    let cut = false;
+    sockets.add(client).add(upstream);
+    client.on("data", (chunk) => {
+      if (cut) return;
+      upstream.write(chunk);
+      if (cutArmed && chunk.includes("COMMIT")) {
+        cutArmed = false;
+        cut = true;
+        // Let the server process the COMMIT before the client is cut off.
+        setTimeout(() => client.destroy(), 200);
+      }
+    });
+    upstream.on("data", (chunk) => {
+      if (!cut) client.write(chunk);
+    });
+    for (const socket of [client, upstream]) {
+      socket.on("error", () => undefined);
+      socket.on("close", () => {
+        sockets.delete(socket);
+        client.destroy();
+        upstream.destroy();
+      });
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const proxied = new URL(CONNECTION_STRING);
+  proxied.hostname = "127.0.0.1";
+  proxied.port = String(address.port);
+  return {
+    connectionString: proxied.toString(),
+    cutAfterNextCommit() {
+      cutArmed = true;
+    },
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+/** A table of its own for one test, dropped afterwards. */
+async function withTable(
+  admin: Pool,
+  body: (table: string) => Promise<void>,
+): Promise<void> {
+  const table = `nt_transport_${randomUUID().slice(0, 8)}`;
+  await admin.query(`CREATE TABLE ${table} (id TEXT PRIMARY KEY)`);
+  try {
+    await body(table);
+  } finally {
+    await admin.query(`DROP TABLE IF EXISTS ${table}`);
+  }
+}
+
+describe("pg transport: one connection, committed in batches", () => {
+  it("commits operations waiting together in one transaction, each failing on its own", async () => {
+    const admin = new Pool({ connectionString: CONNECTION_STRING });
+    const pool = new Pool({ connectionString: CONNECTION_STRING });
+    const transport = createPgPoolTransport(pool);
+    try {
+      await withTable(admin, async (table) => {
+        const outcomes = await Promise.allSettled(
+          Array.from({ length: 20 }, (_, i) =>
+            transport.transaction(async (_raw, tx) => {
+              await tx.query(`INSERT INTO ${table} (id) VALUES ($1)`, [String(i)]);
+              if (i % 5 === 0) await tx.query("SELECT 1 / 0");
+              const res = await tx.query<{ xid: string }>(
+                "SELECT pg_current_xact_id()::text AS xid",
+              );
+              return res.rows[0]!.xid;
+            }),
+          ),
+        );
+        const failed = outcomes.flatMap((o, i) => (o.status === "rejected" ? [i] : []));
+        assert.deepEqual(failed, [0, 5, 10, 15]);
+        const xids = new Set(
+          outcomes.flatMap((o) => (o.status === "fulfilled" ? [o.value] : [])),
+        );
+        assert.ok(xids.size < 16, `operations shared transactions (${xids.size} for 16)`);
+
+        const rows = await admin.query<{ id: string }>(`SELECT id FROM ${table}`);
+        assert.deepEqual(
+          rows.rows.map((r) => Number(r.id)).sort((a, b) => a - b),
+          Array.from({ length: 20 }, (_, i) => i).filter((i) => i % 5 !== 0),
+        );
+      });
+    } finally {
+      await transport.close();
+      await pool.end();
+      await admin.end();
+    }
+  });
+
+  it("rejects a database call made from inside an operation", async () => {
+    const pool = new Pool({ connectionString: CONNECTION_STRING });
+    const transport = createPgPoolTransport(pool);
+    try {
+      await assert.rejects(
+        transport.transaction(async () => {
+          await transport.query("SELECT 1");
+        }),
+        /from inside another one on the same connection/,
+      );
+      assert.deepEqual((await transport.query("SELECT 1 AS one")).rows, [{ one: 1 }]);
+    } finally {
+      await transport.close();
+      await pool.end();
+    }
+  });
+
+  it("runs a batch again on a new connection when the connection is lost before it commits", async () => {
+    const admin = new Pool({ connectionString: CONNECTION_STRING });
+    const pool = new Pool({ connectionString: CONNECTION_STRING });
+    const transport = createPgPoolTransport(pool);
+    try {
+      await withTable(admin, async (table) => {
+        let runs = 0;
+        const pids: number[] = [];
+        const result = await transport.transaction(async (_raw, tx) => {
+          runs += 1;
+          const pid = await tx.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+          pids.push(pid.rows[0]!.pid);
+          await tx.query(`INSERT INTO ${table} (id) VALUES ('x')`);
+          if (runs === 1) {
+            await admin.query("SELECT pg_terminate_backend($1)", [pids[0]]);
+            await tx.query("SELECT 1");
+          }
+          return "done";
+        });
+        assert.equal(result, "done");
+        assert.equal(runs, 2);
+        assert.notEqual(pids[0], pids[1]);
+        const rows = await admin.query(`SELECT id FROM ${table}`);
+        assert.equal(rows.rowCount, 1);
+      });
+    } finally {
+      await transport.close();
+      await pool.end();
+      await admin.end();
+    }
+  });
+
+  it("keeps the results of a batch whose connection was lost while it committed, if it committed", async () => {
+    const admin = new Pool({ connectionString: CONNECTION_STRING });
+    const proxy = await startCuttingProxy();
+    const pool = new Pool({ connectionString: proxy.connectionString });
+    pool.on("error", () => undefined);
+    const transport = createPgPoolTransport(pool);
+    try {
+      await withTable(admin, async (table) => {
+        const pid = async () =>
+          (await transport.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+        const before = await pid();
+        let runs = 0;
+        proxy.cutAfterNextCommit();
+        const result = await transport.transaction(async (_raw, tx) => {
+          runs += 1;
+          await tx.query(`INSERT INTO ${table} (id) VALUES ('x')`);
+          return "inserted";
+        });
+        assert.equal(result, "inserted");
+        assert.equal(runs, 1, "the committed batch was not run again");
+        assert.notEqual(await pid(), before, "the connection was cut");
+        const rows = await admin.query(`SELECT id FROM ${table}`);
+        assert.equal(rows.rowCount, 1);
+      });
+    } finally {
+      await transport.close();
+      await pool.end();
+      await proxy.close();
+      await admin.end();
+    }
+  });
+});
