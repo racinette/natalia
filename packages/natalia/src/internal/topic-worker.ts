@@ -26,6 +26,7 @@ import type {
   StorageBackend,
   TopicFetchedRecord,
 } from "./storage-backend";
+import { raceWithAttemptAbort } from "./attempt-abort";
 
 function isStandardSchema(val: unknown): val is StandardSchemaV1 {
   return Boolean(val && typeof val === "object" && "~standard" in val);
@@ -126,30 +127,6 @@ function sleepAbortable(
   });
 }
 
-function raceWithAttemptAbort<T>(
-  work: Promise<T>,
-  signal: AbortSignal,
-  abortReason: () => Error,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortReason());
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    work.then(
-      (val) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(val);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
-}
 
 export interface TopicWorkerRegistrationOptions {
   readonly errors?: ErrorDefinitions;
@@ -421,6 +398,8 @@ export function startTopicConsumerWorker<TRaw>(params: {
       workerAbort.signal.addEventListener("abort", onWorkerAbort, {
         once: true,
       });
+      // An abort that came before the listeners were added fires no event.
+      if (workerAbort.signal.aborted) onWorkerAbort();
 
       let timeoutTimer: ClockTimerHandle | null = null;
       if (timeoutSeconds !== undefined && timeoutSeconds > 0) {

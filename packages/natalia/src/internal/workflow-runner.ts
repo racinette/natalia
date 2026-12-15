@@ -2028,6 +2028,8 @@ async function executeWorkflowInstance<TRaw>(
           };
           wakeResolve = onNotify;
           abortSignal.addEventListener("abort", onAbort, { once: true });
+          // An abort that came before the listeners were added fires no event.
+          if (abortSignal.aborted) onAbort();
         });
       }
     } finally {
@@ -2438,6 +2440,9 @@ async function executeWorkflowInstance<TRaw>(
       combinedSignal.addEventListener("abort", onAbort, { once: true });
       sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
       unsubHub = channelHub.listen(adapter.instanceId, () => finish());
+      // An abort that came before the listeners were added fires no event.
+      if (combinedSignal.aborted) onAbort();
+      else if (sigtermSignal?.aborted) onSigterm();
     });
   };
 
@@ -3174,6 +3179,16 @@ async function executeWorkflowInstance<TRaw>(
               sigtermSignal?.addEventListener("abort", onSigtermForward, {
                 once: true,
               });
+              // An abort that came before the listeners were added fires no event.
+              if (
+                abortSignal.aborted ||
+                entryAbort.signal.aborted ||
+                scopeAbortSignal?.aborted
+              ) {
+                onAbortForward();
+              } else if (sigtermSignal?.aborted) {
+                onSigtermForward();
+              }
 
               if (boundary.wallDeadlineMs !== undefined) {
                 const rem = Math.max(0, boundary.wallDeadlineMs - clock.now());
@@ -3235,13 +3250,16 @@ async function executeWorkflowInstance<TRaw>(
                         reject(new Error("Workflow deadline exceeded"));
                       }
                     };
+                    // Settling an already settled promise does nothing, so the
+                    // step is observed even when the abort wins: a step that
+                    // rejects afterwards is no unhandled rejection.
                     if (attemptAbort.signal.aborted) {
                       onStepAbort();
-                      return;
+                    } else {
+                      attemptAbort.signal.addEventListener("abort", onStepAbort, {
+                        once: true,
+                      });
                     }
-                    attemptAbort.signal.addEventListener("abort", onStepAbort, {
-                      once: true,
-                    });
                     stepExecPromise.then(
                       (val) => {
                         attemptAbort.signal.removeEventListener(
@@ -3915,6 +3933,9 @@ async function executeWorkflowInstance<TRaw>(
                   sigtermSignal?.addEventListener("abort", onSigterm, {
                     once: true,
                   });
+                  // An abort that came before the listeners were added fires no event.
+                  if (combined.aborted) onAbort();
+                  else if (sigtermSignal?.aborted) onSigterm();
                 });
               }
             } finally {
@@ -5097,6 +5118,9 @@ async function executeWorkflowInstance<TRaw>(
         combined.addEventListener("abort", onAbort, { once: true });
         sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
         const unsubSettled = ctrl.onSettled(() => finish(true));
+        // An abort that came before the listeners were added fires no event.
+        if (combined.aborted) onAbort();
+        else if (sigtermSignal?.aborted) onSigterm();
       });
 
       if (wonByEntry) {
@@ -5669,6 +5693,9 @@ async function executeWorkflowInstance<TRaw>(
                 // A message announced while this iteration looked for one.
                 if (channelHub.seq(adapter.instanceId) !== seenNotifications) finish();
               }
+              // An abort that came before the listeners were added fires no event.
+              if (combined.aborted) onAbort();
+              else if (sigtermSignal?.aborted) onSigterm();
             });
           }
         },

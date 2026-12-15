@@ -27,6 +27,7 @@ import type {
   RegisteredRequestMeta,
   StorageBackend,
 } from "./storage-backend";
+import { raceWithAttemptAbort } from "./attempt-abort";
 
 function isStandardSchema(val: unknown): val is StandardSchemaV1 {
   return Boolean(val && typeof val === "object" && "~standard" in val);
@@ -174,30 +175,6 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
   };
 }
 
-function raceWithAttemptAbort<T>(
-  work: Promise<T>,
-  signal: AbortSignal,
-  timeoutReason: () => Error,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(timeoutReason());
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    work.then(
-      (val) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(val);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
-}
 
 export interface RequestWorkerOptions {
   readonly retryPolicy?: RequestHandlerRetryPolicy;

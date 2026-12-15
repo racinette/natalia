@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
 import { z } from "zod";
 import { defineStep, defineWorkflow } from "../../src";
-import { eventually, scenarios, type ConformanceTarget } from "./harness";
+import {
+  STORAGE_BACKEND_SYMBOL,
+  getStorageBackend,
+  type StorageBackend,
+  type WorkflowNewEventInput,
+} from "../../src/internal/storage-backend";
+import {
+  eventually,
+  scenarios,
+  type ConformanceDriver,
+  type ConformanceTarget,
+} from "./harness";
 import {
   SETTLE_TIMEOUT_MS,
   aborted,
@@ -14,6 +25,56 @@ import {
 } from "./workflows-support";
 
 const idArgs = z.object({ id: z.string() });
+
+/**
+ * A view of `driver` that holds the commit announcing a step attempt's start
+ * until released, and tells when the engine stops listening for wakeups.
+ */
+function heldAttemptStart(driver: ConformanceDriver) {
+  const backend = getStorageBackend(driver);
+  const reached = gate();
+  const released = gate();
+  const unlistened = gate();
+  const gated = new Proxy(backend, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") return value;
+      const method = value as (...args: unknown[]) => Promise<unknown>;
+      if (property === "commitWorkflowBatch") {
+        return async (input: { newEvents: readonly WorkflowNewEventInput[] }) => {
+          if (input.newEvents.some((event) => event.kind === "step_attempt_started")) {
+            reached.open();
+            await released.opened;
+          }
+          return method.call(target, input);
+        };
+      }
+      if (property === "subscribeEngineWakeup") {
+        return async (...args: unknown[]) => {
+          const unlisten = (await method.apply(target, args)) as () => Promise<void>;
+          return async () => {
+            await unlisten();
+            unlistened.open();
+          };
+        };
+      }
+      return value;
+    },
+  }) as StorageBackend<unknown>;
+  const view = new Proxy(driver, {
+    get(target, property, receiver) {
+      if (property === STORAGE_BACKEND_SYMBOL) return gated;
+      if (property === "close") return async () => undefined;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  return {
+    driver: view,
+    reached: reached.opened,
+    unlistened: unlistened.opened,
+    release: released.open,
+  };
+}
 
 export function workflowTerminationScenarios(target: ConformanceTarget): void {
   scenarios(target, "Workflow failures and termination", (scenario) => {
@@ -363,6 +424,49 @@ export function workflowTerminationScenarios(target: ConformanceTarget): void {
           { status: "terminated" },
         );
       });
+    });
+
+    scenario("a step whose attempt starts just as its engine stops sees its signal aborted", async (driver) => {
+      const attemptCommit = heldAttemptStart(driver);
+      let stepSawAbort = false;
+      const hang = defineStep({
+        name: "conf-workflows-abort-at-start-hang",
+        args: z.undefined(),
+        result: z.void(),
+        async execute(ctx) {
+          await aborted(ctx.signal);
+          stepSawAbort = true;
+          throw new Error("aborted");
+        },
+      });
+      const late = defineWorkflow({
+        name: "conf-workflows-abort-at-start",
+        args: idArgs,
+        metadata: z.undefined(),
+        result: z.void(),
+        identity: identityById("conf-workflows-abort-at-start"),
+        steps: { hang },
+        async execute(ctx) {
+          await ctx.steps.hang(undefined);
+        },
+      });
+      const engine = engineOn(attemptCommit.driver, { late });
+      await engine.start();
+      try {
+        await engine.workflows.late.start({ id: "x" }, { metadata: undefined });
+        await within(attemptCommit.reached);
+        const stopping = engine.shutdown();
+        // The engine aborts its runs once it has stopped listening: let the
+        // attempt start only after that.
+        await within(attemptCommit.unlistened);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        attemptCommit.release();
+        await within(stopping);
+        assert.equal(stepSawAbort, true);
+      } finally {
+        attemptCommit.release();
+        await engine.shutdown();
+      }
     });
 
     scenario("signalling a settled workflow reports already_terminal with its status", async (driver) => {
