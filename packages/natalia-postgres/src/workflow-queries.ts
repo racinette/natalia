@@ -24,7 +24,6 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import {
-  advisoryXactLock,
   jsonb,
   notify,
   now,
@@ -352,34 +351,21 @@ function rootWorkflows(
   return live.unionAll(archive);
 }
 
-/** The id of the workflow with `idempotencyKey`: the live one, else the latest archived. */
+/** The id of the workflow `idempotencyKey` started, if it is still kept. */
 async function findWorkflowIdByKey<TRaw>(
   ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
   definitionName: string,
   idempotencyKey: string,
 ): Promise<string | undefined> {
-  const db = workflowDb(ctx, definitionName);
-  const live = await run(
+  const res = await run(
     exec,
-    db
-      .selectFrom("live")
-      .select("id")
-      .where("idempotency_key", "=", idempotencyKey)
-      .limit(1),
+    workflowDb(ctx, definitionName)
+      .selectFrom("keys")
+      .select("workflow_id")
+      .where("idempotency_key", "=", idempotencyKey),
   );
-  if (live.rows[0]) return live.rows[0].id;
-
-  const archived = await run(
-    exec,
-    db
-      .selectFrom("archive")
-      .select("id")
-      .where("idempotency_key", "=", idempotencyKey)
-      .orderBy("finished_at", "desc")
-      .limit(1),
-  );
-  return archived.rows[0]?.id;
+  return res.rows[0]?.workflow_id;
 }
 
 /** Resolve a workflow reference to its id; `null` when the key matches nothing. */
@@ -409,37 +395,76 @@ function startTime(time: WorkflowStartTime) {
 
 /**
  * Start a workflow on `exec`, or return the existing one with the same
- * idempotency key. Starts with the same key are serialized until the
- * surrounding transaction ends.
+ * idempotency key. Run it in a transaction: the key and the workflow it
+ * started are written together.
  */
 export async function startWorkflowRecord<TRaw>(
   ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
   input: WorkflowStartRecordInput,
 ): Promise<WorkflowStartRecordResult> {
-  await advisoryXactLock(
-    exec,
-    `wf:${input.definitionName}:${input.idempotencyKey}`,
-  );
+  const db = workflowDb(ctx, input.definitionName);
+  const id = randomUUID() as WorkflowId;
+  // A start with the same key that has not committed yet makes the insert
+  // wait for it. A key whose workflow retention removed but the sweep has not
+  // freed yet is taken over.
+  for (;;) {
+    const taken = await run(
+      exec,
+      db
+        .insertInto("keys")
+        .values({ idempotency_key: input.idempotencyKey, workflow_id: id })
+        .onConflict((oc) => oc.column("idempotency_key").doNothing())
+        .returning("workflow_id"),
+    );
+    if (taken.rows[0]) break;
 
-  const existingId = await findWorkflowIdByKey(
-    ctx,
-    exec,
-    input.definitionName,
-    input.idempotencyKey,
-  );
-  if (existingId !== undefined) {
-    return {
-      id: existingId as WorkflowId,
-      idempotencyKey: input.idempotencyKey,
-      created: false,
-    };
+    const existing = await run(
+      exec,
+      db
+        .selectFrom("keys")
+        .select((eb) => [
+          "workflow_id",
+          eb
+            .or([
+              eb.exists(
+                eb.selectFrom("live").select("live.id").whereRef("live.id", "=", "keys.workflow_id"),
+              ),
+              eb.exists(
+                eb
+                  .selectFrom("archive")
+                  .select("archive.id")
+                  .whereRef("archive.id", "=", "keys.workflow_id"),
+              ),
+            ])
+            .as("kept"),
+        ])
+        .where("idempotency_key", "=", input.idempotencyKey),
+    );
+    const key = existing.rows[0];
+    if (!key) continue;
+    if (key.kept) {
+      return {
+        id: key.workflow_id as WorkflowId,
+        idempotencyKey: input.idempotencyKey,
+        created: false,
+      };
+    }
+    const takenOver = await run(
+      exec,
+      db
+        .updateTable("keys")
+        .set({ workflow_id: id })
+        .where("idempotency_key", "=", input.idempotencyKey)
+        .where("workflow_id", "=", key.workflow_id)
+        .returning("workflow_id"),
+    );
+    if (takenOver.rows[0]) break;
   }
 
-  const id = randomUUID() as WorkflowId;
   await run(
     exec,
-    workflowDb(ctx, input.definitionName)
+    db
       .insertInto("live")
       .values({
         created_at: now,
@@ -612,7 +637,7 @@ export function workflowQueryMethods<TRaw>(
 ): WorkflowQueryMethods<TRaw> {
   return {
     async startWorkflow(raw, input) {
-      return startWorkflowRecord(ctx, ctx.execFor(raw), input);
+      return ctx.atomic(raw, (exec) => startWorkflowRecord(ctx, exec, input));
     },
 
     /** The most recently created workflow with `idempotencyKey`. */

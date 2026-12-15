@@ -71,6 +71,7 @@ export interface WorkflowTableNames {
   readonly haltsArchive: string;
   readonly channelsLive: string;
   readonly inbox: string;
+  readonly keys: string;
 }
 
 export interface QueueTableNames {
@@ -220,6 +221,7 @@ export class TableNaming {
       haltsArchive: `${base}_halts_archive`,
       channelsLive: `${base}_channels_live`,
       inbox: `${base}_inbox`,
+      keys: `${base}_keys`,
     };
   }
 

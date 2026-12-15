@@ -72,6 +72,11 @@ CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON 
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_idem_idx`)} ON ${q(t.archive)} (idempotency_key, finished_at DESC);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.archive)} (id);
 
+CREATE TABLE IF NOT EXISTS ${q(t.keys)} (
+  idempotency_key  TEXT PRIMARY KEY,
+  workflow_id      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS ${q(t.eventsLive)} (
   workflow_id  TEXT NOT NULL,
   seq          INT NOT NULL,
@@ -848,6 +853,26 @@ export async function sweepPostgresExpiredRows(
       const t = naming.scheduleTableNames(sched.name);
       await sweepTable(t.archive, "finished_at", sched.retention);
     }
+  }
+
+  // An idempotency key is held while its workflow is live or archived, and
+  // becomes free once retention removes the archived workflow.
+  for (const wf of catalog.workflowsByName.values()) {
+    const t = naming.workflowTableNames(wf.name);
+    const qKeys = qualifiedTable(schemaName, t.keys);
+    const qLive = qualifiedTable(schemaName, t.live);
+    const qArchive = qualifiedTable(schemaName, t.archive);
+    const res = await exec.query(
+      `DELETE FROM ${qKeys}
+       WHERE ctid IN (
+         SELECT k.ctid FROM ${qKeys} k
+         WHERE NOT EXISTS (SELECT 1 FROM ${qLive} l WHERE l.id = k.workflow_id)
+           AND NOT EXISTS (SELECT 1 FROM ${qArchive} a WHERE a.id = k.workflow_id)
+         LIMIT $1::int
+       )`,
+      [batchSize],
+    );
+    totalDeleted += res.rowCount;
   }
 
   // An inbox entry that raced with its workflow settling can outlive the

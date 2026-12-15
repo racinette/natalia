@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { z } from "zod";
 import { WorkflowEngine, defineStep, defineWorkflow } from "../../src";
+import { eq } from "../../src/search";
 import {
   NO_POLLING,
   eventually,
@@ -95,6 +96,34 @@ export function workflowScenarios(target: ConformanceTarget): void {
           status: "completed",
           data: { sum: 2 },
         });
+      } finally {
+        await engine.shutdown();
+      }
+    });
+
+    scenario("concurrent starts with one identity agree on a single run", async (driver) => {
+      const engine = new WorkflowEngine({
+        driver,
+        workflows: { sumWorkflow },
+        gcIntervalSeconds: null,
+        polling: NO_POLLING,
+      });
+      await engine.start();
+      try {
+        const starts = await Promise.all(
+          Array.from({ length: 8 }, (_, i) =>
+            engine.workflows.sumWorkflow.start(
+              { id: "racing", a: i, b: 1 },
+              { metadata: undefined },
+            ),
+          ),
+        );
+        assert.equal(new Set(starts.map((s) => s.handle.id)).size, 1);
+        assert.equal(starts.filter((s) => s.created).length, 1);
+        assert.equal(
+          await engine.workflows.sumWorkflow.count(({ idempotencyKey }) => eq(idempotencyKey, "sum:racing")),
+          1,
+        );
       } finally {
         await engine.shutdown();
       }

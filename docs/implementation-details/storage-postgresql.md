@@ -18,7 +18,7 @@ Physical table layout, write paths, HOT-update discipline, fencing, and retentio
 
 | Entity | Live tables (working set) | Archive / log tables (append-only) |
 | --- | --- | --- |
-| **Workflow (`<wf>`)** | `wf_<wf>_live`, `wf_<wf>_events_live`, `wf_<wf>_children_live`, `wf_<wf>_links_live`, `wf_<wf>_comp_live` | `wf_<wf>_archive`, `wf_<wf>_events_archive`, `wf_<wf>_children_archive`, `wf_<wf>_links_archive`, `wf_<wf>_comp_archive` |
+| **Workflow (`<wf>`)** | `wf_<wf>_live`, `wf_<wf>_events_live`, `wf_<wf>_children_live`, `wf_<wf>_links_live`, `wf_<wf>_comp_live`, `wf_<wf>_keys` | `wf_<wf>_archive`, `wf_<wf>_events_archive`, `wf_<wf>_children_archive`, `wf_<wf>_links_archive`, `wf_<wf>_comp_archive` |
 | **Queue (`<q>`)** | `queue_<q>_live` (active/delayed), `queue_<q>_dead_letters`, `queue_<q>_attempts_live` | `queue_<q>_archive` (`processed`), `queue_<q>_attempts_archive` |
 | **Request (`<req>`)** | `req_<req>_live` (`pending` / `manual`), `req_<req>_attempts_live`, `req_<req>_comp_live`, `req_<req>_inbox` | `req_<req>_archive` (`resolved` / `cancelled`), `req_<req>_attempts_archive`, `req_<req>_comp_archive` |
 | **Topic (`<topic>`)** | `topic_<topic>_consumers` (`fillfactor = 50`), `topic_<topic>_attempts`, `topic_<topic>_inbox` | `topic_<topic>` (append-only record log) |
@@ -187,18 +187,19 @@ FROM moved_events;
 
 ### Duplicate `start`
 
-A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Duplicate starts are serialized per `(workflow_name, idempotency_key)` with a transaction-scoped advisory lock:
+A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Each idempotency key is therefore recorded in `wf_<wf>_keys` (`idempotency_key` primary key, `workflow_id`), written in the same transaction as the workflow it starts:
 
 ```sql
-SELECT pg_advisory_xact_lock(hashtextextended($wf_name || ':' || $idempotency_key, 0));
-
--- 1. Check wf_<wf>_live WHERE idempotency_key = $key
--- 2. If absent, check wf_<wf>_archive WHERE idempotency_key = $key ORDER BY finished_at DESC LIMIT 1
--- 3. If found in either: attach and return { handle, created: false }
--- 4. Otherwise: INSERT INTO wf_<wf>_live and return { handle, created: true }
+INSERT INTO wf_<wf>_keys (idempotency_key, workflow_id) VALUES ($key, $new_id)
+ON CONFLICT (idempotency_key) DO NOTHING
+RETURNING workflow_id;
+-- A row back: INSERT INTO wf_<wf>_live, return { handle, created: true }.
+-- None: read the key's workflow_id and attach, return { handle, created: false }.
 ```
 
- Once retention purges the archived row, step 2 finds nothing and the identity becomes reusable automatically.
+A start racing another start with the same key waits on the conflicting insert until that transaction ends, then attaches to its workflow (or inserts, if it rolled back). Lookups by key (`get(identity)` on a handle) read the same table.
+
+A key is held while its workflow is live or archived. The sweeper deletes keys whose workflow is in neither table, so once retention purges the archived row the identity can be started again. A key whose workflow was removed outside the sweep (a TimescaleDB chunk drop) is taken over by the next start with a compare-and-set on `workflow_id`.
 
 ### Operator queries (`find`, `count`, `fetchRow`)
 

@@ -226,6 +226,15 @@ export interface WorkflowInboxTable {
   payload: Jsonb;
 }
 
+/**
+ * The workflow each idempotency key started, held while the workflow is live
+ * or archived, so concurrent starts with one key agree on one workflow.
+ */
+export interface WorkflowKeyTable {
+  idempotency_key: string;
+  workflow_id: string;
+}
+
 /** Tables of one workflow definition, by the names queries refer to them. */
 export interface WorkflowTables {
   live: WorkflowLiveTable;
@@ -242,6 +251,7 @@ export interface WorkflowTables {
   halts_archive: HaltArchiveTable;
   channels_live: ChannelMessageTable;
   inbox: WorkflowInboxTable;
+  keys: WorkflowKeyTable;
 }
 
 export function workflowDb<TRaw>(
@@ -264,6 +274,7 @@ export function workflowDb<TRaw>(
     halts_archive: t.haltsArchive,
     channels_live: t.channelsLive,
     inbox: t.inbox,
+    keys: t.keys,
   });
 }
 

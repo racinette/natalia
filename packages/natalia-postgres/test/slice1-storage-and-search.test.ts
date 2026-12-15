@@ -445,9 +445,10 @@ describe("Slice 1 — Storage foundation, DDL invariants, sessions, and search S
       result: undefined,
     });
 
-    // Run GC (`retention: 30` seconds < 120 seconds age) -> purges archived row.
+    // Run GC (`retention: 30` seconds < 120 seconds age) -> purges the
+    // archived row and frees its idempotency key.
     const sweptCount = await engine.runGarbageCollection();
-    assert.equal(sweptCount, 1);
+    assert.equal(sweptCount, 2);
 
     const afterSweep = await engine.workflows.audit.start(undefined, {
       metadata: undefined,
@@ -455,6 +456,36 @@ describe("Slice 1 — Storage foundation, DDL invariants, sessions, and search S
     });
     assert.equal(afterSweep.created, true);
     assert.notEqual(afterSweep.handle.id, auditStart.handle.id);
+
+    // An archived workflow removed outside the sweep (as TimescaleDB drops a
+    // chunk) leaves its key behind; the next start takes the key over.
+    await db.query(
+      `WITH moved AS (
+         DELETE FROM "${schemaName}"."${auditTables.live}"
+         WHERE id = $1
+         RETURNING *
+       )
+       INSERT INTO "${schemaName}"."${auditTables.archive}" (
+         finished_at, id, idempotency_key, status, result, result_defined,
+         args, metadata, created_at, completed_at
+       )
+       SELECT NOW(), id, idempotency_key, 'completed', NULL, TRUE, args, metadata, created_at, NOW()
+       FROM moved`,
+      [afterSweep.handle.id],
+    );
+    await db.query(`DELETE FROM "${schemaName}"."${auditTables.archive}" WHERE id = $1`, [
+      afterSweep.handle.id,
+    ]);
+    const afterDrop = await engine.workflows.audit.start(undefined, {
+      metadata: undefined,
+      identity: { day: "2026-12-09" },
+    });
+    assert.equal(afterDrop.created, true);
+    assert.notEqual(afterDrop.handle.id, afterSweep.handle.id);
+    assert.equal(
+      (await engine.workflows.audit.get({ day: "2026-12-09" }).fetchRow())?.id,
+      afterDrop.handle.id,
+    );
 
     // Invalid schema input rejects with SchemaValidationError.
     await assert.rejects(
