@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import { z } from "zod";
-import { AttemptError, defineStep, defineWorkflow } from "../../src";
+import {
+  AttemptError,
+  SchemaValidationError,
+  defineStep,
+  defineWorkflow,
+} from "../../src";
 import { scenarios, type ConformanceTarget } from "./harness";
 import {
   aborted,
   engineOn,
   identityById,
+  reaches,
   running,
   within,
 } from "./workflows-support";
@@ -14,6 +20,109 @@ const idArgs = z.object({ id: z.string() });
 
 export function workflowStepScenarios(target: ConformanceTarget): void {
   scenarios(target, "Workflow steps", (scenario) => {
+    scenario("a step result containing U+0000 fails the attempt as invalid, the same on every driver", async (driver) => {
+      let calls = 0;
+      const nul = defineStep({
+        name: "conf-workflows-steps-nul-result",
+        args: z.undefined(),
+        result: z.string(),
+        retryPolicy: { intervalSeconds: 0.02, backoffRate: 1 },
+        async execute() {
+          calls += 1;
+          return "a\u0000b";
+        },
+      });
+      const wf = defineWorkflow({
+        name: "conf-workflows-steps-nul-result",
+        args: idArgs,
+        metadata: z.undefined(),
+        result: z.object({ ok: z.boolean(), status: z.string() }),
+        identity: identityById("conf-workflows-steps-nul-result"),
+        steps: { nul },
+        async execute(ctx) {
+          const outcome = await ctx.steps.nul(undefined, {
+            timeout: { maxAttempts: 2 },
+          });
+          return {
+            ok: outcome.ok,
+            status: outcome.ok ? "completed" : outcome.status,
+          };
+        },
+      });
+      await running(engineOn(driver, { wf }), async (engine) => {
+        assert.deepEqual(
+          await within(
+            engine.workflows.wf.execute({ id: "x" }, { metadata: undefined }),
+          ),
+          {
+            ok: true,
+            status: "completed",
+            data: { ok: false, status: "timeout" },
+          },
+        );
+        assert.equal(calls, 2);
+      });
+    });
+
+    scenario("an error message containing U+0000 is still recorded", async (driver) => {
+      const nul = defineStep({
+        name: "conf-workflows-steps-nul-error",
+        args: z.undefined(),
+        result: z.string(),
+        async execute() {
+          throw new Error("bad\u0000byte");
+        },
+      });
+      const wf = defineWorkflow({
+        name: "conf-workflows-steps-nul-error",
+        args: idArgs,
+        metadata: z.undefined(),
+        result: z.string(),
+        identity: identityById("conf-workflows-steps-nul-error"),
+        steps: { nul },
+        async execute(ctx) {
+          const outcome = await ctx.steps.nul(undefined, {
+            timeout: { maxAttempts: 1 },
+          });
+          if (outcome.ok) return outcome.result;
+          throw new Error("halt \u0000 here");
+        },
+      });
+      await running(engineOn(driver, { wf }), async (engine) => {
+        const { handle } = await engine.workflows.wf.start(
+          { id: "x" },
+          { metadata: undefined },
+        );
+        await reaches(handle, "halted");
+        const halts = await handle.halts.find({
+          fields: { errorType: true, errorMessage: true },
+        });
+        assert.deepEqual(
+          halts.map((halt) => halt.row),
+          [{ errorType: "Error", errorMessage: "halt \uFFFD here" }],
+        );
+      });
+    });
+
+    scenario("workflow args containing U+0000 are rejected when the workflow is started", async (driver) => {
+      const wf = defineWorkflow({
+        name: "conf-workflows-steps-nul-args",
+        args: idArgs,
+        metadata: z.undefined(),
+        result: z.void(),
+        identity: identityById("conf-workflows-steps-nul-args"),
+        async execute() {},
+      });
+      await running(engineOn(driver, { wf }), async (engine) => {
+        await assert.rejects(
+          engine.workflows.wf.start({ id: "x\u0000y" }, { metadata: undefined }),
+          (err: unknown) =>
+            err instanceof SchemaValidationError &&
+            err.message.includes("U+0000"),
+        );
+      });
+    });
+
     scenario("steps run in call order and each result reaches the body", async (driver) => {
       const calls: string[] = [];
       const append = defineStep({

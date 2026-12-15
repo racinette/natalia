@@ -48,3 +48,4 @@ export {
 } from "./internal/errors";
 export { ScopeNameCollisionError } from "./internal/scope-runtime-registry";
 export { SchemaValidationError } from "./internal/standard-schema";
+export { UnstorableValueError } from "./internal/storable";

@@ -8,26 +8,12 @@ import {
   engineOn,
   gate,
   identityById,
+  reaches,
   running,
   within,
 } from "./workflows-support";
 
 const idArgs = z.object({ id: z.string() });
-
-/** Poll a handle until its row reports `status`. */
-async function reaches(
-  handle: {
-    fetchRow(opts: {
-      fields: { status: true };
-    }): Promise<{ status: string } | undefined>;
-  },
-  status: string,
-): Promise<void> {
-  await eventually(async () => {
-    const row = await handle.fetchRow({ fields: { status: true } });
-    return row?.status === status ? true : undefined;
-  });
-}
 
 export function workflowTerminationScenarios(target: ConformanceTarget): void {
   scenarios(target, "Workflow failures and termination", (scenario) => {

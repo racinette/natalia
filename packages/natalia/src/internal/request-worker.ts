@@ -16,6 +16,7 @@ import type { StandardSchemaV1 } from "../types/standard-schema";
 import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
 import { DEFAULT_FALLBACK_INTERVAL_MS, startDueTimer } from "./due-timer";
 import { keepLeaseAlive } from "./lease-keeper";
+import { storableDetails, storableText } from "./storable";
 import {
   validateStandardSchema,
   validateStandardSchemaSync,
@@ -394,19 +395,17 @@ export function startRequestHandlerWorker<TRaw>(params: {
       const errDef = isDeclared ? requestMeta.errors?.[err.code] : undefined;
       const attemptCode = isDeclared ? err.code : null;
       const attemptMessage =
-        err instanceof Error ? err.message : String(err);
+        storableText(err instanceof Error ? err.message : String(err));
       const attemptType = isDeclared
         ? null
-        : err instanceof Error
-          ? err.name
-          : "Error";
+        : storableText(err instanceof Error ? err.name : "Error");
       const attemptDetails = isDeclared
         ? errDef === true
           ? undefined
           : {
               ok: true as const,
               status: "serialized" as const,
-              result: err.details,
+              result: storableDetails(err.details),
             }
         : { status: "unspecified" as const };
 
@@ -670,19 +669,17 @@ export function startRequestHandlerWorker<TRaw>(params: {
         : undefined;
       const attemptCode = isDeclared ? err.code : null;
       const attemptMessage =
-        err instanceof Error ? err.message : String(err);
+        storableText(err instanceof Error ? err.message : String(err));
       const attemptType = isDeclared
         ? null
-        : err instanceof Error
-          ? err.name
-          : "Error";
+        : storableText(err instanceof Error ? err.name : "Error");
       const attemptDetails = isDeclared
         ? errDef === true
           ? undefined
           : {
               ok: true as const,
               status: "serialized" as const,
-              result: err.details,
+              result: storableDetails(err.details),
             }
         : { status: "unspecified" as const };
 

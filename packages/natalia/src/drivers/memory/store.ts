@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { SYSTEM_CLOCK, type RuntimeClock } from "../../internal/clock";
 import { SessionClosedError } from "../../internal/errors";
+import { assertStorableJson } from "../../internal/storable";
 import {
   evaluatePredicateInMemory,
   projectRowFields,
@@ -334,6 +335,7 @@ export const MEMORY_CHANNELS = {
 export function jsonClone<T>(value: T): T {
   if (value === undefined) return value;
   const encoded = JSON.stringify(value);
+  if (encoded !== undefined) assertStorableJson(encoded, "A stored value");
   return encoded === undefined ? (undefined as T) : (JSON.parse(encoded) as T);
 }
 

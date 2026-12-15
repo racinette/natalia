@@ -4,7 +4,7 @@ import {
   type TopLevelWorkflowDefinition,
   type WorkflowEngineConfig,
 } from "../../src";
-import { NO_POLLING, type ConformanceDriver } from "./harness";
+import { NO_POLLING, eventually, type ConformanceDriver } from "./harness";
 
 /** Upper bound for any single wait, so a stuck scenario fails instead of hanging. */
 export const SETTLE_TIMEOUT_MS = 5000;
@@ -95,5 +95,20 @@ export function aborted(signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) resolve();
     else signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
+/** Poll a handle until its row reports `status`. */
+export async function reaches(
+  handle: {
+    fetchRow(opts: {
+      fields: { status: true };
+    }): Promise<{ status: string } | undefined>;
+  },
+  status: string,
+): Promise<void> {
+  await eventually(async () => {
+    const row = await handle.fetchRow({ fields: { status: true } });
+    return row?.status === status ? true : undefined;
   });
 }

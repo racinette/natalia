@@ -58,6 +58,7 @@ import {
   ScopeNameCollisionError,
   ScopeRuntimeRegistry,
 } from "./scope-runtime-registry";
+import { storableDetails, storableFault, storableText } from "./storable";
 import {
   validateStandardSchema,
   validateStandardSchemaSync,
@@ -2158,9 +2159,8 @@ async function executeWorkflowInstance<TRaw>(
           wakeAt: unwindErr.wakeAt,
         };
       }
-      const fault =
-        unwindErr instanceof Error ? unwindErr : new Error(String(unwindErr));
-      const blockedOnCompId = blockingCompId(fault);
+      const fault = storableFault(unwindErr);
+      const blockedOnCompId = blockingCompId(unwindErr);
       await withCommitLock(async () => {
         const { events, commands } = drainBufferedToSequenced();
         await adapter.halt({
@@ -2233,7 +2233,7 @@ async function executeWorkflowInstance<TRaw>(
       `${wfDef.name}.args`,
     );
   } catch (err) {
-    const e = err instanceof Error ? err : new Error(String(err));
+    const e = storableFault(err);
     await withCommitLock(async () => {
       await adapter.halt({
         lastSeq: currentSeq,
@@ -3342,18 +3342,21 @@ async function executeWorkflowInstance<TRaw>(
                   readonly name?: string;
                   readonly message?: string;
                 };
-                const errType =
+                const errType = storableText(
                   asAttemptErr.name === "AttemptError"
                     ? (asAttemptErr.type ?? "AttemptError")
-                    : (asAttemptErr.name ?? "Error");
-                const errMsg =
+                    : (asAttemptErr.name ?? "Error"),
+                );
+                const errMsg = storableText(
                   typeof asAttemptErr.message === "string"
                     ? asAttemptErr.message
-                    : String(stepErr);
-                const errDetails =
+                    : String(stepErr),
+                );
+                const errDetails = storableDetails(
                   asAttemptErr.name === "AttemptError"
                     ? asAttemptErr.details
-                    : undefined;
+                    : undefined,
+                );
 
                 endOpenStepAttempt(
                   opKey,
@@ -6216,7 +6219,7 @@ async function executeWorkflowInstance<TRaw>(
             error: {
               type: explicitErr.code,
               code: explicitErr.code,
-              message: explicitErr.message,
+              message: storableText(explicitErr.message),
               details: validatedDetails,
             },
             attributes: attributesState,
@@ -6230,7 +6233,7 @@ async function executeWorkflowInstance<TRaw>(
         return {
           kind: "failed",
           code: explicitErr.code,
-          message: explicitErr.message,
+          message: storableText(explicitErr.message),
           details: validatedDetails,
         };
       } catch (unwindOrValidationFault) {
@@ -6257,8 +6260,7 @@ async function executeWorkflowInstance<TRaw>(
     }
 
     // 4. Any other throw -> Execution Halt (`status = 'halted'`)
-    const fault =
-      caughtErr instanceof Error ? caughtErr : new Error(String(caughtErr));
+    const fault = storableFault(caughtErr);
     const blockedOnCompId = blockingCompId(caughtErr);
 
     await withCommitLock(async () => {
@@ -6276,7 +6278,10 @@ async function executeWorkflowInstance<TRaw>(
         errorStacktrace: fault.stack ?? null,
         errorDetails:
           caughtErr instanceof ExplicitError
-            ? { undeclaredCode: caughtErr.code, details: caughtErr.details }
+            ? storableDetails({
+                undeclaredCode: caughtErr.code,
+                details: caughtErr.details,
+              })
             : undefined,
       });
     });

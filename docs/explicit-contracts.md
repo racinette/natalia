@@ -15,6 +15,8 @@ Every workflow (`defineWorkflowHeader`, `defineWorkflowInterface`, `defineWorkfl
 
 Persisted JSONB-backed schemas (`args`, `result`, step `args`/`result`, queue `message`, request `payload`/`response`, topic `record`/`metadata`, schedule `params`) statically require JSON-serializable decoded outputs (primitives, plain objects, arrays, `void`/`undefined`, plus `Date` for coerced schemas like `z.coerce.date()`), rejecting `bigint`, `Map`, `Set`, `symbol`, and functions at compile time.
 
+Storage cannot hold the character U+0000 (NUL), so at run time a value containing it in any string or object key fails validation with a `SchemaValidationError`, on every driver. A step result or request response containing it fails that attempt, which is then retried like any other failure; a call such as `start` with arguments containing it rejects. Text taken from a thrown error (its name, message, stack and details) is stored with U+0000 replaced by U+FFFD, so the failure is always recorded. A driver asked to store a JSON value containing U+0000 throws `UnstorableValueError`.
+
 Compensable **steps** and **requests** declare an explicit `compensation.result` schema (`z.void()` when there is no structured return):
 
 ```typescript

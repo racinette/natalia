@@ -16,6 +16,7 @@ import {
   type RuntimeClock,
 } from "./clock";
 import { DEFAULT_FALLBACK_INTERVAL_MS, startDueTimer } from "./due-timer";
+import { storableDetails, storableText } from "./storable";
 import {
   validateStandardSchema,
   validateStandardSchemaSync,
@@ -497,14 +498,14 @@ export function startTopicConsumerWorker<TRaw>(params: {
               Object.prototype.hasOwnProperty.call(options.errors, err.code),
           );
 
-        const errorType = isDeclared
-          ? err.code
-          : err instanceof Error
-            ? err.name
-            : "Error";
+        const errorType = storableText(
+
+          isDeclared ? err.code : err instanceof Error ? err.name : "Error",
+
+        );
         const errorMessage =
-          err instanceof Error ? err.message : String(err);
-        const errorDetails = isDeclared ? err.details : undefined;
+          storableText(err instanceof Error ? err.message : String(err));
+        const errorDetails = isDeclared ? storableDetails(err.details) : undefined;
 
         const requestedAction: TopicErrorAction = isDeclared
           ? err.action

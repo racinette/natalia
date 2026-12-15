@@ -87,6 +87,7 @@ import {
   validateStandardSchema,
   validateStandardSchemaSync,
 } from "./internal/standard-schema";
+import { storableText } from "./internal/storable";
 import {
   getStorageBackend,
   tryGetStorageBackend,
@@ -246,7 +247,7 @@ async function buildManualEscalationRecord(
     readonly type?: string | null;
     readonly details?: unknown;
   };
-  const message = String(esc?.message ?? "");
+  const message = storableText(String(esc?.message ?? ""));
   if (typeof esc?.code === "string") {
     const errDef = errorDefs?.[esc.code];
     if (errDef === undefined) {
@@ -283,7 +284,7 @@ async function buildManualEscalationRecord(
   return {
     code: null,
     message,
-    errorType: esc?.type ?? null,
+    errorType: esc?.type == null ? null : storableText(esc.type),
     details: { status: "unspecified" },
   };
 }
