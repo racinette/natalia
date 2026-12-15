@@ -16,6 +16,11 @@ import { recordPendingHalt } from "./halts";
 import { jsonb, notify, now, run } from "./kysely";
 import { workflowDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
+import {
+  applyCompSkip,
+  lockLiveRoot,
+  queueWorkflowSignal,
+} from "./workflow-inbox";
 
 /** Operations of other backend parts that compensation commits rely on. */
 export interface StepCompensationRuntimeDeps {
@@ -351,7 +356,9 @@ export function stepCompensationRuntimeMethods<TRaw>(
     /**
      * Operator action: settle an unfinished block as skipped with the given
      * result, terminate the children it spawned and wake its root workflow.
-     * The block is looked up in each of `workflowDefinitionNames` in turn.
+     * When the root workflow is held, the skip goes to its inbox for its
+     * owner to apply. The block is looked up in each of
+     * `workflowDefinitionNames` in turn.
      */
     async skipStepCompensation(
       raw,
@@ -362,93 +369,34 @@ export function stepCompensationRuntimeMethods<TRaw>(
       resultDefined,
     ) {
       const exec = ctx.execFor(raw);
+      const skip = { compId, stepName, result, resultDefined };
 
       for (const wfName of workflowDefinitionNames) {
         const db = workflowDb(ctx, wfName);
 
-        const skipped = await run(
-          exec,
-          db
-            .updateTable("comp_live")
-            .set({
-              status: "skipped",
-              result: jsonb(result),
-              result_defined: resultDefined,
-              skipped_at: now,
-            })
-            .where("id", "=", compId)
-            .where("step_name", "=", stepName)
-            .where("status", "not in", TERMINAL_STATUSES)
-            .returning("workflow_id"),
-        );
-
-        if (skipped.rows[0]) {
-          const rootWfId = skipped.rows[0].workflow_id;
-
+        const unfinished = (
           await run(
             exec,
             db
-              .updateTable("halts_live")
-              .set({ status: "skipped", updated_at: now })
-              .where("comp_id", "=", compId)
-              .where("status", "=", "pending"),
-          );
+              .selectFrom("comp_live")
+              .select("workflow_id")
+              .where("id", "=", compId)
+              .where("step_name", "=", stepName)
+              .where("status", "not in", TERMINAL_STATUSES),
+          )
+        ).rows[0];
 
-          await run(
-            exec,
-            db.deleteFrom("channels_live").where("target_id", "=", compId),
-          );
-
-          // Terminate any active children spawned by this compensation block.
-          await run(
-            exec,
-            db
-              .withRecursive("descendants", (qb) =>
-                qb
-                  .selectFrom("children_live")
-                  .select("id")
-                  .where("parent_id", "=", compId)
-                  .unionAll(
-                    qb
-                      .selectFrom("children_live as c")
-                      .innerJoin("descendants as d", "c.parent_id", "d.id")
-                      .select("c.id"),
-                  ),
-              )
-              .updateTable("children_live")
-              .set({
-                status: "terminated",
-                termination_reason: "terminated_by_parent",
-                terminated_at: now,
-              })
-              .where("id", "in", (eb) =>
-                eb.selectFrom("descendants").select("id"),
-              )
-              .where("status", "not in", ["completed", "failed", "terminated"]),
-          );
-
-          // Wake the owning root workflow, even one halted waiting on this block.
-          await run(
-            exec,
-            db
-              .updateTable("live")
-              .set({ status: "running", wake_at: now })
-              .where("id", "=", rootWfId)
-              .where((eb) =>
-                eb.or([
-                  eb("status", "=", "halted"),
-                  eb("lease_owner", "is", null),
-                ]),
-              ),
-          );
-
-          await notify(exec, ctx.channels.workflowWatch(wfName), compId);
-          await notify(
-            exec,
-            ctx.channels.engine,
-            `comp_skip:${wfName}:${rootWfId}:${compId}`,
-          );
-          return { status: "skipped" };
+        if (unfinished) {
+          const rootWfId = unfinished.workflow_id;
+          const accepted = await ctx.atomic(raw, async (tx) => {
+            const root = await lockLiveRoot(ctx, tx, wfName, rootWfId);
+            if (!root) return false;
+            if (root.held) {
+              return queueWorkflowSignal(ctx, tx, wfName, rootWfId, "comp_skip", skip);
+            }
+            return applyCompSkip(ctx, tx, wfName, skip);
+          });
+          if (accepted) return { status: "skipped" };
         }
 
         const liveTerm = await run(

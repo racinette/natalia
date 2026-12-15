@@ -224,9 +224,18 @@ Every definition carries a flat declarative `retention?: number | null` (seconds
 - Index `(finished_at)` on `_archive` tables (and `(created_at)` on `topic_<name>` tables).
 - A background sweeper periodically deletes expired batches (`DELETE FROM <table_name> WHERE ctid IN (SELECT ctid FROM <table_name> WHERE finished_at < NOW() - make_interval(secs => $retention) LIMIT 5000)`).
 
-### Leftover wakes (both modes)
+### Leftover inbox entries (both modes)
 
-A wake for a workflow that is still running is stored as a row in `wf_<wf>_wakes`, consumed when the workflow is next claimed. A wake that races with the workflow settling can outlive it; the sweeper deletes `wf_<wf>_wakes` rows whose workflow is no longer in `wf_<wf>_live`.
+A workflow's inbox entry can race with the workflow settling and outlive it; the sweeper deletes `wf_<wf>_inbox` rows whose workflow is no longer in `wf_<wf>_live`.
+
+## Workflow Inbox
+
+A root workflow's row is written only by the engine that holds its lease. Anything else that has to reach the workflow goes through `wf_<wf>_inbox` (`seq`, `workflow_id`, `kind`, `payload`):
+
+- **Wakes.** A channel message, a settled request or any other change a workflow may be waiting on inserts a `wake` entry in the transaction that makes the change. The claim query treats a workflow with an inbox entry as due, so a parked workflow is claimed at once; the workflow's own row is never written.
+- **Signals.** `sigterm`, `sigkill` and a compensation skip first try to lock the workflow's row with `FOR UPDATE SKIP LOCKED`, where its lease is free (no owner, or the lease has run out). If they get it, they apply the change directly. Otherwise they insert an entry (`sigterm`, `sigkill`, or `comp_skip` with the block, step name and result as payload) and notify the engine channel with `inbox:<definition>:<workflowId>`.
+
+The owner applies its inbox in three places, always under its lease: when the `inbox:` notification arrives (`applyWorkflowInbox`, which then interrupts the run, its unwind or the skipped compensation); in `haltWorkflow` before it lets go of the row, since a halted workflow is claimed by nobody (a skip of the block it would halt on, or a `sigterm`, turns the halt into a requeue); and in the claim, which takes the inboxes of the workflows it claims and applies them before returning them. An engine that receives an `inbox:` notification for a workflow it has not registered yet keeps its id and applies the inbox once the run is registered, so a signal that lands between a claim's snapshot and its commit is not missed.
 
 ## Notifications and Due Times
 

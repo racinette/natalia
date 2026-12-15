@@ -23,6 +23,7 @@ import type {
   WorkflowStartRecordInput,
   WorkflowStartTime,
   WorkflowStartRecordResult,
+  WorkflowInboxSignal,
 } from "../../internal/storage-backend";
 import {
   MEMORY_CHANNELS,
@@ -49,7 +50,9 @@ import {
   type Archived,
   type ChildRow,
   type CompRow,
+  type CompSkip,
   type HaltRow,
+  type InboxEntry,
   type InstanceState,
   type RootArchiveRow,
   type RootLiveRow,
@@ -84,6 +87,7 @@ type WorkflowOpName =
   | "renewWorkflowLease"
   | "haltWorkflow"
   | "finalizeWorkflow"
+  | "applyWorkflowInbox"
   | "signalWorkflowTerminate"
   | "fetchWorkflowWaitSnapshot"
   | "sendChannelMessage"
@@ -338,6 +342,7 @@ function archiveRoot(
     deadlineAt: row.deadlineAt,
   };
   t.live.delete(row.id);
+  t.inbox.delete(row.id);
   t.archive.set(row.id, archived);
   return archived;
 }
@@ -1092,6 +1097,127 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
   }
 
   // ---------------------------------------------------------------------------
+  // INBOX: signals for root workflows someone holds
+  // ---------------------------------------------------------------------------
+
+  /** Whether nobody holds a live root workflow: its lease is free. */
+  function isUnowned(row: RootLiveRow): boolean {
+    return (
+      row.leaseOwner === null ||
+      (row.leaseExpiresAt !== null && row.leaseExpiresAt.getTime() <= store.nowMs())
+    );
+  }
+
+  /** Leave a signal for the owner of a held root workflow, and tell engines. */
+  function queueSignal(definitionName: string, row: RootLiveRow, entry: InboxEntry): void {
+    const t = tables(definitionName);
+    let list = t.inbox.get(row.id);
+    if (!list) {
+      list = [];
+      t.inbox.set(row.id, list);
+    }
+    list.push(entry);
+    notifyEngine(`inbox:${definitionName}:${row.id}`);
+  }
+
+  /** Ask the engine to unwind a root workflow; its pending halt will not be resolved by a patch. */
+  function applySigterm(t: WorkflowTables, row: RootLiveRow): void {
+    setPendingHalts(
+      t,
+      (h) => h.workflowId === row.id && h.compId === null,
+      "abandoned",
+      store.now(),
+    );
+    row.sigtermRequested = true;
+    row.status = "running";
+    row.wakeAt = store.now();
+  }
+
+  /** Archive a root workflow and everything it owns as terminated by a signal. */
+  function applySigkill(definitionName: string, row: RootLiveRow): void {
+    const finishedAt = store.now();
+    archiveRoot(tables(definitionName), row, {
+      finishedAt,
+      status: "terminated",
+      result: undefined,
+      resultDefined: false,
+      error: null,
+      terminationReason: "terminated_by_signal",
+    });
+    archiveWorkflowSubtree(definitionName, row.id, finishedAt, true);
+    store.notify(
+      MEMORY_CHANNELS.workflowSettlement(definitionName),
+      row.idempotencyKey,
+    );
+    notifyEngine(`abort:${definitionName}:${row.id}`);
+  }
+
+  /**
+   * Settle an unfinished compensation block as skipped with the given result,
+   * terminate the children it spawned and wake its root workflow if parked.
+   * Returns whether the block was still unfinished.
+   */
+  function applyCompSkip(definitionName: string, skip: CompSkip): boolean {
+    const t = tables(definitionName);
+    const comp = activeComp(t, skip.compId);
+    if (!comp || comp.stepName !== skip.stepName) return false;
+
+    const now = store.now();
+    comp.status = "skipped";
+    comp.result = jsonClone(skip.result);
+    comp.resultDefined = skip.resultDefined;
+    comp.skippedAt = now;
+    setPendingHalts(t, (h) => h.compId === skip.compId, "skipped", now);
+    t.channels.delete(skip.compId);
+
+    // Terminate any active children spawned by this compensation block.
+    for (const childId of liveDescendantIds(t, [skip.compId])) {
+      const child = activeChild(t, childId);
+      if (child) {
+        child.status = "terminated";
+        child.terminationReason = "terminated_by_parent";
+        child.terminatedAt = new Date(now);
+      }
+    }
+
+    // Wake the owning root, even if it halted waiting on this block.
+    const root = t.live.get(comp.workflowId);
+    if (root && (root.status === "halted" || root.leaseOwner === null)) {
+      root.status = "running";
+      root.wakeAt = new Date(now);
+      notifyEngine(`wake:${definitionName}:${root.id}`);
+    }
+
+    notifyWatch(definitionName, skip.compId);
+    return true;
+  }
+
+  /**
+   * Apply, as the owner of a root workflow, the signals waiting in its inbox,
+   * in arrival order, and empty it. Returns the signals that took effect; a
+   * `sigkill` that took effect is the last.
+   */
+  function applyInbox(definitionName: string, row: RootLiveRow): WorkflowInboxSignal[] {
+    const t = tables(definitionName);
+    const entries = t.inbox.get(row.id) ?? [];
+    t.inbox.delete(row.id);
+    const applied: WorkflowInboxSignal[] = [];
+    for (const entry of entries) {
+      if (entry.kind === "sigterm") {
+        applySigterm(t, row);
+        applied.push({ kind: "sigterm" });
+      } else if (entry.kind === "sigkill") {
+        applySigkill(definitionName, row);
+        applied.push({ kind: "sigkill" });
+        return applied;
+      } else if (applyCompSkip(definitionName, entry.skip)) {
+        applied.push({ kind: "comp_skip", compId: entry.skip.compId });
+      }
+    }
+    return applied;
+  }
+
+  // ---------------------------------------------------------------------------
   // LINKS
   // ---------------------------------------------------------------------------
 
@@ -1376,7 +1502,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         .filter(
           (row) =>
             (row.status === "pending" || row.status === "running") &&
-            due(row.wakeAt) &&
+            (due(row.wakeAt) || t.inbox.has(row.id)) &&
             due(row.leaseExpiresAt) &&
             (row.deadlineAt === null || row.deadlineAt.getTime() > nowMs),
         )
@@ -1387,15 +1513,17 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         )
         .slice(0, limit);
 
-      return candidates.map((row): ClaimedWorkflowSnapshot => {
+      return candidates.flatMap((row): ClaimedWorkflowSnapshot[] => {
         row.status = "running";
         row.leaseOwner = executorId;
         row.wakeRequested = false;
         row.leaseEpoch += 1;
         row.leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000);
+        const applied = applyInbox(definitionName, row);
+        if (applied.some((signal) => signal.kind === "sigkill")) return [];
         const startedAt = row.startedAt ?? new Date(nowMs);
         row.startedAt = startedAt;
-        return {
+        return [{
           id: row.id as WorkflowId,
           definitionName,
           idempotencyKey: row.idempotencyKey,
@@ -1413,7 +1541,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
           scheduledAt: copyDate(row.scheduledAt),
           deadlineAt: copyDate(row.deadlineAt),
           history: replayHistory(t, row.id),
-        };
+        }];
       });
     },
 
@@ -1477,10 +1605,18 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       const row = leasedRoot(t, input.workflowId, input.expectedLeaseEpoch);
       if (!row) return false;
 
-      // The block it would halt on was skipped first: carry on instead.
+      // Signals that arrived while it ran are applied before it lets go:
+      // a halted workflow is claimed by nobody, so none would see them.
+      const applied = applyInbox(input.definitionName, row);
+      if (applied.some((signal) => signal.kind === "sigkill")) return false;
+
+      // The block it would halt on was skipped first, or the workflow is to
+      // unwind: carry on instead.
       const blockedOn =
         input.blockedOnCompId == null ? undefined : t.compLive.get(input.blockedOnCompId);
-      const unblocked = blockedOn !== undefined && blockedOn.status !== "halted";
+      const unblocked =
+        applied.some((signal) => signal.kind === "sigterm") ||
+        (blockedOn !== undefined && blockedOn.status !== "halted");
 
       row.status = unblocked ? "running" : "halted";
       row.lastSeq = input.lastSeq;
@@ -1534,46 +1670,35 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       return true;
     },
 
+    async applyWorkflowInbox(definitionName, workflowId, expectedLeaseEpoch) {
+      await store.enter();
+      const row = leasedRoot(tables(definitionName), workflowId, expectedLeaseEpoch);
+      return row ? applyInbox(definitionName, row) : [];
+    },
+
     async signalWorkflowTerminate(raw, definitionName, target, signalKind) {
       await store.enter(raw);
       const t = tables(definitionName);
       const live = findLiveRoot(t, target);
 
       if (live) {
+        if (!isUnowned(live)) {
+          queueSignal(
+            definitionName,
+            live,
+            signalKind === "sigkill" ? { kind: "sigkill" } : { kind: "sigterm" },
+          );
+          return { status: "signalled" };
+        }
         // SIGTERM on a workflow that has started (or halted) asks the engine to
         // unwind it; an untouched pending workflow is terminated on the spot.
         const untouched = live.status === "pending" && live.lastSeq === 0;
         if (signalKind === "sigterm" && !untouched) {
-          // The workflow is unwinding to terminate: a pending halt will not
-          // be resolved by a patch, and its unwind must not resolve it.
-          setPendingHalts(
-            t,
-            (h) => h.workflowId === live.id && h.compId === null,
-            "abandoned",
-            store.now(),
-          );
-          live.sigtermRequested = true;
-          live.status = "running";
-          live.wakeAt = store.now();
+          applySigterm(t, live);
           notifyEngine(`sigterm:${definitionName}:${live.id}`);
-          return { status: "terminated" };
+        } else {
+          applySigkill(definitionName, live);
         }
-
-        const finishedAt = store.now();
-        archiveRoot(t, live, {
-          finishedAt,
-          status: "terminated",
-          result: undefined,
-          resultDefined: false,
-          error: null,
-          terminationReason: "terminated_by_signal",
-        });
-        archiveWorkflowSubtree(definitionName, live.id, finishedAt, true);
-        store.notify(
-          MEMORY_CHANNELS.workflowSettlement(definitionName),
-          live.idempotencyKey,
-        );
-        notifyEngine(`abort:${definitionName}:${live.id}`);
         return { status: "terminated" };
       }
 
@@ -2092,33 +2217,14 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
             };
           }
 
-          const now = store.now();
-          live.status = "skipped";
-          live.result = jsonClone(result);
-          live.resultDefined = resultDefined;
-          live.skippedAt = now;
-          setPendingHalts(t, (h) => h.compId === compId, "skipped", now);
-          t.channels.delete(compId);
-
-          // Terminate any active children spawned by this compensation block.
-          for (const childId of liveDescendantIds(t, [compId])) {
-            const child = activeChild(t, childId);
-            if (child) {
-              child.status = "terminated";
-              child.terminationReason = "terminated_by_parent";
-              child.terminatedAt = new Date(now);
-            }
-          }
-
-          // Wake the owning root, even if it halted waiting on this block.
+          // The owner of a held root workflow applies the skip itself.
+          const skip = { compId, stepName, result, resultDefined };
           const root = t.live.get(live.workflowId);
-          if (root && (root.status === "halted" || root.leaseOwner === null)) {
-            root.status = "running";
-            root.wakeAt = new Date(now);
+          if (root && !isUnowned(root)) {
+            queueSignal(wfName, root, { kind: "comp_skip", skip });
+          } else {
+            applyCompSkip(wfName, skip);
           }
-
-          notifyWatch(wfName, compId);
-          notifyEngine(`comp_skip:${wfName}:${live.workflowId}:${compId}`);
           return { status: "skipped" };
         }
 

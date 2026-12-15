@@ -166,6 +166,22 @@ export interface BackendQuerySpec {
 }
 
 /**
+ * How a terminate signal for a root workflow was taken: handled at once, or
+ * `signalled` to the workflow's owner through its inbox.
+ */
+export type WorkflowSignalOutcome = SigkillOutcome | { readonly status: "signalled" };
+
+/**
+ * A signal an outsider left for the owner of a root workflow: `sigterm` (unwind
+ * it), `sigkill` (it is archived as terminated) or `comp_skip` (the
+ * compensation block `compId` was settled as skipped).
+ */
+export type WorkflowInboxSignal =
+  | { readonly kind: "sigterm" }
+  | { readonly kind: "sigkill" }
+  | { readonly kind: "comp_skip"; readonly compId: string };
+
+/**
  * A point in time for a new workflow: absolute, or relative to the moment the
  * backend records the start, on the clock that stamps its `createdAt`.
  */
@@ -1392,12 +1408,35 @@ export interface StorageBackend<TRaw> {
 
   finalizeWorkflow(input: WorkflowFinalizeInput): Promise<boolean>;
 
+  /**
+   * Apply, as the owner of a root workflow, the signals left in its inbox
+   * while it was held, in arrival order, and empty the inbox. Resolves the
+   * signals that took effect, so the engine can interrupt what each one
+   * affects; nothing when the lease taken at `expectedLeaseEpoch` is no
+   * longer held.
+   *
+   * A signal for a workflow nobody holds is applied by its sender, and a
+   * claim applies what is waiting before it returns the workflow, so only a
+   * workflow's owner sees its inbox. Each signal is announced on the engine
+   * wakeup channel as `inbox:<definition>:<workflowId>`.
+   */
+  applyWorkflowInbox(
+    definitionName: string,
+    workflowId: string,
+    expectedLeaseEpoch: number,
+  ): Promise<readonly WorkflowInboxSignal[]>;
+
+  /**
+   * Terminate a root workflow. One nobody holds is handled at once
+   * (`terminated`); otherwise the signal goes to its inbox for its owner to
+   * apply (see `applyWorkflowInbox`) and the outcome is `signalled`.
+   */
   signalWorkflowTerminate(
     raw: TRaw,
     definitionName: string,
     target: { readonly id?: string; readonly idempotencyKey?: string },
     signalKind: "sigkill" | "sigterm",
-  ): Promise<SigkillOutcome>;
+  ): Promise<WorkflowSignalOutcome>;
 
   fetchWorkflowWaitSnapshot(
     raw: TRaw,

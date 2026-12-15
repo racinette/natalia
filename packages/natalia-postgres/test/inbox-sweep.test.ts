@@ -20,8 +20,8 @@ const noop = defineWorkflow({
   async execute() {},
 });
 
-describe("Garbage collection of wakes", () => {
-  it("removes wake rows whose workflow is no longer live, and keeps the others", async () => {
+describe("Garbage collection of workflow inboxes", () => {
+  it("removes inbox entries whose workflow is no longer live, and keeps the others", async () => {
     const db = new PGlite();
     try {
       const driver = createPgliteDriver({ db, schemaName: "wake_sweep" });
@@ -31,13 +31,13 @@ describe("Garbage collection of wakes", () => {
       const { handle } = await client.workflows.noop.start({ id: "live" }, { metadata: undefined });
       const liveId = (await handle.fetchRow())!.id;
 
-      const wakes = `wake_sweep.${new TableNaming().workflowTableNames("wake-sweep").wakes}`;
-      await db.query(`INSERT INTO ${wakes} (workflow_id) VALUES ($1), ($2)`, [liveId, "settled-long-ago"]);
+      const inbox = `wake_sweep.${new TableNaming().workflowTableNames("wake-sweep").inbox}`;
+      await db.query(`INSERT INTO ${inbox} (workflow_id, kind) VALUES ($1, 'wake'), ($2, 'wake')`, [liveId, "settled-long-ago"]);
 
       const catalog = buildStorageSchemaCatalog({ noop });
       await getStorageBackend(driver).runGarbageCollection(catalog);
 
-      const left = await db.query<{ workflow_id: string }>(`SELECT workflow_id FROM ${wakes}`);
+      const left = await db.query<{ workflow_id: string }>(`SELECT workflow_id FROM ${inbox}`);
       assert.deepEqual(left.rows.map((r) => r.workflow_id), [liveId]);
     } finally {
       await db.close();

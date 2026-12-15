@@ -94,6 +94,12 @@ await deadLetter.retry();
 await request.resolve(response);
 ```
 
+### Signals to a running workflow
+
+A `sigterm`, `sigkill` or compensation `skip` for a workflow no engine is running takes effect in the call (or the session) itself. A workflow an engine is running is changed only by that engine: the signal is left in the workflow's inbox, and the engine applies it as soon as the call or session commits. Either way the call reports the signal as taken (`terminated`, `skipped`).
+
+An unbound `sigkill()` waits until the workflow has actually been archived, and reports `already_terminal` if it settled some other way first. Inside a session nothing can be waited for, so the kill is applied after the session commits: read the workflow's status afterwards with `handle.wait()` or `fetchRow()`. If the engine running the workflow is gone, the signal is applied by whichever engine claims the workflow once its lease runs out.
+
 ### Watch methods and worker registrations (available on unbound `client.*` only)
 
 Long-poll waits hold no open database transaction while waiting for notifications, so they exist exclusively on unbound `client.*` and handles obtained from `client.*` — TypeScript omits them from `s.*` at compile time:

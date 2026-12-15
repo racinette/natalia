@@ -237,11 +237,10 @@ export function sessionScenarios(target: ConformanceTarget): void {
         const handle = await startWaiting(engine, "kill");
         await assert.rejects(
           engine.session(async (s) => {
+            // The engine holds the waiting workflow, so the signal goes to its
+            // inbox for the engine to apply once the session commits.
             const bound = s.workflows.task.get({ key: "kill" });
             assert.deepEqual(await bound.sigkill(), { status: "terminated" });
-            assert.deepEqual(await bound.fetchRow({ fields: { status: true } }), {
-              status: "terminated",
-            });
             throw new Abort();
           }),
           Abort,
@@ -319,7 +318,12 @@ export function sessionScenarios(target: ConformanceTarget): void {
           return Promise.all(running.map((handle) => handle.sigkill()));
         });
         assert.deepEqual(outcomes, [{ status: "terminated" }, { status: "terminated" }]);
-        assert.equal(await engine.workflows.task.count((w) => eq(w.status, "terminated")), 2);
+        // The engine holding a workflow applies its kill once the session commits.
+        await eventually(async () =>
+          (await engine.workflows.task.count((w) => eq(w.status, "terminated"))) === 2
+            ? true
+            : undefined,
+        );
         assert.equal(await engine.workflows.task.count((w) => eq(w.status, "running")), 0);
       });
     });

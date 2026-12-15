@@ -77,6 +77,11 @@ export interface BackendContext<TRaw> {
   readonly requestNames: Set<string>;
   /** The executor of an operator session, or the pool when `raw` is absent. */
   execFor(raw?: TRaw): SqlExecutor;
+  /**
+   * Run `fn` atomically: inside the operator session's own transaction when
+   * `raw` is given, else in a transaction of its own.
+   */
+  atomic<R>(raw: TRaw | undefined, fn: (exec: SqlExecutor) => Promise<R>): Promise<R>;
 }
 
 export function createBackendContext<TRaw>(
@@ -93,5 +98,9 @@ export function createBackendContext<TRaw>(
     requestNames: new Set(),
     execFor: (raw) =>
       raw !== undefined ? transport.executorFromRaw(raw) : transport,
+    atomic: (raw, fn) =>
+      raw !== undefined
+        ? fn(transport.executorFromRaw(raw))
+        : transport.transaction((_raw, tx) => fn(tx)),
   };
 }

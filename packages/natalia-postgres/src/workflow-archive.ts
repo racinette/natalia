@@ -8,17 +8,12 @@ import {
 } from "kysely";
 import type { WorkflowTerminationReason } from "natalia";
 import type { BackendContext } from "./context";
-import { notify, run } from "./kysely";
+import { anyOf, notify, run } from "./kysely";
 import { cancelRequestsOwnedBy } from "./requests";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 
 const SETTLED_CHILD_STATUSES = ["completed", "failed", "terminated"];
-
-/** The right-hand side of `column = any(...)` over a list of ids. */
-function anyOf(ids: readonly string[]): RawBuilder<string> {
-  return sql<string>`any(${ids}::text[])`;
-}
 
 /**
  * Archive everything a settled root workflow leaves behind in the live tables:
@@ -340,7 +335,7 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
     tx,
     db.deleteFrom("channels_live").where("target_id", "=", anyOf(allIds)),
   );
-  await run(tx, db.deleteFrom("wakes").where("workflow_id", "=", workflowId));
+  await run(tx, db.deleteFrom("inbox").where("workflow_id", "=", workflowId));
 
   const watchChannel = ctx.channels.workflowWatch(definitionName);
   await notify(tx, watchChannel, workflowId);

@@ -111,6 +111,11 @@ export function secondsFromNow(seconds: number): RawBuilder<Date> {
   return sql<Date>`now() + make_interval(secs => ${seconds}::double precision)`;
 }
 
+/** The right-hand side of `column = any(...)` over a list of ids. */
+export function anyOf(ids: readonly string[]): RawBuilder<string> {
+  return sql<string>`any(${ids}::text[])`;
+}
+
 /** A JSONB value; `undefined` is stored as SQL NULL. */
 export function jsonb(value: unknown): RawBuilder<string> {
   return sql<string>`${encodeJsonbParam(value)}::jsonb`;

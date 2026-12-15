@@ -24,6 +24,14 @@ import {
   archiveAsTerminated,
   moveLiveWorkflowChildrenToArchive,
 } from "./workflow-archive";
+import {
+  applySigkill,
+  applySigterm,
+  applyWorkflowInboxEntries,
+  lockLiveRoot,
+  queueWorkflowSignal,
+  takeWorkflowInboxes,
+} from "./workflow-inbox";
 
 type WorkflowRuntimeMethods<TRaw> = Pick<
   StorageBackend<TRaw>,
@@ -37,6 +45,7 @@ type WorkflowRuntimeMethods<TRaw> = Pick<
   | "renewWorkflowLease"
   | "haltWorkflow"
   | "finalizeWorkflow"
+  | "applyWorkflowInbox"
   | "signalWorkflowTerminate"
   | "fetchWorkflowWaitSnapshot"
 >;
@@ -151,7 +160,8 @@ export function workflowRuntimeMethods<TRaw>(
 
     /**
      * Lease up to `limit` runnable workflows to `executorId`, longest-waiting
-     * first, under a new lease epoch, and load each one's replay history.
+     * first, under a new lease epoch, apply the signals waiting in their
+     * inboxes, and load each one's replay history.
      */
     async claimEligibleWorkflows(definitionName, executorId, leaseSeconds, limit) {
       if (limit <= 0) return [];
@@ -169,9 +179,9 @@ export function workflowRuntimeMethods<TRaw>(
                 eb("wake_at", "<=", now),
                 eb.exists(
                   eb
-                    .selectFrom("wakes")
-                    .select("wakes.workflow_id")
-                    .whereRef("wakes.workflow_id", "=", "live.id"),
+                    .selectFrom("inbox")
+                    .select("inbox.workflow_id")
+                    .whereRef("inbox.workflow_id", "=", "live.id"),
                 ),
               ]),
             )
@@ -189,13 +199,6 @@ export function workflowRuntimeMethods<TRaw>(
             .limit(limit)
             .forUpdate()
             .skipLocked(),
-        )
-        .with("delivered_wakes", (qb) =>
-          qb
-            .deleteFrom("wakes")
-            .where("workflow_id", "in", (eb) =>
-              eb.selectFrom("candidates").select("candidates.id"),
-            ),
         )
         .updateTable("live as w")
         .from("candidates")
@@ -229,9 +232,27 @@ export function workflowRuntimeMethods<TRaw>(
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const claimed = await run(tx, claim);
+        const inboxes = await takeWorkflowInboxes(
+          ctx,
+          tx,
+          definitionName,
+          claimed.rows.map((row) => row.id),
+        );
 
         const snapshots = [];
         for (const row of claimed.rows) {
+          const applied = await applyWorkflowInboxEntries(
+            ctx,
+            tx,
+            definitionName,
+            row.id,
+            inboxes.get(row.id) ?? [],
+          );
+          if (applied.some((signal) => signal.kind === "sigkill")) continue;
+          const sigtermRequested =
+            Boolean(row.sigterm_requested) ||
+            applied.some((signal) => signal.kind === "sigterm");
+
           const history = await run(
             tx,
             db
@@ -252,7 +273,7 @@ export function workflowRuntimeMethods<TRaw>(
             id: row.id as WorkflowId,
             definitionName,
             idempotencyKey: row.idempotency_key,
-            sigtermRequested: Boolean(row.sigterm_requested),
+            sigtermRequested,
             leaseEpoch: Number(row.lease_epoch),
             lastSeq: Number(row.last_seq),
             seed: row.seed ?? null,
@@ -402,10 +423,37 @@ export function workflowRuntimeMethods<TRaw>(
       const t = ctx.naming.workflowTableNames(input.definitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        // The block it would halt on was skipped first: carry on instead.
-        // Locking the block's row orders this against a concurrent skip.
-        let unblocked = false;
-        if (input.blockedOnCompId) {
+        const held = await run(
+          tx,
+          db
+            .selectFrom("live")
+            .select("id")
+            .where("id", "=", input.workflowId)
+            .where("lease_epoch", "=", input.expectedLeaseEpoch)
+            .where("lease_owner", "is not", null)
+            .forUpdate(),
+        );
+        if (!held.rows[0]) return false;
+
+        // Signals that arrived while it ran are applied before it lets go:
+        // a halted workflow is claimed by nobody, so none would see them.
+        const inboxes = await takeWorkflowInboxes(ctx, tx, input.definitionName, [
+          input.workflowId,
+        ]);
+        const applied = await applyWorkflowInboxEntries(
+          ctx,
+          tx,
+          input.definitionName,
+          input.workflowId,
+          inboxes.get(input.workflowId) ?? [],
+        );
+        if (applied.some((signal) => signal.kind === "sigkill")) return false;
+
+        // The block it would halt on was skipped first, or the workflow is
+        // to unwind: carry on instead. Locking the block's row orders this
+        // against a concurrent skip.
+        let unblocked = applied.some((signal) => signal.kind === "sigterm");
+        if (!unblocked && input.blockedOnCompId) {
           const block = await run(
             tx,
             db
@@ -597,87 +645,78 @@ export function workflowRuntimeMethods<TRaw>(
     },
 
     /**
-     * Terminate a root workflow on an operator's signal. `sigkill` archives it
-     * at once; `sigterm` does so only for a workflow that has not started,
-     * and otherwise asks the engine to unwind it.
+     * Apply the signals waiting in the inbox of a root workflow this executor
+     * holds under `expectedLeaseEpoch`.
+     */
+    async applyWorkflowInbox(definitionName, workflowId, expectedLeaseEpoch) {
+      const db = workflowDb(ctx, definitionName);
+      return ctx.transport.transaction(async (_raw, tx) => {
+        const held = await run(
+          tx,
+          db
+            .selectFrom("live")
+            .select("id")
+            .where("id", "=", workflowId)
+            .where("lease_epoch", "=", expectedLeaseEpoch)
+            .where("lease_owner", "is not", null)
+            .forUpdate(),
+        );
+        if (!held.rows[0]) return [];
+        const inboxes = await takeWorkflowInboxes(ctx, tx, definitionName, [workflowId]);
+        return applyWorkflowInboxEntries(
+          ctx,
+          tx,
+          definitionName,
+          workflowId,
+          inboxes.get(workflowId) ?? [],
+        );
+      });
+    },
+
+    /**
+     * Terminate a root workflow on an operator's signal. One nobody holds is
+     * handled at once: `sigkill` archives it, and `sigterm` archives it only
+     * if it has not started and otherwise asks the engine to unwind it. One
+     * that is held gets the signal in its inbox for its owner to apply.
      */
     async signalWorkflowTerminate(raw, definitionName, target, signalKind) {
       const exec = ctx.execFor(raw);
       const db = workflowDb(ctx, definitionName);
-      const finishedAt = now;
       const { column, value } = targetFilter(target);
 
-      if (signalKind === "sigterm") {
-        const liveCheck = await run(
+      const live = (
+        await run(
           exec,
-          db
-            .selectFrom("live")
-            .select(["id", "status", "last_seq"])
-            .where(column, "=", value)
-            .limit(1),
-        );
-        const live = liveCheck.rows[0];
-        // A pending workflow with no history has nothing to compensate and is
-        // archived below; any other is flagged for the engine to unwind.
-        if (live && !(live.status === "pending" && Number(live.last_seq) === 0)) {
-          // The workflow is unwinding to terminate: a pending halt will not
-          // be resolved by a patch, and its unwind must not resolve it.
-          await run(
-            exec,
-            db
-              .updateTable("halts_live")
-              .set({ status: "abandoned", updated_at: now })
-              .where("workflow_id", "=", live.id)
-              .where("comp_id", "is", null)
-              .where("status", "=", "pending"),
-          );
-          await run(
-            exec,
-            db
-              .updateTable("live")
-              .set({ sigterm_requested: true, status: "running", wake_at: now })
-              .where("id", "=", live.id),
-          );
-          await notify(
-            exec,
-            ctx.channels.engine,
-            `sigterm:${definitionName}:${live.id}`,
-          );
-          return { status: "terminated" };
-        }
-      }
-
-      const moved = await run(
-        exec,
-        archiveAsTerminated(
-          db,
-          (eb) => eb(column, "=", value),
-          "terminated_by_signal",
-          finishedAt,
-        ),
-      );
-      const terminated = moved.rows[0];
-      if (terminated) {
-        await moveLiveWorkflowChildrenToArchive(
-          ctx,
-          exec,
-          definitionName,
-          terminated.id,
-          finishedAt,
-          true,
-        );
-        await notify(
-          exec,
-          ctx.channels.workflowSettlement(definitionName),
-          terminated.idempotency_key,
-        );
-        await notify(
-          exec,
-          ctx.channels.engine,
-          `abort:${definitionName}:${terminated.id}`,
-        );
-        return { status: "terminated" };
-      }
+          db.selectFrom("live").select("id").where(column, "=", value).limit(1),
+        )
+      ).rows[0];
+      const taken =
+        live &&
+        (await ctx.atomic(raw, async (tx) => {
+          const root = await lockLiveRoot(ctx, tx, definitionName, live.id);
+          if (!root) return null;
+          if (root.held) {
+            const queued = await queueWorkflowSignal(
+              ctx,
+              tx,
+              definitionName,
+              live.id,
+              signalKind,
+            );
+            return queued ? "signalled" : null;
+          }
+          // A pending workflow with no history has nothing to compensate.
+          const untouched = root.status === "pending" && Number(root.last_seq) === 0;
+          if (signalKind === "sigterm" && !untouched) {
+            await applySigterm(ctx, tx, definitionName, live.id);
+            await notify(tx, ctx.channels.engine, `sigterm:${definitionName}:${live.id}`);
+            return "terminated";
+          }
+          return (await applySigkill(ctx, tx, definitionName, live.id))
+            ? "terminated"
+            : null;
+        }));
+      if (taken) return { status: taken };
 
       const archived = await run(
         exec,

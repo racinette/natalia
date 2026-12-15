@@ -45,6 +45,7 @@ import type {
   ScheduleHandleExternal,
   ScheduleId,
   ScheduleRow,
+  SigkillOutcome,
   StorageDriver,
   TimeBoundary,
   TopicConsumerHandleExternal,
@@ -800,6 +801,44 @@ export abstract class AbstractWorkflowClient<
    * storage in case one was lost; also the fallback wake of the handlers it
    * registers.
    */
+  /**
+   * Wait until a root workflow its owner was signalled to kill has settled,
+   * and report how: `terminated`, or `already_terminal` if it ended otherwise
+   * first.
+   */
+  private async awaitWorkflowSettled(
+    definitionName: string,
+    target: { readonly id?: WorkflowId; readonly idempotencyKey: string },
+    assertAvailable: () => void,
+  ): Promise<SigkillOutcome> {
+    const backend = getStorageBackend(this.driver) as StorageBackend<
+      InferSessionRaw<TDriver>
+    >;
+    return runWatchLoop({
+      subscribe: (triggerWake) =>
+        backend.subscribeWorkflowSettlement(definitionName, (key) => {
+          if (!key || key === target.idempotencyKey) triggerWake();
+        }),
+      checkOnce: async () => {
+        const snap = await this.driver.session((opSession) =>
+          backend.fetchWorkflowWaitSnapshot(
+            opSession.raw as InferSessionRaw<TDriver>,
+            definitionName,
+            target,
+          ),
+        );
+        if (snap.state === "live") return null;
+        if (snap.state === "not_found") return { status: "not_found" } as const;
+        return snap.status === "terminated" &&
+          snap.terminationReason === "terminated_by_signal"
+          ? ({ status: "terminated" } as const)
+          : ({ status: "already_terminal", current: snap.status } as const);
+      },
+      pollMs: this.getFallbackIntervalMs(),
+      assertAvailable,
+    });
+  }
+
   protected getFallbackIntervalMs(): number {
     return DEFAULT_FALLBACK_INTERVAL_MS;
   }
@@ -1100,7 +1139,7 @@ export abstract class AbstractWorkflowClient<
         });
       },
       sigkill: async () => {
-        return runTx((backend, raw) =>
+        const outcome = await runTx((backend, raw) =>
           backend.signalWorkflowTerminate(
             raw,
             wfMeta.name,
@@ -1108,9 +1147,13 @@ export abstract class AbstractWorkflowClient<
             "sigkill",
           ),
         );
+        if (outcome.status !== "signalled") return outcome;
+        // Its owner archives it; outside a session, wait until it has.
+        if (mode !== "unbound") return { status: "terminated" };
+        return this.awaitWorkflowSettled(wfMeta.name, grounding, assertAvailable);
       },
       sigterm: async () => {
-        return runTx((backend, raw) =>
+        const outcome = await runTx((backend, raw) =>
           backend.signalWorkflowTerminate(
             raw,
             wfMeta.name,
@@ -1118,6 +1161,8 @@ export abstract class AbstractWorkflowClient<
             "sigterm",
           ),
         );
+        // A workflow asked to unwind is terminating, whoever applies it.
+        return outcome.status === "signalled" ? { status: "terminated" } : outcome;
       },
       extend: (contract: unknown) => {
         assertAvailable();

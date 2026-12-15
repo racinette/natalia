@@ -214,9 +214,16 @@ export interface ChannelMessageTable {
   created_at: TimestampDefaultNow;
 }
 
-/** A wake that reached a root workflow while it was not parked. */
-export interface WorkflowWakeTable {
+/**
+ * Something left for a root workflow by a party other than its owner, in
+ * arrival order: a `wake`, or a signal (`sigterm`, `sigkill`, `comp_skip`
+ * with its payload) for the owner to apply.
+ */
+export interface WorkflowInboxTable {
+  seq: BigIntColumn;
   workflow_id: string;
+  kind: string;
+  payload: Jsonb;
 }
 
 /** Tables of one workflow definition, by the names queries refer to them. */
@@ -234,7 +241,7 @@ export interface WorkflowTables {
   halts_live: HaltLiveTable;
   halts_archive: HaltArchiveTable;
   channels_live: ChannelMessageTable;
-  wakes: WorkflowWakeTable;
+  inbox: WorkflowInboxTable;
 }
 
 export function workflowDb<TRaw>(
@@ -256,7 +263,7 @@ export function workflowDb<TRaw>(
     halts_live: t.haltsLive,
     halts_archive: t.haltsArchive,
     channels_live: t.channelsLive,
-    wakes: t.wakes,
+    inbox: t.inbox,
   });
 }
 

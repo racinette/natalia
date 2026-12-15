@@ -159,12 +159,20 @@ export class WorkflowEngine<
   private readonly activeRuns = new Map<
     string,
     {
+      readonly definitionName: string;
+      readonly leaseEpoch: number;
       readonly promise: Promise<void>;
       readonly abort: AbortController;
       readonly sigtermAbort: AbortController;
       readonly compSkipAborts: Map<string, AbortController>;
     }
   >();
+  /**
+   * Workflows whose inbox was announced while this engine was not running
+   * them, by when: one claimed just as a signal arrived applies it once its
+   * run is registered. Entries older than the fallback interval are dropped.
+   */
+  private readonly inboxBeforeRun = new Map<string, number>();
   private gcInterval: NodeJS.Timeout | null = null;
   private dueTimer: ReturnType<typeof startDueTimer> | null = null;
   private unlistenWakeup: (() => Promise<void>) | null = null;
@@ -232,14 +240,13 @@ export class WorkflowEngine<
           if (wfId) {
             this.activeRuns.get(wfId)?.sigtermAbort.abort();
           }
-        } else if (payload.startsWith("comp_skip:")) {
+        } else if (payload.startsWith("inbox:")) {
           const parts = payload.split(":");
-          if (parts.length >= 4) {
-            const compId = parts[parts.length - 1];
-            const wfId = parts[parts.length - 2];
-            if (wfId && compId) {
-              this.activeRuns.get(wfId)?.compSkipAborts.get(compId)?.abort();
-            }
+          const wfId = parts[parts.length - 1];
+          if (wfId && this.activeRuns.has(wfId)) {
+            this.applyInbox(wfId);
+          } else if (wfId) {
+            this.inboxBeforeRun.set(wfId, Date.now());
           }
         }
         this.schedulePump();
@@ -399,6 +406,11 @@ export class WorkflowEngine<
       this.config.leaseSeconds ?? 30,
     );
 
+    const staleBefore = Date.now() - this.fallbackIntervalMs();
+    for (const [wfId, at] of this.inboxBeforeRun) {
+      if (at < staleBefore) this.inboxBeforeRun.delete(wfId);
+    }
+
     try {
       // Work that becomes due by time alone is announced by no notification:
       // wake when the earliest of it does. Read before claiming, so work
@@ -478,11 +490,16 @@ export class WorkflowEngine<
             });
 
           this.activeRuns.set(snapshot.id, {
+            definitionName: wfName,
+            leaseEpoch: snapshot.leaseEpoch,
             promise: runPromise,
             abort: runAbort,
             sigtermAbort: runSigtermAbort,
             compSkipAborts,
           });
+          if (this.inboxBeforeRun.delete(snapshot.id)) {
+            this.applyInbox(snapshot.id);
+          }
         }
       }
 
@@ -493,6 +510,36 @@ export class WorkflowEngine<
         this.config.logger?.error("WorkflowEngine pump failed", { error: err });
       }
     }
+  }
+
+  /**
+   * Apply the signals waiting in the inbox of a workflow this engine runs,
+   * and interrupt what each one affects.
+   */
+  private applyInbox(workflowId: string): void {
+    const run = this.activeRuns.get(workflowId);
+    const backend = tryGetStorageBackend(this.driver);
+    if (!run || !backend) return;
+    backend
+      .applyWorkflowInbox(run.definitionName, workflowId, run.leaseEpoch)
+      .then((signals) => {
+        for (const signal of signals) {
+          if (signal.kind === "sigterm") run.sigtermAbort.abort();
+          else if (signal.kind === "sigkill") run.abort.abort();
+          else run.compSkipAborts.get(signal.compId)?.abort();
+        }
+      })
+      .catch((err) => {
+        if (!this.isShutdown) {
+          this.config.logger?.error("Applying a workflow inbox failed", {
+            workflowId,
+            error: err,
+          });
+        }
+      })
+      // Its lock on the row can make a claim running meanwhile pass over the
+      // row, which the run may have just let go of: look for work again.
+      .finally(() => this.schedulePump());
   }
 
   private assertNotShutdown(): void {

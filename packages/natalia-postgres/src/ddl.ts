@@ -259,10 +259,13 @@ CREATE TABLE IF NOT EXISTS ${q(t.haltsArchive)} (
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsArchive}_wf_idx`)} ON ${q(t.haltsArchive)} (workflow_id, id);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsArchive}_finished_idx`)} ON ${q(t.haltsArchive)} (finished_at);
 
-CREATE TABLE IF NOT EXISTS ${q(t.wakes)} (
-  workflow_id       TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS ${q(t.inbox)} (
+  seq               BIGSERIAL PRIMARY KEY,
+  workflow_id       TEXT NOT NULL,
+  kind              TEXT NOT NULL,
+  payload           JSONB
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.wakes}_wf_idx`)} ON ${q(t.wakes)} (workflow_id);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.inbox}_wf_idx`)} ON ${q(t.inbox)} (workflow_id, seq);
 
 CREATE TABLE IF NOT EXISTS ${q(t.channelsLive)} (
   seq          BIGSERIAL PRIMARY KEY,
@@ -831,16 +834,16 @@ export async function sweepPostgresExpiredRows(
     }
   }
 
-  // A wake that raced with its workflow settling can outlive the workflow;
-  // such rows are never read again.
+  // An inbox entry that raced with its workflow settling can outlive the
+  // workflow; such rows are never read again.
   for (const wf of catalog.workflowsByName.values()) {
     const t = naming.workflowTableNames(wf.name);
-    const qWakes = qualifiedTable(schemaName, t.wakes);
+    const qInbox = qualifiedTable(schemaName, t.inbox);
     const qLive = qualifiedTable(schemaName, t.live);
     const res = await exec.query(
-      `DELETE FROM ${qWakes}
+      `DELETE FROM ${qInbox}
        WHERE ctid IN (
-         SELECT w.ctid FROM ${qWakes} w
+         SELECT w.ctid FROM ${qInbox} w
          WHERE NOT EXISTS (SELECT 1 FROM ${qLive} l WHERE l.id = w.workflow_id)
          LIMIT $1::int
        )`,

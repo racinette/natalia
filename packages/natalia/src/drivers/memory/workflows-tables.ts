@@ -176,7 +176,23 @@ export interface WorkflowTables {
   haltsArchive: Archived<HaltRow>[];
   /** Unconsumed channel messages keyed by target instance id, in `seq` order. */
   channels: Map<string, ChannelMessageRow[]>;
+  /** Signals left for held root workflows, keyed by root id, in arrival order. */
+  inbox: Map<string, InboxEntry[]>;
 }
+
+/** A compensation block to settle as skipped, as an operator asked. */
+export interface CompSkip {
+  readonly compId: string;
+  readonly stepName: string;
+  readonly result: unknown;
+  readonly resultDefined: boolean;
+}
+
+/** A signal left for the owner of a root workflow to apply. */
+export type InboxEntry =
+  | { readonly kind: "sigterm" }
+  | { readonly kind: "sigkill" }
+  | { readonly kind: "comp_skip"; readonly skip: CompSkip };
 
 export function workflowTables(
   store: MemoryStore,
@@ -197,6 +213,7 @@ export function workflowTables(
     haltsLive: [],
     haltsArchive: [],
     channels: new Map(),
+    inbox: new Map(),
   }))();
 }
 
