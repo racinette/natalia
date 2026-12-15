@@ -4,6 +4,7 @@ import { createPgPoolTransport } from "./pg-transport";
 import { createSqlStorageDriver } from "./postgres-backend";
 import type { TableNameOverrides } from "./table-names";
 
+export { CommitOutcomeUnknownError } from "./pg-transport";
 export {
   InvalidTableNameError,
   TableNaming,

@@ -63,6 +63,16 @@ interface InDoubt {
   readonly xid: string;
   readonly settle: () => void;
   readonly retry: () => void;
+  /** Fail every operation of the batch: whether it committed is unknown. */
+  readonly fail: (err: Error) => void;
+}
+
+/** A batch whose commit can be neither confirmed nor ruled out. */
+export class CommitOutcomeUnknownError extends Error {
+  constructor(detail: string) {
+    super(`Whether the transaction committed is unknown: ${detail}`);
+    this.name = "CommitOutcomeUnknownError";
+  }
 }
 
 /**
@@ -358,7 +368,14 @@ export function createPgPoolTransport(
         queue.unshift(...retried);
       };
       if (commitSent && xid !== null) {
-        inDoubt.push({ xid, settle, retry: again });
+        inDoubt.push({
+          xid,
+          settle,
+          retry: again,
+          fail: (failure) => {
+            for (const op of batch) op.reject(failure);
+          },
+        });
       } else {
         // Nothing of the batch was committed.
         again();
@@ -370,8 +387,9 @@ export function createPgPoolTransport(
 
   /**
    * Settle the batches whose connection was lost while they committed: each
-   * one's results stand if its transaction committed, and it runs again if
-   * not. Waits while the transaction is still in progress on the server.
+   * one's results stand if its transaction committed, and it runs again if it
+   * aborted. Waits while the transaction is still in progress on the server;
+   * a batch whose outcome cannot be told fails rather than run twice.
    */
   const resolveInDoubt = async (client: PoolClient): Promise<void> => {
     const deadline = Date.now() + XACT_STATUS_WAIT_MS;
@@ -388,7 +406,8 @@ export function createPgPoolTransport(
       }
       inDoubt.shift();
       if (status === "committed") batch.settle();
-      else batch.retry();
+      else if (status === "aborted") batch.retry();
+      else batch.fail(new CommitOutcomeUnknownError(`transaction ${batch.xid} is ${status ?? "too old to tell"}`));
     }
   };
 
@@ -408,7 +427,9 @@ export function createPgPoolTransport(
             if (++losses <= MAX_CONNECTION_RETRIES) continue;
           }
           // Without a connection, nothing waiting can run.
-          for (const batch of inDoubt.splice(0)) batch.retry();
+          for (const batch of inDoubt.splice(0)) {
+            batch.fail(new CommitOutcomeUnknownError(`no connection to ask on (${toError(err).message})`));
+          }
           for (const op of queue.splice(0)) op.reject(err);
           return;
         }
