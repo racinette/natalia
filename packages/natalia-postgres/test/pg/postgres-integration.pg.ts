@@ -119,8 +119,8 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       },
     });
 
-    const driverA = createPostgresDriver({ pool: poolA, schemaName });
-    const driverB = createPostgresDriver({ pool: poolB, schemaName });
+    const driverA = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
 
     // Intentionally slow polling (10s) to prove cross-connection LISTEN/NOTIFY drives wakeups!
     const engineA = new WorkflowEngine({
@@ -266,8 +266,8 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       },
     });
 
-    const driverA = createPostgresDriver({ pool: poolA, schemaName });
-    const driverB = createPostgresDriver({ pool: poolB, schemaName });
+    const driverA = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { simpleWf },
@@ -376,8 +376,8 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       },
     });
 
-    const driverA = createPostgresDriver({ pool: poolA, schemaName });
-    const driverB = createPostgresDriver({ pool: poolB, schemaName });
+    const driverA = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { pubWf },
@@ -539,7 +539,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       }),
     });
 
-    const driver = createPostgresDriver({ pool, schemaName });
+    const driver = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
@@ -640,7 +640,10 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       },
     });
     // Nothing polls within the test: only notifications can finish it.
-    const driver = createPostgresDriver({ pool, schemaName });
+    const driver = createPostgresDriver({
+      connection: { connectionString: CONNECTION_STRING, application_name: appName },
+      schemaName,
+    });
     const engine = new WorkflowEngine({
       driver,
       workflows: { inboxWf },
@@ -715,7 +718,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     });
     try {
       const engine = new WorkflowEngine({
-        driver: createPostgresDriver({ pool, schemaName }),
+        driver: createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
         workflows: { unprovisioned },
         gcIntervalSeconds: null,
       });

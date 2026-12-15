@@ -21,6 +21,11 @@ export interface SqlTransport<TRaw> extends SqlExecutor {
    * own: an operator session.
    */
   session<R>(fn: (raw: TRaw, tx: SqlExecutor) => Promise<R>): Promise<R>;
+  /**
+   * Operator reads, which may be slow: kept off the connection the driver's
+   * own work runs on.
+   */
+  readonly reader: SqlExecutor;
   executorFromRaw(raw: TRaw): SqlExecutor;
   listen(
     channel: string,
@@ -142,6 +147,8 @@ export function createPgliteTransport<
     },
 
     // PGlite has one session, shared by the driver and operator sessions.
+    reader: rootExec,
+
     session<R>(fn: (raw: TTx, tx: SqlExecutor) => Promise<R>): Promise<R> {
       return this.transaction(fn);
     },

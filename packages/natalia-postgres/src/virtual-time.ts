@@ -174,6 +174,7 @@ export function onVirtualTime<TRaw>(
     session<R>(fn: (raw: TRaw, tx: SqlExecutor) => Promise<R>): Promise<R> {
       return afterward(transport.session(atOneInstant(fn)));
     },
+    reader: executorAt(transport.reader, () => clock.date()),
     executorFromRaw(raw: TRaw): SqlExecutor {
       const exec = transport.executorFromRaw(raw);
       return executorAt(exec, () =>

@@ -192,7 +192,7 @@ export function stepCompensationQueryMethods<TRaw>(
       fields,
     ) {
       if (workflowDefinitionNames.length === 0) return undefined;
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const blocks = await stepCompensationsOf(
         ctx,
         exec,
@@ -222,7 +222,7 @@ export function stepCompensationQueryMethods<TRaw>(
       parentFilter,
     ) {
       if (workflowDefinitionNames.length === 0) return [];
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const blocks = await stepCompensationsOf(
         ctx,
         exec,
@@ -252,7 +252,7 @@ export function stepCompensationQueryMethods<TRaw>(
       parentFilter,
     ) {
       if (workflowDefinitionNames.length === 0) return 0;
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const blocks = await stepCompensationsOf(
         ctx,
         exec,

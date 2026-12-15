@@ -117,9 +117,8 @@ describe("Worker liveness on PostgreSQL", () => {
   it("an engine whose lock session is ended stops its step, and the workflow finishes under a new registration", async () => {
     const schemaName = uniqueSchema("lost");
     const adminPool = new Pool({ connectionString: CONNECTION_STRING });
-    const pool = new Pool({ connectionString: CONNECTION_STRING });
     const { workflow, log } = holdingWorkflow("pg-live-lost");
-    const driver = createPostgresDriver({ pool, schemaName });
+    const driver = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
     const engine = new WorkflowEngine({
       driver,
       workflows: { workflow },
@@ -164,7 +163,6 @@ describe("Worker liveness on PostgreSQL", () => {
     } finally {
       await engine.shutdown();
       await driver.close();
-      await pool.end();
       await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
       await adminPool.end();
     }
@@ -174,17 +172,13 @@ describe("Worker liveness on PostgreSQL", () => {
     const schemaName = uniqueSchema("fence");
     const adminPool = new Pool({ connectionString: CONNECTION_STRING });
     const proxy = await startFreezableProxy();
-    const poolA = new Pool({ connectionString: proxy.connectionString });
-    // Clients of the frozen pool fail when the proxy goes away.
-    poolA.on("error", () => undefined);
-    const poolB = new Pool({ connectionString: CONNECTION_STRING });
     const { workflow, log } = holdingWorkflow("pg-live-fence");
     const driverA = createPostgresDriver({
-      pool: poolA,
+      connection: proxy.connectionString,
       schemaName,
       liveness: { timeoutMs: 3000 },
     });
-    const driverB = createPostgresDriver({ pool: poolB, schemaName });
+    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { workflow },
@@ -220,7 +214,6 @@ describe("Worker liveness on PostgreSQL", () => {
       await proxy.close();
       await Promise.allSettled([engineA.shutdown(), engineB.shutdown()]);
       await Promise.allSettled([driverA.close(), driverB.close()]);
-      await Promise.allSettled([poolA.end(), poolB.end()]);
       await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
       await adminPool.end();
     }

@@ -547,7 +547,7 @@ export function topicMethods<TRaw>(
   return {
     async fetchTopicConsumerRow(raw, topicName, consumerName, fields) {
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         consumerRows(topicDb(ctx, topicName), topicName)
           .where("name", "=", consumerName)
           .limit(1),
@@ -569,7 +569,7 @@ export function topicMethods<TRaw>(
           : select.orderBy("r.name", "asc");
       if (typeof query.limit === "number") select = select.limit(query.limit);
 
-      const res = await run(ctx.execFor(raw), select);
+      const res = await run(ctx.readFor(raw), select);
       return res.rows.map((row) => ({
         name: row.name,
         row: query.fields ? mapTopicConsumerRow(row, query.fields) : {},
@@ -579,7 +579,7 @@ export function topicMethods<TRaw>(
     async countTopicConsumers(raw, topicName, where) {
       const db = topicDb(ctx, topicName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(consumerRows(db, topicName).as("r"))
           .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
@@ -590,7 +590,7 @@ export function topicMethods<TRaw>(
 
     async fetchTopicAttemptRow(raw, topicName, consumerName, attemptId, fields) {
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         attemptRows(topicDb(ctx, topicName), consumerName).where("id", "=", attemptId),
       );
       return res.rows[0] ? mapTopicAttemptRow(res.rows[0], fields) : undefined;
@@ -610,7 +610,7 @@ export function topicMethods<TRaw>(
           : select.orderBy("r.attempt_number", "asc").orderBy("r.id", "asc");
       if (typeof query.limit === "number") select = select.limit(query.limit);
 
-      const res = await run(ctx.execFor(raw), select);
+      const res = await run(ctx.readFor(raw), select);
       return res.rows.map((row) => ({
         id: Number(row.id),
         row: query.fields ? mapTopicAttemptRow(row, query.fields) : {},
@@ -620,7 +620,7 @@ export function topicMethods<TRaw>(
     async countTopicAttempts(raw, topicName, consumerName, where) {
       const db = topicDb(ctx, topicName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(attemptRows(db, consumerName).as("r"))
           .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))

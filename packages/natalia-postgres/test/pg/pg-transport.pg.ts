@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, connect, type Socket } from "node:net";
 import { describe, it } from "node:test";
 import { Pool } from "pg";
-import { createPgPoolTransport } from "../../src/pg-transport";
+import { createPgTransport } from "../../src/pg-transport";
 
 const CONNECTION_STRING =
   process.env.NATALIA_TEST_PG_URL ??
@@ -84,8 +84,7 @@ async function withTable(
 describe("pg transport: one connection, committed in batches", () => {
   it("commits operations waiting together in one transaction, each failing on its own", async () => {
     const admin = new Pool({ connectionString: CONNECTION_STRING });
-    const pool = new Pool({ connectionString: CONNECTION_STRING });
-    const transport = createPgPoolTransport(pool);
+    const transport = createPgTransport({ connection: CONNECTION_STRING });
     try {
       await withTable(admin, async (table) => {
         const outcomes = await Promise.allSettled(
@@ -115,14 +114,12 @@ describe("pg transport: one connection, committed in batches", () => {
       });
     } finally {
       await transport.close();
-      await pool.end();
       await admin.end();
     }
   });
 
   it("rejects a database call made from inside an operation", async () => {
-    const pool = new Pool({ connectionString: CONNECTION_STRING });
-    const transport = createPgPoolTransport(pool);
+    const transport = createPgTransport({ connection: CONNECTION_STRING });
     try {
       await assert.rejects(
         transport.transaction(async () => {
@@ -133,14 +130,12 @@ describe("pg transport: one connection, committed in batches", () => {
       assert.deepEqual((await transport.query("SELECT 1 AS one")).rows, [{ one: 1 }]);
     } finally {
       await transport.close();
-      await pool.end();
     }
   });
 
   it("runs a batch again on a new connection when the connection is lost before it commits", async () => {
     const admin = new Pool({ connectionString: CONNECTION_STRING });
-    const pool = new Pool({ connectionString: CONNECTION_STRING });
-    const transport = createPgPoolTransport(pool);
+    const transport = createPgTransport({ connection: CONNECTION_STRING });
     try {
       await withTable(admin, async (table) => {
         let runs = 0;
@@ -164,7 +159,6 @@ describe("pg transport: one connection, committed in batches", () => {
       });
     } finally {
       await transport.close();
-      await pool.end();
       await admin.end();
     }
   });
@@ -172,9 +166,7 @@ describe("pg transport: one connection, committed in batches", () => {
   it("keeps the results of a batch whose connection was lost while it committed, if it committed", async () => {
     const admin = new Pool({ connectionString: CONNECTION_STRING });
     const proxy = await startCuttingProxy();
-    const pool = new Pool({ connectionString: proxy.connectionString });
-    pool.on("error", () => undefined);
-    const transport = createPgPoolTransport(pool);
+    const transport = createPgTransport({ connection: proxy.connectionString });
     try {
       await withTable(admin, async (table) => {
         const pid = async () =>
@@ -195,8 +187,34 @@ describe("pg transport: one connection, committed in batches", () => {
       });
     } finally {
       await transport.close();
-      await pool.end();
       await proxy.close();
+      await admin.end();
+    }
+  });
+
+  it("runs operator reads on a read-only pool of their own, off the driver's connection", async () => {
+    const admin = new Pool({ connectionString: CONNECTION_STRING });
+    const transport = createPgTransport({ connection: CONNECTION_STRING });
+    try {
+      await withTable(admin, async (table) => {
+        const slowRead = transport.reader.query("SELECT pg_sleep(1)");
+        const startedAt = Date.now();
+        await transport.query("SELECT 1");
+        assert.ok(Date.now() - startedAt < 500, "the driver's work went ahead of the slow read");
+        await slowRead;
+
+        await assert.rejects(
+          transport.reader.query(`INSERT INTO ${table} (id) VALUES ('read')`),
+          (err: { code?: string }) => err.code === "25006",
+        );
+        await transport.session(async (_raw, tx) => {
+          await tx.query(`INSERT INTO ${table} (id) VALUES ('session')`);
+        });
+        const rows = await admin.query<{ id: string }>(`SELECT id FROM ${table}`);
+        assert.deepEqual(rows.rows, [{ id: "session" }]);
+      });
+    } finally {
+      await transport.close();
       await admin.end();
     }
   });

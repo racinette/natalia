@@ -80,8 +80,13 @@ export interface BackendContext<TRaw> {
   readonly channels: ChannelNames;
   /** Request definitions registered by the clients and engines of this backend. */
   readonly requestNames: Set<string>;
-  /** The executor of an operator session, or the pool when `raw` is absent. */
+  /** The executor of an operator session, or the transport when `raw` is absent. */
   execFor(raw?: TRaw): SqlExecutor;
+  /**
+   * The executor of an operator session, or the transport's reader when `raw`
+   * is absent: for operator reads, which may be slow.
+   */
+  readFor(raw?: TRaw): SqlExecutor;
   /**
    * Run `fn` atomically: inside the operator session's own transaction when
    * `raw` is given, else in a transaction of its own.
@@ -105,6 +110,8 @@ export function createBackendContext<TRaw>(
     requestNames: new Set(),
     execFor: (raw) =>
       raw !== undefined ? transport.executorFromRaw(raw) : transport,
+    readFor: (raw) =>
+      raw !== undefined ? transport.executorFromRaw(raw) : transport.reader,
     atomic: (raw, fn) =>
       raw !== undefined
         ? fn(transport.executorFromRaw(raw))
@@ -142,6 +149,7 @@ function lookingAgainOnReap<TRaw>(
     execMulti: (sql) => transport.execMulti(sql),
     transaction: (fn) => transport.transaction(fn),
     session: (fn) => transport.session(fn),
+    reader: transport.reader,
     executorFromRaw: (raw) => transport.executorFromRaw(raw),
     acquireAdvisoryLock: (namespace, key, onLost) =>
       transport.acquireAdvisoryLock(namespace, key, onLost),

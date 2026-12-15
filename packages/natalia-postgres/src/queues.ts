@@ -577,7 +577,7 @@ export function queueMethods<TRaw>(
 
     async fetchDeadLetterRow(raw, queueName, deadLetterId, fields) {
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         deadLetterRows(queueDb(ctx, queueName), queueName)
           .where("id", "=", deadLetterId)
           .limit(1),
@@ -599,7 +599,7 @@ export function queueMethods<TRaw>(
           : select.orderBy("r.dead_lettered_at", "desc").orderBy("r.id", "asc");
       if (typeof query.limit === "number") select = select.limit(query.limit);
 
-      const res = await run(ctx.execFor(raw), select);
+      const res = await run(ctx.readFor(raw), select);
       return res.rows.map((row) => ({
         id: row.id,
         row: query.fields ? mapDeadLetterRow(row, query.fields) : {},
@@ -609,7 +609,7 @@ export function queueMethods<TRaw>(
     async countDeadLetters(raw, queueName, where) {
       const db = queueDb(ctx, queueName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(deadLetterRows(db, queueName).as("r"))
           .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
@@ -621,7 +621,7 @@ export function queueMethods<TRaw>(
     async fetchQueueAttemptRow(raw, queueName, messageId, attemptNumber, fields) {
       const db = queueDb(ctx, queueName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(queueAttemptRows(db).as("r"))
           .selectAll("r")
@@ -647,7 +647,7 @@ export function queueMethods<TRaw>(
           : select.orderBy("r.attempt_number", "asc");
       if (typeof query.limit === "number") select = select.limit(query.limit);
 
-      const res = await run(ctx.execFor(raw), select);
+      const res = await run(ctx.readFor(raw), select);
       return res.rows.map((row) => ({
         id: Number(row.attempt_number),
         row: query.fields ? mapQueueAttemptRow(row, query.fields) : {},
@@ -657,7 +657,7 @@ export function queueMethods<TRaw>(
     async countQueueAttempts(raw, queueName, messageId, where) {
       const db = queueDb(ctx, queueName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(queueAttemptRows(db).as("r"))
           .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))

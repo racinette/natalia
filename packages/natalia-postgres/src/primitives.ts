@@ -396,7 +396,7 @@ export function primitiveMethods<TRaw>(
 
     /** Read the stream record at `offset`, from live history or the archive. */
     async readStreamOffset(raw, target, streamName, offset) {
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const resolved = await resolvePrimitiveTarget(ctx, deps, exec, target);
       if (!resolved.found) {
         return { ok: false, status: "not_found" };
@@ -446,7 +446,7 @@ export function primitiveMethods<TRaw>(
       const resolved = await resolvePrimitiveTarget(
         ctx,
         deps,
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         target,
       );
       if (!resolved.found) {
@@ -467,7 +467,7 @@ export function primitiveMethods<TRaw>(
       const resolved = await resolvePrimitiveTarget(
         ctx,
         deps,
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         target,
       );
       if (!resolved.found) {

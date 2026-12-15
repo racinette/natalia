@@ -738,7 +738,7 @@ export function workflowRuntimeMethods<TRaw>(
 
     /** Whether a root workflow is still live, settled (with its outcome), or unknown. */
     async fetchWorkflowWaitSnapshot(raw, definitionName, target) {
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const db = workflowDb(ctx, definitionName);
       const { column, value } = targetFilter(target);
 

@@ -202,7 +202,7 @@ type HaltMethods<TRaw> = Pick<
 export function haltMethods<TRaw>(ctx: BackendContext<TRaw>): HaltMethods<TRaw> {
   return {
     async fetchHaltRow(raw, workflowDefinitionName, owner, haltId, fields) {
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const halts = await haltsOf(ctx, exec, workflowDefinitionName, owner);
       if (!halts) return undefined;
       const res = await run(
@@ -219,7 +219,7 @@ export function haltMethods<TRaw>(ctx: BackendContext<TRaw>): HaltMethods<TRaw> 
 
     /** In halt id order unless the query sorts. */
     async findHalts(raw, workflowDefinitionName, owner, query) {
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const halts = await haltsOf(ctx, exec, workflowDefinitionName, owner);
       if (!halts) return [];
       const res = await run(
@@ -235,7 +235,7 @@ export function haltMethods<TRaw>(ctx: BackendContext<TRaw>): HaltMethods<TRaw> 
     },
 
     async countHalts(raw, workflowDefinitionName, owner, where) {
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const halts = await haltsOf(ctx, exec, workflowDefinitionName, owner);
       if (!halts) return 0;
       const res = await run(

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Pool, PoolClient } from "pg";
+import { Client, Pool, type ClientBase, type ClientConfig, type PoolConfig } from "pg";
 import {
   reportingMissingSchema,
   type SqlExecutor,
@@ -13,7 +13,19 @@ export const DEFAULT_LIVENESS_TIMEOUT_MS = 30_000;
 /** Default for `PgTransportOptions.lockTimeoutMs`. */
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 
+/** Default `statement_timeout` of operator reads. */
+export const DEFAULT_OPERATOR_STATEMENT_TIMEOUT_MS = 60_000;
+
 export interface PgTransportOptions {
+  /** The connection the driver does its own work over. */
+  readonly connection: string | ClientConfig;
+  /**
+   * The pool operator reads and operator sessions use, opened on first use.
+   * It connects as `connection` does unless told otherwise; its transactions
+   * are read-only by default and its statements time out after 60 s unless
+   * `statement_timeout` says otherwise.
+   */
+  readonly operator?: PoolConfig;
   /**
    * How long the connection may go without a sign of life before the server
    * ends it, releasing its locks. The transport sends a heartbeat every third
@@ -119,7 +131,7 @@ function pgExecutor(client: {
 interface Operation {
   /** Run inside the batch's transaction, under a savepoint of its own. */
   readonly transactional: boolean;
-  run(client: PoolClient, exec: SqlExecutor): Promise<unknown>;
+  run(client: ClientBase, exec: SqlExecutor): Promise<unknown>;
   resolve(value: unknown): void;
   reject(err: unknown): void;
   retries: number;
@@ -131,7 +143,7 @@ const runningOperation = new AsyncLocalStorage<true>();
 
 /**
  * A SQL transport for `pg` that does all of the driver's own work over one
- * connection, taken from `pool` and kept: its reads and writes, its session
+ * connection of its own: its reads and writes, its session
  * advisory locks and its LISTENs. Work waiting for the connection is
  * committed together, in one transaction with a savepoint per operation;
  * each result is released once the transaction commits. The connection
@@ -139,13 +151,33 @@ const runningOperation = new AsyncLocalStorage<true>();
  * liveness timeout; a lost connection loses its locks, which is how the
  * driver's workers learn they are lost.
  *
- * Operator sessions (`session`) are transactions on connections of their
- * own from `pool`, since they run the caller's code.
+ * Operator reads (`reader`) and operator sessions (`session`) use a pool of
+ * their own, opened on first use: a slow read cannot hold up the driver's
+ * work, and a session runs the caller's code.
  */
-export function createPgPoolTransport(
-  pool: Pool,
-  options: PgTransportOptions = {},
-): SqlTransport<PoolClient> {
+export function createPgTransport(options: PgTransportOptions): SqlTransport<ClientBase> {
+  const connectionConfig: ClientConfig =
+    typeof options.connection === "string"
+      ? { connectionString: options.connection }
+      : options.connection;
+  let operatorPool: Pool | null = null;
+  const operator = (): Pool => {
+    if (!operatorPool) {
+      const { options: serverOptions, ...rest } = options.operator ?? {};
+      operatorPool = new Pool({
+        ...connectionConfig,
+        statement_timeout: DEFAULT_OPERATOR_STATEMENT_TIMEOUT_MS,
+        ...rest,
+        options: [connectionConfig.options, serverOptions, "-c default_transaction_read_only=on"]
+          .filter(Boolean)
+          .join(" "),
+      });
+      // An idle client the server drops is discarded; unhandled, the pool's
+      // "error" would crash the process.
+      operatorPool.on("error", () => undefined);
+    }
+    return operatorPool;
+  };
   const livenessTimeoutMs = options.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS;
   if (!Number.isInteger(livenessTimeoutMs) || livenessTimeoutMs < 3000) {
     throw new RangeError("livenessTimeoutMs must be an integer of at least 3000");
@@ -162,8 +194,8 @@ export function createPgPoolTransport(
   let draining = false;
   let closed = false;
 
-  let connection: { client: PoolClient; end(err?: Error): void } | null = null;
-  let connecting: Promise<PoolClient> | null = null;
+  let connection: { client: ClientBase; end(err?: Error): void } | null = null;
+  let connecting: Promise<ClientBase> | null = null;
   /** The connection was lost with listeners on it: notifications may be gone. */
   let lostWhileListening = false;
   let reconnectTimer: NodeJS.Timeout | null = null;
@@ -183,24 +215,28 @@ export function createPgPoolTransport(
     reconnectTimer.unref();
   };
 
-  const connect = (): Promise<PoolClient> => {
+  const connect = (): Promise<ClientBase> => {
     if (connection) return Promise.resolve(connection.client);
     connecting ??= (async () => {
-      const client = await pool.connect();
+      const client = new Client(connectionConfig);
+      // An unhandled "error" would crash the process.
+      client.on("error", () => undefined);
+      await client.connect().catch(async (err: unknown) => {
+        await client.end().catch(() => undefined);
+        throw err;
+      });
       let ended = false;
       let heartbeat: NodeJS.Timeout | undefined = undefined;
       let fence: NodeJS.Timeout | undefined = undefined;
       let lastActivityAt = Date.now();
 
-      // Ends the connection for good, and its locks with it. The client is
-      // destroyed rather than returned to the pool, where its session
-      // settings would end it while idle.
-      const end = (err?: Error) => {
+      // Ends the connection for good, and its locks with it.
+      const end = (_err?: Error) => {
         if (ended) return;
         ended = true;
         clearInterval(heartbeat);
         clearTimeout(fence);
-        client.release(err ?? true);
+        client.end().catch(() => undefined);
         if (connection?.client !== client) return;
         connection = null;
         const lost = [...heldLocks.values()];
@@ -280,7 +316,7 @@ export function createPgPoolTransport(
   };
 
   /** Treat `client` as lost, if it is still the connection. */
-  const loseConnection = (client: PoolClient, err: unknown) => {
+  const loseConnection = (client: ClientBase, err: unknown) => {
     if (connection?.client === client) connection.end(toError(err));
   };
 
@@ -289,7 +325,7 @@ export function createPgPoolTransport(
    * each under a savepoint, so one failing leaves the others; the rest run
    * alone. Operations that lost a lock conflict go back to the queue.
    */
-  const runBatch = async (client: PoolClient, batch: Operation[]): Promise<void> => {
+  const runBatch = async (client: ClientBase, batch: Operation[]): Promise<void> => {
     const exec = pgExecutor(client);
     if (!batch[0]!.transactional) {
       const op = batch[0]!;
@@ -391,7 +427,7 @@ export function createPgPoolTransport(
    * aborted. Waits while the transaction is still in progress on the server;
    * a batch whose outcome cannot be told fails rather than run twice.
    */
-  const resolveInDoubt = async (client: PoolClient): Promise<void> => {
+  const resolveInDoubt = async (client: ClientBase): Promise<void> => {
     const deadline = Date.now() + XACT_STATUS_WAIT_MS;
     while (inDoubt.length > 0) {
       const batch = inDoubt[0]!;
@@ -417,7 +453,7 @@ export function createPgPoolTransport(
     try {
       let losses = 0;
       while (queue.length > 0 || inDoubt.length > 0) {
-        let client: PoolClient | null = null;
+        let client: ClientBase | null = null;
         try {
           client = await connect();
           await resolveInDoubt(client);
@@ -448,7 +484,7 @@ export function createPgPoolTransport(
 
   const enqueue = <R>(
     transactional: boolean,
-    run: (client: PoolClient, exec: SqlExecutor) => Promise<R>,
+    run: (client: ClientBase, exec: SqlExecutor) => Promise<R>,
   ): Promise<R> => {
     if (runningOperation.getStore()) {
       return Promise.reject(
@@ -478,14 +514,14 @@ export function createPgPoolTransport(
       return enqueue(true, (_client, exec) => exec.execMulti(sql));
     },
 
-    transaction<R>(fn: (raw: PoolClient, tx: SqlExecutor) => Promise<R>): Promise<R> {
+    transaction<R>(fn: (raw: ClientBase, tx: SqlExecutor) => Promise<R>): Promise<R> {
       return enqueue(true, (client, exec) => fn(client, exec));
     },
 
-    async session<R>(fn: (raw: PoolClient, tx: SqlExecutor) => Promise<R>): Promise<R> {
-      const client = await pool.connect();
+    async session<R>(fn: (raw: ClientBase, tx: SqlExecutor) => Promise<R>): Promise<R> {
+      const client = await operator().connect();
       try {
-        await client.query("BEGIN");
+        await client.query("BEGIN READ WRITE");
         const result = await fn(client, pgExecutor(client));
         await client.query("COMMIT");
         return result;
@@ -497,7 +533,16 @@ export function createPgPoolTransport(
       }
     },
 
-    executorFromRaw(raw: PoolClient): SqlExecutor {
+    reader: {
+      async query<TRow = Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+        return pgExecutor(operator()).query<TRow>(sql, params);
+      },
+      async execMulti(sql: string) {
+        await operator().query(sql);
+      },
+    },
+
+    executorFromRaw(raw: ClientBase): SqlExecutor {
       return pgExecutor(raw);
     },
 
@@ -576,6 +621,9 @@ export function createPgPoolTransport(
       closed = true;
       heldLocks.clear();
       connection?.end();
+      const pool = operatorPool;
+      operatorPool = null;
+      await pool?.end();
     },
   };
 }

@@ -822,7 +822,7 @@ export function requestMethods<TRaw>(
     async fetchRequestRow(raw, requestName, requestId, fields) {
       const db = requestDb(ctx, requestName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(requestRows(db, requestName, "both"))
           .selectAll()
@@ -854,7 +854,7 @@ export function requestMethods<TRaw>(
               .orderBy("r.id", "asc");
       if (typeof query.limit === "number") rows = rows.limit(query.limit);
 
-      const res = await run(ctx.execFor(raw), rows);
+      const res = await run(ctx.readFor(raw), rows);
       return res.rows.map((r) => ({
         id: r.id,
         row: query.fields ? mapRequestRow(r, query.fields) : {},
@@ -869,7 +869,7 @@ export function requestMethods<TRaw>(
         REQ_ARCHIVE_STATUSES,
       );
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(requestRows(db, requestName, branch))
           .select((eb) => eb.fn.countAll().as("cnt"))
@@ -887,7 +887,7 @@ export function requestMethods<TRaw>(
     ) {
       const db = requestDb(ctx, requestName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(requestAttemptRows(db, owner))
           .selectAll()
@@ -911,7 +911,7 @@ export function requestMethods<TRaw>(
           : rows.orderBy("r.attempt_number", "asc");
       if (typeof query.limit === "number") rows = rows.limit(query.limit);
 
-      const res = await run(ctx.execFor(raw), rows);
+      const res = await run(ctx.readFor(raw), rows);
       return res.rows.map((r) => ({
         id: Number(r.attempt_number),
         row: query.fields ? mapRequestAttemptRow(r, query.fields) : {},
@@ -921,7 +921,7 @@ export function requestMethods<TRaw>(
     async countRequestAttempts(raw, requestName, owner, where) {
       const db = requestDb(ctx, requestName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(requestAttemptRows(db, owner))
           .select((eb) => eb.fn.countAll().as("cnt"))

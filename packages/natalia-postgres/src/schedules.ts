@@ -404,7 +404,7 @@ export function scheduleMethods<TRaw>(
     /** The schedule with this key, preferring the most recently created. */
     async fetchScheduleRowByKey(raw, scheduleName, idempotencyKey, fields) {
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         scheduleRows(ctx, scheduleName, "both")
           .selectAll()
           .where("r.idempotency_key", "=", idempotencyKey)
@@ -436,7 +436,7 @@ export function scheduleMethods<TRaw>(
         select = select.limit(query.limit);
       }
 
-      const res = await run(ctx.execFor(raw), select);
+      const res = await run(ctx.readFor(raw), select);
       return res.rows.map((r) => ({
         id: r.id,
         idempotencyKey: r.idempotency_key,
@@ -451,7 +451,7 @@ export function scheduleMethods<TRaw>(
         SCHED_ARCHIVE_STATUSES,
       );
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         scheduleRows(ctx, scheduleName, branch)
           .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
           .where(compilePredicate(where, SCHEDULE_COLUMNS)),

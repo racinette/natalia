@@ -565,7 +565,7 @@ export function requestCompensationMethods<TRaw>(
         ? (["r.id", lookup.compId] as const)
         : (["r.request_id", lookup.requestId ?? ""] as const);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(requestCompRows(db, requestName, "both"))
           .selectAll()
@@ -577,7 +577,7 @@ export function requestCompensationMethods<TRaw>(
     },
 
     async findRequestCompensations(raw, requestName, query, parentFilter) {
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const db = requestDb(ctx, requestName);
       const branch = selectLiveArchiveBranch(
         query.where,
@@ -614,7 +614,7 @@ export function requestCompensationMethods<TRaw>(
     },
 
     async countRequestCompensations(raw, requestName, where, parentFilter) {
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const db = requestDb(ctx, requestName);
       const branch = selectLiveArchiveBranch(
         where,

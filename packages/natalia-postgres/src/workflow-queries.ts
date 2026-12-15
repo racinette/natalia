@@ -585,7 +585,7 @@ export function workflowQueryMethods<TRaw>(
     async fetchWorkflowRowByKey(raw, definitionName, idempotencyKey, fields) {
       const db = rootWorkflowDb(ctx, definitionName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(rootWorkflows(db, definitionName, "both").as("r"))
           .select(workflowSelection(fields))
@@ -599,7 +599,7 @@ export function workflowQueryMethods<TRaw>(
     async fetchWorkflowRowById(raw, definitionName, workflowId, fields) {
       const db = rootWorkflowDb(ctx, definitionName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(rootWorkflows(db, definitionName, "both").as("r"))
           .select(workflowSelection(fields))
@@ -618,7 +618,7 @@ export function workflowQueryMethods<TRaw>(
         )
         .select(workflowSelection(query.fields ?? {}));
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         applyQuerySpec(source, query, WORKFLOW_COLUMNS, (q) =>
           q.orderBy("r.created_at", "desc").orderBy("r.id", "asc"),
         ),
@@ -633,7 +633,7 @@ export function workflowQueryMethods<TRaw>(
     async countWorkflows(raw, definitionName, where) {
       const db = rootWorkflowDb(ctx, definitionName);
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         db
           .selectFrom(
             rootWorkflows(db, definitionName, workflowBranch(where)).as("r"),
@@ -654,7 +654,7 @@ export function workflowQueryMethods<TRaw>(
       fields,
     ) {
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         childWorkflowsOf(
           ctx,
           parentDefinitionName,
@@ -684,7 +684,7 @@ export function workflowQueryMethods<TRaw>(
         childBranch(query.where),
       ).select(workflowSelection(query.fields ?? {}));
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         applyQuerySpec(source, query, WORKFLOW_COLUMNS, (q) =>
           q.orderBy("r.created_at", "asc").orderBy("r.id", "asc"),
         ),
@@ -704,7 +704,7 @@ export function workflowQueryMethods<TRaw>(
       where,
     ) {
       const res = await run(
-        ctx.execFor(raw),
+        ctx.readFor(raw),
         childWorkflowsOf(
           ctx,
           parentDefinitionName,
@@ -726,7 +726,7 @@ export function workflowQueryMethods<TRaw>(
       targetDefinitionName,
       query,
     ) {
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const callerId = await resolveWorkflowId(ctx, exec, callerDefinitionName, {
         workflowId: callerWorkflowKey.id,
         idempotencyKey: callerWorkflowKey.idempotencyKey,
@@ -760,7 +760,7 @@ export function workflowQueryMethods<TRaw>(
       targetDefinitionName,
       where,
     ) {
-      const exec = ctx.execFor(raw);
+      const exec = ctx.readFor(raw);
       const callerId = await resolveWorkflowId(ctx, exec, callerDefinitionName, {
         workflowId: callerWorkflowKey.id,
         idempotencyKey: callerWorkflowKey.idempotencyKey,

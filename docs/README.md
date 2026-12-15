@@ -5,29 +5,40 @@
 | Package | Contents |
 | --- | --- |
 | `natalia` | Definitions, engine, client, `natalia/search` predicates, `natalia/testing`, and the `natalia/driver` storage protocol for driver authors. |
-| `natalia-postgres` | PostgreSQL storage: `createPostgresDriver` for a `pg` pool, and `createPgliteDriver` from `natalia-postgres/pglite` for in-process PGlite. |
+| `natalia-postgres` | PostgreSQL storage: `createPostgresDriver` over `pg`, and `createPgliteDriver` from `natalia-postgres/pglite` for in-process PGlite. |
 
 ```bash
 pnpm add natalia natalia-postgres pg
 ```
 
 ```typescript
-import { Pool } from "pg";
 import { WorkflowEngine } from "natalia";
 import { createPostgresDriver } from "natalia-postgres";
 
-const driver = createPostgresDriver({ pool: new Pool({ connectionString }) });
+const driver = createPostgresDriver({ connection: connectionString });
 const engine = new WorkflowEngine({ driver, workflows: { checkout } });
 await engine.start(); // provisions the tables, then runs workflows and handlers
 ```
 
 Storage is provisioned explicitly: `engine.start()` creates the schema and tables its definitions need, and a process that only uses a client calls `ensureClientSchema(workflows, driver, options)` instead. Using storage that was never provisioned throws `SchemaNotProvisionedError`.
 
-`natalia-postgres` needs PostgreSQL 14 or later, reached directly or through a pooler in session mode. A driver does its work over one connection of its pool, which it keeps: it commits the work of all its engines' runs and handlers together, listens for notifications on it, and holds on it the session advisory lock by which other engines know an engine is alive. `liveness.timeoutMs` (default 30 seconds) bounds how long that connection may go without a sign of life before the server ends it and other engines take over the engine's work; the driver sends a heartbeat when it has been quiet for a third of it, and an engine that stops getting replies stops its runs before the server ends its session. Operator sessions (`client.session`) use connections of their own from the pool.
+`natalia-postgres` needs PostgreSQL 14 or later, reached directly or through a pooler in session mode. `connection` takes a connection string or `pg` client settings. A driver does its own work over one connection, which it keeps: it commits the work of all its engines' runs and handlers together, listens for notifications on it, and holds on it the session advisory lock by which other engines know an engine is alive. Operator reads (`find`, `count`, `fetchRow`) and operator sessions (`client.session`) use a separate pool, opened on first use, so a slow read never holds up running work.
 
 ```typescript
-const driver = createPostgresDriver({ pool, liveness: { timeoutMs: 30_000 } });
+const driver = createPostgresDriver({
+  connection: { connectionString, application_name: "orders-worker" },
+  // Operator pool: `pg` pool settings over `connection`'s. Reads are
+  // read-only and time out after 60 s by default.
+  operator: { max: 4, statement_timeout: 120_000 },
+  // How long the connection may go without a sign of life before the
+  // server ends it and other engines take over this engine's work.
+  liveness: { timeoutMs: 30_000 },
+  // How long a statement waits for a row lock.
+  lockTimeoutMs: 5_000,
+});
 ```
+
+The driver sends a heartbeat when its connection has been quiet for a third of `liveness.timeoutMs`, and an engine that stops getting replies stops its runs before the server ends its session. `client.adoptSession(pgClient)` takes any `pg` client (`Client` or `PoolClient`) with an open transaction.
 
 ## Start here
 
