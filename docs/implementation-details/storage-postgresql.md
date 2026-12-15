@@ -66,7 +66,6 @@ CREATE TABLE wf_order_live (
   status            TEXT NOT NULL,          -- 'running' | 'halted' | 'compensating'
   lease_owner       TEXT,
   lease_epoch       BIGINT NOT NULL DEFAULT 0,
-  lease_expires_at  TIMESTAMPTZ,
   wake_at           TIMESTAMPTZ,
   last_seq          INT NOT NULL DEFAULT 0,
   args              JSONB NOT NULL,
@@ -96,19 +95,18 @@ CREATE INDEX ON wf_order_events_live (workflow_id, seq);
 
 ### Batch commit & lease-epoch fencing
 
-A single worker owns an active workflow run at a time. To prevent a stalled worker whose lease expired (e.g. during a GC pause) from appending duplicate `seq` entries after a new worker has taken over, every batch commit fences on `lease_epoch` in the same transaction:
+A single worker owns an active workflow run at a time. To prevent a stalled worker that was reaped (see [Worker registration](#worker-registration)) from appending duplicate `seq` entries after a new worker has taken over, every batch commit fences on `lease_epoch` in the same transaction:
 
 ```sql
 BEGIN;
 
 UPDATE wf_order_live
 SET last_seq = $new_seq,
-    lease_expires_at = NOW() + $lease_duration,
     attributes = $attributes,
     patches = $patches
 WHERE id = $workflow_id
   AND lease_epoch = $expected_epoch;
--- If 0 rows updated: lease was stolen; ROLLBACK immediately.
+-- If 0 rows updated: another worker claimed the run; ROLLBACK immediately.
 
 INSERT INTO wf_order_events_live (workflow_id, seq, kind, slot, payload)
 SELECT $workflow_id, u.seq, u.kind, u.slot, u.payload
@@ -119,18 +117,16 @@ COMMIT;
 
 Because `UPDATE wf_order_live` acquires the row lock and validates `lease_epoch`, two transactions can never concurrently append events for the same `workflow_id`. No `UNIQUE (workflow_id, seq)` constraint is needed on either `_events_live` or `_events_archive`.
 
-Between commits (a long step, a wait) the worker renews its lease every third of `leaseSeconds` with the same fence:
+Queue messages, requests and request compensations are fenced the same way on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose worker was reaped first ends the attempt still running on it with `status = 'interrupted'` and `interruption = 'worker_lost'`. If the claiming worker's retry limits are already used up, the same transaction exhausts the row instead of starting an attempt: it moves a message to the dead letters, or a request or compensation to `manual` with an `escalation` of source `retry_limit`.
 
-```sql
-UPDATE wf_order_live
-SET lease_expires_at = NOW() + $lease_duration
-WHERE id = $workflow_id
-  AND lease_epoch = $expected_epoch
-  AND lease_owner IS NOT NULL;
--- If 0 rows updated: another worker holds the run; abort it locally.
-```
+### Worker registration
 
-Queue messages, requests and request compensations are renewed the same way, fenced on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose lease ran out first ends the attempt still running on it with `status = 'interrupted'` and `interruption = 'lease_expired'`. If the claiming worker's retry limits are already used up, the same transaction exhausts the row instead of starting an attempt: it moves a message to the dead letters, or a request or compensation to `manual` with an `escalation` of source `retry_limit`.
+What a worker claims stays its own for as long as the worker is registered; nothing expires and nothing is renewed. `natalia_workers` (`id`, `lock_key`, `registered_at`) holds one row per registered worker, one per schema:
+
+- **Registering.** A worker takes a key from `natalia_workers_lock_key_seq` and the session advisory lock `(3, lock_key)` on the driver's lock connection, and only then inserts its row, so a registration whose lock is free always belongs to a worker that is gone. A key whose lock is still held (the sequence wraps) is skipped.
+- **Holding.** A row is held while `lease_owner` names a registered worker: `EXISTS (SELECT 1 FROM natalia_workers w WHERE w.id = lease_owner)`. Claims, deadline sweeps, inbox decisions and due times all use this test.
+- **Reaping.** On each pass over its work, an engine and each queue and request worker (at most once per fallback interval) deletes the registrations whose lock nobody holds in `pg_locks`, and sends `pg_notify` on the schema's worker channel. Every driver listening on the schema then calls all its subscribers with an empty payload, so they look again at the work the lost workers held.
+- **Leaving.** A worker that shuts down deletes its row, announces it on the worker channel and releases its lock. If its lock connection is lost, the worker is told it is lost, stops its runs, and registers anew before claiming again.
 
 Each attempt row records `status` (`running`, `succeeded`, `failed`, `interrupted`, `cancelled`), `started_at` and `ended_at`; the error columns (`code`, `message`, `error_type`, `details`) are set on a failed attempt, `interruption` on an interrupted one, and `cancel_reason` on a cancelled one. Rows are kept for every attempt, successful ones included, and move to the archive with the row they belong to. An attempt still running when its request is cancelled, resolved, escalated or skipped is ended as `cancelled` in the same transaction.
 
@@ -144,7 +140,7 @@ Postgres executes an `UPDATE` as a **Heap-Only Tuple (HOT)** update — bypassin
 2. Free space exists on the same 8 KB heap page.
 
 To preserve HOT updates on `_live` tables:
-- Keep `_live` secondary indexes restricted to immutable columns (`id`, `idempotency_key`). Because `_live` holds only active instances, avoiding secondary indexes on mutable columns (`last_seq`, `attributes`, `patches`, `lease_expires_at`, `status`) keeps batch commits and lease heartbeats eligible for HOT updates.
+- Keep `_live` secondary indexes restricted to immutable columns (`id`, `idempotency_key`). Because `_live` holds only active instances, avoiding secondary indexes on mutable columns (`last_seq`, `attributes`, `patches`, `status`) keeps batch commits eligible for HOT updates.
 - Configure `fillfactor = 70` on `_live` tables (`fillfactor = 50` on `topic_<name>_consumers`, where `(last_xid, last_id)` updates on every batch/leapfrog and has zero secondary indexes).
 
 ---
@@ -234,19 +230,19 @@ A workflow's inbox entry can race with the workflow settling and outlive it; the
 A root workflow's row is written only by the engine that holds its lease. Anything else that has to reach the workflow goes through `wf_<wf>_inbox` (`seq`, `workflow_id`, `kind`, `payload`):
 
 - **Wakes.** A channel message, a settled request or any other change a workflow may be waiting on inserts a `wake` entry in the transaction that makes the change. The claim query treats a workflow with an inbox entry as due, so a parked workflow is claimed at once; the workflow's own row is never written.
-- **Signals.** `sigterm`, `sigkill` and a compensation skip lock the workflow's row with `FOR UPDATE`, waiting for a transaction that has it, and read under the lock whether an engine holds its lease. If none does, they apply the change directly. Otherwise they insert an entry (`sigterm`, `sigkill`, or `comp_skip` with the block, step name and result as payload) and notify the engine channel with `inbox:<definition>:<workflowId>`. Deciding under the lock means an owner letting go of the row cannot miss the entry: either it commits first and the signaller sees the row free, or it waits for the signaller and then finds the entry.
+- **Signals.** `sigterm`, `sigkill` and a compensation skip lock the workflow's row with `FOR UPDATE`, waiting for a transaction that has it, and read under the lock whether a registered engine holds it. If none does, they apply the change directly. Otherwise they insert an entry (`sigterm`, `sigkill`, or `comp_skip` with the block, step name and result as payload) and notify the engine channel with `inbox:<definition>:<workflowId>`. Deciding under the lock means an owner letting go of the row cannot miss the entry: either it commits first and the signaller sees the row free, or it waits for the signaller and then finds the entry.
 
-The owner applies its inbox in three places, always under its lease: when the `inbox:` notification arrives (`applyWorkflowInbox`, which then interrupts the run, its unwind or the skipped compensation); in `haltWorkflow` before it lets go of the row, since a halted workflow is claimed by nobody (a skip of the block it would halt on, or a `sigterm`, turns the halt into a requeue); and in the claim, which takes the inboxes of the workflows it claims and applies them before returning them. An engine that receives an `inbox:` notification for a workflow it has not registered yet keeps its id and applies the inbox once the run is registered, so a signal that lands between a claim's snapshot and its commit is not missed.
+The owner applies its inbox in three places, always while it holds the workflow: when the `inbox:` notification arrives (`applyWorkflowInbox`, which then interrupts the run, its unwind or the skipped compensation); in `haltWorkflow` before it lets go of the row, since a halted workflow is claimed by nobody (a skip of the block it would halt on, or a `sigterm`, turns the halt into a requeue); and in the claim, which takes the inboxes of the workflows it claims and applies them before returning them. An engine that receives an `inbox:` notification for a workflow it has not registered yet keeps its id and applies the inbox once the run is registered, so a signal that lands between a claim's snapshot and its commit is not missed.
 
 The passes an engine makes over all of a definition's workflows leave held ones alone too. The deadline sweep archives as `deadline_exceeded` only workflows nobody holds; an engine running one ends it itself when its deadline passes. The requeue of halted workflows at engine start runs in one transaction and skips the children and compensation blocks of roots another engine holds.
 
 ## Request Inbox
 
-A claimed request, or a running request compensation, is written only by the worker that holds its lease. An outsider's action on one goes through `req_<req>_inbox` (`seq`, `target` (`request` or `comp`), `target_id`, `kind`, `payload`), the same way as the workflow inbox:
+A claimed request, or a running request compensation, is written only by the worker that holds it. An outsider's action on one goes through `req_<req>_inbox` (`seq`, `target` (`request` or `comp`), `target_id`, `kind`, `payload`), the same way as the workflow inbox:
 
-- **Outsiders.** A cancel (from the workflow that owns the request, including the cancels of a workflow that ends), an operator's resolve, skip or escalation to manual locks the row with `FOR UPDATE` and reads whether its lease is held. If it is, the action is inserted as an entry (`cancel`, `resolve`, `skip` or `escalate`, the action itself as payload; nothing is inserted while an entry of the same kind waits) and the handler is told to abort on the request's abort channel; the call returns `signalled`. If it is not, the outsider first applies whatever a lost holder left in the inbox and then its own action.
+- **Outsiders.** A cancel (from the workflow that owns the request, including the cancels of a workflow that ends), an operator's resolve, skip or escalation to manual locks the row with `FOR UPDATE` and reads whether a registered worker holds it. If it is, the action is inserted as an entry (`cancel`, `resolve`, `skip` or `escalate`, the action itself as payload; nothing is inserted while an entry of the same kind waits) and the handler is told to abort on the request's abort channel; the call returns `signalled`. If it is not, the outsider ends the attempt a lost holder left running as `worker_lost`, applies whatever the holder left in the inbox, and then its own action.
 - **The holder.** Completing or ending an attempt locks the row on that attempt and then takes the inbox; if anything was left, it is applied in arrival order instead of the worker's own outcome. A worker whose handler was aborted by something other than its own timeout or shutdown applies the inbox (`applyRequestInbox`, `applyRequestCompInbox`) and keeps the claim while nothing is there yet, as after a request's deadline, until its workflow's cancel arrives.
-- **Lost holders.** The claim first applies the inboxes of rows whose lease ran out, ending the abandoned attempt as `lease_expired`.
+- **Lost holders.** The claim first applies the inboxes of rows no registered worker holds, ending the abandoned attempt as `worker_lost`.
 
 A cancel, resolve or skip settles the row, so later entries have nothing to act on; an escalation moves it to `manual` and the entries after it still apply. Applying an entry sends the settlement notification, so the unbound client and the workflow that left it try again and see how the row ended.
 
@@ -260,14 +256,14 @@ The holder applies its inbox at the start of every tick, between batches, and wh
 
 Each driver keeps one connection for `LISTEN`. A write that makes work available sends `pg_notify` in its transaction, so the notification is delivered when the write commits. If the listening connection is lost (a network fault, a server restart, `pg_terminate_backend`), the driver reconnects with a backoff from 100 ms to 5 s, issues `LISTEN` for every channel again, and then calls every subscriber with an empty payload: notifications sent while it was disconnected are gone, and subscribers look again at what they wait on.
 
-Work that becomes due by time alone is found with `nextDueAt`: the earliest future time, over a definition's live rows, at which a row becomes claimable or expires, using the claim's own conditions. A row is due no sooner than its lease runs out, and rows leased by the caller are left out, since it renews them itself:
+Work that becomes due by time alone is found with `nextDueAt`: the earliest future time, over a definition's live rows, at which a row becomes claimable or expires, using the claim's own conditions. Rows a registered worker holds are left out; when a worker is reaped, the worker channel announces what it held:
 
 | Definition | Due times read |
 | --- | --- |
-| Workflow | `greatest(wake_at, lease_expires_at)`, `deadline_at`, of `pending` and `running` rows |
-| Queue | `greatest(eligible_at, lease_expires_at)`, `greatest(expires_at, lease_expires_at)` |
-| Request | `eligible_at` of `pending` rows, `lease_expires_at` of claimed or running ones, in `req_<req>_live` and `req_<req>_comp_live` |
-| Schedule | `greatest(next_tick_at, lease_expires_at)` of `active` rows |
+| Workflow | `wake_at`, `deadline_at`, of `pending` and `running` rows |
+| Queue | `eligible_at`, `expires_at` |
+| Request | `eligible_at` of `pending` rows, in `req_<req>_live` and `req_<req>_comp_live` |
+| Schedule | `next_tick_at` of `active` rows |
 
 The session advisory lock that keeps a topic consumer single-instance ends with its connection. A clean release sends `pg_notify` on the topic's channel so a standby takes over at once; a holder that dies releases it unannounced, and standbys find out on their fallback wake.
 
@@ -276,4 +272,4 @@ The session advisory lock that keeps a topic consumer single-instance ends with 
 A driver created with a virtual `clock` wraps its SQL transport so that storage keeps the clock's time:
 
 - **`now()` substitution.** Every time the driver writes or compares is `now()` in its SQL, never `current_timestamp` or `clock_timestamp()`, and every insert sets its timestamp columns rather than leaving them to their `DEFAULT now()`. The wrapper replaces `now()` in each statement with the clock's time as a `timestamptz` literal, fixed for the length of a transaction as PostgreSQL's `now()` is, and rejects a statement that reads another database clock.
-- **Wakes.** Under a virtual clock nothing polls, not even the fallback wake. After a statement that writes, or a transaction, the wrapper reads the earliest future value among the columns that hold a due time (`wake_at`, `scheduled_at`, `deadline_at`, `eligible_at`, `lease_expires_at`, `expires_at`, `next_tick_at`) across the schema's live tables, and sets a clock timer for it before returning the result. When the timer fires it sends `pg_notify` on each engine, queue, request, compensation, schedule and topic channel that is being listened on, then looks for the next due time.
+- **Wakes.** Under a virtual clock nothing polls, not even the fallback wake. After a statement that writes, or a transaction, the wrapper reads the earliest future value among the columns that hold a due time (`wake_at`, `scheduled_at`, `deadline_at`, `eligible_at`, `expires_at`, `next_tick_at`) across the schema's live tables, and sets a clock timer for it before returning the result. When the timer fires it sends `pg_notify` on each engine, queue, request, compensation, schedule and topic channel that is being listened on, then looks for the next due time.

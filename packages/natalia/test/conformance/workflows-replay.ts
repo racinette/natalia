@@ -19,10 +19,6 @@ const idArgs = z.object({ id: z.string() });
 const EVICT_AFTER_SECONDS = 0.01;
 const SLEEP_SECONDS = 0.15;
 
-// An engine that stops mid-run keeps its lease on the workflow, and the next
-// engine can claim the workflow only once that lease has run out. Engines
-// that are stopped mid-run get a lease short enough to wait for.
-const SHORT_LEASE = { leaseSeconds: 0.5 };
 
 export function workflowReplayScenarios(target: ConformanceTarget): void {
   scenarios(target, "Workflow replay", (scenario) => {
@@ -321,7 +317,7 @@ export function workflowReplayScenarios(target: ConformanceTarget): void {
         },
       });
 
-      await running(engineOn(driver, { wf }, SHORT_LEASE), async (engine) => {
+      await running(engineOn(driver, { wf }), async (engine) => {
         await engine.workflows.wf.start({ id: "x" }, { metadata: undefined });
         await eventually(() => (stepRuns.length === 1 ? true : undefined));
       });
@@ -339,7 +335,7 @@ export function workflowReplayScenarios(target: ConformanceTarget): void {
     });
 
     scenario(
-      "a workflow in flight at a graceful shutdown is resumed by the next engine without waiting out the lease",
+      "a workflow in flight at a graceful shutdown is resumed by the next engine at once",
       async (driver) => {
         const stepRan = gate();
         const visit = defineStep({
@@ -364,7 +360,6 @@ export function workflowReplayScenarios(target: ConformanceTarget): void {
           },
         });
 
-        // Both engines keep the default 30s lease.
         await running(engineOn(driver, { wf }), async (engine) => {
           await engine.workflows.wf.start({ id: "x" }, { metadata: undefined });
           await within(stepRan.opened);
@@ -411,7 +406,7 @@ export function workflowReplayScenarios(target: ConformanceTarget): void {
         },
       });
 
-      await running(engineOn(driver, { wf }, SHORT_LEASE), async (engine) => {
+      await running(engineOn(driver, { wf }), async (engine) => {
         await engine.workflows.wf.start({ id: "x" }, { metadata: undefined });
         await within(firstAttemptStarted.opened);
       });
@@ -625,7 +620,7 @@ export function workflowReplayScenarios(target: ConformanceTarget): void {
           },
         });
 
-      await running(engineOn(driver, { wf: version(true) }, SHORT_LEASE), async (engine) => {
+      await running(engineOn(driver, { wf: version(true) }), async (engine) => {
         await engine.workflows.wf.start({ id: "x" }, { metadata: undefined });
         await eventually(() => (stepRuns.length === 1 ? true : undefined));
       });
@@ -669,7 +664,7 @@ export function workflowReplayScenarios(target: ConformanceTarget): void {
           },
         });
 
-      await running(engineOn(driver, { wf: version(false) }, SHORT_LEASE), async (engine) => {
+      await running(engineOn(driver, { wf: version(false) }), async (engine) => {
         await engine.workflows.wf.start({ id: "x" }, { metadata: undefined });
         await eventually(() => (stepRuns.length === 1 ? true : undefined));
       });
@@ -715,7 +710,7 @@ export function workflowReplayScenarios(target: ConformanceTarget): void {
           },
         });
 
-      await running(engineOn(driver, { wf: version(false) }, SHORT_LEASE), async (engine) => {
+      await running(engineOn(driver, { wf: version(false) }), async (engine) => {
         await engine.workflows.wf.start({ id: "x" }, { metadata: undefined });
         await eventually(() => (stepRuns.length === 1 ? true : undefined));
       });

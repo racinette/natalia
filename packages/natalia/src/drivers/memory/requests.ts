@@ -55,7 +55,6 @@ type RequestOpName =
   | "fetchRequestState"
   | "claimEligibleRequests"
   | "completeRequestAttempt"
-  | "renewRequestClaim"
   | "endRequestAttempt"
   | "applyRequestInbox"
   | "cancelRequest"
@@ -68,7 +67,6 @@ type RequestOpName =
   | "fetchRequestCompState"
   | "claimEligibleRequestComps"
   | "completeRequestCompAttempt"
-  | "renewRequestCompClaim"
   | "endRequestCompAttempt"
   | "applyRequestCompInbox"
   | "skipRequestComp"
@@ -95,7 +93,6 @@ interface RequestRecord {
   priority: number;
   attemptCount: number;
   leaseOwner: string | null;
-  leaseExpiresAt: number | null;
   eligibleAt: number;
   payload: unknown;
   response: unknown;
@@ -120,7 +117,6 @@ interface RequestCompRecord {
   status: RequestCompensationStatus;
   attemptCount: number;
   leaseOwner: string | null;
-  leaseExpiresAt: number | null;
   eligibleAt: number;
   payload: unknown;
   forwardInfo: ClaimedRequestCompTask["forwardInfo"];
@@ -480,7 +476,6 @@ function archiveRequest(
   t.inbox.delete(r.id);
   r.finishedAt = finishedAt;
   r.leaseOwner = null;
-  r.leaseExpiresAt = null;
   r.status = outcome.status;
   if (outcome.status === "resolved") {
     r.response = jsonClone(outcome.response);
@@ -514,7 +509,6 @@ function archiveComp(
   t.compInbox.delete(c.id);
   c.finishedAt = finishedAt;
   c.leaseOwner = null;
-  c.leaseExpiresAt = null;
   c.status = status;
   c.result = jsonClone(result);
   c.resultDefined = resultDefined;
@@ -546,12 +540,12 @@ function wakeOwningWorkflow(
 // applied by the outsider, after anything a lost holder left behind.
 // =============================================================================
 
-function requestHeld(r: RequestRecord, now: number): boolean {
-  return r.status === "claimed" && r.leaseExpiresAt !== null && r.leaseExpiresAt > now;
+function requestHeld(store: MemoryStore, r: RequestRecord): boolean {
+  return r.status === "claimed" && store.holds(r.leaseOwner);
 }
 
-function compHeld(c: RequestCompRecord, now: number): boolean {
-  return c.status === "running" && c.leaseExpiresAt !== null && c.leaseExpiresAt > now;
+function compHeld(store: MemoryStore, c: RequestCompRecord): boolean {
+  return c.status === "running" && store.holds(c.leaseOwner);
 }
 
 /** Leave `signal` for the holder of `id`, unless one of its kind already waits. */
@@ -571,6 +565,20 @@ function takeSignals<T>(inbox: Map<string, T[]>, id: string): T[] {
   return list;
 }
 
+/** End the attempt a lost worker left running on `r`, as abandoned. */
+function endAbandonedAttempt(store: MemoryStore, t: RequestTables, r: RequestRecord): void {
+  if (r.status === "claimed" && !store.holds(r.leaseOwner)) {
+    endRunningAttempt(t.attemptsLive, r.id, { status: "interrupted", interruption: "worker_lost" }, store.nowMs());
+  }
+}
+
+/** End the attempt a lost worker left running on `c`, as abandoned. */
+function endAbandonedCompAttempt(store: MemoryStore, t: RequestTables, c: RequestCompRecord): void {
+  if (c.status === "running" && !store.holds(c.leaseOwner)) {
+    endRunningAttempt(t.compAttemptsLive, c.id, { status: "interrupted", interruption: "worker_lost" }, store.nowMs());
+  }
+}
+
 /** Archive a live request as cancelled or resolved and tell its handler and waiters. */
 function settleRequest(
   store: MemoryStore,
@@ -581,6 +589,7 @@ function settleRequest(
     | { readonly status: "resolved"; readonly response: unknown; readonly responseDefined: boolean }
     | { readonly status: "cancelled"; readonly reason: RequestCancellationReason },
 ): void {
+  endAbandonedAttempt(store, t, r);
   archiveRequest(
     t,
     r,
@@ -605,11 +614,11 @@ function escalateRequest(
   r: RequestRecord,
   escalation: RequestEscalation,
 ): void {
+  endAbandonedAttempt(store, t, r);
   if (r.status === "manual") return;
   const now = store.nowMs();
   r.status = "manual";
   r.leaseOwner = null;
-  r.leaseExpiresAt = null;
   r.manualAt ??= now;
   r.escalation = jsonClone(escalation);
   endRunningAttempt(t.attemptsLive, r.id, { status: "cancelled", cancelReason: "escalated" }, now);
@@ -657,6 +666,7 @@ function skipComp(
   result: unknown,
   resultDefined: boolean,
 ): void {
+  endAbandonedCompAttempt(store, t, c);
   archiveComp(t, c, store.nowMs(), "skipped", result, resultDefined, {
     status: "cancelled",
     cancelReason: "skipped",
@@ -674,11 +684,11 @@ function escalateComp(
   c: RequestCompRecord,
   escalation: RequestEscalation,
 ): void {
+  endAbandonedCompAttempt(store, t, c);
   if (c.status === "manual") return;
   const now = store.nowMs();
   c.status = "manual";
   c.leaseOwner = null;
-  c.leaseExpiresAt = null;
   c.manualAt ??= now;
   c.escalation = jsonClone(escalation);
   endRunningAttempt(t.compAttemptsLive, c.id, { status: "cancelled", cancelReason: "escalated" }, now);
@@ -706,8 +716,8 @@ function applyCompSignals(
 }
 
 /**
- * Apply what lost holders left for requests and compensations whose lease ran
- * out, ending the attempts they abandoned first.
+ * Apply what lost holders left for requests and compensations no registered
+ * worker holds, ending the attempts they abandoned first.
  */
 function applyStrandedSignals(
   store: MemoryStore,
@@ -717,14 +727,14 @@ function applyStrandedSignals(
 ): void {
   for (const id of [...t.inbox.keys()]) {
     const r = t.live.get(id);
-    if (!r || requestHeld(r, now)) continue;
-    endRunningAttempt(t.attemptsLive, id, { status: "interrupted", interruption: "lease_expired" }, now);
+    if (!r || requestHeld(store, r)) continue;
+    endRunningAttempt(t.attemptsLive, id, { status: "interrupted", interruption: "worker_lost" }, now);
     applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, id));
   }
   for (const id of [...t.compInbox.keys()]) {
     const c = t.compLive.get(id);
-    if (!c || compHeld(c, now)) continue;
-    endRunningAttempt(t.compAttemptsLive, id, { status: "interrupted", interruption: "lease_expired" }, now);
+    if (!c || compHeld(store, c)) continue;
+    endRunningAttempt(t.compAttemptsLive, id, { status: "interrupted", interruption: "worker_lost" }, now);
     applyCompSignals(store, requestName, t, c, takeSignals(t.compInbox, id));
   }
 }
@@ -736,11 +746,11 @@ function applyStrandedSignals(
 export function createRequestOps(
   store: MemoryStore,
 ): Pick<StorageBackend<MemoryTransaction>, RequestOpName> {
-  store.links.cancelRequestsOwnedBy = (workflowId, finishedAt) => {
+  store.links.cancelRequestsOwnedBy = (workflowId) => {
     for (const [requestName, t] of allRequestTables(store)) {
       for (const r of [...t.live.values()]) {
         if (r.workflowId !== workflowId) continue;
-        if (requestHeld(r, finishedAt.getTime())) {
+        if (requestHeld(store, r)) {
           queueSignal(t.inbox, r.id, { kind: "cancel", reason: "workflow_ended" });
           store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
           continue;
@@ -863,7 +873,6 @@ export function createRequestOps(
           priority: input.priority,
           attemptCount: 0,
           leaseOwner: null,
-          leaseExpiresAt: null,
           eligibleAt: now,
           payload: jsonClone(input.payload),
           response: undefined,
@@ -891,7 +900,7 @@ export function createRequestOps(
       return r ? toRequestSnapshot(r) : null;
     },
 
-    async claimEligibleRequests(requestName, workerId, leaseSeconds, limit, limits) {
+    async claimEligibleRequests(requestName, workerId, limit, limits) {
       await store.enter();
       if (limit <= 0) return [];
       const t = tablesOf(store, requestName);
@@ -902,8 +911,7 @@ export function createRequestOps(
           (r) =>
             ((r.status === "pending" && r.eligibleAt <= now) ||
               (r.status === "claimed" &&
-                r.leaseExpiresAt !== null &&
-                r.leaseExpiresAt <= now)) &&
+                !store.holds(r.leaseOwner))) &&
             (r.deadlineAt === null || r.deadlineAt > now),
         )
         .sort(requestOrder)
@@ -911,17 +919,16 @@ export function createRequestOps(
 
       const tasks: ClaimedRequestTask[] = [];
       for (const r of candidates) {
-        // An attempt still running here was abandoned: its lease ran out.
+        // An attempt still running here was abandoned: its worker is gone.
         endRunningAttempt(
           t.attemptsLive,
           r.id,
-          { status: "interrupted", interruption: "lease_expired" },
+          { status: "interrupted", interruption: "worker_lost" },
           now,
         );
         if (limitsReached(limits, r.attemptCount, r.createdAt, now)) {
           r.status = "manual";
           r.leaseOwner = null;
-          r.leaseExpiresAt = null;
           r.manualAt ??= now;
           r.escalation = RETRY_LIMIT_ESCALATION;
           continue;
@@ -929,7 +936,6 @@ export function createRequestOps(
         r.status = "claimed";
         r.attemptCount += 1;
         r.leaseOwner = workerId;
-        r.leaseExpiresAt = now + leaseSeconds * 1000;
         r.claimedAt ??= now;
         // Write-ahead attempt start, before the task reaches the worker.
         startAttempt(t.attemptsLive, r.id, {
@@ -938,12 +944,6 @@ export function createRequestOps(
           manual: false,
           finishedAt: null,
         });
-        // The stale claim becomes reclaimable once the lease expires.
-        store.notifyAt(
-          new Date(r.leaseExpiresAt),
-          MEMORY_CHANNELS.request(requestName),
-          r.id,
-        );
         tasks.push({
           id: r.id,
           requestName,
@@ -988,21 +988,6 @@ export function createRequestOps(
       return true;
     },
 
-    async renewRequestClaim(requestName, requestId, attemptNumber, leaseSeconds) {
-      await store.enter();
-      const r = tablesOf(store, requestName).live.get(requestId);
-      if (!r || r.status !== "claimed" || r.attemptCount !== attemptNumber) {
-        return false;
-      }
-      r.leaseExpiresAt = store.nowMs() + leaseSeconds * 1000;
-      store.notifyAt(
-        new Date(r.leaseExpiresAt),
-        MEMORY_CHANNELS.request(requestName),
-        r.id,
-      );
-      return true;
-    },
-
     async endRequestAttempt(input) {
       await store.enter();
       const t = tablesOf(store, input.requestName);
@@ -1019,7 +1004,6 @@ export function createRequestOps(
       const manual = input.escalation !== null;
       r.status = manual ? "manual" : "pending";
       r.leaseOwner = null;
-      r.leaseExpiresAt = null;
       r.eligibleAt = input.nextEligibleAt ? input.nextEligibleAt.getTime() : now;
       if (manual) {
         r.manualAt ??= now;
@@ -1054,7 +1038,7 @@ export function createRequestOps(
       const t = tablesOf(store, requestName);
       const r = t.live.get(requestId);
       if (r) {
-        if (requestHeld(r, store.nowMs())) {
+        if (requestHeld(store, r)) {
           queueSignal(t.inbox, requestId, { kind: "cancel", reason });
           store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
           return { status: "signalled" };
@@ -1082,7 +1066,7 @@ export function createRequestOps(
       const t = tablesOf(store, requestName);
       const r = t.live.get(requestId);
       if (r) {
-        if (requestHeld(r, store.nowMs())) {
+        if (requestHeld(store, r)) {
           queueSignal(t.inbox, requestId, { kind: "resolve", response, responseDefined });
           store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
           return { status: "signalled" };
@@ -1109,7 +1093,7 @@ export function createRequestOps(
       const t = tablesOf(store, requestName);
       const r = t.live.get(requestId);
       if (r) {
-        if (requestHeld(r, store.nowMs())) {
+        if (requestHeld(store, r)) {
           queueSignal(t.inbox, requestId, {
             kind: "escalate",
             escalation: operatorEscalation(escalation),
@@ -1174,7 +1158,6 @@ export function createRequestOps(
           status: "pending",
           attemptCount: 0,
           leaseOwner: null,
-          leaseExpiresAt: null,
           eligibleAt: now,
           payload: jsonClone(input.payload),
           forwardInfo: jsonClone(input.forwardInfo),
@@ -1202,7 +1185,7 @@ export function createRequestOps(
       return c ? toCompSnapshot(c) : null;
     },
 
-    async claimEligibleRequestComps(requestName, workerId, leaseSeconds, limit, limits) {
+    async claimEligibleRequestComps(requestName, workerId, limit, limits) {
       await store.enter();
       if (limit <= 0) return [];
       const t = tablesOf(store, requestName);
@@ -1213,25 +1196,23 @@ export function createRequestOps(
           (c) =>
             (c.status === "pending" && c.eligibleAt <= now) ||
             (c.status === "running" &&
-              c.leaseExpiresAt !== null &&
-              c.leaseExpiresAt <= now),
+              !store.holds(c.leaseOwner)),
         )
         .sort(compClaimOrder)
         .slice(0, limit);
 
       const tasks: ClaimedRequestCompTask[] = [];
       for (const c of candidates) {
-        // An attempt still running here was abandoned: its lease ran out.
+        // An attempt still running here was abandoned: its worker is gone.
         endRunningAttempt(
           t.compAttemptsLive,
           c.id,
-          { status: "interrupted", interruption: "lease_expired" },
+          { status: "interrupted", interruption: "worker_lost" },
           now,
         );
         if (limitsReached(limits, c.attemptCount, c.createdAt, now)) {
           c.status = "manual";
           c.leaseOwner = null;
-          c.leaseExpiresAt = null;
           c.manualAt ??= now;
           c.escalation = RETRY_LIMIT_ESCALATION;
           continue;
@@ -1239,7 +1220,6 @@ export function createRequestOps(
         c.status = "running";
         c.attemptCount += 1;
         c.leaseOwner = workerId;
-        c.leaseExpiresAt = now + leaseSeconds * 1000;
         c.startedAt ??= now;
         startAttempt(t.compAttemptsLive, c.id, {
           ...runningAttemptColumns(c.attemptCount, now),
@@ -1247,11 +1227,6 @@ export function createRequestOps(
           manual: false,
           finishedAt: null,
         });
-        store.notifyAt(
-          new Date(c.leaseExpiresAt),
-          MEMORY_CHANNELS.requestComp(requestName),
-          c.id,
-        );
         tasks.push({
           id: c.id,
           requestId: c.requestId,
@@ -1265,21 +1240,6 @@ export function createRequestOps(
         });
       }
       return tasks;
-    },
-
-    async renewRequestCompClaim(requestName, compId, attemptNumber, leaseSeconds) {
-      await store.enter();
-      const c = tablesOf(store, requestName).compLive.get(compId);
-      if (!c || c.status !== "running" || c.attemptCount !== attemptNumber) {
-        return false;
-      }
-      c.leaseExpiresAt = store.nowMs() + leaseSeconds * 1000;
-      store.notifyAt(
-        new Date(c.leaseExpiresAt),
-        MEMORY_CHANNELS.requestComp(requestName),
-        c.id,
-      );
-      return true;
     },
 
     async completeRequestCompAttempt(
@@ -1324,7 +1284,6 @@ export function createRequestOps(
       const manual = input.escalation !== null;
       c.status = manual ? "manual" : "pending";
       c.leaseOwner = null;
-      c.leaseExpiresAt = null;
       c.eligibleAt = input.nextEligibleAt ? input.nextEligibleAt.getTime() : now;
       if (manual) {
         c.manualAt ??= now;
@@ -1361,7 +1320,7 @@ export function createRequestOps(
       if (compId === undefined) return { status: "not_found" };
       const c = t.compLive.get(compId);
       if (c) {
-        if (compHeld(c, store.nowMs())) {
+        if (compHeld(store, c)) {
           queueSignal(t.compInbox, compId, { kind: "skip", result, resultDefined });
           store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), compId);
           return { status: "signalled" };
@@ -1386,7 +1345,7 @@ export function createRequestOps(
       if (compId === undefined) return { status: "not_found" };
       const c = t.compLive.get(compId);
       if (c) {
-        if (compHeld(c, store.nowMs())) {
+        if (compHeld(store, c)) {
           queueSignal(t.compInbox, compId, {
             kind: "escalate",
             escalation: operatorEscalation(escalation),
@@ -1497,23 +1456,17 @@ export function sweepExpiredRequestRows(
 
 /**
  * When a request or request compensation of `requestName` next becomes
- * claimable (its retry is due, or a claim's lease ran out), after now.
+ * claimable (its retry is due), after now.
  */
-export function nextRequestDueAt(
-  store: MemoryStore,
-  requestName: string,
-  holder: string,
-): Date | null {
+export function nextRequestDueAt(store: MemoryStore, requestName: string): Date | null {
   const now = store.nowMs();
   const t = tablesOf(store, requestName);
   const times: (number | null)[] = [];
   for (const r of t.live.values()) {
     if (r.status === "pending") times.push(r.eligibleAt);
-    else if (r.status === "claimed" && r.leaseOwner !== holder) times.push(r.leaseExpiresAt);
   }
   for (const c of t.compLive.values()) {
     if (c.status === "pending") times.push(c.eligibleAt);
-    else if (c.status === "running" && c.leaseOwner !== holder) times.push(c.leaseExpiresAt);
   }
   return earliestAfter(now, times);
 }

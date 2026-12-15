@@ -2,6 +2,7 @@ import {
   STORAGE_BACKEND_SYMBOL,
   getStorageBackend,
   type StorageBackend,
+  type WorkerRegistration,
 } from "../../src/internal/storage-backend";
 import type { ConformanceDriver } from "./harness";
 
@@ -51,10 +52,12 @@ export class StorageSevered extends Error {
  * A view of `driver` that can be cut off from storage, to stand in for a
  * process that dies. Once `crash()` is called, every storage call made
  * through the view fails, notifications stop reaching it, and the topic
- * consumer locks it held are let go (as a dead process's connection would
- * drop them). Nothing it does afterwards is written: an engine built on the
- * view keeps running in this process, but to storage and to other engines it
- * is gone, and the claims it held only come free when their leases run out.
+ * consumer locks and worker registrations it held are let go (as a dead
+ * process's connection would drop them). Nothing it does afterwards is
+ * written: an engine built on the view keeps running in this process, but to
+ * storage and to other engines it is gone. What it held comes free once
+ * another engine reaps its registration: `reapLostWorkers`, which a starting
+ * engine runs and running ones repeat every fallback interval.
  *
  * The view does not own `driver`: closing it does nothing.
  */
@@ -65,6 +68,7 @@ export function crashable(driver: ConformanceDriver): {
   const backend = getStorageBackend(driver);
   let crashed = false;
   const heldLocks = new Set<() => Promise<void>>();
+  const registrations = new Set<WorkerRegistration>();
 
   const severedBackend = new Proxy(backend, {
     get(target, property, receiver) {
@@ -88,6 +92,24 @@ export function crashable(driver: ConformanceDriver): {
               : arg,
           );
           return method.apply(target, wrapped);
+        };
+      }
+
+      if (name === "registerWorker") {
+        return async () => {
+          if (crashed) throw new StorageSevered();
+          const registration = (await method.apply(target, [])) as WorkerRegistration;
+          registrations.add(registration);
+          return {
+            workerId: registration.workerId,
+            onLost: (callback: () => void) => registration.onLost(callback),
+            release: async () => {
+              registrations.delete(registration);
+              if (crashed) throw new StorageSevered();
+              await registration.release();
+            },
+            abandon: () => registration.abandon(),
+          } satisfies WorkerRegistration;
         };
       }
 
@@ -140,6 +162,14 @@ export function crashable(driver: ConformanceDriver): {
       const locks = [...heldLocks];
       heldLocks.clear();
       await Promise.all(locks.map((release) => release().catch(() => undefined)));
+      const lost = [...registrations];
+      registrations.clear();
+      await Promise.all(lost.map((registration) => registration.abandon().catch(() => undefined)));
     },
   };
+}
+
+/** Reap the workers lost on `driver`'s store, as a peer's next fallback pass would. */
+export async function reapLostWorkers(driver: ConformanceDriver): Promise<void> {
+  await getStorageBackend(driver).reapLostWorkers();
 }

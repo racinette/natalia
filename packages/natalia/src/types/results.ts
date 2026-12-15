@@ -79,14 +79,11 @@ export type AttemptStatus =
  * How an attempt was cut short.
  *
  * - `worker_shutdown`: its engine stopped cleanly and recorded it.
- * - `lease_expired`: its engine stopped renewing its claim (it crashed), and
- *   the claim ran out.
- * - `worker_lost`: a topic consumer was taken over while the attempt ran.
+ * - `worker_lost`: the worker running it went away without recording an
+ *   outcome (its process died or its connection dropped), and the work was
+ *   taken over.
  */
-export type AttemptInterruption =
-  | "worker_shutdown"
-  | "lease_expired"
-  | "worker_lost";
+export type AttemptInterruption = "worker_shutdown" | "worker_lost";
 
 /** What a failed step or topic consumer attempt threw. */
 export interface AttemptFailure {

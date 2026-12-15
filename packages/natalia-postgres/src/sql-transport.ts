@@ -21,9 +21,15 @@ export interface SqlTransport<TRaw> extends SqlExecutor {
     channel: string,
     callback: (payload: string) => void,
   ): Promise<() => Promise<void>>;
+  /**
+   * Take the session advisory lock `(namespace, key)` if it is free. Resolves
+   * a function that releases it, or `null` if it is held. `onLost` runs once
+   * if the session holding the lock ends before it is released.
+   */
   acquireAdvisoryLock(
     namespace: number,
     key: number,
+    onLost?: () => void,
   ): Promise<(() => Promise<void>) | null>;
   close(): Promise<void>;
 }
@@ -84,7 +90,8 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
   let listenerPromise: Promise<PoolClient> | null = null;
   let lockClient: PoolClient | null = null;
   let lockClientPromise: Promise<PoolClient> | null = null;
-  const heldLocks = new Set<string>();
+  /** Held locks, with what to call if their session is lost. */
+  const heldLocks = new Map<string, (() => void) | undefined>();
   const channelSubscribers = new Map<string, Set<(payload: string) => void>>();
 
   const ensureLockClient = async (): Promise<PoolClient> => {
@@ -100,8 +107,10 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
             if (lockClient !== client) return;
             lockClient = null;
             lockClientPromise = null;
+            const lost = [...heldLocks.values()];
             heldLocks.clear();
             client.release(err ?? true);
+            for (const onLost of lost) onLost?.();
           };
           client.on("error", (err) => onLost(err));
           client.on("end", () => onLost());
@@ -260,12 +269,13 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
     async acquireAdvisoryLock(
       namespace: number,
       key: number,
+      onLost?: () => void,
     ): Promise<(() => Promise<void>) | null> {
       const lockKey = `${namespace}:${key}`;
       if (heldLocks.has(lockKey)) {
         return null;
       }
-      heldLocks.add(lockKey);
+      heldLocks.set(lockKey, onLost);
       try {
         const client = await ensureLockClient();
         const res = await client.query<{ locked: boolean }>(
@@ -419,6 +429,7 @@ export function createPgliteTransport<
       return wrapped;
     },
 
+    // PGlite's one session lasts as long as the database: no lock is lost.
     async acquireAdvisoryLock(
       namespace: number,
       key: number,

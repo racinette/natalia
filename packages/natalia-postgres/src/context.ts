@@ -53,6 +53,11 @@ export class ChannelNames {
     return `nts_${this.schemaTag}_${this.naming.scheduleTableNames(scheduleName).base}`;
   }
 
+  /** Announces that lost workers were reaped: every subscriber looks again. */
+  get workers(): string {
+    return `ntk_${this.schemaTag}`;
+  }
+
   /**
    * Whether `channel` wakes a pump that claims eligible work (engine, queue,
    * request, request compensation, schedule or topic), whatever its payload.
@@ -90,11 +95,13 @@ export function createBackendContext<TRaw>(
   tableNames: TableNameOverrides = {},
 ): BackendContext<TRaw> {
   const naming = new TableNaming(tableNames);
+  const channels = new ChannelNames(schemaName, naming);
+  transport = lookingAgainOnReap(transport, channels.workers);
   return {
     transport,
     schemaName,
     naming,
-    channels: new ChannelNames(schemaName, naming),
+    channels,
     requestNames: new Set(),
     execFor: (raw) =>
       raw !== undefined ? transport.executorFromRaw(raw) : transport,
@@ -102,5 +109,50 @@ export function createBackendContext<TRaw>(
       raw !== undefined
         ? fn(transport.executorFromRaw(raw))
         : transport.transaction((_raw, tx) => fn(tx)),
+  };
+}
+
+/**
+ * `transport`, whose subscribers are all called with an empty payload (look
+ * again) when lost workers are reaped, by any driver on the store: what the
+ * lost workers held may now be theirs to claim.
+ */
+function lookingAgainOnReap<TRaw>(
+  transport: SqlTransport<TRaw>,
+  workersChannel: string,
+): SqlTransport<TRaw> {
+  const subscribers = new Set<(payload: string) => void>();
+  let listening: Promise<unknown> | null = null;
+  const listenForReaps = () => {
+    listening ??= transport
+      .listen(workersChannel, (payload) => {
+        // An empty payload is the transport's own resync, which reaches
+        // every subscriber already.
+        if (payload === "") return;
+        for (const callback of [...subscribers]) callback("");
+      })
+      .catch((err: unknown) => {
+        listening = null;
+        throw err;
+      });
+    return listening;
+  };
+  return {
+    query: (sql, params) => transport.query(sql, params),
+    execMulti: (sql) => transport.execMulti(sql),
+    transaction: (fn) => transport.transaction(fn),
+    executorFromRaw: (raw) => transport.executorFromRaw(raw),
+    acquireAdvisoryLock: (namespace, key, onLost) =>
+      transport.acquireAdvisoryLock(namespace, key, onLost),
+    close: () => transport.close(),
+    async listen(channel, callback) {
+      await listenForReaps();
+      const unlisten = await transport.listen(channel, callback);
+      subscribers.add(callback);
+      return async () => {
+        subscribers.delete(callback);
+        await unlisten();
+      };
+    },
   };
 }

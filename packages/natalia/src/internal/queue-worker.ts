@@ -1,13 +1,11 @@
-import { randomUUID } from "node:crypto";
 import type {
   DeadLetterReason,
   QueueHandlerRegistrationOptions,
 } from "../types";
 import { QueueHandlerDeclaredError } from "../types/results";
 import type { StandardSchemaV1 } from "../types/standard-schema";
-import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
+import { SYSTEM_CLOCK, type ClockTimerHandle } from "./clock";
 import { DEFAULT_FALLBACK_INTERVAL_MS, startDueTimer } from "./due-timer";
-import { keepLeaseAlive } from "./lease-keeper";
 import { storableDetails, storableText } from "./storable";
 import {
   validateStandardSchema,
@@ -19,6 +17,7 @@ import type {
   StorageBackend,
 } from "./storage-backend";
 import { raceWithAttemptAbort } from "./attempt-abort";
+import { whenLost, type WorkerSession } from "./worker-session";
 
 function isStandardSchema(val: unknown): val is StandardSchemaV1 {
   return Boolean(val && typeof val === "object" && "~standard" in val);
@@ -88,12 +87,11 @@ export function startQueueHandlerWorker<TRaw>(params: {
   readonly handler: (ctx: unknown) => Promise<void>;
   readonly options: QueueHandlerRegistrationOptions;
   readonly fallbackIntervalMs?: number;
-  readonly leaseSeconds?: number;
+  readonly session: WorkerSession;
 }): RunningQueueWorker {
   const { backend, queueMeta, handler, options } = params;
-  const workerId = `queue-worker-${randomUUID().slice(0, 8)}`;
+  const { session } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
-  const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds ?? 30);
   const maxConcurrent = options.maxConcurrent ?? 10;
 
   let stopped = false;
@@ -121,8 +119,8 @@ export function startQueueHandlerWorker<TRaw>(params: {
     retryTimers.add(timer);
   };
 
-  // A claim this worker abandons at shutdown goes back to the queue at once
-  // instead of waiting out its lease.
+  // A claim this worker abandons at shutdown goes back to the queue at once,
+  // with its attempt recorded as interrupted by the shutdown.
   const releaseClaim = (task: ClaimedQueueTask): Promise<void> =>
     backend
       .endQueueAttempt({
@@ -348,13 +346,14 @@ export function startQueueHandlerWorker<TRaw>(params: {
     pumpRun = (async () => {
       try {
         if (stopped) return;
-        // Retries, delayed messages, TTLs and other workers' leases become
-        // due by time alone. Read before claiming, so work coming due during
-        // the claim is in the reading rather than missed by both.
+        const worker = await session.acquire();
+        await session.reapLostPeers(clock.now());
+        // Retries, delayed messages and TTLs become due by time alone. Read
+        // before claiming, so work coming due during the claim is in the
+        // reading rather than missed by both.
         const nextDue = await backend.nextDueAt({
           kind: "queue",
           name: queueMeta.name,
-          holder: workerId,
         });
         await backend.expireOverdueQueueMessages(queueMeta.name);
 
@@ -364,8 +363,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
             ? []
             : await backend.claimEligibleQueueMessages(
                 queueMeta.name,
-                workerId,
-                leaseSeconds,
+                worker.workerId,
                 available,
                 {
                   maxAttempts: options.retryPolicy?.maxAttempts ?? null,
@@ -378,24 +376,12 @@ export function startQueueHandlerWorker<TRaw>(params: {
             return;
           }
           const abortCtrl = new AbortController();
-          // A handler that outlasts the lease keeps the message; one whose
-          // claim was taken over stops.
-          const stopRenewing = keepLeaseAlive({
-            clock,
-            leaseSeconds,
-            renew: () =>
-              backend.renewQueueClaim(
-                queueMeta.name,
-                task.id,
-                task.attemptNumber,
-                leaseSeconds,
-              ),
-            onLost: () => abortCtrl.abort(),
-          });
+          // A worker that lost its registration no longer holds the message.
+          const stopWatching = whenLost(worker, () => abortCtrl.abort());
           const promise = executeTask(task, abortCtrl)
             .catch(() => undefined)
             .finally(() => {
-              stopRenewing();
+              stopWatching();
               active.delete(task.id);
               schedulePump();
             });

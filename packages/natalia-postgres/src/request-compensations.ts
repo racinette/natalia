@@ -25,7 +25,7 @@ import {
   toDateOrNull,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, secondsFromNow, timestampOrNull, timestamptz } from "./kysely";
+import { jsonb, notify, now, run, timestampOrNull, timestamptz } from "./kysely";
 import {
   compilePredicate,
   compileSort,
@@ -51,6 +51,7 @@ import {
 } from "./request-inbox";
 import { requestDb, type RequestTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
+import { freeOfWorkers } from "./workers";
 
 type RequestCompensationMethods<TRaw> = Pick<
   StorageBackend<TRaw>,
@@ -63,7 +64,6 @@ type RequestCompensationMethods<TRaw> = Pick<
   | "completeRequestCompAttempt"
   | "endRequestCompAttempt"
   | "applyRequestCompInbox"
-  | "renewRequestCompClaim"
   | "skipRequestComp"
   | "escalateRequestCompToManual"
   | "subscribeRequestCompNotify"
@@ -404,7 +404,6 @@ async function escalateComp<TRaw>(
       .set((eb) => ({
         status: "manual",
         lease_owner: null,
-        lease_expires_at: null,
         manual_at: eb.fn.coalesce("manual_at", now),
         escalation: jsonb(escalation),
       }))
@@ -462,12 +461,13 @@ async function actOnComp<TRaw>(
   signal: CompSignal,
 ): Promise<"signalled" | "settled" | "applied"> {
   const db = requestDb(ctx, requestName);
-  const comp = await lockLiveComp(exec, db, lookup);
+  const comp = await lockLiveComp(ctx, exec, db, lookup);
   if (!comp) return "settled";
   if (comp.held) {
     await queueSignal(ctx, exec, requestName, "comp", comp.id, signal);
     return "signalled";
   }
+  await endAbandonedCompAttempt(exec, db, comp.id);
   const leftBehind = await takeSignals<CompSignal>(exec, db, "comp", comp.id);
   if (await applyCompSignals(ctx, exec, requestName, comp.id, leftBehind)) {
     return "settled";
@@ -477,8 +477,27 @@ async function actOnComp<TRaw>(
 }
 
 /**
- * Apply what lost holders left for up to `limit` compensations whose lease
- * ran out, ending the attempts they abandoned first.
+ * End the attempt a lost worker left running on a compensation no registered
+ * worker holds, as abandoned. Does nothing if no attempt is running.
+ */
+async function endAbandonedCompAttempt(
+  exec: SqlExecutor,
+  db: Kysely<RequestTables>,
+  compId: string,
+): Promise<void> {
+  await run(
+    exec,
+    db
+      .updateTable("comp_attempts_live")
+      .set(attemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
+      .where("comp_id", "=", compId)
+      .where("status", "=", "running"),
+  );
+}
+
+/**
+ * Apply what lost holders left for up to `limit` compensations no
+ * registered worker holds, ending the attempts they abandoned first.
  */
 async function applyStrandedCompSignals<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -493,7 +512,7 @@ async function applyStrandedCompSignals<TRaw>(
       .selectFrom("comp_live")
       .select("id")
       .where("status", "=", "running")
-      .where("lease_expires_at", "<=", now)
+      .where(freeOfWorkers(ctx, "lease_owner"))
       .where(({ exists, selectFrom }) =>
         exists(
           selectFrom("inbox")
@@ -507,14 +526,7 @@ async function applyStrandedCompSignals<TRaw>(
       .skipLocked(),
   );
   for (const { id } of stranded.rows) {
-    await run(
-      exec,
-      db
-        .updateTable("comp_attempts_live")
-        .set(attemptEndingColumns({ status: "interrupted", interruption: "lease_expired" }))
-        .where("comp_id", "=", id)
-        .where("status", "=", "running"),
-    );
+    await endAbandonedCompAttempt(exec, db, id);
     await applyCompSignals(
       ctx,
       exec,
@@ -742,10 +754,10 @@ export function requestCompensationMethods<TRaw>(
 
     /**
      * Lease up to `limit` compensations to `workerId` — pending ones that are
-     * due and running ones whose lease ran out, oldest first — and record the
+     * due and running ones no registered worker holds, oldest first — and record the
      * start of an attempt for each before it is handled.
      */
-    async claimEligibleRequestComps(requestName, workerId, leaseSeconds, limit, limits) {
+    async claimEligibleRequestComps(requestName, workerId, limit, limits) {
       if (limit <= 0) return [];
       const db = requestDb(ctx, requestName);
 
@@ -762,8 +774,7 @@ export function requestCompensationMethods<TRaw>(
                 ]),
                 eb.and([
                   eb("status", "=", "running"),
-                  eb("lease_expires_at", "is not", null),
-                  eb("lease_expires_at", "<=", now),
+                  freeOfWorkers(ctx, "lease_owner"),
                 ]),
               ]),
             )
@@ -779,7 +790,6 @@ export function requestCompensationMethods<TRaw>(
           status: "running",
           attempt_count: eb("c.attempt_count", "+", 1),
           lease_owner: workerId,
-          lease_expires_at: secondsFromNow(leaseSeconds),
           started_at: eb.fn.coalesce("c.started_at", now),
         }))
         .whereRef("c.id", "=", "candidates.id")
@@ -801,8 +811,8 @@ export function requestCompensationMethods<TRaw>(
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
-        // An attempt still running on a claimed row was abandoned: its lease
-        // ran out.
+        // An attempt still running on a claimed row was abandoned: its
+        // worker was lost.
         await run(
           tx,
           db
@@ -810,7 +820,7 @@ export function requestCompensationMethods<TRaw>(
             .set(
               attemptEndingColumns({
                 status: "interrupted",
-                interruption: "lease_expired",
+                interruption: "worker_lost",
               }),
             )
             .where("comp_id", "in", claimed.rows.map((row) => row.id))
@@ -831,7 +841,6 @@ export function requestCompensationMethods<TRaw>(
                 status: "manual",
                 attempt_count: eb("attempt_count", "-", 1),
                 lease_owner: null,
-                lease_expires_at: null,
                 manual_at: eb.fn.coalesce("manual_at", now),
                 escalation: jsonb(RETRY_LIMIT_ESCALATION),
               }))
@@ -866,24 +875,6 @@ export function requestCompensationMethods<TRaw>(
           createdAt: toDate(row.created_at),
         }));
       });
-    },
-
-    /**
-     * Archive a compensation whose handler succeeded on `attemptNumber` and
-     * wake the workflow waiting on it. Returns `false` if the compensation is
-     * no longer running on that attempt.
-     */
-    async renewRequestCompClaim(requestName, compId, attemptNumber, leaseSeconds) {
-      const renewed = await run(
-        ctx.transport,
-        requestDb(ctx, requestName)
-          .updateTable("comp_live")
-          .set({ lease_expires_at: secondsFromNow(leaseSeconds) })
-          .where("id", "=", compId)
-          .where("status", "=", "running")
-          .where("attempt_count", "=", attemptNumber),
-      );
-      return renewed.rowCount > 0;
     },
 
     async completeRequestCompAttempt(
@@ -945,7 +936,6 @@ export function requestCompensationMethods<TRaw>(
         .set((eb) => ({
           status: manual ? "manual" : "pending",
           lease_owner: null,
-          lease_expires_at: null,
           eligible_at: input.nextEligibleAt
             ? timestamptz(input.nextEligibleAt)
             : now,

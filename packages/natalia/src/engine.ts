@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type {
   ExternalWaitOptions,
   ScheduleDefinitions,
@@ -6,7 +5,7 @@ import type {
   TopicDefinitions,
   TopLevelWorkflowDefinition,
 } from "./types";
-import { SYSTEM_CLOCK, resolveLeaseSeconds } from "./internal/clock";
+import { SYSTEM_CLOCK } from "./internal/clock";
 import {
   DEFAULT_FALLBACK_INTERVAL_MS,
   earliestDate,
@@ -20,6 +19,7 @@ import {
 import { ScopeRuntimeRegistry } from "./internal/scope-runtime-registry";
 import { tryGetStorageBackend } from "./internal/storage-backend";
 import { runClaimedWorkflow } from "./internal/workflow-runner";
+import { whenLost } from "./internal/worker-session";
 import { AbstractWorkflowClient } from "./client";
 
 // =============================================================================
@@ -67,25 +67,10 @@ export interface WorkflowEngineConfig<
   topics?: TTopics;
 
   /**
-   * Unique identifier for this executor instance.
-   * Auto-generated if not provided.
-   */
-  executorId?: string;
-
-  /**
    * Maximum concurrent workflow executions.
    * @default 10
    */
   maxConcurrentExecutions?: number;
-
-  /**
-   * How long, in seconds, a claim by this engine lasts without renewal: on a
-   * workflow run, a queue message, a request or a request compensation. Work
-   * held by an engine that stops renewing (a crashed process) becomes
-   * claimable again once its lease runs out.
-   * @default 30
-   */
-  leaseSeconds?: number;
 
   /**
    * Custom logger.
@@ -151,7 +136,6 @@ export class WorkflowEngine<
     TSchedules,
     TTopics
   >;
-  private readonly resolvedExecutorId: string;
   private readonly definitionsByName = new Map<
     string,
     TopLevelWorkflowDefinition
@@ -178,6 +162,7 @@ export class WorkflowEngine<
   private unlistenWakeup: (() => Promise<void>) | null = null;
   private scheduleDispatcher: RunningScheduleDispatcher | null = null;
   private pumpInProgress = false;
+  private currentWorkerId: string | null = null;
   /** The pump pass in progress, which shutdown waits for. */
   private pumpPass: Promise<void> = Promise.resolve();
   private pumpRequested = false;
@@ -199,8 +184,6 @@ export class WorkflowEngine<
       topics: config.topics,
     });
     this.config = config;
-    this.resolvedExecutorId =
-      config.executorId ?? `executor-${randomUUID().slice(0, 8)}`;
 
     for (const wfDef of Object.values(config.workflows)) {
       this.definitionsByName.set(wfDef.name, wfDef);
@@ -261,8 +244,7 @@ export class WorkflowEngine<
       this.scheduleDispatcher = startScheduleDispatcher({
         backend,
         schemaCatalog: this.schemaCatalog,
-        executorId: this.resolvedExecutorId,
-        leaseSeconds: this.config.leaseSeconds ?? 30,
+        session: this.workerSession(),
         fallbackIntervalMs: this.fallbackIntervalMs(),
         logger: this.config.logger,
       });
@@ -353,15 +335,15 @@ export class WorkflowEngine<
         await drain;
       }
     }
+    await this.releaseWorkerSession();
   }
 
   /**
-   * Get the executor ID for this engine instance.
+   * The id this engine's current worker registration claims work under, or
+   * `"not-started"` before it first registers.
    */
   get executorId(): string {
-    return this.isStarted
-      ? this.resolvedExecutorId
-      : (this.config.executorId ?? "not-started");
+    return this.currentWorkerId ?? "not-started";
   }
 
   protected override getFallbackIntervalMs(): number {
@@ -370,10 +352,6 @@ export class WorkflowEngine<
 
   private fallbackIntervalMs(): number {
     return this.config.polling?.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
-  }
-
-  protected override getWorkerLeaseSeconds(): number | undefined {
-    return this.config.leaseSeconds;
   }
 
   private schedulePump(): void {
@@ -401,10 +379,7 @@ export class WorkflowEngine<
     }
 
     const maxConcurrent = this.config.maxConcurrentExecutions ?? 10;
-    const leaseSeconds = resolveLeaseSeconds(
-      backend.clock ?? SYSTEM_CLOCK,
-      this.config.leaseSeconds ?? 30,
-    );
+    const clock = backend.clock ?? SYSTEM_CLOCK;
 
     const staleBefore = Date.now() - this.fallbackIntervalMs();
     for (const [wfId, at] of this.inboxBeforeRun) {
@@ -412,12 +387,16 @@ export class WorkflowEngine<
     }
 
     try {
+      const session = this.workerSession();
+      const worker = await session.acquire();
+      this.currentWorkerId = worker.workerId;
+      await session.reapLostPeers(clock.now());
       // Work that becomes due by time alone is announced by no notification:
       // wake when the earliest of it does. Read before claiming, so work
       // coming due during the claim is in the reading, not missed by both.
       const dues = await Promise.all(
         [...this.definitionsByName.keys()].map((name) =>
-          backend.nextDueAt({ kind: "workflow", name, holder: this.resolvedExecutorId }),
+          backend.nextDueAt({ kind: "workflow", name }),
         ),
       );
 
@@ -436,14 +415,13 @@ export class WorkflowEngine<
 
         const claimed = await backend.claimEligibleWorkflows(
           wfName,
-          this.resolvedExecutorId,
-          leaseSeconds,
+          worker.workerId,
           availableSlots,
         );
 
         if (this.isShutdown) {
-          // Claimed as the engine began shutting down: hand the leases back
-          // so another engine need not wait for them to expire.
+          // Claimed as the engine began shutting down: hand them back so
+          // another engine can take them at once.
           await Promise.all(
             claimed.map((snapshot) =>
               backend
@@ -457,13 +435,14 @@ export class WorkflowEngine<
           const runAbort = new AbortController();
           const runSigtermAbort = new AbortController();
           const compSkipAborts = new Map<string, AbortController>();
+          // An engine that lost its registration no longer holds the run.
+          const stopWatching = whenLost(worker, () => runAbort.abort());
           const runPromise = runClaimedWorkflow({
             backend,
             clock: backend.clock,
             definition: wfDef,
             snapshot,
-            executorId: this.resolvedExecutorId,
-            leaseSeconds,
+            executorId: worker.workerId,
             fallbackIntervalMs: this.fallbackIntervalMs(),
             defaultEvictAfterSeconds: this.config.defaultEvictAfterSeconds,
             logger: this.config.logger,
@@ -485,6 +464,7 @@ export class WorkflowEngine<
               });
             })
             .finally(() => {
+              stopWatching();
               this.activeRuns.delete(snapshot.id);
               this.schedulePump();
             });

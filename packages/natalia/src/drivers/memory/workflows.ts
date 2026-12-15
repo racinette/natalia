@@ -34,7 +34,7 @@ import {
   type MemoryStore,
   type MemoryTransaction,
 } from "./store";
-import { dueOnceAll, earliestAfter } from "./messaging-shared";
+import { earliestAfter } from "./messaging-shared";
 import {
   childToPublic,
   compToPublic,
@@ -84,7 +84,6 @@ type WorkflowOpName =
   | "claimEligibleWorkflows"
   | "commitWorkflowBatch"
   | "releaseWorkflowLease"
-  | "renewWorkflowLease"
   | "haltWorkflow"
   | "finalizeWorkflow"
   | "applyWorkflowInbox"
@@ -500,7 +499,6 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       sigtermRequested: false,
       leaseOwner: null,
       leaseEpoch: 0,
-      leaseExpiresAt: null,
       wakeAt: scheduledAt ? new Date(scheduledAt) : new Date(now),
       wakeRequested: false,
       lastSeq: 0,
@@ -1100,12 +1098,9 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
   // INBOX: signals for root workflows someone holds
   // ---------------------------------------------------------------------------
 
-  /** Whether nobody holds a live root workflow: its lease is free. */
+  /** Whether no registered worker holds a live root workflow. */
   function isUnowned(row: RootLiveRow): boolean {
-    return (
-      row.leaseOwner === null ||
-      (row.leaseExpiresAt !== null && row.leaseExpiresAt.getTime() <= store.nowMs())
-    );
+    return !store.holds(row.leaseOwner);
   }
 
   /** Leave a signal for the owner of a held root workflow, and tell engines. */
@@ -1448,12 +1443,9 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       const t = tables(definitionName);
       // A halted root is held by nobody; children and compensation blocks of
       // a root an engine holds are left to that engine.
-      const nowMs = store.nowMs();
       const owned = new Set<string>();
       for (const row of t.live.values()) {
-        if (row.leaseOwner !== null && (row.leaseExpiresAt?.getTime() ?? 0) > nowMs) {
-          owned.add(row.id);
-        }
+        if (store.holds(row.leaseOwner)) owned.add(row.id);
       }
       for (const comp of t.compLive.values()) {
         if (owned.has(comp.workflowId)) owned.add(comp.id);
@@ -1479,7 +1471,6 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         row.status = "running";
         row.wakeAt = store.now();
         row.leaseOwner = null;
-        row.leaseExpiresAt = null;
         requeued++;
       }
       return requeued;
@@ -1496,9 +1487,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
           row.deadlineAt !== null &&
           row.deadlineAt.getTime() <= finishedAt.getTime() &&
           (row.status === "pending" || row.status === "running") &&
-          (row.leaseOwner === null ||
-            row.leaseExpiresAt === null ||
-            row.leaseExpiresAt.getTime() <= finishedAt.getTime()),
+          !store.holds(row.leaseOwner),
       );
       for (const row of overdue) {
         archiveRoot(t, row, {
@@ -1518,7 +1507,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       return overdue.map((row) => row.id);
     },
 
-    async claimEligibleWorkflows(definitionName, executorId, leaseSeconds, limit) {
+    async claimEligibleWorkflows(definitionName, executorId, limit) {
       await store.enter();
       if (limit <= 0) return [];
       const t = tables(definitionName);
@@ -1529,7 +1518,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
           (row) =>
             (row.status === "pending" || row.status === "running") &&
             (due(row.wakeAt) || t.inbox.has(row.id)) &&
-            due(row.leaseExpiresAt) &&
+            !store.holds(row.leaseOwner) &&
             (row.deadlineAt === null || row.deadlineAt.getTime() > nowMs),
         )
         .sort(
@@ -1544,7 +1533,6 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         row.leaseOwner = executorId;
         row.wakeRequested = false;
         row.leaseEpoch += 1;
-        row.leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000);
         const applied = applyInbox(definitionName, row);
         if (applied.some((signal) => signal.kind === "sigkill")) return [];
         const startedAt = row.startedAt ?? new Date(nowMs);
@@ -1576,18 +1564,9 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       const row = leasedRoot(tables(definitionName), workflowId, expectedLeaseEpoch);
       if (!row) return;
       row.leaseOwner = null;
-      row.leaseExpiresAt = null;
       row.wakeAt = store.now();
       row.wakeRequested = false;
       notifyEngine(`release:${definitionName}:${workflowId}`);
-    },
-
-    async renewWorkflowLease(definitionName, workflowId, expectedLeaseEpoch, leaseSeconds) {
-      await store.enter();
-      const row = leasedRoot(tables(definitionName), workflowId, expectedLeaseEpoch);
-      if (!row) return false;
-      row.leaseExpiresAt = new Date(store.nowMs() + leaseSeconds * 1000);
-      return true;
     },
 
     async commitWorkflowBatch(input) {
@@ -1599,10 +1578,6 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       const now = store.now();
       row.lastSeq = input.newLastSeq;
       row.leaseOwner = input.leaseOwner;
-      row.leaseExpiresAt =
-        input.leaseOwner !== null && input.leaseSeconds !== null
-          ? new Date(now.getTime() + input.leaseSeconds * 1000)
-          : null;
       row.wakeAt = copyDate(input.wakeAt);
       if (input.leaseOwner === null) {
         if (row.wakeRequested) row.wakeAt = now;
@@ -1647,7 +1622,6 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       row.status = unblocked ? "running" : "halted";
       row.lastSeq = input.lastSeq;
       row.leaseOwner = null;
-      row.leaseExpiresAt = null;
       row.wakeAt = unblocked ? store.now() : null;
       applyState(row, input);
 
@@ -1887,10 +1861,6 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       // Parking (only when nothing was received) releases the root's lease.
       const park = msg ? undefined : input.parkIfEmpty;
       root.leaseOwner = park ? null : input.leaseOwner;
-      root.leaseExpiresAt =
-        !park && input.leaseOwner !== null && input.leaseSeconds !== null
-          ? new Date(atMs + input.leaseSeconds * 1000)
-          : null;
       if (!msg) {
         root.wakeAt = park ? new Date(park.wakeAt) : null;
         if (park) {
@@ -2281,29 +2251,21 @@ export function releaseWorkflowLeases(
   for (const row of workflowTables(store, definitionName).live.values()) {
     if (row.status === "halted") continue;
     row.leaseOwner = null;
-    row.leaseExpiresAt = null;
     row.wakeAt = now;
   }
 }
 
 /**
- * When a workflow of `definitionName` next becomes claimable (its wake time
- * passed and no lease held) or reaches its deadline, after now.
+ * When a workflow of `definitionName` that no worker holds next becomes
+ * claimable (its wake time passed) or reaches its deadline, after now.
  */
-export function nextWorkflowDueAt(
-  store: MemoryStore,
-  definitionName: string,
-  holder: string,
-): Date | null {
+export function nextWorkflowDueAt(store: MemoryStore, definitionName: string): Date | null {
   const now = store.nowMs();
   const times: (number | null)[] = [];
   for (const row of workflowTables(store, definitionName).live.values()) {
     if (row.status !== "pending" && row.status !== "running") continue;
-    if (row.leaseOwner === holder && (row.leaseExpiresAt?.getTime() ?? 0) > now) continue;
-    times.push(
-      dueOnceAll(row.wakeAt?.getTime() ?? null, row.leaseExpiresAt?.getTime() ?? null),
-      row.deadlineAt?.getTime() ?? null,
-    );
+    if (store.holds(row.leaseOwner)) continue;
+    times.push(row.wakeAt?.getTime() ?? null, row.deadlineAt?.getTime() ?? null);
   }
   return earliestAfter(now, times);
 }

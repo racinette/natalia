@@ -298,6 +298,6 @@ const clock = new VirtualClock(new Date("2026-06-01T00:00:00Z"));
 const driver = createPgliteDriver({ db: new PGlite(), clock });
 ```
 
-Every time the driver stores or compares then comes from the clock rather than the database's `now()`. Moving the clock wakes the engine for whatever has come due: a sleeping workflow, a retry, a delayed message, a deadline, a schedule tick. The engine reacts in real time after the clock moves, so wait for the outcome (`handle.wait()`, or polling a query) rather than asserting right after `advance`. Before moving the clock past a time something waits for, `clock.hasTimerAt(date)` tells whether that wait is in place yet. Leases do not expire under a virtual clock, since handlers run in real time while virtual time may jump by days.
+Every time the driver stores or compares then comes from the clock rather than the database's `now()`. Moving the clock wakes the engine for whatever has come due: a sleeping workflow, a retry, a delayed message, a deadline, a schedule tick. The engine reacts in real time after the clock moves, so wait for the outcome (`handle.wait()`, or polling a query) rather than asserting right after `advance`. Before moving the clock past a time something waits for, `clock.hasTimerAt(date)` tells whether that wait is in place yet.
 
 The option is for tests: a driver on a virtual clock does extra work after each write to find the next due time.

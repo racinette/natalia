@@ -22,7 +22,6 @@ import {
   notify,
   now,
   run,
-  secondsFromNow,
   timestamptz,
 } from "./kysely";
 import {
@@ -35,6 +34,7 @@ import {
 import { scheduleDb } from "./schema";
 import { takeIdempotencyKey } from "./idempotency-keys";
 import type { SqlExecutor } from "./sql-transport";
+import { freeOfWorkers } from "./workers";
 
 const SCHEDULE_COLUMNS: TableColumnMap = {
   id: { kind: "scalar", column: "r.id", scalarType: "text" },
@@ -477,7 +477,7 @@ export function scheduleMethods<TRaw>(
      * Lease up to `limit` active schedules whose tick is due to `workerId`,
      * earliest tick first.
      */
-    async claimDueSchedules(scheduleName, workerId, leaseSeconds, limit) {
+    async claimDueSchedules(scheduleName, workerId, limit) {
       if (limit <= 0) return [];
 
       const claim = scheduleDb(ctx, scheduleName)
@@ -488,12 +488,7 @@ export function scheduleMethods<TRaw>(
             .where("status", "=", "active")
             .where("next_tick_at", "is not", null)
             .where("next_tick_at", "<=", now)
-            .where((eb) =>
-              eb.or([
-                eb("lease_expires_at", "is", null),
-                eb("lease_expires_at", "<=", now),
-              ]),
-            )
+            .where(freeOfWorkers(ctx, "lease_owner"))
             .orderBy("next_tick_at", "asc")
             .orderBy("id", "asc")
             .limit(limit)
@@ -504,7 +499,6 @@ export function scheduleMethods<TRaw>(
         .from("candidates")
         .set({
           lease_owner: workerId,
-          lease_expires_at: secondsFromNow(leaseSeconds),
         })
         .whereRef("s.id", "=", "candidates.id")
         .returning((eb) => [
@@ -549,7 +543,6 @@ export function scheduleMethods<TRaw>(
           next_tick_at: timestamptz(input.nextScheduledAt),
           tick_index: eb("tick_index", "+", 1),
           lease_owner: null,
-          lease_expires_at: null,
         }))
         .where("id", "=", input.scheduleId)
         .where("lease_owner", "=", input.workerId)
@@ -571,7 +564,7 @@ export function scheduleMethods<TRaw>(
         ctx.transport,
         scheduleDb(ctx, scheduleName)
           .updateTable("live")
-          .set({ lease_owner: null, lease_expires_at: null })
+          .set({ lease_owner: null })
           .where("id", "=", scheduleId)
           .where("lease_owner", "=", workerId),
       );

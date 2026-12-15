@@ -31,7 +31,6 @@ import {
 } from "./clock";
 import { EngineShutdownError } from "./errors";
 import { DEFAULT_FALLBACK_INTERVAL_MS } from "./due-timer";
-import { keepLeaseAlive } from "./lease-keeper";
 import { buildRngAccessors } from "./deterministic-rng";
 import { createStepAttemptsReadNamespace } from "./predicate-eval";
 import {
@@ -1266,7 +1265,6 @@ interface ExecuteInstanceParams<TRaw> {
   readonly adapter: ExecutionInstanceAdapter;
   readonly channelHub: ChannelNotificationHub<TRaw>;
   readonly executorId: string;
-  readonly leaseSeconds: number;
   readonly fallbackIntervalMs: number;
   readonly defaultEvictAfterSeconds?: number | null;
   readonly logger?: WorkflowLogger;
@@ -1291,7 +1289,6 @@ async function executeWorkflowInstance<TRaw>(
     adapter,
     channelHub,
     executorId,
-    leaseSeconds,
     fallbackIntervalMs,
     defaultEvictAfterSeconds,
     abortSignal: externalAbortSignal,
@@ -1486,8 +1483,7 @@ async function executeWorkflowInstance<TRaw>(
   };
 
   // A step attempt this instance's history leaves running was interrupted:
-  // the engine running it stopped renewing its lease without recording an
-  // outcome. It counts like any other attempt.
+  // the engine running it went away without recording an outcome. It counts like any other attempt.
   {
     const endedAtMs = clock.now();
     for (const [opKey, attempts] of indexed.stepAttemptsByOp) {
@@ -1497,7 +1493,7 @@ async function executeWorkflowInstance<TRaw>(
         opKey,
         indexed.stepAttemptOriginByOp.get(opKey) ?? { slot: null, stepName: "" },
         last,
-        { status: "interrupted", interruption: "lease_expired" },
+        { status: "interrupted", interruption: "worker_lost" },
         endedAtMs,
       );
     }
@@ -1546,7 +1542,7 @@ async function executeWorkflowInstance<TRaw>(
   // An engine stopping cleanly aborts its runs. Record each step attempt in
   // flight as interrupted by the shutdown, as a queue or request worker does,
   // together with whatever the run had buffered, so the next engine retries
-  // it at once instead of ending it as a lapsed lease.
+  // it at once instead of ending it as abandoned by a lost worker.
   const recordShutdownOfOpenAttempts = async (): Promise<void> => {
     await withCommitLock(async () => {
       if (openStepAttempts.size === 0) return;
@@ -1677,7 +1673,7 @@ async function executeWorkflowInstance<TRaw>(
         : Number.POSITIVE_INFINITY;
       const heartbeatMs = clock.isVirtual
         ? Number.POSITIVE_INFINITY
-        : Math.max(250, (leaseSeconds * 1000) / 2);
+        : Math.max(250, fallbackIntervalMs);
       const chunkMs = Math.min(
         targetWakeMs - now,
         deadlineRemaining,
@@ -1838,7 +1834,6 @@ async function executeWorkflowInstance<TRaw>(
           channels: p.channels,
           currentSeq: p.currentSeq,
           leaseOwner: executorId,
-          leaseSeconds,
           attributes: p.attributes,
           events: p.events,
           patches: p.patches,
@@ -1910,7 +1905,6 @@ async function executeWorkflowInstance<TRaw>(
         adapter: compAdapter,
         channelHub,
         executorId,
-        leaseSeconds,
         fallbackIntervalMs,
         defaultEvictAfterSeconds,
         logger: params.logger,
@@ -3219,7 +3213,7 @@ async function executeWorkflowInstance<TRaw>(
               let abortedByWallDeadline = false;
               let abortedByAttemptTimeout = false;
               let abortedBySigterm = false;
-              // Set when the run stops mid-attempt (engine stopping, lease
+              // Set when the run stops mid-attempt (engine stopping, worker
               // lost): the attempt stays open for the run to end as it stops.
               let attemptInterrupted = false;
 
@@ -4404,7 +4398,6 @@ async function executeWorkflowInstance<TRaw>(
                   channels: p.channels,
                   currentSeq: p.currentSeq,
                   leaseOwner: executorId,
-                  leaseSeconds,
                   attributes: p.attributes,
                   events: p.events,
                   patches: p.patches,
@@ -4458,7 +4451,6 @@ async function executeWorkflowInstance<TRaw>(
               adapter: childAdapter,
               channelHub,
               executorId,
-              leaseSeconds,
               fallbackIntervalMs,
               defaultEvictAfterSeconds,
               logger: params.logger,
@@ -5703,7 +5695,7 @@ async function executeWorkflowInstance<TRaw>(
               ? Number.POSITIVE_INFINITY
               : activeChannels.length > 0
                 ? clock.now() + Math.max(20, fallbackIntervalMs)
-                : clock.now() + Math.max(250, (leaseSeconds * 1000) / 2);
+                : clock.now() + Math.max(250, fallbackIntervalMs);
             const targetStopMs = Math.min(
               earliestDeadline,
               wfDeadlineMs,
@@ -6395,7 +6387,6 @@ export interface RunClaimedWorkflowOptions<TRaw> {
   readonly definition: TopLevelWorkflowDefinition;
   readonly snapshot: ClaimedWorkflowSnapshot;
   readonly executorId: string;
-  readonly leaseSeconds: number;
   readonly fallbackIntervalMs?: number;
   readonly defaultEvictAfterSeconds?: number | null;
   readonly logger?: WorkflowLogger;
@@ -6442,7 +6433,6 @@ export async function runClaimedWorkflow<TRaw>(
         expectedLeaseEpoch: snapshot.leaseEpoch,
         newLastSeq: p.newLastSeq,
         leaseOwner: p.releaseLease ? null : opts.executorId,
-        leaseSeconds: p.releaseLease ? null : opts.leaseSeconds,
         wakeAt: p.wakeAt,
         attributes: p.attributes,
         events: p.events,
@@ -6461,7 +6451,6 @@ export async function runClaimedWorkflow<TRaw>(
         channels: p.channels,
         currentSeq: p.currentSeq,
         leaseOwner: opts.executorId,
-        leaseSeconds: opts.leaseSeconds,
         attributes: p.attributes,
         events: p.events,
         patches: p.patches,
@@ -6507,22 +6496,6 @@ export async function runClaimedWorkflow<TRaw>(
       }),
   };
 
-  // Keep the lease while the run lasts, however long a step takes. Once
-  // another engine holds it, stop: every further commit would be refused.
-  const leaseLost = new AbortController();
-  const stopRenewing = keepLeaseAlive({
-    clock,
-    leaseSeconds: opts.leaseSeconds,
-    renew: () =>
-      backend.renewWorkflowLease(
-        wfDef.name,
-        snapshot.id,
-        snapshot.leaseEpoch,
-        opts.leaseSeconds,
-      ),
-    onLost: () => leaseLost.abort(),
-  });
-
   try {
     await executeWorkflowInstance({
       backend,
@@ -6532,19 +6505,17 @@ export async function runClaimedWorkflow<TRaw>(
       adapter: rootAdapter,
       channelHub,
       executorId: opts.executorId,
-      leaseSeconds: opts.leaseSeconds,
       fallbackIntervalMs: opts.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
       defaultEvictAfterSeconds: opts.defaultEvictAfterSeconds,
       logger: opts.logger,
-      abortSignal: AbortSignal.any([opts.abortSignal, leaseLost.signal]),
+      abortSignal: opts.abortSignal,
       sigtermSignal: opts.sigtermSignal,
       registerCompSkipAbort: opts.registerCompSkipAbort,
     });
   } finally {
-    stopRenewing();
     await channelHub.close();
-    // An engine shutting down aborts its runs; handing the lease back lets
-    // another engine resume the workflow without waiting for it to expire.
+    // An engine shutting down aborts its runs; handing the workflow back
+    // lets another engine resume it at once.
     if (opts.abortSignal.aborted) {
       await backend
         .releaseWorkflowLease(wfDef.name, snapshot.id, snapshot.leaseEpoch)

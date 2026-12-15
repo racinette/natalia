@@ -1,5 +1,5 @@
 import type { ScheduleTick, TimeBoundary } from "../types";
-import { SYSTEM_CLOCK, resolveLeaseSeconds, type RuntimeClock } from "./clock";
+import { SYSTEM_CLOCK, type RuntimeClock } from "./clock";
 import { getNextCronTick } from "./cron";
 import {
   DEFAULT_FALLBACK_INTERVAL_MS,
@@ -7,6 +7,7 @@ import {
   startDueTimer,
 } from "./due-timer";
 import { validateStandardSchema } from "./standard-schema";
+import type { WorkerSession } from "./worker-session";
 import type {
   RegisteredScheduleMeta,
   RegisteredWorkflowMeta,
@@ -106,16 +107,14 @@ export interface RunningScheduleDispatcher {
 export function startScheduleDispatcher<TRaw>(params: {
   readonly backend: StorageBackend<TRaw>;
   readonly schemaCatalog: StorageSchemaCatalog;
-  readonly executorId: string;
-  readonly leaseSeconds: number;
+  readonly session: WorkerSession;
   readonly fallbackIntervalMs?: number;
   readonly logger?: {
     readonly error: (message: string, meta?: Record<string, unknown>) => void;
   };
 }): RunningScheduleDispatcher {
-  const { backend, schemaCatalog, executorId, logger } = params;
+  const { backend, schemaCatalog, session, logger } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
-  const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds);
 
   const runnableSchedules: RegisteredScheduleMeta[] = [];
   for (const s of schemaCatalog.schedulesByName.values()) {
@@ -132,12 +131,13 @@ export function startScheduleDispatcher<TRaw>(params: {
   const pumpLoop = async (): Promise<void> => {
     if (stopped || runnableSchedules.length === 0) return;
 
+    const executorId = (await session.acquire()).workerId;
     let anyCatchupRemaining = false;
     // Ticks become due by time alone: wake when the next one does. Read
     // before claiming, so a tick coming due during the claim is not missed.
     const dues = await Promise.all(
       runnableSchedules.map((schedMeta) =>
-        backend.nextDueAt({ kind: "schedule", name: schedMeta.name, holder: executorId }),
+        backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
       ),
     );
 
@@ -151,7 +151,6 @@ export function startScheduleDispatcher<TRaw>(params: {
       const claimed = await backend.claimDueSchedules(
         schedMeta.name,
         executorId,
-        leaseSeconds,
         10,
       );
 
@@ -240,7 +239,7 @@ export function startScheduleDispatcher<TRaw>(params: {
     // Completing a tick wrote the schedule's next one: read again for it.
     const nextTicks = await Promise.all(
       runnableSchedules.map((schedMeta) =>
-        backend.nextDueAt({ kind: "schedule", name: schedMeta.name, holder: executorId }),
+        backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
       ),
     );
     dueTimer?.arm(earliestDate([...dues, ...nextTicks]));

@@ -125,7 +125,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { workerWf, signalWf },
-      executorId: "exec-A",
       maxConcurrentExecutions: 10,
       gcIntervalSeconds: null,
       polling: { fallbackIntervalMs: 60_000 },
@@ -134,7 +133,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { workerWf, signalWf },
-      executorId: "exec-B",
       maxConcurrentExecutions: 10,
       gcIntervalSeconds: null,
       polling: { fallbackIntervalMs: 60_000 },

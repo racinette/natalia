@@ -78,14 +78,35 @@ export function createMemoryBackend(
       await store.enter();
       switch (target.kind) {
         case "workflow":
-          return nextWorkflowDueAt(store, target.name, target.holder);
+          return nextWorkflowDueAt(store, target.name);
         case "queue":
-          return nextQueueDueAt(store, target.name, target.holder);
+          return nextQueueDueAt(store, target.name);
         case "request":
-          return nextRequestDueAt(store, target.name, target.holder);
+          return nextRequestDueAt(store, target.name);
         case "schedule":
-          return nextScheduleDueAt(store, target.name, target.holder);
+          return nextScheduleDueAt(store, target.name);
       }
+    },
+
+    async registerWorker() {
+      await store.enter();
+      const workerId = store.registerWorker();
+      return {
+        workerId,
+        // Nothing but the worker itself can end an in-process registration.
+        onLost: () => () => undefined,
+        release: async () => {
+          store.releaseWorker(workerId);
+        },
+        abandon: async () => {
+          store.abandonWorker(workerId);
+        },
+      };
+    },
+
+    async reapLostWorkers() {
+      await store.enter();
+      return store.reapLostWorkers();
     },
 
     ...createWorkflowOps(store),

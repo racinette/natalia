@@ -361,7 +361,6 @@ export interface WorkflowBatchCommitInput {
   readonly expectedLeaseEpoch: number;
   readonly newLastSeq: number;
   readonly leaseOwner: string | null;
-  readonly leaseSeconds: number | null;
   readonly wakeAt: Date | null;
   readonly attributes: Readonly<Record<string, unknown>>;
   readonly events: Readonly<Record<string, boolean>>;
@@ -370,15 +369,38 @@ export interface WorkflowBatchCommitInput {
   readonly outboundCommands?: readonly WorkflowOutboundCommand[];
 }
 
-/** The work of one definition, as `nextDueAt` asks about it. */
+/**
+ * A worker's registration with storage. Work a worker claims stays its own
+ * for as long as it is registered: there is no lease to renew. A worker whose
+ * process dies loses its registration's liveness with it (its database
+ * session, say), and the next `reapLostWorkers` removes it, which frees what
+ * it held for any worker to claim.
+ */
+export interface WorkerRegistration {
+  readonly workerId: string;
+  /**
+   * Call `callback` once if the registration is lost without `release`, such
+   * as by its connection dropping. Work claimed under it is no longer this
+   * worker's to finish. Returns a function that removes the callback.
+   */
+  onLost(callback: () => void): () => void;
+  /** End the registration: what the worker still holds is free at once. */
+  release(): Promise<void>;
+  /**
+   * Let go of the registration's liveness without ending it, as a process
+   * that dies does. The registration stays until it is reaped.
+   */
+  abandon(): Promise<void>;
+}
+
+/**
+ * The work of one definition, as `nextDueAt` asks about it. Work any
+ * registered worker holds is left out: its holder acts when it finishes, and
+ * a lost holder's work is announced when the holder is reaped.
+ */
 export interface DueTarget {
   readonly kind: "workflow" | "queue" | "request" | "schedule";
   readonly name: string;
-  /**
-   * The engine or worker asking. Work it holds a lease on is left out: it
-   * renews those leases while it works, and acts when it finishes.
-   */
-  readonly holder: string;
 }
 
 export interface WorkflowHaltInput {
@@ -452,7 +474,6 @@ export interface TryPopChannelAndCommitInput {
   readonly channels: readonly string[];
   readonly currentSeq: number;
   readonly leaseOwner: string | null;
-  readonly leaseSeconds: number | null;
   readonly attributes: Readonly<Record<string, unknown>>;
   readonly events: Readonly<Record<string, boolean>>;
   readonly patches: Readonly<Record<string, boolean>>;
@@ -706,7 +727,7 @@ export interface ClaimedRequestTask {
 /**
  * How a worker ends an attempt that did not succeed: its handler threw, or
  * the worker stopped while it ran. Storage itself ends attempts whose worker
- * stopped without saying so (`lease_expired`, `worker_lost`).
+ * stopped without saying so (`worker_lost`).
  */
 export type AttemptEnding =
   | {
@@ -1380,16 +1401,25 @@ export interface StorageBackend<TRaw> {
 /**
    * The earliest time after now at which work of `target` becomes due with no
    * write to announce it: a workflow's wake time or deadline, a message's
-   * eligibility or TTL, a request's retry, a schedule's next tick, or a lease
-   * running out (its holder stopped renewing). Workers set one timer for it
-   * instead of polling. `null` when nothing of `target` waits on time.
+   * eligibility or TTL, a request's retry or a schedule's next tick. Workers
+   * set one timer for it instead of polling. `null` when nothing of `target`
+   * waits on time.
    */
   nextDueAt(target: DueTarget): Promise<Date | null>;
+
+  /** Register a worker; see `WorkerRegistration`. */
+  registerWorker(): Promise<WorkerRegistration>;
+
+  /**
+   * Remove the registrations of workers that are gone, freeing what they
+   * held, and tell every subscriber of every driver on the store to look
+   * again. Resolves how many were removed.
+   */
+  reapLostWorkers(): Promise<number>;
 
     claimEligibleWorkflows(
     definitionName: string,
     executorId: string,
-    leaseSeconds: number,
     limit: number,
   ): Promise<readonly ClaimedWorkflowSnapshot[]>;
 
@@ -1405,18 +1435,6 @@ export interface StorageBackend<TRaw> {
     workflowId: string,
     expectedLeaseEpoch: number,
   ): Promise<void>;
-
-  /**
-   * Push out the lease of a root workflow this executor is running, to
-   * `leaseSeconds` from now. Resolves `false`, changing nothing, when the
-   * lease taken at `expectedLeaseEpoch` is no longer held.
-   */
-  renewWorkflowLease(
-    definitionName: string,
-    workflowId: string,
-    expectedLeaseEpoch: number,
-    leaseSeconds: number,
-  ): Promise<boolean>;
 
   haltWorkflow(input: WorkflowHaltInput): Promise<boolean>;
 
@@ -1550,7 +1568,6 @@ export interface StorageBackend<TRaw> {
   claimEligibleRequests(
     requestName: string,
     workerId: string,
-    leaseSeconds: number,
     limit: number,
     limits: AttemptLimits,
   ): Promise<readonly ClaimedRequestTask[]>;
@@ -1583,18 +1600,6 @@ export interface StorageBackend<TRaw> {
     requestName: string,
     requestId: string,
     attemptNumber: number,
-  ): Promise<boolean>;
-
-  /**
-   * Push out the lease of a claimed request to `leaseSeconds` from now.
-   * Resolves `false`, changing nothing, unless `attemptNumber` is still the
-   * request's current, unsettled attempt.
-   */
-  renewRequestClaim(
-    requestName: string,
-    requestId: string,
-    attemptNumber: number,
-    leaseSeconds: number,
   ): Promise<boolean>;
 
   /**
@@ -1654,7 +1659,6 @@ export interface StorageBackend<TRaw> {
   claimEligibleRequestComps(
     requestName: string,
     workerId: string,
-    leaseSeconds: number,
     limit: number,
     limits: AttemptLimits,
   ): Promise<readonly ClaimedRequestCompTask[]>;
@@ -1679,18 +1683,6 @@ export interface StorageBackend<TRaw> {
     requestName: string,
     compId: string,
     attemptNumber: number,
-  ): Promise<boolean>;
-
-  /**
-   * Push out the lease of a claimed request compensation to `leaseSeconds`
-   * from now. Resolves `false`, changing nothing, unless `attemptNumber` is
-   * still the compensation's current, unsettled attempt.
-   */
-  renewRequestCompClaim(
-    requestName: string,
-    compId: string,
-    attemptNumber: number,
-    leaseSeconds: number,
   ): Promise<boolean>;
 
   /** Skip a compensation as an operator; like `cancelRequest` for one someone holds. */
@@ -1732,7 +1724,6 @@ export interface StorageBackend<TRaw> {
   claimEligibleQueueMessages(
     queueName: string,
     workerId: string,
-    leaseSeconds: number,
     limit: number,
     limits: AttemptLimits,
   ): Promise<readonly ClaimedQueueTask[]>;
@@ -1745,18 +1736,6 @@ export interface StorageBackend<TRaw> {
 
   /** End an attempt that did not succeed. */
   endQueueAttempt(input: QueueAttemptEndInput): Promise<boolean>;
-
-  /**
-   * Push out the lease of a claimed queue message to `leaseSeconds` from
-   * now. Resolves `false`, changing nothing, unless `attemptNumber` is still
-   * the message's current, unsettled attempt.
-   */
-  renewQueueClaim(
-    queueName: string,
-    messageId: string,
-    attemptNumber: number,
-    leaseSeconds: number,
-  ): Promise<boolean>;
 
   retryDeadLetter(
     raw: TRaw,
@@ -1882,7 +1861,6 @@ export interface StorageBackend<TRaw> {
   claimDueSchedules(
     scheduleName: string,
     workerId: string,
-    leaseSeconds: number,
     limit: number,
   ): Promise<readonly ClaimedScheduleTask[]>;
 

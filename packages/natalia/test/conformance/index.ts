@@ -4,7 +4,7 @@ import { crashRecoveryScenarios } from "./crash-recovery";
 import { findingWorkScenarios } from "./finding-work";
 import { virtualTimeScenarios } from "./virtual-time";
 import type { ConformanceTarget } from "./harness";
-import { leaseScenarios } from "./leases";
+import { workerLivenessScenarios } from "./worker-liveness";
 import { searchScenarios } from "./search";
 import { sessionScenarios } from "./sessions";
 import { requestScenarios } from "./requests";
@@ -30,7 +30,7 @@ export function runDriverConformance(target: ConformanceTarget): void {
   scheduleScenarios(target);
   primitiveScenarios(target);
   scopeScenarios(target);
-  leaseScenarios(target);
+  workerLivenessScenarios(target);
   crashRecoveryScenarios(target);
   virtualTimeScenarios(target);
   findingWorkScenarios(target);

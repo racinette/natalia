@@ -45,7 +45,6 @@ interface InstanceStateColumns {
 interface LeaseColumns {
   lease_owner: Nullable<string>;
   lease_epoch: BigIntColumn;
-  lease_expires_at: NullableTimestamp;
   wake_at: NullableTimestamp;
   last_seq: Defaulted<number>;
 }
@@ -304,7 +303,6 @@ interface RequestColumns {
 
 export interface RequestLiveTable extends RequestColumns {
   lease_owner: Nullable<string>;
-  lease_expires_at: NullableTimestamp;
   eligible_at: TimestampDefaultNow;
   created_at: TimestampDefaultNow;
 }
@@ -363,7 +361,6 @@ interface RequestCompensationColumns {
 export interface RequestCompensationLiveTable
   extends RequestCompensationColumns {
   lease_owner: Nullable<string>;
-  lease_expires_at: NullableTimestamp;
   eligible_at: TimestampDefaultNow;
   created_at: TimestampDefaultNow;
 }
@@ -445,7 +442,6 @@ interface QueueMessageColumns {
 export interface QueueLiveTable extends QueueMessageColumns {
   cycle_attempts: Defaulted<number>;
   lease_owner: Nullable<string>;
-  lease_expires_at: NullableTimestamp;
   eligible_at: TimestampDefaultNow;
   expires_at: NullableTimestamp;
   original_window_secs: Nullable<number>;
@@ -625,7 +621,6 @@ interface ScheduleColumns {
 
 export interface ScheduleLiveTable extends ScheduleColumns {
   lease_owner: Nullable<string>;
-  lease_expires_at: NullableTimestamp;
   created_at: TimestampDefaultNow;
 }
 

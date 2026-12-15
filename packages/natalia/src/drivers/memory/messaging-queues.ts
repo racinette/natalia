@@ -17,7 +17,7 @@ import {
   type StoredAttemptColumns,
   type StoredAttemptEnding,
 } from "./attempts";
-import { compareText, dueOnceAll, earliestAfter, removeBatch } from "./messaging-shared";
+import { compareText, earliestAfter, removeBatch } from "./messaging-shared";
 import {
   countRows,
   jsonClone,
@@ -39,7 +39,6 @@ interface QueueLiveRow {
   attemptCount: number;
   cycleAttempts: number;
   leaseOwner: string | null;
-  leaseExpiresAt: number | null;
   eligibleAt: number;
   expiresAt: number | null;
   originalWindowSecs: number | null;
@@ -202,7 +201,6 @@ function enqueueQueueMessage(store: MemoryStore, cmd: QueueEnqueueCommand): void
     attemptCount: 0,
     cycleAttempts: 0,
     leaseOwner: null,
-    leaseExpiresAt: null,
     eligibleAt,
     expiresAt,
     originalWindowSecs: windowSecs,
@@ -265,7 +263,6 @@ type QueueOps = Pick<
   | "claimEligibleQueueMessages"
   | "completeQueueMessageAttempt"
   | "endQueueAttempt"
-  | "renewQueueClaim"
   | "retryDeadLetter"
   | "purgeDeadLetter"
   | "subscribeQueueNotify"
@@ -342,27 +339,25 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       let count = 0;
       for (const msg of [...t.live.values()]) {
         const expired = msg.expiresAt !== null && msg.expiresAt <= now;
-        const leaseFree = msg.leaseExpiresAt === null || msg.leaseExpiresAt <= now;
-        if (expired && leaseFree && moveToDeadLetters(t, msg, "ttl_expired", now)) {
+        if (expired && !store.holds(msg.leaseOwner) && moveToDeadLetters(t, msg, "ttl_expired", now)) {
           count++;
         }
       }
       return count;
     },
 
-    async claimEligibleQueueMessages(queueName, workerId, leaseSeconds, limit, limits) {
+    async claimEligibleQueueMessages(queueName, workerId, limit, limits) {
       await store.enter();
       if (limit <= 0) return [];
       const t = queueTables(store, queueName);
       const now = store.nowMs();
-      const channel = MEMORY_CHANNELS.queue(queueName);
 
       const candidates = [...t.live.values()]
         .filter(
           (m) =>
             m.eligibleAt <= now &&
             (m.expiresAt === null || m.expiresAt > now) &&
-            (m.leaseExpiresAt === null || m.leaseExpiresAt <= now),
+            !store.holds(m.leaseOwner),
         )
         .sort(
           (a, b) =>
@@ -374,12 +369,12 @@ export function createQueueOps(store: MemoryStore): QueueOps {
 
       const tasks: ClaimedQueueTask[] = [];
       for (const msg of candidates) {
-        // An attempt still running here was abandoned: its lease ran out.
+        // An attempt still running here was abandoned: its worker is gone.
         endQueueAttemptRow(
           t,
           msg.id,
           msg.attemptCount,
-          { status: "interrupted", interruption: "lease_expired" },
+          { status: "interrupted", interruption: "worker_lost" },
           now,
         );
         // Its earlier attempts (the last one interrupted) used up the limit.
@@ -390,8 +385,6 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         msg.attemptCount += 1;
         msg.cycleAttempts += 1;
         msg.leaseOwner = workerId;
-        msg.leaseExpiresAt = now + leaseSeconds * 1000;
-        wakeAt(store, channel, msg.id, msg.leaseExpiresAt);
 
         // Write-ahead attempt row before the handler executes.
         t.attemptsLive.push({
@@ -436,17 +429,6 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       return true;
     },
 
-    async renewQueueClaim(queueName, messageId, attemptNumber, leaseSeconds) {
-      await store.enter();
-      const msg = queueTables(store, queueName).live.get(messageId);
-      if (!msg || msg.attemptCount !== attemptNumber || msg.leaseOwner === null) {
-        return false;
-      }
-      msg.leaseExpiresAt = store.nowMs() + leaseSeconds * 1000;
-      wakeAt(store, MEMORY_CHANNELS.queue(queueName), msg.id, msg.leaseExpiresAt);
-      return true;
-    },
-
     async endQueueAttempt(input) {
       await store.enter();
       const t = queueTables(store, input.queueName);
@@ -471,7 +453,6 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       }
 
       msg.leaseOwner = null;
-      msg.leaseExpiresAt = null;
       msg.eligibleAt = input.nextEligibleAt ? input.nextEligibleAt.getTime() : now;
       wakeAt(store, MEMORY_CHANNELS.queue(input.queueName), msg.id, msg.eligibleAt);
       return true;
@@ -511,7 +492,6 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         attemptCount: dead.attemptCount,
         cycleAttempts: 0,
         leaseOwner: null,
-        leaseExpiresAt: null,
         eligibleAt: now,
         expiresAt,
         originalWindowSecs: windowSecs,
@@ -585,22 +565,15 @@ export function sweepExpiredQueueRows(
 }
 
 /**
- * When a message of `queueName` next becomes deliverable (eligible and not
- * leased) or expires, after now.
+ * When a message of `queueName` that no worker holds next becomes
+ * deliverable or expires, after now.
  */
-export function nextQueueDueAt(
-  store: MemoryStore,
-  queueName: string,
-  holder: string,
-): Date | null {
+export function nextQueueDueAt(store: MemoryStore, queueName: string): Date | null {
   const now = store.nowMs();
   const times: (number | null)[] = [];
   for (const msg of queueTables(store, queueName).live.values()) {
-    if (msg.leaseOwner === holder && (msg.leaseExpiresAt ?? 0) > now) continue;
-    times.push(
-      dueOnceAll(msg.eligibleAt, msg.leaseExpiresAt),
-      dueOnceAll(msg.expiresAt, msg.leaseExpiresAt),
-    );
+    if (store.holds(msg.leaseOwner)) continue;
+    times.push(msg.eligibleAt, msg.expiresAt);
   }
   return earliestAfter(now, times);
 }

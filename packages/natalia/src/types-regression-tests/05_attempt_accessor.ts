@@ -45,7 +45,7 @@ const interrupted: StepAttempt = {
   startedAt: new Date(),
   endedAt: new Date(),
   error: null,
-  interruption: "lease_expired",
+  interruption: "worker_lost",
   cancelReason: null,
 };
 void interrupted;

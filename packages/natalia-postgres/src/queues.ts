@@ -27,6 +27,7 @@ import {
   type TableColumnMap,
 } from "./predicate-compiler";
 import { queueDb, type QueueTables } from "./schema";
+import { freeOfWorkers } from "./workers";
 
 type Fields = Readonly<Record<string, true | undefined>>;
 
@@ -181,7 +182,6 @@ type QueueMethods<TRaw> = Pick<
   | "claimEligibleQueueMessages"
   | "completeQueueMessageAttempt"
   | "endQueueAttempt"
-  | "renewQueueClaim"
   | "retryDeadLetter"
   | "purgeDeadLetter"
   | "subscribeQueueNotify"
@@ -206,12 +206,7 @@ export function queueMethods<TRaw>(
             .deleteFrom("live")
             .where("expires_at", "is not", null)
             .where("expires_at", "<=", now)
-            .where((eb) =>
-              eb.or([
-                eb("lease_expires_at", "is", null),
-                eb("lease_expires_at", "<=", now),
-              ]),
-            )
+            .where(freeOfWorkers(ctx, "lease_owner"))
             .returningAll(),
         )
         .with("inserted", (db) =>
@@ -255,7 +250,7 @@ export function queueMethods<TRaw>(
      * Lease up to `limit` deliverable messages to `workerId`, highest priority
      * first, and record the start of an attempt for each before it is handled.
      */
-    async claimEligibleQueueMessages(queueName, workerId, leaseSeconds, limit, limits) {
+    async claimEligibleQueueMessages(queueName, workerId, limit, limits) {
       if (limit <= 0) return [];
       const db = queueDb(ctx, queueName);
 
@@ -268,12 +263,7 @@ export function queueMethods<TRaw>(
             .where((eb) =>
               eb.or([eb("expires_at", "is", null), eb("expires_at", ">", now)]),
             )
-            .where((eb) =>
-              eb.or([
-                eb("lease_expires_at", "is", null),
-                eb("lease_expires_at", "<=", now),
-              ]),
-            )
+            .where(freeOfWorkers(ctx, "lease_owner"))
             .orderBy("priority", "desc")
             .orderBy("eligible_at", "asc")
             .orderBy("id", "asc")
@@ -287,7 +277,6 @@ export function queueMethods<TRaw>(
           attempt_count: eb("m.attempt_count", "+", 1),
           cycle_attempts: eb("m.cycle_attempts", "+", 1),
           lease_owner: workerId,
-          lease_expires_at: secondsFromNow(leaseSeconds),
         }))
         .whereRef("m.id", "=", "candidates.id")
         .returning((eb) => [
@@ -314,7 +303,7 @@ export function queueMethods<TRaw>(
             .set(
               attemptEndingColumns({
                 status: "interrupted",
-                interruption: "lease_expired",
+                interruption: "worker_lost",
               }),
             )
             .where("message_id", "in", claimed.rows.map((row) => row.id))
@@ -365,24 +354,6 @@ export function queueMethods<TRaw>(
           expiresAt: toDateOrNull(row.expires_at),
         }));
       });
-    },
-
-    /**
-     * Archive a message whose handler succeeded on `attemptNumber`, together
-     * with its earlier failed attempts. Returns `false` if the message is no
-     * longer on that attempt.
-     */
-    async renewQueueClaim(queueName, messageId, attemptNumber, leaseSeconds) {
-      const renewed = await run(
-        ctx.transport,
-        queueDb(ctx, queueName)
-          .updateTable("live")
-          .set({ lease_expires_at: secondsFromNow(leaseSeconds) })
-          .where("id", "=", messageId)
-          .where("attempt_count", "=", attemptNumber)
-          .where("lease_owner", "is not", null),
-      );
-      return renewed.rowCount > 0;
     },
 
     async completeQueueMessageAttempt(queueName, messageId, attemptNumber) {
@@ -489,7 +460,6 @@ export function queueMethods<TRaw>(
             .updateTable("live")
             .set({
               lease_owner: null,
-              lease_expires_at: null,
               eligible_at: input.nextEligibleAt
                 ? timestamptz(input.nextEligibleAt)
                 : now,

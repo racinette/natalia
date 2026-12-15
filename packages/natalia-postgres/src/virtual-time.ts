@@ -8,22 +8,21 @@ const NOW_CALL = /\bnow\(\)/gi;
 const OTHER_CLOCKS =
   /\b(current_timestamp|clock_timestamp|statement_timestamp|transaction_timestamp|localtimestamp|current_date|current_time)\b/i;
 
-/** Stored times past this are "never" (e.g. a virtual-clock lease), not wakes. */
+/** Stored times past this are "never", not wakes. */
 const FAR_FUTURE = "9000-01-01T00:00:00.000Z";
 
 const WAKE_PAYLOAD = "clock";
 
 /**
  * The columns that hold a time at which stored work becomes due: a workflow
- * wake, start or deadline, a retry or delayed delivery, a lease expiry, a
- * message TTL or a schedule tick. Other timestamps record the past.
+ * wake, start or deadline, a retry or delayed delivery, a message TTL or a
+ * schedule tick. Other timestamps record the past.
  */
 const DUE_AT_COLUMNS = [
   "wake_at",
   "scheduled_at",
   "deadline_at",
   "eligible_at",
-  "lease_expires_at",
   "expires_at",
   "next_tick_at",
 ];
@@ -57,7 +56,7 @@ const quoteIdent = (name: string) => `"${name.replace(/"/g, '""')}"`;
  * - The engine and its workers do not poll under a virtual clock: they are
  *   woken by notifications. So once a statement or transaction completes, the
  *   earliest future time stored in any `timestamptz` column of `schemaName`
- *   (a wake, retry, lease expiry, deadline, TTL or schedule tick) gets a clock
+ *   (a wake, retry, deadline, TTL or schedule tick) gets a clock
  *   timer, which notifies the work channels being listened on when it fires.
  *   The timer is set before the statement's result is returned, so moving the
  *   clock right after a write reaches the times that write stored.
@@ -187,8 +186,8 @@ export function onVirtualTime<TRaw>(
         await unlisten();
       };
     },
-    acquireAdvisoryLock(namespace, key) {
-      return transport.acquireAdvisoryLock(namespace, key);
+    acquireAdvisoryLock(namespace, key, onLost) {
+      return transport.acquireAdvisoryLock(namespace, key, onLost);
     },
     async close() {
       closed = true;

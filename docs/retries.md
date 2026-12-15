@@ -33,8 +33,7 @@ Every attempt row has an `attemptNumber`, a `status`, `startedAt`, and `endedAt`
 `interruption` says how the attempt was cut short:
 
 - `"worker_shutdown"`: the engine stopped cleanly and recorded it. The work is eligible again at once.
-- `"lease_expired"`: the engine died. Another engine takes the work once its lease (`leaseSeconds`, default 30) runs out, and records the attempt then.
-- `"worker_lost"`: a topic consumer was taken over by another worker while the attempt ran. A consumer holds its records through its singleton lock rather than a lease.
+- `"worker_lost"`: the engine died, or lost its connection to storage, while the attempt ran. Another engine finds it gone, takes the work, and records the attempt then. A topic consumer taken over by another worker records its attempt the same way.
 
 `cancelReason` is `"scope_exit"` or `"workflow_ended"` for a step, and for a request handler `"request_cancelled"` (its workflow cancelled it), `"resolved"` or `"escalated"` (an operator resolved it or moved it to manual), or `"skipped"` (an operator skipped the compensation).
 

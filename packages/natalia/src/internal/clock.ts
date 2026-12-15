@@ -36,20 +36,6 @@ export const SYSTEM_CLOCK: RuntimeClock = {
   },
 };
 
-/**
- * Lease length used while a virtual clock is in control. Handlers run in real
- * async time while virtual time may jump by days, so a normal lease would
- * expire mid-run and the work would be claimed twice.
- */
-const VIRTUAL_LEASE_SECONDS = 1000 * 365 * 24 * 3600;
-
-export function resolveLeaseSeconds(
-  clock: RuntimeClock,
-  configuredSeconds: number,
-): number {
-  return clock.isVirtual ? VIRTUAL_LEASE_SECONDS : configuredSeconds;
-}
-
 interface ScheduledVirtualTimer {
   readonly id: number;
   readonly fireAtMs: number;

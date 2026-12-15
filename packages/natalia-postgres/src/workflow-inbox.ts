@@ -3,6 +3,7 @@ import type { BackendContext } from "./context";
 import { anyOf, jsonb, notify, now, run } from "./kysely";
 import { workflowDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
+import { heldByWorker } from "./workers";
 import {
   archiveAsTerminated,
   moveLiveWorkflowChildrenToArchive,
@@ -36,16 +37,11 @@ export async function lockLiveRoot<TRaw>(
     exec,
     workflowDb(ctx, definitionName)
       .selectFrom("live")
-      .select((eb) => [
+      .select([
         "id",
         "status",
         "last_seq",
-        eb
-          .and([
-            eb("lease_owner", "is not", null),
-            eb("lease_expires_at", ">", now),
-          ])
-          .as("held"),
+        heldByWorker(ctx, "lease_owner").as("held"),
       ])
       .where("id", "=", workflowId)
       .forUpdate(),

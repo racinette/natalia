@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import {
   WorkflowEngine,
+  createWorkflowClient,
   defineQueue,
   defineRequest,
   defineStep,
@@ -25,9 +26,7 @@ import {
   type ConformanceTarget,
 } from "./harness";
 
-/** The crashed engine's lease: how long its claims outlive it. */
-const LEASE_SECONDS = 1;
-/** Long enough for a crashed engine's lease to run out and be taken over. */
+/** Long enough for another engine to take over a crashed engine's work. */
 const RECOVERY_MS = 10_000;
 
 const idArgs = z.object({ id: z.string() });
@@ -205,13 +204,12 @@ function newLog(): StepLog {
   };
 }
 
-function engineOn(driver: ConformanceDriver, log: StepLog, leaseSeconds?: number) {
+function engineOn(driver: ConformanceDriver, log: StepLog) {
   return new WorkflowEngine({
     driver,
     workflows: defineWorkflows(log),
     gcIntervalSeconds: null,
     polling: NO_POLLING,
-    leaseSeconds,
   });
 }
 type Engine = ReturnType<typeof engineOn>;
@@ -231,7 +229,7 @@ async function withCrashingEngine(
   }) => Promise<void>,
 ): Promise<void> {
   const view = crashable(driver);
-  const a = engineOn(view.driver, log, LEASE_SECONDS);
+  const a = engineOn(view.driver, log);
   let b: Engine | undefined;
   await a.start();
   try {
@@ -276,7 +274,7 @@ function summaries(
     .sort((x, y) => x.attemptNumber - y.attemptNumber);
 }
 
-function reserveRequest(engine: Engine, id: string) {
+function reserveRequest(engine: Pick<Engine, "requests">, id: string) {
   return eventually(async () => {
     const found = await engine.requests[RESERVE].find((r) => eq(r.payload.id, id));
     return found[0];
@@ -284,11 +282,11 @@ function reserveRequest(engine: Engine, id: string) {
 }
 
 /** How every engine records an attempt its worker abandoned by crashing. */
-const ABANDONED = { status: "interrupted", interruption: "lease_expired" } as const;
+const ABANDONED = { status: "interrupted", interruption: "worker_lost" } as const;
 
 export function crashRecoveryScenarios(target: ConformanceTarget): void {
   scenarios(target, "Crash recovery", (scenario) => {
-    scenario("another engine resumes a crashed engine's workflow after its lease, replaying finished steps", async (driver) => {
+    scenario("another engine resumes a crashed engine's workflow, replaying finished steps", async (driver) => {
       const log = newLog();
       await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
         await a.workflows.steps.start({ id: "x" }, { metadata: undefined });
@@ -310,7 +308,7 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("a step attempt a crashed engine left running is recorded as interrupted by its lease running out", async (driver) => {
+    scenario("a step attempt a crashed engine left running is recorded as interrupted by its worker being lost", async (driver) => {
       const log = newLog();
       await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
         await a.workflows.charges.start({ id: "crash", once: false }, { metadata: undefined });
@@ -372,7 +370,7 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("another engine takes a crashed engine's queue message after its lease", async (driver) => {
+    scenario("another engine takes a crashed engine's queue message", async (driver) => {
       const log = newLog();
       await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
         const claimed = deferred<void>();
@@ -423,7 +421,7 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("another engine takes a crashed engine's request after its lease", async (driver) => {
+    scenario("another engine takes a crashed engine's request", async (driver) => {
       const log = newLog();
       await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
         const claimed = deferred<void>();
@@ -473,10 +471,13 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         await crashA();
 
         // The request is still held, by an engine that is gone: the resolve
-        // waits in its inbox until the lease runs out and B claims it.
-        const b = await startB();
-        const request = await reserveRequest(b, "o");
+        // waits in its inbox until B reaps A and takes the request over.
+        const operator = reportingSignalled(driver, "resolveRequest");
+        const client = createWorkflowClient(defineWorkflows(log), operator.driver);
+        const request = await reserveRequest(client, "o");
         const resolving = request.resolve({ seat: "operator" });
+        await operator.signalled;
+        const b = await startB();
         let handledByB = false;
         b.requests[RESERVE].registerHandler(async () => {
           handledByB = true;
@@ -495,7 +496,7 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("another engine runs a crashed engine's request compensation after its lease", async (driver) => {
+    scenario("another engine runs a crashed engine's request compensation", async (driver) => {
       const log = newLog();
       await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
         const claimed = deferred<void>();
@@ -633,7 +634,6 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           workflows: { publish: publishWorkflow },
           gcIntervalSeconds: null,
           polling: NO_POLLING,
-          leaseSeconds: LEASE_SECONDS,
         });
       const view = crashable(driver);
       const a = topicEngine(view.driver);
@@ -699,7 +699,6 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           workflows: { publish: publishWorkflow },
           gcIntervalSeconds: null,
           polling: NO_POLLING,
-          leaseSeconds: LEASE_SECONDS,
         });
       const view = crashable(driver);
       const operator = reportingSignalled(driver, "skipTopicConsumer");
@@ -815,7 +814,7 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
     scenario("two live engines on one store run each workflow step and each message once", async (driver) => {
       const log = { ...newLog(), engine: "any" };
       const handled: string[] = [];
-      const engines = [engineOn(driver, log, LEASE_SECONDS), engineOn(driver, log, LEASE_SECONDS)];
+      const engines = [engineOn(driver, log), engineOn(driver, log)];
       await Promise.all(engines.map((engine) => engine.start()));
       try {
         for (const engine of engines) {

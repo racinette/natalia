@@ -1,9 +1,10 @@
 import type { Kysely } from "kysely";
 import type { RequestCancellationReason, RequestEscalation } from "natalia";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run } from "./kysely";
+import { jsonb, notify, run } from "./kysely";
 import { requestDb, type RequestTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
+import { heldByWorker } from "./workers";
 
 // A worker holding a request or request compensation is the only one that
 // changes it. An outsider's cancel, resolve, skip or escalation of a held row
@@ -44,7 +45,8 @@ export function compLookupKey(lookup: CompensationLookup) {
  * caller sees the request unheld or settled, or it waits and then finds the
  * entry.
  */
-export async function lockLiveRequest(
+export async function lockLiveRequest<TRaw>(
+  ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
   db: Kysely<RequestTables>,
   requestId: string,
@@ -56,9 +58,7 @@ export async function lockLiveRequest(
       .select((eb) => [
         "id",
         "attempt_count",
-        eb
-          .and([eb("status", "=", "claimed"), eb("lease_expires_at", ">", now)])
-          .as("held"),
+        eb.and([eb("status", "=", "claimed"), heldByWorker(ctx, "lease_owner")]).as("held"),
       ])
       .where("id", "=", requestId)
       .forUpdate(),
@@ -67,7 +67,8 @@ export async function lockLiveRequest(
 }
 
 /** Like {@link lockLiveRequest}, for a request compensation. */
-export async function lockLiveComp(
+export async function lockLiveComp<TRaw>(
+  ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
   db: Kysely<RequestTables>,
   lookup: CompensationLookup,
@@ -79,9 +80,7 @@ export async function lockLiveComp(
       .selectFrom("comp_live")
       .select((eb) => [
         "id",
-        eb
-          .and([eb("status", "=", "running"), eb("lease_expires_at", ">", now)])
-          .as("held"),
+        eb.and([eb("status", "=", "running"), heldByWorker(ctx, "lease_owner")]).as("held"),
       ])
       .where(column, "=", value)
       .forUpdate(),

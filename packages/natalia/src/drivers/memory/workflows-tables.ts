@@ -41,7 +41,6 @@ export interface RootLiveRow extends InstanceState {
   sigtermRequested: boolean;
   leaseOwner: string | null;
   leaseEpoch: number;
-  leaseExpiresAt: Date | null;
   wakeAt: Date | null;
   /** A wake arrived while the workflow was leased; honoured when the lease is released. */
   wakeRequested: boolean;

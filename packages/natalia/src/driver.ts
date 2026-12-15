@@ -18,7 +18,6 @@ export {
 export {
   SYSTEM_CLOCK,
   VirtualClock,
-  resolveLeaseSeconds,
   type ClockTimerHandle,
   type RuntimeClock,
 } from "./internal/clock";

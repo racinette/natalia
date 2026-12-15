@@ -31,7 +31,7 @@ import {
   toDateOrNull,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, secondsFromNow, timestampOrNull, timestamptz } from "./kysely";
+import { jsonb, notify, now, run, timestampOrNull, timestamptz } from "./kysely";
 import {
   compilePredicate,
   compileSort,
@@ -50,6 +50,7 @@ import { requestDb, type RequestTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { quotePgIdentifier } from "./table-names";
 import { wakeWorkflow } from "./workflow-wake";
+import { freeOfWorkers } from "./workers";
 
 type RequestMethods<TRaw> = Pick<
   StorageBackend<TRaw>,
@@ -65,7 +66,6 @@ type RequestMethods<TRaw> = Pick<
   | "completeRequestAttempt"
   | "endRequestAttempt"
   | "applyRequestInbox"
-  | "renewRequestClaim"
   | "cancelRequest"
   | "resolveRequest"
   | "escalateRequestToManual"
@@ -567,7 +567,6 @@ async function escalateRequest<TRaw>(
       .set((eb) => ({
         status: "manual",
         lease_owner: null,
-        lease_expires_at: null,
         manual_at: eb.fn.coalesce("manual_at", now),
         escalation: jsonb(escalation),
       }))
@@ -642,12 +641,13 @@ async function actOnRequest<TRaw>(
   readonly attemptCount: number;
 }> {
   const db = requestDb(ctx, requestName);
-  const request = await lockLiveRequest(exec, db, requestId);
+  const request = await lockLiveRequest(ctx, exec, db, requestId);
   if (!request) return { status: "settled" };
   if (request.held) {
     await queueSignal(ctx, exec, requestName, "request", requestId, signal);
     return { status: "signalled" };
   }
+  await endAbandonedRequestAttempt(exec, db, requestId);
   const leftBehind = await takeSignals<RequestSignal>(exec, db, "request", requestId);
   if (await applyRequestSignals(ctx, exec, requestName, requestId, leftBehind)) {
     return { status: "settled" };
@@ -657,8 +657,27 @@ async function actOnRequest<TRaw>(
 }
 
 /**
- * Apply what lost holders left for up to `limit` requests whose lease ran
- * out, ending the attempts they abandoned first.
+ * End the attempt a lost worker left running on a request no registered
+ * worker holds, as abandoned. Does nothing if no attempt is running.
+ */
+async function endAbandonedRequestAttempt(
+  exec: SqlExecutor,
+  db: Kysely<RequestTables>,
+  requestId: string,
+): Promise<void> {
+  await run(
+    exec,
+    db
+      .updateTable("attempts_live")
+      .set(attemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
+      .where("request_id", "=", requestId)
+      .where("status", "=", "running"),
+  );
+}
+
+/**
+ * Apply what lost holders left for up to `limit` requests no registered
+ * worker holds, ending the attempts they abandoned first.
  */
 async function applyStrandedRequestSignals<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -673,7 +692,7 @@ async function applyStrandedRequestSignals<TRaw>(
       .selectFrom("live")
       .select("id")
       .where("status", "=", "claimed")
-      .where("lease_expires_at", "<=", now)
+      .where(freeOfWorkers(ctx, "lease_owner"))
       .where(({ exists, selectFrom }) =>
         exists(
           selectFrom("inbox")
@@ -687,14 +706,7 @@ async function applyStrandedRequestSignals<TRaw>(
       .skipLocked(),
   );
   for (const { id } of stranded.rows) {
-    await run(
-      exec,
-      db
-        .updateTable("attempts_live")
-        .set(attemptEndingColumns({ status: "interrupted", interruption: "lease_expired" }))
-        .where("request_id", "=", id)
-        .where("status", "=", "running"),
-    );
+    await endAbandonedRequestAttempt(exec, db, id);
     await applyRequestSignals(
       ctx,
       exec,
@@ -755,12 +767,13 @@ export async function cancelRequestsOwnedBy<TRaw>(
     );
     const cancel = { kind: "cancel", reason: "workflow_ended" } as const;
     for (const { id } of owned.rows) {
-      const request = await lockLiveRequest(tx, db, id);
+      const request = await lockLiveRequest(ctx, tx, db, id);
       if (!request) continue;
       if (request.held) {
         await queueSignal(ctx, tx, requestName, "request", id, cancel);
         continue;
       }
+      await endAbandonedRequestAttempt(tx, db, id);
       await applyRequestSignals(ctx, tx, requestName, id, [
         ...(await takeSignals<RequestSignal>(tx, db, "request", id)),
         cancel,
@@ -987,11 +1000,11 @@ export function requestMethods<TRaw>(
 
     /**
      * Lease up to `limit` requests to `workerId` — pending ones that are due
-     * and claimed ones whose lease ran out, skipping those past their
+     * and claimed ones no registered worker holds, skipping those past their
      * deadline — and record the start of an attempt for each before it is
      * handled.
      */
-    async claimEligibleRequests(requestName, workerId, leaseSeconds, limit, limits) {
+    async claimEligibleRequests(requestName, workerId, limit, limits) {
       if (limit <= 0) return [];
       const db = requestDb(ctx, requestName);
 
@@ -1008,8 +1021,7 @@ export function requestMethods<TRaw>(
                 ]),
                 eb.and([
                   eb("status", "=", "claimed"),
-                  eb("lease_expires_at", "is not", null),
-                  eb("lease_expires_at", "<=", now),
+                  freeOfWorkers(ctx, "lease_owner"),
                 ]),
               ]),
             )
@@ -1029,7 +1041,6 @@ export function requestMethods<TRaw>(
           status: "claimed",
           attempt_count: eb("r.attempt_count", "+", 1),
           lease_owner: workerId,
-          lease_expires_at: secondsFromNow(leaseSeconds),
           claimed_at: eb.fn.coalesce("r.claimed_at", now),
         }))
         .whereRef("r.id", "=", "candidates.id")
@@ -1050,8 +1061,8 @@ export function requestMethods<TRaw>(
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
-        // An attempt still running on a claimed row was abandoned: its lease
-        // ran out.
+        // An attempt still running on a claimed row was abandoned: its
+        // worker was lost.
         await run(
           tx,
           db
@@ -1059,7 +1070,7 @@ export function requestMethods<TRaw>(
             .set(
               attemptEndingColumns({
                 status: "interrupted",
-                interruption: "lease_expired",
+                interruption: "worker_lost",
               }),
             )
             .where("request_id", "in", claimed.rows.map((row) => row.id))
@@ -1080,7 +1091,6 @@ export function requestMethods<TRaw>(
                 status: "manual",
                 attempt_count: eb("attempt_count", "-", 1),
                 lease_owner: null,
-                lease_expires_at: null,
                 manual_at: eb.fn.coalesce("manual_at", now),
                 escalation: jsonb(RETRY_LIMIT_ESCALATION),
               }))
@@ -1162,19 +1172,6 @@ export function requestMethods<TRaw>(
       });
     },
 
-    async renewRequestClaim(requestName, requestId, attemptNumber, leaseSeconds) {
-      const renewed = await run(
-        ctx.transport,
-        requestDb(ctx, requestName)
-          .updateTable("live")
-          .set({ lease_expires_at: secondsFromNow(leaseSeconds) })
-          .where("id", "=", requestId)
-          .where("status", "=", "claimed")
-          .where("attempt_count", "=", attemptNumber),
-      );
-      return renewed.rowCount > 0;
-    },
-
     /**
      * End an attempt that did not succeed and release the request, either for
      * redelivery at `nextEligibleAt` or to manual handling. Returns `false` if
@@ -1189,7 +1186,6 @@ export function requestMethods<TRaw>(
         .set((eb) => ({
           status: manual ? "manual" : "pending",
           lease_owner: null,
-          lease_expires_at: null,
           eligible_at: input.nextEligibleAt
             ? timestamptz(input.nextEligibleAt)
             : now,

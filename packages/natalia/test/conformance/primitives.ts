@@ -689,14 +689,11 @@ export function primitiveScenarios(target: ConformanceTarget): void {
     });
 
     scenario("a second engine resumes a parked workflow without duplicating its earlier writes", async (driver) => {
-      // A short lease lets the second engine claim the run soon after the
-      // first one stops, whether or not shutdown hands the lease back.
       const config = {
         driver,
         workflows: { ioWorkflow },
         gcIntervalSeconds: null,
         polling: NO_POLLING,
-        leaseSeconds: 0.3,
       };
       const first = new WorkflowEngine(config);
       const second = new WorkflowEngine(config);

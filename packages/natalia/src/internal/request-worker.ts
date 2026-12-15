@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type {
   HandlerAttemptFindOptions,
   HandlerAttemptsReadNamespace,
@@ -13,9 +12,9 @@ import type {
 import { RequestHandlerDeclaredError } from "../types/results";
 import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
 import type { StandardSchemaV1 } from "../types/standard-schema";
-import { SYSTEM_CLOCK, resolveLeaseSeconds, type ClockTimerHandle } from "./clock";
+import { SYSTEM_CLOCK, type ClockTimerHandle } from "./clock";
 import { DEFAULT_FALLBACK_INTERVAL_MS, startDueTimer } from "./due-timer";
-import { keepLeaseAlive } from "./lease-keeper";
+import { whenLost, type WorkerSession } from "./worker-session";
 import { storableDetails, storableText } from "./storable";
 import {
   validateStandardSchema,
@@ -218,12 +217,11 @@ export function startRequestHandlerWorker<TRaw>(params: {
   readonly forwardHandler: (ctx: unknown) => Promise<unknown>;
   readonly options?: RequestWorkerOptions;
   readonly fallbackIntervalMs?: number;
-  readonly leaseSeconds?: number;
+  readonly session: WorkerSession;
 }): RunningRequestWorker {
   const { driver, backend, requestMeta, forwardHandler, options } = params;
-  const workerId = `req-worker-${randomUUID().slice(0, 8)}`;
+  const { session } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
-  const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds ?? 30);
   const maxConcurrent = options?.maxConcurrent ?? 10;
 
   const fallbackIntervalMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
@@ -259,8 +257,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
     retryTimers.add(timer);
   };
 
-  // Retries and other workers' leases become due by time alone: one timer
-  // wakes both runners when the next of them does.
+  // Retries become due by time alone: one timer wakes both runners when the
+  // next of them does.
   const dueTimer = startDueTimer({
     clock,
     fallbackIntervalMs,
@@ -272,7 +270,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
   // Read before claiming, so work coming due during the claim is in the
   // reading rather than missed by both.
   const readNextDue = (): Promise<Date | null> =>
-    backend.nextDueAt({ kind: "request", name: requestMeta.name, holder: workerId });
+    backend.nextDueAt({ kind: "request", name: requestMeta.name });
 
   /**
    * Something other than this worker stopped an attempt: an outsider's
@@ -302,8 +300,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
   };
 
   // --- Forward request runner ---
-  // A claim this worker abandons at shutdown is handed back at once
-  // instead of waiting out its lease.
+  // A claim this worker abandons at shutdown is handed back at once, with
+  // its attempt recorded as interrupted by the shutdown.
   const releaseForwardClaim = (task: ClaimedRequestTask): Promise<void> =>
     backend
       .endRequestAttempt({
@@ -499,6 +497,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
     fwdPumpBusy = true;
     fwdPumpRun = (async () => {
       try {
+        const worker = await session.acquire();
+        await session.reapLostPeers(clock.now());
         const nextDue = await readNextDue();
         const available = maxConcurrent - activeForward.size;
         if (available <= 0 || stopped) return;
@@ -506,8 +506,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         const policy = options?.retryPolicy;
         const claimed = await backend.claimEligibleRequests(
           requestMeta.name,
-          workerId,
-          leaseSeconds,
+          worker.workerId,
           available,
           {
             maxAttempts: policy?.maxAttempts ?? null,
@@ -521,25 +520,16 @@ export function startRequestHandlerWorker<TRaw>(params: {
           }
           const claim = activeClaim();
           const abortCtrl = claim.abort;
-          // A handler that outlasts the lease keeps the request; one whose
-          // claim was taken over stops.
-          const stopRenewing = keepLeaseAlive({
-            clock,
-            leaseSeconds,
-            renew: () =>
-              backend.renewRequestClaim(
-                requestMeta.name,
-                task.id,
-                task.attemptNumber,
-                leaseSeconds,
-              ),
-            onLost: () => abortCtrl.abort(),
+          // A worker that lost its registration no longer holds the request.
+          const stopWatching = whenLost(worker, () => {
+            abortCtrl.abort();
+            claim.nudge();
           });
           activeForward.set(task.id, claim);
           claim.promise = executeForwardTask(task, claim)
             .catch(() => undefined)
             .finally(() => {
-              stopRenewing();
+              stopWatching();
               activeForward.delete(task.id);
               scheduleForwardPump();
             });
@@ -561,8 +551,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
   const compHandler = options?.compensation?.handler;
   const compMaxConcurrent = options?.compensation?.maxConcurrent ?? 10;
 
-  // A claim this worker abandons at shutdown is handed back at once
-  // instead of waiting out its lease.
+  // A claim this worker abandons at shutdown is handed back at once, with
+  // its attempt recorded as interrupted by the shutdown.
   const releaseCompClaim = (task: ClaimedRequestCompTask): Promise<void> =>
     backend
       .endRequestCompAttempt({
@@ -788,6 +778,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
     compPumpBusy = true;
     compPumpRun = (async () => {
       try {
+        const worker = await session.acquire();
         const nextDue = await readNextDue();
         const available = compMaxConcurrent - activeComp.size;
         if (available <= 0 || stopped) return;
@@ -795,8 +786,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         const policy = options?.compensation?.retryPolicy;
         const claimed = await backend.claimEligibleRequestComps(
           requestMeta.name,
-          workerId,
-          leaseSeconds,
+          worker.workerId,
           available,
           {
             maxAttempts: policy?.maxAttempts ?? null,
@@ -810,23 +800,15 @@ export function startRequestHandlerWorker<TRaw>(params: {
           }
           const claim = activeClaim();
           const abortCtrl = claim.abort;
-          const stopRenewing = keepLeaseAlive({
-            clock,
-            leaseSeconds,
-            renew: () =>
-              backend.renewRequestCompClaim(
-                requestMeta.name,
-                task.id,
-                task.attemptNumber,
-                leaseSeconds,
-              ),
-            onLost: () => abortCtrl.abort(),
+          const stopWatching = whenLost(worker, () => {
+            abortCtrl.abort();
+            claim.nudge();
           });
           activeComp.set(task.id, claim);
           claim.promise = executeCompTask(task, claim)
             .catch(() => undefined)
             .finally(() => {
-              stopRenewing();
+              stopWatching();
               activeComp.delete(task.id);
               scheduleCompPump();
             });

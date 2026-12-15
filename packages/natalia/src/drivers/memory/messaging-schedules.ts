@@ -6,7 +6,7 @@ import type {
   StorageSchemaCatalog,
 } from "../../internal/storage-backend";
 import type { ScheduleId, ScheduleRow } from "../../types";
-import { compareText, dueOnceAll, earliestAfter, removeBatch } from "./messaging-shared";
+import { compareText, earliestAfter, removeBatch } from "./messaging-shared";
 import {
   countRows,
   jsonClone,
@@ -31,7 +31,6 @@ interface ScheduleLiveRow {
   timezone: string;
   tickIndex: number;
   leaseOwner: string | null;
-  leaseExpiresAt: number | null;
   lastTickAt: number | null;
   nextTickAt: number | null;
   createdAt: number;
@@ -161,7 +160,6 @@ function createSchedule(
     timezone: input.timezone,
     tickIndex: 0,
     leaseOwner: null,
-    leaseExpiresAt: null,
     lastTickAt: null,
     nextTickAt: nextTick.getTime(),
     createdAt: store.nowMs(),
@@ -329,11 +327,10 @@ export function createScheduleOps(store: MemoryStore): ScheduleOps {
 
     // --- worker runtime -----------------------------------------------------
 
-    async claimDueSchedules(scheduleName, workerId, leaseSeconds, limit) {
+    async claimDueSchedules(scheduleName, workerId, limit) {
       await store.enter();
       if (limit <= 0) return [];
       const now = store.nowMs();
-      const channel = MEMORY_CHANNELS.schedule(scheduleName);
 
       const due: (ScheduleLiveRow & { nextTickAt: number })[] = [];
       for (const row of scheduleTables(store, scheduleName).live.values()) {
@@ -341,7 +338,7 @@ export function createScheduleOps(store: MemoryStore): ScheduleOps {
           row.status === "active" &&
           row.nextTickAt !== null &&
           row.nextTickAt <= now &&
-          (row.leaseExpiresAt === null || row.leaseExpiresAt <= now)
+          !store.holds(row.leaseOwner)
         ) {
           due.push(row as ScheduleLiveRow & { nextTickAt: number });
         }
@@ -352,8 +349,6 @@ export function createScheduleOps(store: MemoryStore): ScheduleOps {
 
       return due.slice(0, limit).map((row) => {
         row.leaseOwner = workerId;
-        row.leaseExpiresAt = now + leaseSeconds * 1000;
-        store.notifyAt(new Date(row.leaseExpiresAt), channel, row.id);
         return {
           id: row.id,
           scheduleName,
@@ -383,7 +378,6 @@ export function createScheduleOps(store: MemoryStore): ScheduleOps {
       row.nextTickAt = input.nextScheduledAt.getTime();
       row.tickIndex += 1;
       row.leaseOwner = null;
-      row.leaseExpiresAt = null;
       store.notifyAt(
         input.nextScheduledAt,
         MEMORY_CHANNELS.schedule(input.scheduleName),
@@ -397,7 +391,6 @@ export function createScheduleOps(store: MemoryStore): ScheduleOps {
       const row = findLiveById(scheduleTables(store, scheduleName), scheduleId);
       if (row && row.leaseOwner === workerId) {
         row.leaseOwner = null;
-        row.leaseExpiresAt = null;
       }
     },
 
@@ -430,21 +423,13 @@ export function sweepExpiredScheduleRows(
   return total;
 }
 
-/**
- * When a schedule of `scheduleName` next ticks (or a tick's claim lease runs
- * out), after now.
- */
-export function nextScheduleDueAt(
-  store: MemoryStore,
-  scheduleName: string,
-  holder: string,
-): Date | null {
+/** When a schedule of `scheduleName` that no worker holds next ticks, after now. */
+export function nextScheduleDueAt(store: MemoryStore, scheduleName: string): Date | null {
   const now = store.nowMs();
   const times: (number | null)[] = [];
   for (const row of scheduleTables(store, scheduleName).live.values()) {
-    if (row.status !== "active") continue;
-    if (row.leaseOwner === holder && (row.leaseExpiresAt ?? 0) > now) continue;
-    times.push(dueOnceAll(row.nextTickAt, row.leaseExpiresAt));
+    if (row.status !== "active" || store.holds(row.leaseOwner)) continue;
+    times.push(row.nextTickAt);
   }
   return earliestAfter(now, times);
 }

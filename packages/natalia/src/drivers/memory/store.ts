@@ -242,6 +242,52 @@ export class MemoryStore {
     this.data = structuredClone(data);
   }
 
+  // --- workers ---------------------------------------------------------------
+
+  /**
+   * Registered workers, and whether each is still alive. Registrations are
+   * not table state: a transaction rolling back leaves them as they are.
+   */
+  private readonly workers = new Map<string, { alive: boolean }>();
+
+  registerWorker(): string {
+    const id = `worker-${randomUUID().slice(0, 8)}`;
+    this.workers.set(id, { alive: true });
+    return id;
+  }
+
+  /** Whether `owner` is a registered worker: what it claimed is still its own. */
+  holds(owner: string | null): boolean {
+    return owner !== null && this.workers.has(owner);
+  }
+
+  /** Mark a worker gone, as a dying process does; it stays until reaped. */
+  abandonWorker(id: string): void {
+    const worker = this.workers.get(id);
+    if (worker) worker.alive = false;
+  }
+
+  releaseWorker(id: string): void {
+    if (this.workers.delete(id)) this.resyncAll();
+  }
+
+  /** Remove the workers that are gone; returns how many. */
+  reapLostWorkers(): number {
+    let reaped = 0;
+    for (const [id, worker] of this.workers) {
+      if (worker.alive) continue;
+      this.workers.delete(id);
+      reaped++;
+    }
+    if (reaped > 0) this.resyncAll();
+    return reaped;
+  }
+
+  /** Tell every subscriber to look again, as a reconnected listener does. */
+  private resyncAll(): void {
+    for (const channel of [...this.subscribers.keys()]) this.notify(channel, "");
+  }
+
   // --- notifications ---------------------------------------------------------
 
   async subscribe(

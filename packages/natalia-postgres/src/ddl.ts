@@ -2,6 +2,7 @@ import type { RetentionValue } from "natalia";
 import type { StorageSchemaCatalog } from "natalia/driver";
 import { quotePgIdentifier, type TableNaming } from "./table-names";
 import { sweepFreedKeys } from "./idempotency-keys";
+import { WORKERS_LOCK_KEY_SEQUENCE, WORKERS_TABLE } from "./workers";
 import type { SqlExecutor } from "./sql-transport";
 
 function qualifiedTable(schemaName: string, tableName: string): string {
@@ -19,6 +20,22 @@ async function detectTimescaleDb(exec: SqlExecutor): Promise<boolean> {
   }
 }
 
+/**
+ * Registered workers. Each holds the session advisory lock `(3, lock_key)`
+ * while it lives; one whose lock is free is gone, and is reaped.
+ */
+function buildWorkersDdl(schemaName: string): string {
+  return `
+CREATE SEQUENCE IF NOT EXISTS ${qualifiedTable(schemaName, WORKERS_LOCK_KEY_SEQUENCE)}
+  AS integer MINVALUE 1 CYCLE;
+CREATE TABLE IF NOT EXISTS ${qualifiedTable(schemaName, WORKERS_TABLE)} (
+  id             TEXT PRIMARY KEY,
+  lock_key       INTEGER NOT NULL UNIQUE,
+  registered_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+`;
+}
+
 function buildWorkflowDdl(schemaName: string, naming: TableNaming, wfName: string): string {
   const t = naming.workflowTableNames(wfName);
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
@@ -31,7 +48,6 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   sigterm_requested BOOLEAN NOT NULL DEFAULT FALSE,
   lease_owner       TEXT,
   lease_epoch       BIGINT NOT NULL DEFAULT 0,
-  lease_expires_at  TIMESTAMPTZ,
   wake_at           TIMESTAMPTZ,
   last_seq          INT NOT NULL DEFAULT 0,
   seed              TEXT,
@@ -111,7 +127,6 @@ CREATE TABLE IF NOT EXISTS ${q(t.childrenLive)} (
   status              TEXT NOT NULL,
   lease_owner         TEXT,
   lease_epoch         BIGINT NOT NULL DEFAULT 0,
-  lease_expires_at    TIMESTAMPTZ,
   wake_at             TIMESTAMPTZ,
   last_seq            INT NOT NULL DEFAULT 0,
   seed                TEXT,
@@ -192,7 +207,6 @@ CREATE TABLE IF NOT EXISTS ${q(t.compLive)} (
   status            TEXT NOT NULL,
   lease_owner       TEXT,
   lease_epoch       BIGINT NOT NULL DEFAULT 0,
-  lease_expires_at  TIMESTAMPTZ,
   wake_at           TIMESTAMPTZ,
   last_seq          INT NOT NULL DEFAULT 0,
   args              JSONB,
@@ -298,7 +312,6 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   priority              INT NOT NULL DEFAULT 0,
   attempt_count         INT NOT NULL DEFAULT 0,
   lease_owner           TEXT,
-  lease_expires_at      TIMESTAMPTZ,
   eligible_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   payload               JSONB,
   response              JSONB,
@@ -378,7 +391,6 @@ CREATE TABLE IF NOT EXISTS ${q(t.compLive)} (
   status                TEXT NOT NULL,
   attempt_count         INT NOT NULL DEFAULT 0,
   lease_owner           TEXT,
-  lease_expires_at      TIMESTAMPTZ,
   eligible_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   payload               JSONB,
   forward_info          JSONB,
@@ -476,7 +488,6 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   attempt_count         INT NOT NULL DEFAULT 0,
   cycle_attempts        INT NOT NULL DEFAULT 0,
   lease_owner           TEXT,
-  lease_expires_at      TIMESTAMPTZ,
   eligible_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   expires_at            TIMESTAMPTZ,
   original_window_secs  DOUBLE PRECISION,
@@ -624,7 +635,6 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   timezone          TEXT NOT NULL,
   tick_index        INT NOT NULL DEFAULT 0,
   lease_owner       TEXT,
-  lease_expires_at  TIMESTAMPTZ,
   last_tick_at      TIMESTAMPTZ,
   next_tick_at      TIMESTAMPTZ,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -691,6 +701,7 @@ export async function ensurePostgresCatalogSchema(
 ): Promise<{ readonly timescaleDbEnabled: boolean }> {
   const statements: string[] = [
     `CREATE SCHEMA IF NOT EXISTS ${quotePgIdentifier(schemaName)};`,
+    buildWorkersDdl(schemaName),
   ];
 
   for (const wf of catalog.workflowsByName.values()) {

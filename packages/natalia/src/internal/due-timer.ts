@@ -18,7 +18,7 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
  * case storage failed to notify it.
  *
  * Work that becomes due by time alone (a sleep ending, a retry or a delayed
- * message coming due, a lease running out) is announced by no write, so the
+ * message coming due) is announced by no write, so the
  * worker arms one timer for the earliest such time storage reports. Every
  * change is announced by a notification; `fallbackIntervalMs` only bounds
  * how late work is when one is lost. Under a virtual clock storage notifies

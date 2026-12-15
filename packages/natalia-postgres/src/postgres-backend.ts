@@ -10,6 +10,7 @@ import {
 } from "natalia/driver";
 import { childWorkflowRuntimeMethods } from "./child-workflow-runtime";
 import { dueTimeMethods } from "./due-times";
+import { workerMethods } from "./workers";
 import {
   ChannelNames,
   createBackendContext,
@@ -119,6 +120,8 @@ function createBackend<TRaw>(
     close: () => ctx.transport.close(),
 
     ...dueTimeMethods(ctx),
+
+    ...workerMethods(ctx),
 
     ...workflowQueryMethods(ctx),
     ...haltMethods(ctx),

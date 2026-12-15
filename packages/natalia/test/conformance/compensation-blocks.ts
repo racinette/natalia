@@ -495,12 +495,9 @@ export function compensationBlockScenarios(target: ConformanceTarget): void {
           throw ctx.errors.Rollback("giving up");
         },
       });
-      // A stopped engine keeps its workflow leases until they expire, so the
-      // first engine takes short ones for the second to pick the workflow up.
       const engine = new WorkflowEngine({
         ...engineOptions(driver),
         workflows: { wf },
-        leaseSeconds: 0.4,
       });
       await engine.start();
       try {

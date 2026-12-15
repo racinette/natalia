@@ -12,7 +12,8 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import { recordPendingHalt } from "./halts";
-import { jsonb, notify, now, run, secondsFromNow, timestampOrNull, timestamptz } from "./kysely";
+import { jsonb, notify, now, run, timestampOrNull, timestamptz } from "./kysely";
+import { freeOfWorkers, heldByWorker } from "./workers";
 import {
   executeOutboundCommands,
   hasWatchRelevantEvents,
@@ -42,7 +43,6 @@ type WorkflowRuntimeMethods<TRaw> = Pick<
   | "claimEligibleWorkflows"
   | "commitWorkflowBatch"
   | "releaseWorkflowLease"
-  | "renewWorkflowLease"
   | "haltWorkflow"
   | "finalizeWorkflow"
   | "applyWorkflowInbox"
@@ -91,8 +91,7 @@ export function workflowRuntimeMethods<TRaw>(
       const heldRoots = db
         .selectFrom("live")
         .select("id")
-        .where("lease_owner", "is not", null)
-        .where("lease_expires_at", ">", now);
+        .where(heldByWorker(ctx, "lease_owner"));
       return ctx.transport.transaction(async (_raw, tx) => {
         await run(
           tx,
@@ -133,7 +132,6 @@ export function workflowRuntimeMethods<TRaw>(
               status: "running",
               wake_at: now,
               lease_owner: null,
-              lease_expires_at: null,
             })
             .where("status", "=", "halted")
             .returning("id"),
@@ -163,11 +161,7 @@ export function workflowRuntimeMethods<TRaw>(
                 eb("deadline_at", "is not", null),
                 eb("deadline_at", "<=", now),
                 eb("status", "in", ["pending", "running"]),
-                eb.or([
-                  eb("lease_owner", "is", null),
-                  eb("lease_expires_at", "is", null),
-                  eb("lease_expires_at", "<=", now),
-                ]),
+                freeOfWorkers(ctx, "lease_owner"),
               ]),
             "deadline_exceeded",
             finishedAt,
@@ -196,7 +190,7 @@ export function workflowRuntimeMethods<TRaw>(
      * first, under a new lease epoch, apply the signals waiting in their
      * inboxes, and load each one's replay history.
      */
-    async claimEligibleWorkflows(definitionName, executorId, leaseSeconds, limit) {
+    async claimEligibleWorkflows(definitionName, executorId, limit) {
       if (limit <= 0) return [];
       const db = workflowDb(ctx, definitionName);
 
@@ -218,12 +212,7 @@ export function workflowRuntimeMethods<TRaw>(
                 ),
               ]),
             )
-            .where((eb) =>
-              eb.or([
-                eb("lease_expires_at", "is", null),
-                eb("lease_expires_at", "<=", now),
-              ]),
-            )
+            .where(freeOfWorkers(ctx, "lease_owner"))
             .where((eb) =>
               eb.or([eb("deadline_at", "is", null), eb("deadline_at", ">", now)]),
             )
@@ -239,7 +228,6 @@ export function workflowRuntimeMethods<TRaw>(
           status: "running",
           lease_owner: executorId,
           lease_epoch: eb("w.lease_epoch", "+", eb.lit(1)),
-          lease_expires_at: secondsFromNow(leaseSeconds),
           started_at: eb.fn.coalesce("w.started_at", now),
         }))
         .whereRef("w.id", "=", "candidates.id")
@@ -346,7 +334,7 @@ export function workflowRuntimeMethods<TRaw>(
         ctx.transport,
         db
           .updateTable("live")
-          .set({ lease_owner: null, lease_expires_at: null, wake_at: now })
+          .set({ lease_owner: null, wake_at: now })
           .where("id", "=", workflowId)
           .where("lease_epoch", "=", expectedLeaseEpoch)
           .where("lease_owner", "is not", null),
@@ -360,35 +348,16 @@ export function workflowRuntimeMethods<TRaw>(
       }
     },
 
-    async renewWorkflowLease(definitionName, workflowId, expectedLeaseEpoch, leaseSeconds) {
-      const db = workflowDb(ctx, definitionName);
-      const renewed = await run(
-        ctx.transport,
-        db
-          .updateTable("live")
-          .set({ lease_expires_at: secondsFromNow(leaseSeconds) })
-          .where("id", "=", workflowId)
-          .where("lease_epoch", "=", expectedLeaseEpoch)
-          .where("lease_owner", "is not", null),
-      );
-      return renewed.rowCount > 0;
-    },
-
     /**
      * Persist a batch of progress — state, new events, outbound commands —
-     * and keep, hand over or release the lease. Returns `false`, writing
-     * nothing, if the caller no longer holds the lease epoch.
+     * and keep or release the workflow. Returns `false`, writing nothing, if
+     * the caller no longer holds the lease epoch.
      */
     async commitWorkflowBatch(input) {
       const db = workflowDb(ctx, input.definitionName);
       const t = ctx.naming.workflowTableNames(input.definitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const leaseExpiresAt =
-          input.leaseOwner !== null && input.leaseSeconds !== null
-            ? secondsFromNow(input.leaseSeconds)
-            : timestamptz(null);
-
         const updated = await run(
           tx,
           db
@@ -396,7 +365,6 @@ export function workflowRuntimeMethods<TRaw>(
             .set({
               last_seq: input.newLastSeq,
               lease_owner: input.leaseOwner,
-              lease_expires_at: leaseExpiresAt,
               wake_at: timestamptz(input.wakeAt ? input.wakeAt : null),
               attributes: jsonb(input.attributes),
               events: jsonb(input.events),
@@ -506,7 +474,6 @@ export function workflowRuntimeMethods<TRaw>(
               status: unblocked ? "running" : "halted",
               last_seq: input.lastSeq,
               lease_owner: null,
-              lease_expires_at: null,
               wake_at: unblocked ? now : null,
               attributes: jsonb(input.attributes),
               events: jsonb(input.events),

@@ -20,9 +20,10 @@ import {
   type ConformanceTarget,
 } from "./harness";
 
-const LEASE_SECONDS = 1;
-/** Long enough that an unrenewed lease runs out more than once. */
-const OUTLASTS_LEASE_MS = 2_600;
+/** Long enough for a polling peer to look for free work many times over. */
+const LONG_RUN_MS = 800;
+/** A peer that polls and reaps lost workers this often. */
+const EAGER_PEER = { fallbackIntervalMs: 50 } as const;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -135,9 +136,9 @@ function heldClaims(driver: ConformanceDriver) {
 
 const FAST_RETRY = { maxAttempts: 5, intervalSeconds: 0.02, backoffRate: 1 } as const;
 
-export function leaseScenarios(target: ConformanceTarget): void {
-  scenarios(target, "Leases", (scenario) => {
-    scenario("a step that outlasts the lease runs once", async (driver) => {
+export function workerLivenessScenarios(target: ConformanceTarget): void {
+  scenarios(target, "Worker liveness", (scenario) => {
+    scenario("a long step held by a live engine runs once while a peer keeps polling", async (driver) => {
       let runs = 0;
       const slow = defineStep({
         name: "conf-leases-slow-step",
@@ -145,7 +146,7 @@ export function leaseScenarios(target: ConformanceTarget): void {
         result: z.number(),
         async execute() {
           runs += 1;
-          await sleep(OUTLASTS_LEASE_MS);
+          await sleep(LONG_RUN_MS);
           return runs;
         },
       });
@@ -165,9 +166,15 @@ export function leaseScenarios(target: ConformanceTarget): void {
         workflows: { workflow },
         gcIntervalSeconds: null,
         polling: NO_POLLING,
-        leaseSeconds: LEASE_SECONDS,
+      });
+      const peer = new WorkflowEngine({
+        driver,
+        workflows: { workflow },
+        gcIntervalSeconds: null,
+        polling: EAGER_PEER,
       });
       await engine.start();
+      await peer.start();
       try {
         const result = await engine.workflows.workflow.execute(
           { id: "a" },
@@ -177,10 +184,11 @@ export function leaseScenarios(target: ConformanceTarget): void {
         assert.equal(runs, 1);
       } finally {
         await engine.shutdown();
+        await peer.shutdown();
       }
     });
 
-    scenario("a workflow claimed as its engine shuts down is handed back, not held for the lease", async (driver) => {
+    scenario("a workflow claimed as its engine shuts down is handed back at once", async (driver) => {
       const workflow = defineWorkflow({
         name: "conf-leases-claimed-at-shutdown",
         args: idArgs,
@@ -197,7 +205,6 @@ export function leaseScenarios(target: ConformanceTarget): void {
           workflows: { workflow },
           gcIntervalSeconds: null,
           polling: NO_POLLING,
-          leaseSeconds: 60,
         });
       const claims = heldClaims(driver);
       const first = engineOn(claims.driver);
@@ -224,26 +231,34 @@ export function leaseScenarios(target: ConformanceTarget): void {
       }
     });
 
-    scenario("a queue handler that outlasts the lease runs once", async (driver) => {
+    scenario("a long queue handler held by a live engine runs once while a peer keeps polling", async (driver) => {
       const engine = new WorkflowEngine({
         driver,
         workflows: { enqueueSlow },
         gcIntervalSeconds: null,
         polling: NO_POLLING,
-        leaseSeconds: LEASE_SECONDS,
+      });
+      const peer = new WorkflowEngine({
+        driver,
+        workflows: { enqueueSlow },
+        gcIntervalSeconds: null,
+        polling: EAGER_PEER,
       });
       await engine.start();
+      await peer.start();
       try {
         let runs = 0;
         let finished = 0;
-        engine.queues[JOBS].registerHandler(
-          async () => {
-            runs += 1;
-            await sleep(OUTLASTS_LEASE_MS);
-            finished += 1;
-          },
-          { retryPolicy: FAST_RETRY },
-        );
+        for (const e of [engine, peer]) {
+          e.queues[JOBS].registerHandler(
+            async () => {
+              runs += 1;
+              await sleep(LONG_RUN_MS);
+              finished += 1;
+            },
+            { retryPolicy: FAST_RETRY },
+          );
+        }
         await engine.workflows.enqueueSlow.execute({ id: "a" }, { metadata: undefined });
         await eventually(() => (finished >= 1 ? true : undefined), { timeoutMs: 10_000 });
         await sleep(300);
@@ -251,28 +266,37 @@ export function leaseScenarios(target: ConformanceTarget): void {
         assert.equal(await engine.queues[JOBS].deadLetters.count(), 0);
       } finally {
         await engine.shutdown();
+        await peer.shutdown();
       }
     });
 
-    scenario("a request handler that outlasts the lease runs once", async (driver) => {
+    scenario("a long request handler held by a live engine runs once while a peer keeps polling", async (driver) => {
       const engine = new WorkflowEngine({
         driver,
         workflows: { booking },
         gcIntervalSeconds: null,
         polling: NO_POLLING,
-        leaseSeconds: LEASE_SECONDS,
+      });
+      const peer = new WorkflowEngine({
+        driver,
+        workflows: { booking },
+        gcIntervalSeconds: null,
+        polling: EAGER_PEER,
       });
       await engine.start();
+      await peer.start();
       try {
         let runs = 0;
-        engine.requests[RESERVE].registerHandler(
-          async (ctx) => {
-            runs += 1;
-            await sleep(OUTLASTS_LEASE_MS);
-            return { seat: `seat:${ctx.payload.id}` };
-          },
-          { retryPolicy: FAST_RETRY },
-        );
+        for (const e of [engine, peer]) {
+          e.requests[RESERVE].registerHandler(
+            async (ctx) => {
+              runs += 1;
+              await sleep(LONG_RUN_MS);
+              return { seat: `seat:${ctx.payload.id}` };
+            },
+            { retryPolicy: FAST_RETRY },
+          );
+        }
         const result = await engine.workflows.booking.execute(
           { id: "a", fail: false },
           { metadata: undefined },
@@ -281,34 +305,43 @@ export function leaseScenarios(target: ConformanceTarget): void {
         assert.equal(runs, 1);
       } finally {
         await engine.shutdown();
+        await peer.shutdown();
       }
     });
 
-    scenario("a request compensation that outlasts the lease runs once", async (driver) => {
+    scenario("a long request compensation held by a live engine runs once while a peer keeps polling", async (driver) => {
       const engine = new WorkflowEngine({
         driver,
         workflows: { booking },
         gcIntervalSeconds: null,
         polling: NO_POLLING,
-        leaseSeconds: LEASE_SECONDS,
+      });
+      const peer = new WorkflowEngine({
+        driver,
+        workflows: { booking },
+        gcIntervalSeconds: null,
+        polling: EAGER_PEER,
       });
       await engine.start();
+      await peer.start();
       try {
         let runs = 0;
-        engine.requests[RESERVE].registerHandler(
-          async (ctx) => ({ seat: `seat:${ctx.payload.id}` }),
-          {
-            retryPolicy: FAST_RETRY,
-            compensation: {
+        for (const e of [engine, peer]) {
+          e.requests[RESERVE].registerHandler(
+            async (ctx) => ({ seat: `seat:${ctx.payload.id}` }),
+            {
               retryPolicy: FAST_RETRY,
-              async handler() {
-                runs += 1;
-                await sleep(OUTLASTS_LEASE_MS);
-                return { released: true };
+              compensation: {
+                retryPolicy: FAST_RETRY,
+                async handler() {
+                  runs += 1;
+                  await sleep(LONG_RUN_MS);
+                  return { released: true };
+                },
               },
             },
-          },
-        );
+          );
+        }
         const result = await engine.workflows.booking.execute(
           { id: "a", fail: true },
           { metadata: undefined },
@@ -317,6 +350,7 @@ export function leaseScenarios(target: ConformanceTarget): void {
         assert.equal(runs, 1);
       } finally {
         await engine.shutdown();
+        await peer.shutdown();
       }
     });
   });

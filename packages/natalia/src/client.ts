@@ -102,6 +102,7 @@ import {
   type StorageSchemaCatalog,
   type WorkflowStartTime,
 } from "./internal/storage-backend";
+import { WorkerSession } from "./internal/worker-session";
 
 // =============================================================================
 // INTERNAL HELPERS
@@ -911,9 +912,22 @@ export abstract class AbstractWorkflowClient<
     return DEFAULT_FALLBACK_INTERVAL_MS;
   }
 
-  /** Lease length for handler claims; `undefined` keeps the worker default. */
-  protected getWorkerLeaseSeconds(): number | undefined {
-    return undefined;
+  private ownWorkerSession: WorkerSession | null = null;
+
+  /** The registration this client's workers claim work under. */
+  protected workerSession(): WorkerSession {
+    this.ownWorkerSession ??= new WorkerSession(
+      getStorageBackend(this.driver) as StorageBackend<unknown>,
+      this.getFallbackIntervalMs(),
+    );
+    return this.ownWorkerSession;
+  }
+
+  /** End the worker registration, freeing whatever is still held under it. */
+  protected async releaseWorkerSession(): Promise<void> {
+    const session = this.ownWorkerSession;
+    this.ownWorkerSession = null;
+    await session?.release();
   }
 
   protected async stopAllRegisteredWorkers(): Promise<void> {
@@ -2578,7 +2592,7 @@ export abstract class AbstractWorkflowClient<
           forwardHandler: handler,
           options,
           fallbackIntervalMs: this.getFallbackIntervalMs(),
-          leaseSeconds: this.getWorkerLeaseSeconds(),
+          session: this.workerSession(),
         });
         this.registeredWorkers.add(worker);
         return () => {
@@ -2771,7 +2785,7 @@ export abstract class AbstractWorkflowClient<
           handler,
           options,
           fallbackIntervalMs: this.getFallbackIntervalMs(),
-          leaseSeconds: this.getWorkerLeaseSeconds(),
+          session: this.workerSession(),
         });
         this.registeredWorkers.add(worker);
         return () => {
