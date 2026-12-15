@@ -97,6 +97,7 @@ import {
   type RegisteredChildWorkflowMeta,
   type RegisteredWorkflowMeta,
   type RequestManualEscalationRecord,
+  type SignalledOutcome,
   type StorageBackend,
   type StorageSchemaCatalog,
   type WorkflowStartTime,
@@ -297,6 +298,12 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
       new DOMException("The operation was aborted.", "AbortError")
     );
   }
+}
+
+function isSignalled(
+  outcome: { readonly status: string },
+): outcome is SignalledOutcome {
+  return outcome.status === "signalled";
 }
 
 async function runWatchLoop<TResult>(params: {
@@ -839,6 +846,46 @@ export abstract class AbstractWorkflowClient<
     });
   }
 
+  /**
+   * Take an operator action on a request or request compensation. One a
+   * worker holds is only `signalled` to that worker, which applies it. Outside
+   * a session, act again until the action is no longer just signalled,
+   * waking on each settlement notification and at the fallback interval,
+   * and report what `reported` makes of that outcome. Inside one nothing can
+   * be waited for, so report `whenSignalled`.
+   */
+  private async untilApplied<TOutcome extends { readonly status: string }>(params: {
+    readonly mode: ClientMode;
+    readonly runTx: TxRunner<InferSessionRaw<TDriver>>;
+    readonly act: (
+      backend: StorageBackend<InferSessionRaw<TDriver>>,
+      raw: InferSessionRaw<TDriver>,
+    ) => Promise<TOutcome | SignalledOutcome>;
+    readonly subscribe: (
+      backend: StorageBackend<InferSessionRaw<TDriver>>,
+      triggerWake: () => void,
+    ) => Promise<() => Promise<void>>;
+    readonly whenSignalled: TOutcome;
+    readonly reported: (outcome: TOutcome) => TOutcome;
+    readonly assertAvailable: () => void;
+  }): Promise<TOutcome> {
+    const first = await params.runTx(params.act);
+    if (!isSignalled(first)) return first;
+    if (params.mode !== "unbound") return params.whenSignalled;
+    const backend = getStorageBackend(this.driver) as StorageBackend<
+      InferSessionRaw<TDriver>
+    >;
+    return runWatchLoop({
+      subscribe: (triggerWake) => params.subscribe(backend, triggerWake),
+      checkOnce: async () => {
+        const outcome = await params.runTx(params.act);
+        return isSignalled(outcome) ? null : params.reported(outcome);
+      },
+      pollMs: this.getFallbackIntervalMs(),
+      assertAvailable: params.assertAvailable,
+    });
+  }
+
   protected getFallbackIntervalMs(): number {
     return DEFAULT_FALLBACK_INTERVAL_MS;
   }
@@ -895,6 +942,7 @@ export abstract class AbstractWorkflowClient<
         compReqAccessors[reqMeta.name] = this.buildRequestCompNamespace(
           reqMeta.name,
           undefined,
+          mode,
           runTx,
           assertAvailable,
         );
@@ -1089,6 +1137,7 @@ export abstract class AbstractWorkflowClient<
           workflowId: grounding.id,
           idempotencyKey: grounding.idempotencyKey,
         },
+        mode,
         runTx,
         assertAvailable,
       );
@@ -2154,6 +2203,7 @@ export abstract class AbstractWorkflowClient<
   private buildRequestCompHandle(
     requestName: string,
     lookup: { readonly compId?: string; readonly requestId?: string },
+    mode: ClientMode,
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
   ): RequestCompensationUniqueHandleExternal {
@@ -2212,15 +2262,22 @@ export abstract class AbstractWorkflowClient<
             `${requestName}.compensation.result`,
           );
         }
-        return runTx((backend, raw) =>
-          backend.skipRequestComp(
-            raw,
-            requestName,
-            lookup,
-            decodedResult,
-            true,
-          ),
-        );
+        return this.untilApplied({
+          mode,
+          runTx,
+          act: (backend, raw) =>
+            backend.skipRequestComp(raw, requestName, lookup, decodedResult, true),
+          subscribe: (backend, triggerWake) =>
+            backend.subscribeRequestCompSettlement(requestName, triggerWake),
+          whenSignalled: { status: "skipped" },
+          // Skips are applied in turn, so a skip seen settled once this
+          // one was left is this one or one before it.
+          reported: (outcome) =>
+            outcome.status === "already_terminal" && outcome.current === "skipped"
+              ? { status: "skipped" } as const
+              : outcome,
+          assertAvailable,
+        });
       },
       escalateToManual: async (escalation: unknown) => {
         assertAvailable();
@@ -2229,9 +2286,17 @@ export abstract class AbstractWorkflowClient<
           reqMeta?.compensationErrors,
           `${requestName}.compensation`,
         );
-        return runTx((backend, raw) =>
-          backend.escalateRequestCompToManual(raw, requestName, lookup, record),
-        );
+        return this.untilApplied({
+          mode,
+          runTx,
+          act: (backend, raw) =>
+            backend.escalateRequestCompToManual(raw, requestName, lookup, record),
+          subscribe: (backend, triggerWake) =>
+            backend.subscribeRequestCompSettlement(requestName, triggerWake),
+          whenSignalled: { status: "manual" },
+          reported: (outcome) => outcome,
+          assertAvailable,
+        });
       },
     };
   }
@@ -2245,6 +2310,7 @@ export abstract class AbstractWorkflowClient<
           readonly idempotencyKey?: string;
         }
       | undefined,
+    mode: ClientMode,
     runTx: TxRunner<InferSessionRaw<TDriver>>,
     assertAvailable: () => void,
   ): RequestCompensationNamespaceExternal {
@@ -2276,6 +2342,7 @@ export abstract class AbstractWorkflowClient<
         return this.buildRequestCompHandle(
           requestName,
           { compId: id },
+          mode,
           runTx,
           assertAvailable,
         );
@@ -2297,6 +2364,7 @@ export abstract class AbstractWorkflowClient<
             const handle = this.buildRequestCompHandle(
               requestName,
               { compId: item.id },
+              mode,
               runTx,
               assertAvailable,
             );
@@ -2380,15 +2448,24 @@ export abstract class AbstractWorkflowClient<
                 `${requestName}.response`,
               )
             : response;
-          return runTx((backend, raw) =>
-            backend.resolveRequest(
-              raw,
-              requestName,
-              requestId,
-              decodedResponse,
-              true,
-            ),
-          );
+          return this.untilApplied({
+            mode,
+            runTx,
+            act: (backend, raw) =>
+              backend.resolveRequest(raw, requestName, requestId, decodedResponse, true),
+            subscribe: (backend, triggerWake) =>
+              backend.subscribeRequestSettlement(requestName, (settledId) => {
+                if (!settledId || settledId === requestId) triggerWake();
+              }),
+            whenSignalled: { status: "resolved" },
+            // Resolves are applied in turn, so a request seen resolved once
+            // this one was left was resolved by it or one before it.
+            reported: (outcome) =>
+              outcome.status === "already_terminal" && outcome.current === "resolved"
+                ? { status: "resolved" } as const
+                : outcome,
+            assertAvailable,
+          });
         },
         escalateToManual: async (escalation: unknown) => {
           assertAvailable();
@@ -2397,9 +2474,19 @@ export abstract class AbstractWorkflowClient<
             reqMeta?.errors,
             requestName,
           );
-          return runTx((backend, raw) =>
-            backend.escalateRequestToManual(raw, requestName, requestId, record),
-          );
+          return this.untilApplied({
+            mode,
+            runTx,
+            act: (backend, raw) =>
+              backend.escalateRequestToManual(raw, requestName, requestId, record),
+            subscribe: (backend, triggerWake) =>
+              backend.subscribeRequestSettlement(requestName, (settledId) => {
+                if (!settledId || settledId === requestId) triggerWake();
+              }),
+            whenSignalled: { status: "manual" },
+            reported: (outcome) => outcome,
+            assertAvailable,
+          });
         },
       };
 
@@ -2407,6 +2494,7 @@ export abstract class AbstractWorkflowClient<
         handle.compensation = this.buildRequestCompHandle(
           requestName,
           { requestId },
+          mode,
           runTx,
           assertAvailable,
         );

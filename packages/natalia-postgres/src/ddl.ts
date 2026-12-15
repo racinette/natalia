@@ -446,6 +446,15 @@ CREATE TABLE IF NOT EXISTS ${q(t.compAttemptsArchive)} (
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compAttemptsArchive}_comp_idx`)} ON ${q(t.compAttemptsArchive)} (comp_id, attempt_number);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compAttemptsArchive}_finished_idx`)} ON ${q(t.compAttemptsArchive)} (finished_at);
+
+CREATE TABLE IF NOT EXISTS ${q(t.inbox)} (
+  seq         BIGSERIAL PRIMARY KEY,
+  target      TEXT NOT NULL,
+  target_id   TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  payload     JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.inbox}_target_idx`)} ON ${q(t.inbox)} (target, target_id, seq);
 `;
 }
 
@@ -845,6 +854,29 @@ export async function sweepPostgresExpiredRows(
        WHERE ctid IN (
          SELECT w.ctid FROM ${qInbox} w
          WHERE NOT EXISTS (SELECT 1 FROM ${qLive} l WHERE l.id = w.workflow_id)
+         LIMIT $1::int
+       )`,
+      [batchSize],
+    );
+    totalDeleted += res.rowCount;
+  }
+
+  // Likewise an entry for a request or compensation that settled meanwhile.
+  for (const req of catalog.requestsByName.values()) {
+    const t = naming.requestTableNames(req.name);
+    const qInbox = qualifiedTable(schemaName, t.inbox);
+    const qLive = qualifiedTable(schemaName, t.live);
+    const qCompLive = qualifiedTable(schemaName, t.compLive);
+    const res = await exec.query(
+      `DELETE FROM ${qInbox}
+       WHERE ctid IN (
+         SELECT i.ctid FROM ${qInbox} i
+         WHERE NOT EXISTS (
+             SELECT 1 FROM ${qLive} l WHERE i.target = 'request' AND l.id = i.target_id
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM ${qCompLive} c WHERE i.target = 'comp' AND c.id = i.target_id
+           )
          LIMIT $1::int
        )`,
       [batchSize],

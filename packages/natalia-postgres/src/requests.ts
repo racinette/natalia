@@ -39,6 +39,13 @@ import {
   type TableBranchSelection,
   type TableColumnMap,
 } from "./predicate-compiler";
+import {
+  lockHeldRequest,
+  lockLiveRequest,
+  queueSignal,
+  takeSignals,
+  type RequestSignal,
+} from "./request-inbox";
 import { requestDb, type RequestTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { quotePgIdentifier } from "./table-names";
@@ -57,6 +64,7 @@ type RequestMethods<TRaw> = Pick<
   | "claimEligibleRequests"
   | "completeRequestAttempt"
   | "endRequestAttempt"
+  | "applyRequestInbox"
   | "renewRequestClaim"
   | "cancelRequest"
   | "resolveRequest"
@@ -500,6 +508,220 @@ async function archiveRequestAttempts(
 const REQUEST_ATTEMPT_ROW = ["request_id", "manual", ...ATTEMPT_ROW_COLUMNS] as const;
 
 /**
+ * Archive the live request `requestId` as cancelled or resolved, ending its
+ * running attempt as cancelled, and tell its handler and those waiting on it;
+ * a resolve also wakes its workflow. Returns the archived row, or nothing if
+ * the request is not live.
+ */
+async function settleRequest<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  requestId: string,
+  outcome: RequestOutcome,
+  finishedAt: RawBuilder<Date> = now,
+) {
+  const db = requestDb(ctx, requestName);
+  const moved = await run(exec, archiveRequest(db, requestId, null, finishedAt, outcome));
+  const request = moved.rows[0];
+  if (!request) return undefined;
+  await archiveRequestAttempts(
+    exec,
+    db,
+    requestId,
+    finishedAt,
+    outcome.status === "resolved"
+      ? { status: "cancelled", cancelReason: "resolved" }
+      : { status: "cancelled", cancelReason: "request_cancelled" },
+  );
+  if (outcome.status === "resolved") {
+    await wakeOwningWorkflowForRequest(
+      ctx,
+      exec,
+      request.workflow_definition,
+      request.workflow_id,
+    );
+  }
+  await notify(exec, ctx.channels.request("ntra", requestName), requestId);
+  await notify(exec, ctx.channels.request("ntrs", requestName), requestId);
+  return request;
+}
+
+/**
+ * Hand the live request `requestId` to manual handling, ending its running
+ * attempt as cancelled, and tell its handler and those waiting on it. An
+ * already-manual request keeps its first escalation.
+ */
+async function escalateRequest<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  requestId: string,
+  escalation: RequestEscalation,
+): Promise<void> {
+  const db = requestDb(ctx, requestName);
+  const updated = await run(
+    exec,
+    db
+      .updateTable("live")
+      .set((eb) => ({
+        status: "manual",
+        lease_owner: null,
+        lease_expires_at: null,
+        manual_at: eb.fn.coalesce("manual_at", now),
+        escalation: jsonb(escalation),
+      }))
+      .where("id", "=", requestId)
+      .where("status", "!=", "manual")
+      .returning("id"),
+  );
+  if (updated.rowCount === 0) return;
+  await run(
+    exec,
+    db
+      .updateTable("attempts_live")
+      .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
+      .where("request_id", "=", requestId)
+      .where("status", "=", "running"),
+  );
+  await notify(exec, ctx.channels.request("ntra", requestName), requestId);
+  await notify(exec, ctx.channels.request("ntrs", requestName), requestId);
+}
+
+/**
+ * Apply `signals` to the live request `requestId`, locked by the caller, in
+ * order. Returns whether one of them settled it.
+ */
+async function applyRequestSignals<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  requestId: string,
+  signals: readonly RequestSignal[],
+  finishedAt: RawBuilder<Date> = now,
+): Promise<boolean> {
+  for (const signal of signals) {
+    if (signal.kind === "escalate") {
+      await escalateRequest(ctx, exec, requestName, requestId, signal.escalation);
+      continue;
+    }
+    await settleRequest(
+      ctx,
+      exec,
+      requestName,
+      requestId,
+      signal.kind === "cancel"
+        ? { status: "cancelled", reason: signal.reason }
+        : {
+            status: "resolved",
+            response: signal.response,
+            responseDefined: signal.responseDefined,
+          },
+      finishedAt,
+    );
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Take an outsider's action on a request: lock it, and leave the action for
+ * the worker holding it, if one does (`signalled`); otherwise apply what a
+ * lost holder left behind and then the action itself. Resolves `settled`
+ * when the request was settled already or by what was left behind, and
+ * `applied` when the action was applied.
+ */
+async function actOnRequest<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  requestId: string,
+  signal: RequestSignal,
+): Promise<{ readonly status: "signalled" | "settled" } | {
+  readonly status: "applied";
+  readonly attemptCount: number;
+}> {
+  const db = requestDb(ctx, requestName);
+  const request = await lockLiveRequest(exec, db, requestId);
+  if (!request) return { status: "settled" };
+  if (request.held) {
+    await queueSignal(ctx, exec, requestName, "request", requestId, signal);
+    return { status: "signalled" };
+  }
+  const leftBehind = await takeSignals<RequestSignal>(exec, db, "request", requestId);
+  if (await applyRequestSignals(ctx, exec, requestName, requestId, leftBehind)) {
+    return { status: "settled" };
+  }
+  await applyRequestSignals(ctx, exec, requestName, requestId, [signal]);
+  return { status: "applied", attemptCount: Number(request.attempt_count) };
+}
+
+/**
+ * Apply what lost holders left for up to `limit` requests whose lease ran
+ * out, ending the attempts they abandoned first.
+ */
+async function applyStrandedRequestSignals<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  limit: number,
+): Promise<void> {
+  const db = requestDb(ctx, requestName);
+  const stranded = await run(
+    exec,
+    db
+      .selectFrom("live")
+      .select("id")
+      .where("status", "=", "claimed")
+      .where("lease_expires_at", "<=", now)
+      .where(({ exists, selectFrom }) =>
+        exists(
+          selectFrom("inbox")
+            .select("seq")
+            .where("inbox.target", "=", "request")
+            .whereRef("inbox.target_id", "=", "live.id"),
+        ),
+      )
+      .limit(limit)
+      .forUpdate()
+      .skipLocked(),
+  );
+  for (const { id } of stranded.rows) {
+    await run(
+      exec,
+      db
+        .updateTable("attempts_live")
+        .set(attemptEndingColumns({ status: "interrupted", interruption: "lease_expired" }))
+        .where("request_id", "=", id)
+        .where("status", "=", "running"),
+    );
+    await applyRequestSignals(
+      ctx,
+      exec,
+      requestName,
+      id,
+      await takeSignals<RequestSignal>(exec, db, "request", id),
+    );
+  }
+}
+
+/** How a request that is no longer live settled, for an operator. */
+async function settledRequestStatus(
+  exec: SqlExecutor,
+  db: Kysely<RequestTables>,
+  requestId: string,
+) {
+  const arch = await run(exec, archivedRequestStatus(db, requestId));
+  if (arch.rows[0]) {
+    return {
+      status: "already_terminal",
+      current: arch.rows[0].status as "resolved" | "cancelled",
+    } as const;
+  }
+  return { status: "not_found" } as const;
+}
+
+/**
  * Cancel every live request owned by the root workflow `workflowId` as
  * `workflow_ended` and tell its handler to abort. Only request tables that exist are searched:
  * a client may register definitions no engine has provisioned yet.
@@ -531,17 +753,18 @@ export async function cancelRequestsOwnedBy<TRaw>(
       tx,
       db.selectFrom("live").select("id").where("workflow_id", "=", workflowId),
     );
+    const cancel = { kind: "cancel", reason: "workflow_ended" } as const;
     for (const { id } of owned.rows) {
-      await run(
-        tx,
-        archiveRequest(db, id, null, finishedAt, {
-          status: "cancelled",
-          reason: "workflow_ended",
-        }),
-      );
-      await archiveRequestAttempts(tx, db, id, finishedAt, { status: "cancelled", cancelReason: "request_cancelled" });
-      await notify(tx, ctx.channels.request("ntra", requestName), id);
-      await notify(tx, ctx.channels.request("ntrs", requestName), id);
+      const request = await lockLiveRequest(tx, db, id);
+      if (!request) continue;
+      if (request.held) {
+        await queueSignal(ctx, tx, requestName, "request", id, cancel);
+        continue;
+      }
+      await applyRequestSignals(ctx, tx, requestName, id, [
+        ...(await takeSignals<RequestSignal>(tx, db, "request", id)),
+        cancel,
+      ], finishedAt);
     }
   }
 }
@@ -823,6 +1046,7 @@ export function requestMethods<TRaw>(
         ]);
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        await applyStrandedRequestSignals(ctx, tx, requestName, limit);
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
@@ -906,6 +1130,12 @@ export function requestMethods<TRaw>(
       const db = requestDb(ctx, requestName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        if (!(await lockHeldRequest(tx, db, requestId, attemptNumber))) return false;
+        const left = await takeSignals<RequestSignal>(tx, db, "request", requestId);
+        if (left.length > 0) {
+          await applyRequestSignals(ctx, tx, requestName, requestId, left);
+          return false;
+        }
         const finishedAt = now;
         const moved = await run(
           tx,
@@ -981,6 +1211,14 @@ export function requestMethods<TRaw>(
         .where("status", "=", "running");
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        if (!(await lockHeldRequest(tx, db, input.requestId, input.attemptNumber))) {
+          return false;
+        }
+        const left = await takeSignals<RequestSignal>(tx, db, "request", input.requestId);
+        if (left.length > 0) {
+          await applyRequestSignals(ctx, tx, input.requestName, input.requestId, left);
+          return false;
+        }
         const released = await run(tx, release);
         if (released.rowCount === 0) return false;
         await run(tx, endAttempt);
@@ -992,31 +1230,33 @@ export function requestMethods<TRaw>(
       });
     },
 
+    async applyRequestInbox(requestName, requestId, attemptNumber) {
+      const db = requestDb(ctx, requestName);
+      return ctx.transport.transaction(async (_raw, tx) => {
+        if (!(await lockHeldRequest(tx, db, requestId, attemptNumber))) return false;
+        const left = await takeSignals<RequestSignal>(tx, db, "request", requestId);
+        if (left.length === 0) return true;
+        await applyRequestSignals(ctx, tx, requestName, requestId, left);
+        return false;
+      });
+    },
+
     /**
-     * Archive a live request as cancelled and tell its handler to abort.
-     * Otherwise report how the request had already settled.
+     * Archive a live request as cancelled and tell its handler to abort; a
+     * held one is left the cancel. Otherwise report how the request had
+     * already settled.
      */
     async cancelRequest(requestName, requestId, reason) {
       const db = requestDb(ctx, requestName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const finishedAt = now;
-        const moved = await run(
-          tx,
-          archiveRequest(db, requestId, null, finishedAt, {
-            status: "cancelled",
-            reason,
-          }),
-        );
-
-        if (moved.rows[0]) {
-          await archiveRequestAttempts(tx, db, requestId, finishedAt, { status: "cancelled", cancelReason: "request_cancelled" });
-          await notify(tx, ctx.channels.request("ntra", requestName), requestId);
-          await notify(tx, ctx.channels.request("ntrs", requestName), requestId);
-          return {
-            status: "cancelled",
-            attemptCount: Number(moved.rows[0].attempt_count),
-          };
+        const taken = await actOnRequest(ctx, tx, requestName, requestId, {
+          kind: "cancel",
+          reason,
+        });
+        if (taken.status === "signalled") return { status: "signalled" };
+        if (taken.status === "applied") {
+          return { status: "cancelled", attemptCount: taken.attemptCount };
         }
 
         const arch = await run(tx, archivedRequestState(db, requestId));
@@ -1043,103 +1283,39 @@ export function requestMethods<TRaw>(
 
     /**
      * Archive a live request as resolved with an operator-supplied response,
-     * whatever state it is in, and wake the workflow waiting on it.
+     * whatever state it is in, and wake the workflow waiting on it; a held
+     * one is left the resolve.
      */
     async resolveRequest(raw, requestName, requestId, response, responseDefined) {
-      const exec = ctx.execFor(raw);
       const db = requestDb(ctx, requestName);
-      const finishedAt = now;
-
-      const moved = await run(
-        exec,
-        archiveRequest(db, requestId, null, finishedAt, {
-          status: "resolved",
+      return ctx.atomic(raw, async (exec) => {
+        const taken = await actOnRequest(ctx, exec, requestName, requestId, {
+          kind: "resolve",
           response,
           responseDefined,
-        }),
-      );
-
-      const request = moved.rows[0];
-      if (request) {
-        await archiveRequestAttempts(exec, db, requestId, finishedAt, { status: "cancelled", cancelReason: "resolved" });
-        await wakeOwningWorkflowForRequest(
-          ctx,
-          exec,
-          request.workflow_definition,
-          request.workflow_id,
-        );
-        await notify(exec, ctx.channels.request("ntra", requestName), requestId);
-        await notify(exec, ctx.channels.request("ntrs", requestName), requestId);
-        return { status: "resolved" };
-      }
-
-      const arch = await run(exec, archivedRequestStatus(db, requestId));
-      if (arch.rows[0]) {
-        return {
-          status: "already_terminal",
-          current: arch.rows[0].status as "resolved" | "cancelled",
-        };
-      }
-      return { status: "not_found" };
+        });
+        if (taken.status === "signalled") return { status: "signalled" };
+        if (taken.status === "applied") return { status: "resolved" };
+        return settledRequestStatus(exec, db, requestId);
+      });
     },
 
     /**
      * Hand a live request over to manual handling, recording the operator's
-     * escalation on it, and tell its handler to abort.
+     * escalation on it, and tell its handler to abort; a held one is left
+     * the escalation. An already-manual request keeps its first escalation.
      */
     async escalateRequestToManual(raw, requestName, requestId, escalation) {
-      const exec = ctx.execFor(raw);
       const db = requestDb(ctx, requestName);
-
-      const updated = await run(
-        exec,
-        db
-          .updateTable("live")
-          .set((eb) => ({
-            status: "manual",
-            lease_owner: null,
-            lease_expires_at: null,
-            manual_at: eb.fn.coalesce("manual_at", now),
-            escalation: jsonb(operatorEscalation(escalation)),
-          }))
-          .where("id", "=", requestId)
-          .where("status", "!=", "manual")
-          .returning("attempt_count"),
-      );
-
-      if (updated.rows[0]) {
-        await run(
-          exec,
-          db
-            .updateTable("attempts_live")
-            .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
-            .where("request_id", "=", requestId)
-            .where("status", "=", "running"),
-        );
-
-        await notify(exec, ctx.channels.request("ntra", requestName), requestId);
-        return { status: "manual" };
-      }
-
-      // An already-manual request keeps its first escalation.
-      const manual = await run(
-        exec,
-        db
-          .selectFrom("live")
-          .select("id")
-          .where("id", "=", requestId)
-          .where("status", "=", "manual"),
-      );
-      if (manual.rows[0]) return { status: "manual" };
-
-      const arch = await run(exec, archivedRequestStatus(db, requestId));
-      if (arch.rows[0]) {
-        return {
-          status: "already_terminal",
-          current: arch.rows[0].status as "resolved" | "cancelled",
-        };
-      }
-      return { status: "not_found" };
+      return ctx.atomic(raw, async (exec) => {
+        const taken = await actOnRequest(ctx, exec, requestName, requestId, {
+          kind: "escalate",
+          escalation: operatorEscalation(escalation),
+        });
+        if (taken.status === "signalled") return { status: "signalled" };
+        if (taken.status === "applied") return { status: "manual" };
+        return settledRequestStatus(exec, db, requestId);
+      });
     },
 
     subscribeRequestNotify(requestName, callback) {

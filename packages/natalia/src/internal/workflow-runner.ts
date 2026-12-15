@@ -65,6 +65,7 @@ import {
 } from "./standard-schema";
 import type {
   ClaimedWorkflowSnapshot,
+  RequestCancelResult,
   StorageBackend,
   TryPopChannelAndCommitInput,
   TryPopChannelAndCommitResult,
@@ -1306,6 +1307,66 @@ async function executeWorkflowInstance<TRaw>(
   ]);
   let activeScopeDepth = params.inScopeContext ? 1 : 0;
 
+  /**
+   * Cancel a request and report how it settled. A worker holding it applies
+   * the cancel itself: wait until it has, asking again on each settlement of
+   * the request and at the fallback interval, which also catches a holder
+   * that is gone.
+   */
+  const cancelRequestSettled = async (
+    requestName: string,
+    requestId: string,
+    reason: RequestCancellationReason,
+  ): Promise<RequestCancelResult> => {
+    const first = await backend.cancelRequest(requestName, requestId, reason);
+    if (first.status !== "signalled") return first;
+
+    let wakeSeq = 0;
+    let wakeResolve: (() => void) | null = null;
+    const unsub = await backend.subscribeRequestSettlement(requestName, (settledId) => {
+      if (settledId && settledId !== requestId) return;
+      wakeSeq += 1;
+      const resolve = wakeResolve;
+      wakeResolve = null;
+      resolve?.();
+    });
+    try {
+      for (;;) {
+        const seenWakeSeq = wakeSeq;
+        const outcome = await backend.cancelRequest(requestName, requestId, reason);
+        if (outcome.status !== "signalled") return outcome;
+        if (wakeSeq !== seenWakeSeq) continue;
+        await new Promise<void>((resolve, reject) => {
+          const timer: ClockTimerHandle | null = clock.isVirtual
+            ? null
+            : clock.setTimeout(() => {
+                cleanup();
+                resolve();
+              }, Math.max(20, fallbackIntervalMs));
+          const onAbort = () => {
+            cleanup();
+            reject(new WorkflowYieldSignal("fenced_or_aborted"));
+          };
+          const cleanup = () => {
+            timer?.cancel();
+            abortSignal.removeEventListener("abort", onAbort);
+            if (wakeResolve === onNotify) wakeResolve = null;
+          };
+          const onNotify = () => {
+            cleanup();
+            resolve();
+          };
+          wakeResolve = onNotify;
+          abortSignal.addEventListener("abort", onAbort, { once: true });
+          // An abort that came before the listeners were added fires no event.
+          if (abortSignal.aborted) onAbort();
+        });
+      }
+    } finally {
+      await unsub();
+    }
+  };
+
   const isRoot = adapter.instanceKind === "root";
   const isChild = adapter.instanceKind === "child";
   const isComp = adapter.instanceKind === "comp";
@@ -2040,7 +2101,7 @@ async function executeWorkflowInstance<TRaw>(
   const cancelAllLiveRequestsForWorkflowEnd = async (): Promise<void> => {
     for (const [reqId, info] of [...liveRequestsToCancel.entries()]) {
       liveRequestsToCancel.delete(reqId);
-      const cancelRes = await backend.cancelRequest(
+      const cancelRes = await cancelRequestSettled(
         info.reqName,
         info.requestId,
         "workflow_ended",
@@ -2077,7 +2138,7 @@ async function executeWorkflowInstance<TRaw>(
         await runStepCompensation(entry);
       } else if (entry.kind === "request") {
         if (entry.status === "in_flight") {
-          const cancelRes = await backend.cancelRequest(
+          const cancelRes = await cancelRequestSettled(
             entry.reqDef.name,
             entry.requestId,
             "workflow_ended",
@@ -3803,7 +3864,7 @@ async function executeWorkflowInstance<TRaw>(
                   state.status === "cancelled" ||
                   (deadlineMs !== null && clock.now() >= deadlineMs)
                 ) {
-                  const cancelRes = await backend.cancelRequest(
+                  const cancelRes = await cancelRequestSettled(
                     reqDef.name,
                     requestId,
                     "timeout",
@@ -3995,7 +4056,7 @@ async function executeWorkflowInstance<TRaw>(
                 await execPromise.catch(() => undefined);
               }
               liveRequestsToCancel.delete(requestId);
-              const cancelRes = await backend.cancelRequest(
+              const cancelRes = await cancelRequestSettled(
                 reqDef.name,
                 requestId,
                 "scope_exit",

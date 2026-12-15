@@ -459,6 +459,42 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("an operator's resolve of a request a crashed engine held is applied by the engine that takes the request over", async (driver) => {
+      const log = newLog();
+      await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
+        const claimed = deferred<void>();
+        a.requests[RESERVE].registerHandler(async (ctx) => {
+          claimed.resolve();
+          await log.hold.promise;
+          return { seat: `late:${ctx.payload.id}` };
+        });
+        await a.workflows.booking.start({ id: "o", fail: false }, { metadata: undefined });
+        await claimed.promise;
+        await crashA();
+
+        // The request is still held, by an engine that is gone: the resolve
+        // waits in its inbox until the lease runs out and B claims it.
+        const b = await startB();
+        const request = await reserveRequest(b, "o");
+        const resolving = request.resolve({ seat: "operator" });
+        let handledByB = false;
+        b.requests[RESERVE].registerHandler(async () => {
+          handledByB = true;
+          return { seat: "b" };
+        });
+
+        assert.deepEqual(await resolving, { status: "resolved" });
+        const result = await b.workflows.booking
+          .get({ id: "o" })
+          .wait({ signal: AbortSignal.timeout(RECOVERY_MS) });
+        assert.deepEqual(result, { ok: true, status: "completed", data: { seat: "operator" } });
+        assert.equal(handledByB, false);
+        assert.deepEqual(summaries(await request.attempts.find({ fields: SUMMARY })), [
+          { attemptNumber: 1, ...ABANDONED },
+        ]);
+      });
+    });
+
     scenario("another engine runs a crashed engine's request compensation after its lease", async (driver) => {
       const log = newLog();
       await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {

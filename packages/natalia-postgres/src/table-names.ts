@@ -92,6 +92,7 @@ export interface RequestTableNames {
   readonly compArchive: string;
   readonly compAttemptsLive: string;
   readonly compAttemptsArchive: string;
+  readonly inbox: string;
 }
 
 export interface TopicTableNames {
@@ -245,6 +246,7 @@ export class TableNaming {
       compArchive: `${base}_comp_archive`,
       compAttemptsLive: `${base}_comp_attempts_live`,
       compAttemptsArchive: `${base}_comp_attempts_archive`,
+      inbox: `${base}_inbox`,
     };
   }
 

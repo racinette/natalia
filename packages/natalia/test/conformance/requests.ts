@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
+import {
+  STORAGE_BACKEND_SYMBOL,
+  getStorageBackend,
+  type StorageBackend,
+} from "../../src/internal/storage-backend";
 import { eq } from "../../src/search";
-import { eventually, scenarios, type ConformanceTarget } from "./harness";
+import {
+  eventually,
+  scenarios,
+  type ConformanceDriver,
+  type ConformanceTarget,
+} from "./harness";
 import { requestCompensationScenarios } from "./request-compensations";
 import {
   APPROVE,
@@ -12,6 +22,44 @@ import {
   withEngine,
 } from "./request-fixtures";
 import { requestLifecycleScenarios } from "./request-lifecycle";
+import { gate } from "./workflows-support";
+
+/**
+ * A view of `driver` whose request workers are never told to abort, so an
+ * attempt only learns of an operator's action when it ends; `signalled`
+ * settles once an operator's resolve was left for a worker holding the
+ * request.
+ */
+function deafToRequestAborts(driver: ConformanceDriver) {
+  const backend = getStorageBackend(driver);
+  const signalled = gate();
+  const deaf = new Proxy(backend, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") return value;
+      const method = value as (...args: unknown[]) => Promise<unknown>;
+      if (property === "subscribeRequestAbort") {
+        return async () => async () => undefined;
+      }
+      if (property === "resolveRequest") {
+        return async (...args: unknown[]) => {
+          const outcome = (await method.apply(target, args)) as { status: string };
+          if (outcome.status === "signalled") signalled.open();
+          return outcome;
+        };
+      }
+      return value;
+    },
+  }) as StorageBackend<unknown>;
+  const view = new Proxy(driver, {
+    get(target, property, receiver) {
+      if (property === STORAGE_BACKEND_SYMBOL) return deaf;
+      if (property === "close") return async () => undefined;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  return { driver: view, signalled: signalled.opened };
+}
 
 export function requestScenarios(target: ConformanceTarget): void {
   scenarios(target, "Requests", (scenario) => {
@@ -570,6 +618,64 @@ export function requestScenarios(target: ConformanceTarget): void {
         await eventually(() => (aborted ? true : undefined));
         const result = await handle.wait();
         assert.equal(result.ok && result.data.code, "by-operator");
+        const attempt = await request.attempts.get(1).fetchRow();
+        assert.equal(attempt?.status, "cancelled");
+        assert.equal(attempt?.cancelReason, "resolved");
+      });
+    });
+
+    scenario("an operator session's resolve of a request a handler is running takes effect once the session commits", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        let aborted = false;
+        engine.requests[APPROVE].registerHandler(async (ctx) => {
+          ctx.signal.addEventListener("abort", () => {
+            aborted = true;
+          });
+          return untilAborted(ctx.signal);
+        });
+        const { handle } = await engine.workflows.approvalWorkflow.start(
+          { key: "session-held" },
+          NO_METADATA,
+        );
+        const request = await approveRequestInStatus(engine, "session-held", "claimed");
+
+        // The worker running the handler applies the resolve, so the session
+        // reports it as taken without waiting for that.
+        const outcome = await engine.session((s) =>
+          s.requests[APPROVE].get(request.id).resolve({ code: "from-session" }),
+        );
+        assert.deepEqual(outcome, { status: "resolved" });
+
+        const result = await handle.wait();
+        assert.equal(result.ok && result.data.code, "from-session");
+        await eventually(() => (aborted ? true : undefined));
+        const attempt = await request.attempts.get(1).fetchRow();
+        assert.equal(attempt?.status, "cancelled");
+        assert.equal(attempt?.cancelReason, "resolved");
+      });
+    });
+
+    scenario("a handler that returns after an operator resolved its request settles it with the operator's response", async (driver) => {
+      const view = deafToRequestAborts(driver);
+      await withEngine(view.driver, async (engine) => {
+        const finish = gate();
+        engine.requests[APPROVE].registerHandler(async () => {
+          await finish.opened;
+          return { code: "from-handler" };
+        });
+        const { handle } = await engine.workflows.approvalWorkflow.start(
+          { key: "late-handler" },
+          NO_METADATA,
+        );
+        const request = await approveRequestInStatus(engine, "late-handler", "claimed");
+
+        const resolving = request.resolve({ code: "from-operator" });
+        await view.signalled;
+        finish.open();
+
+        assert.deepEqual(await resolving, { status: "resolved" });
+        const result = await handle.wait();
+        assert.equal(result.ok && result.data.code, "from-operator");
         const attempt = await request.attempts.get(1).fetchRow();
         assert.equal(attempt?.status, "cancelled");
         assert.equal(attempt?.cancelReason, "resolved");

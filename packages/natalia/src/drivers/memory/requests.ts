@@ -57,6 +57,7 @@ type RequestOpName =
   | "completeRequestAttempt"
   | "renewRequestClaim"
   | "endRequestAttempt"
+  | "applyRequestInbox"
   | "cancelRequest"
   | "resolveRequest"
   | "escalateRequestToManual"
@@ -69,6 +70,7 @@ type RequestOpName =
   | "completeRequestCompAttempt"
   | "renewRequestCompClaim"
   | "endRequestCompAttempt"
+  | "applyRequestCompInbox"
   | "skipRequestComp"
   | "escalateRequestCompToManual"
   | "subscribeRequestCompNotify"
@@ -143,6 +145,17 @@ interface AttemptRecord extends StoredAttemptColumns {
 /** Attempts grouped by owner id (request id, or compensation id). */
 type AttemptTable = Map<string, AttemptRecord[]>;
 
+/** What an outsider left for the worker holding a request. */
+type RequestSignal =
+  | { readonly kind: "cancel"; readonly reason: RequestCancellationReason }
+  | { readonly kind: "resolve"; readonly response: unknown; readonly responseDefined: boolean }
+  | { readonly kind: "escalate"; readonly escalation: RequestEscalation };
+
+/** What an outsider left for the worker holding a request compensation. */
+type CompSignal =
+  | { readonly kind: "skip"; readonly result: unknown; readonly resultDefined: boolean }
+  | { readonly kind: "escalate"; readonly escalation: RequestEscalation };
+
 interface RequestTables {
   live: Map<string, RequestRecord>;
   archive: Map<string, RequestRecord>;
@@ -154,6 +167,10 @@ interface RequestTables {
   compIdByRequest: Map<string, string>;
   compAttemptsLive: AttemptTable;
   compAttemptsArchive: AttemptTable;
+  /** Signals for held requests, by request id, in arrival order. */
+  inbox: Map<string, RequestSignal[]>;
+  /** Signals for held compensations, by compensation id, in arrival order. */
+  compInbox: Map<string, CompSignal[]>;
 }
 
 type CompLookup = { readonly compId?: string; readonly requestId?: string };
@@ -186,6 +203,8 @@ function tablesOf(store: MemoryStore, requestName: string): RequestTables {
       compIdByRequest: new Map(),
       compAttemptsLive: new Map(),
       compAttemptsArchive: new Map(),
+      inbox: new Map(),
+      compInbox: new Map(),
     };
     all.set(requestName, t);
   }
@@ -458,6 +477,7 @@ function archiveRequest(
 ): void {
   endRunningAttempt(t.attemptsLive, r.id, runningAttempt, finishedAt);
   t.live.delete(r.id);
+  t.inbox.delete(r.id);
   r.finishedAt = finishedAt;
   r.leaseOwner = null;
   r.leaseExpiresAt = null;
@@ -491,6 +511,7 @@ function archiveComp(
 ): void {
   endRunningAttempt(t.compAttemptsLive, c.id, runningAttempt, finishedAt);
   t.compLive.delete(c.id);
+  t.compInbox.delete(c.id);
   c.finishedAt = finishedAt;
   c.leaseOwner = null;
   c.leaseExpiresAt = null;
@@ -517,6 +538,198 @@ function wakeOwningWorkflow(
 }
 
 // =============================================================================
+// INBOXES
+//
+// A worker holding a request or compensation is the only one that changes
+// it. An outsider's cancel, resolve, skip or escalation of a held row waits
+// in the row's inbox until its holder applies it; one nobody holds is
+// applied by the outsider, after anything a lost holder left behind.
+// =============================================================================
+
+function requestHeld(r: RequestRecord, now: number): boolean {
+  return r.status === "claimed" && r.leaseExpiresAt !== null && r.leaseExpiresAt > now;
+}
+
+function compHeld(c: RequestCompRecord, now: number): boolean {
+  return c.status === "running" && c.leaseExpiresAt !== null && c.leaseExpiresAt > now;
+}
+
+/** Leave `signal` for the holder of `id`, unless one of its kind already waits. */
+function queueSignal<T extends { readonly kind: string }>(
+  inbox: Map<string, T[]>,
+  id: string,
+  signal: T,
+): void {
+  const list = inbox.get(id) ?? [];
+  if (!list.some((queued) => queued.kind === signal.kind)) list.push(jsonClone(signal));
+  inbox.set(id, list);
+}
+
+function takeSignals<T>(inbox: Map<string, T[]>, id: string): T[] {
+  const list = inbox.get(id) ?? [];
+  inbox.delete(id);
+  return list;
+}
+
+/** Archive a live request as cancelled or resolved and tell its handler and waiters. */
+function settleRequest(
+  store: MemoryStore,
+  requestName: string,
+  t: RequestTables,
+  r: RequestRecord,
+  outcome:
+    | { readonly status: "resolved"; readonly response: unknown; readonly responseDefined: boolean }
+    | { readonly status: "cancelled"; readonly reason: RequestCancellationReason },
+): void {
+  archiveRequest(
+    t,
+    r,
+    store.nowMs(),
+    outcome,
+    outcome.status === "resolved"
+      ? { status: "cancelled", cancelReason: "resolved" }
+      : { status: "cancelled", cancelReason: "request_cancelled" },
+  );
+  if (outcome.status === "resolved") {
+    wakeOwningWorkflow(store, r.workflowDefinition, r.workflowId);
+  }
+  store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
+  store.notify(MEMORY_CHANNELS.requestSettlement(requestName), r.id);
+}
+
+/** Hand a live request to manual handling; an already-manual one keeps its escalation. */
+function escalateRequest(
+  store: MemoryStore,
+  requestName: string,
+  t: RequestTables,
+  r: RequestRecord,
+  escalation: RequestEscalation,
+): void {
+  if (r.status === "manual") return;
+  const now = store.nowMs();
+  r.status = "manual";
+  r.leaseOwner = null;
+  r.leaseExpiresAt = null;
+  r.manualAt ??= now;
+  r.escalation = jsonClone(escalation);
+  endRunningAttempt(t.attemptsLive, r.id, { status: "cancelled", cancelReason: "escalated" }, now);
+  store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
+  store.notify(MEMORY_CHANNELS.requestSettlement(requestName), r.id);
+}
+
+/** Apply `signals` to a live request in order; returns whether one settled it. */
+function applyRequestSignals(
+  store: MemoryStore,
+  requestName: string,
+  t: RequestTables,
+  r: RequestRecord,
+  signals: readonly RequestSignal[],
+): boolean {
+  for (const signal of signals) {
+    if (signal.kind === "escalate") {
+      escalateRequest(store, requestName, t, r, signal.escalation);
+      continue;
+    }
+    settleRequest(
+      store,
+      requestName,
+      t,
+      r,
+      signal.kind === "cancel"
+        ? { status: "cancelled", reason: signal.reason }
+        : {
+            status: "resolved",
+            response: signal.response,
+            responseDefined: signal.responseDefined,
+          },
+    );
+    return true;
+  }
+  return false;
+}
+
+/** Archive a live compensation as skipped and tell its handler and waiters. */
+function skipComp(
+  store: MemoryStore,
+  requestName: string,
+  t: RequestTables,
+  c: RequestCompRecord,
+  result: unknown,
+  resultDefined: boolean,
+): void {
+  archiveComp(t, c, store.nowMs(), "skipped", result, resultDefined, {
+    status: "cancelled",
+    cancelReason: "skipped",
+  });
+  wakeOwningWorkflow(store, c.workflowDefinition, c.workflowId);
+  store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), c.id);
+  store.notify(MEMORY_CHANNELS.requestCompSettlement(requestName), c.id);
+}
+
+/** Hand a live compensation to manual handling; an already-manual one keeps its escalation. */
+function escalateComp(
+  store: MemoryStore,
+  requestName: string,
+  t: RequestTables,
+  c: RequestCompRecord,
+  escalation: RequestEscalation,
+): void {
+  if (c.status === "manual") return;
+  const now = store.nowMs();
+  c.status = "manual";
+  c.leaseOwner = null;
+  c.leaseExpiresAt = null;
+  c.manualAt ??= now;
+  c.escalation = jsonClone(escalation);
+  endRunningAttempt(t.compAttemptsLive, c.id, { status: "cancelled", cancelReason: "escalated" }, now);
+  store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), c.id);
+  store.notify(MEMORY_CHANNELS.requestCompSettlement(requestName), c.id);
+}
+
+/** Apply `signals` to a live compensation in order; returns whether one settled it. */
+function applyCompSignals(
+  store: MemoryStore,
+  requestName: string,
+  t: RequestTables,
+  c: RequestCompRecord,
+  signals: readonly CompSignal[],
+): boolean {
+  for (const signal of signals) {
+    if (signal.kind === "escalate") {
+      escalateComp(store, requestName, t, c, signal.escalation);
+      continue;
+    }
+    skipComp(store, requestName, t, c, signal.result, signal.resultDefined);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Apply what lost holders left for requests and compensations whose lease ran
+ * out, ending the attempts they abandoned first.
+ */
+function applyStrandedSignals(
+  store: MemoryStore,
+  requestName: string,
+  t: RequestTables,
+  now: number,
+): void {
+  for (const id of [...t.inbox.keys()]) {
+    const r = t.live.get(id);
+    if (!r || requestHeld(r, now)) continue;
+    endRunningAttempt(t.attemptsLive, id, { status: "interrupted", interruption: "lease_expired" }, now);
+    applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, id));
+  }
+  for (const id of [...t.compInbox.keys()]) {
+    const c = t.compLive.get(id);
+    if (!c || compHeld(c, now)) continue;
+    endRunningAttempt(t.compAttemptsLive, id, { status: "interrupted", interruption: "lease_expired" }, now);
+    applyCompSignals(store, requestName, t, c, takeSignals(t.compInbox, id));
+  }
+}
+
+// =============================================================================
 // BACKEND OPERATIONS
 // =============================================================================
 
@@ -527,15 +740,18 @@ export function createRequestOps(
     for (const [requestName, t] of allRequestTables(store)) {
       for (const r of [...t.live.values()]) {
         if (r.workflowId !== workflowId) continue;
-        archiveRequest(
-          t,
-          r,
-          finishedAt.getTime(),
-          { status: "cancelled", reason: "workflow_ended" },
-          { status: "cancelled", cancelReason: "request_cancelled" },
-        );
-        store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
-        store.notify(MEMORY_CHANNELS.requestSettlement(requestName), r.id);
+        if (requestHeld(r, finishedAt.getTime())) {
+          queueSignal(t.inbox, r.id, { kind: "cancel", reason: "workflow_ended" });
+          store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
+          continue;
+        }
+        if (applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, r.id))) {
+          continue;
+        }
+        settleRequest(store, requestName, t, r, {
+          status: "cancelled",
+          reason: "workflow_ended",
+        });
       }
     }
   };
@@ -680,6 +896,7 @@ export function createRequestOps(
       if (limit <= 0) return [];
       const t = tablesOf(store, requestName);
       const now = store.nowMs();
+      applyStrandedSignals(store, requestName, t, now);
       const candidates = [...t.live.values()]
         .filter(
           (r) =>
@@ -754,6 +971,11 @@ export function createRequestOps(
       if (!r || r.status !== "claimed" || r.attemptCount !== attemptNumber) {
         return false;
       }
+      const pending = takeSignals(t.inbox, requestId);
+      if (pending.length > 0) {
+        applyRequestSignals(store, requestName, t, r, pending);
+        return false;
+      }
       archiveRequest(
         t,
         r,
@@ -788,6 +1010,11 @@ export function createRequestOps(
       if (!r || r.status !== "claimed" || r.attemptCount !== input.attemptNumber) {
         return false;
       }
+      const pending = takeSignals(t.inbox, input.requestId);
+      if (pending.length > 0) {
+        applyRequestSignals(store, input.requestName, t, r, pending);
+        return false;
+      }
       const now = store.nowMs();
       const manual = input.escalation !== null;
       r.status = manual ? "manual" : "pending";
@@ -809,21 +1036,33 @@ export function createRequestOps(
       return true;
     },
 
+    async applyRequestInbox(requestName, requestId, attemptNumber) {
+      await store.enter();
+      const t = tablesOf(store, requestName);
+      const r = t.live.get(requestId);
+      if (!r || r.status !== "claimed" || r.attemptCount !== attemptNumber) {
+        return false;
+      }
+      const pending = takeSignals(t.inbox, requestId);
+      if (pending.length === 0) return true;
+      applyRequestSignals(store, requestName, t, r, pending);
+      return false;
+    },
+
     async cancelRequest(requestName, requestId, reason) {
       await store.enter();
       const t = tablesOf(store, requestName);
       const r = t.live.get(requestId);
       if (r) {
-        archiveRequest(
-          t,
-          r,
-          store.nowMs(),
-          { status: "cancelled", reason },
-          { status: "cancelled", cancelReason: "request_cancelled" },
-        );
-        store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
-        store.notify(MEMORY_CHANNELS.requestSettlement(requestName), requestId);
-        return { status: "cancelled", attemptCount: r.attemptCount };
+        if (requestHeld(r, store.nowMs())) {
+          queueSignal(t.inbox, requestId, { kind: "cancel", reason });
+          store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
+          return { status: "signalled" };
+        }
+        if (!applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, requestId))) {
+          settleRequest(store, requestName, t, r, { status: "cancelled", reason });
+          return { status: "cancelled", attemptCount: r.attemptCount };
+        }
       }
       const archived = t.archive.get(requestId);
       if (!archived) return { status: "not_found" };
@@ -843,17 +1082,19 @@ export function createRequestOps(
       const t = tablesOf(store, requestName);
       const r = t.live.get(requestId);
       if (r) {
-        archiveRequest(
-          t,
-          r,
-          store.nowMs(),
-          { status: "resolved", response, responseDefined },
-          { status: "cancelled", cancelReason: "resolved" },
-        );
-        wakeOwningWorkflow(store, r.workflowDefinition, r.workflowId);
-        store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
-        store.notify(MEMORY_CHANNELS.requestSettlement(requestName), requestId);
-        return { status: "resolved" };
+        if (requestHeld(r, store.nowMs())) {
+          queueSignal(t.inbox, requestId, { kind: "resolve", response, responseDefined });
+          store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
+          return { status: "signalled" };
+        }
+        if (!applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, requestId))) {
+          settleRequest(store, requestName, t, r, {
+            status: "resolved",
+            response,
+            responseDefined,
+          });
+          return { status: "resolved" };
+        }
       }
       const archived = t.archive.get(requestId);
       if (!archived) return { status: "not_found" };
@@ -867,18 +1108,19 @@ export function createRequestOps(
       await store.enter(raw);
       const t = tablesOf(store, requestName);
       const r = t.live.get(requestId);
-      // An already-manual request keeps its escalation and attempt history.
-      if (r?.status === "manual") return { status: "manual" };
       if (r) {
-        const now = store.nowMs();
-        r.status = "manual";
-        r.leaseOwner = null;
-        r.leaseExpiresAt = null;
-        r.manualAt ??= now;
-        r.escalation = operatorEscalation(escalation);
-        endRunningAttempt(t.attemptsLive, r.id, { status: "cancelled", cancelReason: "escalated" }, now);
-        store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
-        return { status: "manual" };
+        if (requestHeld(r, store.nowMs())) {
+          queueSignal(t.inbox, requestId, {
+            kind: "escalate",
+            escalation: operatorEscalation(escalation),
+          });
+          store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
+          return { status: "signalled" };
+        }
+        if (!applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, requestId))) {
+          escalateRequest(store, requestName, t, r, operatorEscalation(escalation));
+          return { status: "manual" };
+        }
       }
       const archived = t.archive.get(requestId);
       if (!archived) return { status: "not_found" };
@@ -965,6 +1207,7 @@ export function createRequestOps(
       if (limit <= 0) return [];
       const t = tablesOf(store, requestName);
       const now = store.nowMs();
+      applyStrandedSignals(store, requestName, t, now);
       const candidates = [...t.compLive.values()]
         .filter(
           (c) =>
@@ -1052,6 +1295,11 @@ export function createRequestOps(
       if (!c || c.status !== "running" || c.attemptCount !== attemptNumber) {
         return false;
       }
+      const pending = takeSignals(t.compInbox, compId);
+      if (pending.length > 0) {
+        applyCompSignals(store, requestName, t, c, pending);
+        return false;
+      }
       archiveComp(t, c, store.nowMs(), "completed", result, resultDefined, {
         status: "succeeded",
       });
@@ -1065,6 +1313,11 @@ export function createRequestOps(
       const t = tablesOf(store, input.requestName);
       const c = t.compLive.get(input.compId);
       if (!c || c.status !== "running" || c.attemptCount !== input.attemptNumber) {
+        return false;
+      }
+      const pending = takeSignals(t.compInbox, input.compId);
+      if (pending.length > 0) {
+        applyCompSignals(store, input.requestName, t, c, pending);
         return false;
       }
       const now = store.nowMs();
@@ -1088,6 +1341,19 @@ export function createRequestOps(
       return true;
     },
 
+    async applyRequestCompInbox(requestName, compId, attemptNumber) {
+      await store.enter();
+      const t = tablesOf(store, requestName);
+      const c = t.compLive.get(compId);
+      if (!c || c.status !== "running" || c.attemptCount !== attemptNumber) {
+        return false;
+      }
+      const pending = takeSignals(t.compInbox, compId);
+      if (pending.length === 0) return true;
+      applyCompSignals(store, requestName, t, c, pending);
+      return false;
+    },
+
     async skipRequestComp(raw, requestName, lookup, result, resultDefined) {
       await store.enter(raw);
       const t = tablesOf(store, requestName);
@@ -1095,11 +1361,15 @@ export function createRequestOps(
       if (compId === undefined) return { status: "not_found" };
       const c = t.compLive.get(compId);
       if (c) {
-        archiveComp(t, c, store.nowMs(), "skipped", result, resultDefined, { status: "cancelled", cancelReason: "skipped" });
-        wakeOwningWorkflow(store, c.workflowDefinition, c.workflowId);
-        store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), c.id);
-        store.notify(MEMORY_CHANNELS.requestCompSettlement(requestName), c.id);
-        return { status: "skipped" };
+        if (compHeld(c, store.nowMs())) {
+          queueSignal(t.compInbox, compId, { kind: "skip", result, resultDefined });
+          store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), compId);
+          return { status: "signalled" };
+        }
+        if (!applyCompSignals(store, requestName, t, c, takeSignals(t.compInbox, compId))) {
+          skipComp(store, requestName, t, c, result, resultDefined);
+          return { status: "skipped" };
+        }
       }
       const archived = t.compArchive.get(compId);
       if (!archived) return { status: "not_found" };
@@ -1115,18 +1385,19 @@ export function createRequestOps(
       const compId = resolveCompId(t, lookup);
       if (compId === undefined) return { status: "not_found" };
       const c = t.compLive.get(compId);
-      // An already-manual compensation keeps its escalation and attempt history.
-      if (c?.status === "manual") return { status: "manual" };
       if (c) {
-        const now = store.nowMs();
-        c.status = "manual";
-        c.leaseOwner = null;
-        c.leaseExpiresAt = null;
-        c.manualAt ??= now;
-        c.escalation = operatorEscalation(escalation);
-        endRunningAttempt(t.compAttemptsLive, c.id, { status: "cancelled", cancelReason: "escalated" }, now);
-        store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), c.id);
-        return { status: "manual" };
+        if (compHeld(c, store.nowMs())) {
+          queueSignal(t.compInbox, compId, {
+            kind: "escalate",
+            escalation: operatorEscalation(escalation),
+          });
+          store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), compId);
+          return { status: "signalled" };
+        }
+        if (!applyCompSignals(store, requestName, t, c, takeSignals(t.compInbox, compId))) {
+          escalateComp(store, requestName, t, c, operatorEscalation(escalation));
+          return { status: "manual" };
+        }
       }
       const archived = t.compArchive.get(compId);
       if (!archived) return { status: "not_found" };

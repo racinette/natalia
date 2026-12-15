@@ -191,6 +191,22 @@ export interface RunningRequestWorker {
   readonly stop: () => Promise<void>;
 }
 
+/** A request or compensation this worker is handling. */
+interface ActiveClaim {
+  readonly abort: AbortController;
+  promise: Promise<void>;
+  /** Wakes the claim while it waits on its inbox. */
+  nudge: () => void;
+}
+
+function activeClaim(): ActiveClaim {
+  return {
+    abort: new AbortController(),
+    promise: Promise.resolve(),
+    nudge: () => undefined,
+  };
+}
+
 /**
  * Start background worker pump(s) for a registered request handler (and its
  * optional nested request compensation handler).
@@ -210,15 +226,11 @@ export function startRequestHandlerWorker<TRaw>(params: {
   const leaseSeconds = resolveLeaseSeconds(clock, params.leaseSeconds ?? 30);
   const maxConcurrent = options?.maxConcurrent ?? 10;
 
+  const fallbackIntervalMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
+
   let stopped = false;
-  const activeForward = new Map<
-    string,
-    { readonly abort: AbortController; readonly promise: Promise<void> }
-  >();
-  const activeComp = new Map<
-    string,
-    { readonly abort: AbortController; readonly promise: Promise<void> }
-  >();
+  const activeForward = new Map<string, ActiveClaim>();
+  const activeComp = new Map<string, ActiveClaim>();
   const retryTimers = new Set<ClockTimerHandle>();
 
   let fwdPumpBusy = false;
@@ -251,7 +263,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
   // wakes both runners when the next of them does.
   const dueTimer = startDueTimer({
     clock,
-    fallbackIntervalMs: params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
+    fallbackIntervalMs,
     onWake: () => {
       scheduleForwardPump();
       if (compHandler) scheduleCompPump();
@@ -261,6 +273,33 @@ export function startRequestHandlerWorker<TRaw>(params: {
   // reading rather than missed by both.
   const readNextDue = (): Promise<Date | null> =>
     backend.nextDueAt({ kind: "request", name: requestMeta.name, holder: workerId });
+
+  /**
+   * Something other than this worker stopped an attempt: an outsider's
+   * cancel, resolve, skip or escalation, now in the claim's inbox, or the
+   * request's deadline, after which its workflow cancels it. Keep the claim
+   * until `apply` finds something in its inbox, looking again on each abort
+   * notification for it and at the fallback interval; hand it back if the
+   * worker stops first.
+   */
+  const settleThroughInbox = async (
+    claim: ActiveClaim,
+    apply: () => Promise<boolean>,
+    release: () => Promise<void>,
+  ): Promise<void> => {
+    while (!stopped) {
+      const nudged = new Promise<void>((resolve) => {
+        claim.nudge = resolve;
+      });
+      const held = await apply().catch(() => true);
+      if (!held) return;
+      const timer = clock.setTimeout(() => claim.nudge(), fallbackIntervalMs);
+      timer.unref();
+      await nudged;
+      timer.cancel();
+    }
+    await release();
+  };
 
   // --- Forward request runner ---
   // A claim this worker abandons at shutdown is handed back at once
@@ -280,10 +319,21 @@ export function startRequestHandlerWorker<TRaw>(params: {
         () => undefined,
       );
 
+  const yieldForwardClaim = (task: ClaimedRequestTask, claim: ActiveClaim) =>
+    stopped
+      ? releaseForwardClaim(task)
+      : settleThroughInbox(
+          claim,
+          () =>
+            backend.applyRequestInbox(requestMeta.name, task.id, task.attemptNumber),
+          () => releaseForwardClaim(task),
+        );
+
   const executeForwardTask = async (
     task: ClaimedRequestTask,
-    abortCtrl: AbortController,
+    claim: ActiveClaim,
   ): Promise<void> => {
+    const abortCtrl = claim.abort;
     const policy = options?.retryPolicy ?? {};
     const intervalSeconds = policy.intervalSeconds ?? 1;
     const backoffRate = policy.backoffRate ?? 2;
@@ -336,7 +386,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
       );
 
       if (abortCtrl.signal.aborted) {
-        if (stopped) await releaseForwardClaim(task);
+        if (timedOutPerAttempt) throw new Error("Request attempt timeout exceeded");
+        await yieldForwardClaim(task, claim);
         return;
       }
 
@@ -358,7 +409,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
     } catch (err) {
       // If aborted externally (resolved / cancelled / escalated / shutdown) rather than attempt timeout, stop quietly!
       if (abortCtrl.signal.aborted && !timedOutPerAttempt) {
-        if (stopped) await releaseForwardClaim(task);
+        await yieldForwardClaim(task, claim);
         return;
       }
 
@@ -468,7 +519,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
             await Promise.all(claimed.slice(index).map(releaseForwardClaim));
             return;
           }
-          const abortCtrl = new AbortController();
+          const claim = activeClaim();
+          const abortCtrl = claim.abort;
           // A handler that outlasts the lease keeps the request; one whose
           // claim was taken over stops.
           const stopRenewing = keepLeaseAlive({
@@ -483,14 +535,14 @@ export function startRequestHandlerWorker<TRaw>(params: {
               ),
             onLost: () => abortCtrl.abort(),
           });
-          const promise = executeForwardTask(task, abortCtrl)
+          activeForward.set(task.id, claim);
+          claim.promise = executeForwardTask(task, claim)
             .catch(() => undefined)
             .finally(() => {
               stopRenewing();
               activeForward.delete(task.id);
               scheduleForwardPump();
             });
-          activeForward.set(task.id, { abort: abortCtrl, promise });
         }
         if (!stopped) dueTimer.arm(nextDue);
       } catch {
@@ -526,10 +578,21 @@ export function startRequestHandlerWorker<TRaw>(params: {
         () => undefined,
       );
 
+  const yieldCompClaim = (task: ClaimedRequestCompTask, claim: ActiveClaim) =>
+    stopped
+      ? releaseCompClaim(task)
+      : settleThroughInbox(
+          claim,
+          () =>
+            backend.applyRequestCompInbox(requestMeta.name, task.id, task.attemptNumber),
+          () => releaseCompClaim(task),
+        );
+
   const executeCompTask = async (
     task: ClaimedRequestCompTask,
-    abortCtrl: AbortController,
+    claim: ActiveClaim,
   ): Promise<void> => {
+    const abortCtrl = claim.abort;
     if (!compHandler) return;
     const policy = options?.compensation?.retryPolicy ?? {};
     const intervalSeconds = policy.intervalSeconds ?? 1;
@@ -606,7 +669,10 @@ export function startRequestHandlerWorker<TRaw>(params: {
       );
 
       if (abortCtrl.signal.aborted) {
-        if (stopped) await releaseCompClaim(task);
+        if (timedOutPerAttempt) {
+          throw new Error("Request compensation attempt timeout exceeded");
+        }
+        await yieldCompClaim(task, claim);
         return;
       }
 
@@ -627,7 +693,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       );
     } catch (err) {
       if (abortCtrl.signal.aborted && !timedOutPerAttempt) {
-        if (stopped) await releaseCompClaim(task);
+        await yieldCompClaim(task, claim);
         return;
       }
 
@@ -742,7 +808,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
             await Promise.all(claimed.slice(index).map(releaseCompClaim));
             return;
           }
-          const abortCtrl = new AbortController();
+          const claim = activeClaim();
+          const abortCtrl = claim.abort;
           const stopRenewing = keepLeaseAlive({
             clock,
             leaseSeconds,
@@ -755,14 +822,14 @@ export function startRequestHandlerWorker<TRaw>(params: {
               ),
             onLost: () => abortCtrl.abort(),
           });
-          const promise = executeCompTask(task, abortCtrl)
+          activeComp.set(task.id, claim);
+          claim.promise = executeCompTask(task, claim)
             .catch(() => undefined)
             .finally(() => {
               stopRenewing();
               activeComp.delete(task.id);
               scheduleCompPump();
             });
-          activeComp.set(task.id, { abort: abortCtrl, promise });
         }
         if (!stopped) dueTimer.arm(nextDue);
       } catch {
@@ -789,7 +856,9 @@ export function startRequestHandlerWorker<TRaw>(params: {
       );
       unlisteners.push(
         await backend.subscribeRequestAbort(requestMeta.name, (reqId) => {
-          activeForward.get(reqId)?.abort.abort();
+          const claim = activeForward.get(reqId);
+          claim?.abort.abort();
+          claim?.nudge();
         }),
       );
       if (compHandler) {
@@ -800,7 +869,9 @@ export function startRequestHandlerWorker<TRaw>(params: {
         );
         unlisteners.push(
           await backend.subscribeRequestCompAbort(requestMeta.name, (compId) => {
-            activeComp.get(compId)?.abort.abort();
+            const claim = activeComp.get(compId);
+            claim?.abort.abort();
+            claim?.nudge();
           }),
         );
       }
@@ -819,8 +890,10 @@ export function startRequestHandlerWorker<TRaw>(params: {
     dueTimer.stop();
     for (const t of retryTimers) t.cancel();
     retryTimers.clear();
-    for (const a of activeForward.values()) a.abort.abort();
-    for (const a of activeComp.values()) a.abort.abort();
+    for (const claim of [...activeForward.values(), ...activeComp.values()]) {
+      claim.abort.abort();
+      claim.nudge();
+    }
 
     stopPromise = (async () => {
       await initPromise;

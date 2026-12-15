@@ -40,6 +40,15 @@ import {
   wakeOwningWorkflowForRequest,
   type SubqueryRow,
 } from "./requests";
+import {
+  compLookupKey,
+  lockHeldComp,
+  lockLiveComp,
+  queueSignal,
+  takeSignals,
+  type CompSignal,
+  type CompensationLookup,
+} from "./request-inbox";
 import { requestDb, type RequestTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 
@@ -53,6 +62,7 @@ type RequestCompensationMethods<TRaw> = Pick<
   | "claimEligibleRequestComps"
   | "completeRequestCompAttempt"
   | "endRequestCompAttempt"
+  | "applyRequestCompInbox"
   | "renewRequestCompClaim"
   | "skipRequestComp"
   | "escalateRequestCompToManual"
@@ -115,17 +125,7 @@ const REQUEST_COMP_COLUMNS: TableColumnMap = {
 const REQ_COMP_LIVE_STATUSES = new Set(["pending", "running", "manual"]);
 const REQ_COMP_ARCHIVE_STATUSES = new Set(["completed", "skipped"]);
 
-/** A compensation given by its own id, or by the request it compensates. */
-interface CompensationLookup {
-  readonly compId?: string;
-  readonly requestId?: string;
-}
-
-function lookupKey(lookup: CompensationLookup) {
-  return lookup.compId
-    ? (["id", lookup.compId] as const)
-    : (["request_id", lookup.requestId ?? ""] as const);
-}
+const lookupKey = compLookupKey;
 
 // -----------------------------------------------------------------------------
 // Operator queries
@@ -351,6 +351,194 @@ async function archiveCompAttempts(
           .select([finishedAt.as("finished_at"), ...COMP_ATTEMPT_ROW]),
       ),
   );
+}
+
+/**
+ * Archive the live compensation `compId` as skipped with `result`, ending its
+ * running attempt as cancelled, tell its handler and those waiting on it, and
+ * wake its workflow. Returns whether it was live.
+ */
+async function skipComp<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  compId: string,
+  result: unknown,
+  resultDefined: boolean,
+): Promise<boolean> {
+  const db = requestDb(ctx, requestName);
+  const finishedAt = now;
+  const moved = await run(
+    exec,
+    archiveRequestComp(db, { compId }, null, finishedAt, "skipped", result, resultDefined),
+  );
+  const comp = moved.rows[0];
+  if (!comp) return false;
+  await archiveCompAttempts(exec, db, compId, finishedAt, {
+    status: "cancelled",
+    cancelReason: "skipped",
+  });
+  await wakeOwningWorkflowForRequest(ctx, exec, comp.workflow_definition, comp.workflow_id);
+  await notify(exec, ctx.channels.request("ntrca", requestName), compId);
+  await notify(exec, ctx.channels.request("ntrcs", requestName), compId);
+  return true;
+}
+
+/**
+ * Hand the live compensation `compId` to manual handling, ending its running
+ * attempt as cancelled, and tell its handler and those waiting on it. An
+ * already-manual compensation keeps its first escalation.
+ */
+async function escalateComp<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  compId: string,
+  escalation: RequestEscalation,
+): Promise<void> {
+  const db = requestDb(ctx, requestName);
+  const updated = await run(
+    exec,
+    db
+      .updateTable("comp_live")
+      .set((eb) => ({
+        status: "manual",
+        lease_owner: null,
+        lease_expires_at: null,
+        manual_at: eb.fn.coalesce("manual_at", now),
+        escalation: jsonb(escalation),
+      }))
+      .where("id", "=", compId)
+      .where("status", "!=", "manual")
+      .returning("id"),
+  );
+  if (updated.rowCount === 0) return;
+  await run(
+    exec,
+    db
+      .updateTable("comp_attempts_live")
+      .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
+      .where("comp_id", "=", compId)
+      .where("status", "=", "running"),
+  );
+  await notify(exec, ctx.channels.request("ntrca", requestName), compId);
+  await notify(exec, ctx.channels.request("ntrcs", requestName), compId);
+}
+
+/**
+ * Apply `signals` to the live compensation `compId`, locked by the caller,
+ * in order. Returns whether one of them settled it.
+ */
+async function applyCompSignals<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  compId: string,
+  signals: readonly CompSignal[],
+): Promise<boolean> {
+  for (const signal of signals) {
+    if (signal.kind === "escalate") {
+      await escalateComp(ctx, exec, requestName, compId, signal.escalation);
+      continue;
+    }
+    await skipComp(ctx, exec, requestName, compId, signal.result, signal.resultDefined);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Take an outsider's action on a compensation: lock it, and leave the action
+ * for the worker holding it, if one does (`signalled`); otherwise apply what
+ * a lost holder left behind and then the action itself (`applied`).
+ * Resolves `settled` when the compensation was settled already or by what was
+ * left behind.
+ */
+async function actOnComp<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  lookup: CompensationLookup,
+  signal: CompSignal,
+): Promise<"signalled" | "settled" | "applied"> {
+  const db = requestDb(ctx, requestName);
+  const comp = await lockLiveComp(exec, db, lookup);
+  if (!comp) return "settled";
+  if (comp.held) {
+    await queueSignal(ctx, exec, requestName, "comp", comp.id, signal);
+    return "signalled";
+  }
+  const leftBehind = await takeSignals<CompSignal>(exec, db, "comp", comp.id);
+  if (await applyCompSignals(ctx, exec, requestName, comp.id, leftBehind)) {
+    return "settled";
+  }
+  await applyCompSignals(ctx, exec, requestName, comp.id, [signal]);
+  return "applied";
+}
+
+/**
+ * Apply what lost holders left for up to `limit` compensations whose lease
+ * ran out, ending the attempts they abandoned first.
+ */
+async function applyStrandedCompSignals<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  requestName: string,
+  limit: number,
+): Promise<void> {
+  const db = requestDb(ctx, requestName);
+  const stranded = await run(
+    exec,
+    db
+      .selectFrom("comp_live")
+      .select("id")
+      .where("status", "=", "running")
+      .where("lease_expires_at", "<=", now)
+      .where(({ exists, selectFrom }) =>
+        exists(
+          selectFrom("inbox")
+            .select("seq")
+            .where("inbox.target", "=", "comp")
+            .whereRef("inbox.target_id", "=", "comp_live.id"),
+        ),
+      )
+      .limit(limit)
+      .forUpdate()
+      .skipLocked(),
+  );
+  for (const { id } of stranded.rows) {
+    await run(
+      exec,
+      db
+        .updateTable("comp_attempts_live")
+        .set(attemptEndingColumns({ status: "interrupted", interruption: "lease_expired" }))
+        .where("comp_id", "=", id)
+        .where("status", "=", "running"),
+    );
+    await applyCompSignals(
+      ctx,
+      exec,
+      requestName,
+      id,
+      await takeSignals<CompSignal>(exec, db, "comp", id),
+    );
+  }
+}
+
+/** How a compensation that is no longer live settled, for an operator. */
+async function settledCompStatus(
+  exec: SqlExecutor,
+  db: Kysely<RequestTables>,
+  lookup: CompensationLookup,
+) {
+  const arch = await run(exec, archivedCompStatus(db, lookup));
+  if (arch.rows[0]) {
+    return {
+      status: "already_terminal",
+      current: arch.rows[0].status as RequestCompensationTerminalStatus,
+    } as const;
+  }
+  return { status: "not_found" } as const;
 }
 
 /** Compensations of requests, and their handling by workers and operators. */
@@ -609,6 +797,7 @@ export function requestCompensationMethods<TRaw>(
         ]);
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        await applyStrandedCompSignals(ctx, tx, requestName, limit);
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
@@ -707,6 +896,12 @@ export function requestCompensationMethods<TRaw>(
       const db = requestDb(ctx, requestName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        if (!(await lockHeldComp(tx, db, compId, attemptNumber))) return false;
+        const left = await takeSignals<CompSignal>(tx, db, "comp", compId);
+        if (left.length > 0) {
+          await applyCompSignals(ctx, tx, requestName, compId, left);
+          return false;
+        }
         const finishedAt = now;
         const moved = await run(
           tx,
@@ -772,6 +967,12 @@ export function requestCompensationMethods<TRaw>(
         .where("status", "=", "running");
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        if (!(await lockHeldComp(tx, db, input.compId, input.attemptNumber))) return false;
+        const left = await takeSignals<CompSignal>(tx, db, "comp", input.compId);
+        if (left.length > 0) {
+          await applyCompSignals(ctx, tx, input.requestName, input.compId, left);
+          return false;
+        }
         const released = await run(tx, release);
         if (released.rowCount === 0) return false;
         await run(tx, endAttempt);
@@ -783,112 +984,53 @@ export function requestCompensationMethods<TRaw>(
       });
     },
 
+    async applyRequestCompInbox(requestName, compId, attemptNumber) {
+      const db = requestDb(ctx, requestName);
+      return ctx.transport.transaction(async (_raw, tx) => {
+        if (!(await lockHeldComp(tx, db, compId, attemptNumber))) return false;
+        const left = await takeSignals<CompSignal>(tx, db, "comp", compId);
+        if (left.length === 0) return true;
+        await applyCompSignals(ctx, tx, requestName, compId, left);
+        return false;
+      });
+    },
+
     /**
      * Archive a live compensation as skipped with an operator-supplied
      * result, whatever state it is in, tell its handler to abort and wake the
-     * workflow waiting on it.
+     * workflow waiting on it; a held one is left the skip.
      */
     async skipRequestComp(raw, requestName, lookup, result, resultDefined) {
-      const exec = ctx.execFor(raw);
       const db = requestDb(ctx, requestName);
-      const finishedAt = now;
-
-      const moved = await run(
-        exec,
-        archiveRequestComp(
-          db,
-          lookup,
-          null,
-          finishedAt,
-          "skipped",
+      return ctx.atomic(raw, async (exec) => {
+        const taken = await actOnComp(ctx, exec, requestName, lookup, {
+          kind: "skip",
           result,
           resultDefined,
-        ),
-      );
-
-      const comp = moved.rows[0];
-      if (comp) {
-        await archiveCompAttempts(exec, db, comp.id, finishedAt, { status: "cancelled", cancelReason: "skipped" });
-        await wakeOwningWorkflowForRequest(
-          ctx,
-          exec,
-          comp.workflow_definition,
-          comp.workflow_id,
-        );
-        await notify(exec, ctx.channels.request("ntrca", requestName), comp.id);
-        await notify(exec, ctx.channels.request("ntrcs", requestName), comp.id);
-        return { status: "skipped" };
-      }
-
-      const arch = await run(exec, archivedCompStatus(db, lookup));
-      if (arch.rows[0]) {
-        return {
-          status: "already_terminal",
-          current: arch.rows[0].status as RequestCompensationTerminalStatus,
-        };
-      }
-      return { status: "not_found" };
+        });
+        if (taken === "signalled") return { status: "signalled" };
+        if (taken === "applied") return { status: "skipped" };
+        return settledCompStatus(exec, db, lookup);
+      });
     },
 
     /**
      * Hand a live compensation over to manual handling, recording the
-     * operator's escalation on it, and tell its handler to abort.
+     * operator's escalation on it, and tell its handler to abort; a held one
+     * is left the escalation. An already-manual compensation keeps its first
+     * escalation.
      */
     async escalateRequestCompToManual(raw, requestName, lookup, escalation) {
-      const exec = ctx.execFor(raw);
       const db = requestDb(ctx, requestName);
-      const [column, value] = lookupKey(lookup);
-
-      const updated = await run(
-        exec,
-        db
-          .updateTable("comp_live")
-          .set((eb) => ({
-            status: "manual",
-            lease_owner: null,
-            lease_expires_at: null,
-            manual_at: eb.fn.coalesce("manual_at", now),
-            escalation: jsonb(operatorEscalation(escalation)),
-          }))
-          .where(column, "=", value)
-          .where("status", "!=", "manual")
-          .returning(["id", "request_id"]),
-      );
-
-      const comp = updated.rows[0];
-      if (comp) {
-        await run(
-          exec,
-          db
-            .updateTable("comp_attempts_live")
-            .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
-            .where("comp_id", "=", comp.id)
-            .where("status", "=", "running"),
-        );
-
-        await notify(exec, ctx.channels.request("ntrca", requestName), comp.id);
-        return { status: "manual" };
-      }
-
-      // An already-manual compensation keeps its first escalation.
-      const manual = await run(
-        exec,
-        db
-          .selectFrom("comp_live")
-          .select("id")
-          .where(column, "=", value)
-          .where("status", "=", "manual"),
-      );
-      if (manual.rows[0]) return { status: "manual" };
-
-      const arch = await run(exec, archivedCompStatus(db, lookup));
-      if (arch.rows[0]) {
-        return {
-          status: "already_terminal",
-          current: arch.rows[0].status as RequestCompensationTerminalStatus,
-        };
-      }
-      return { status: "not_found" };
+      return ctx.atomic(raw, async (exec) => {
+        const taken = await actOnComp(ctx, exec, requestName, lookup, {
+          kind: "escalate",
+          escalation: operatorEscalation(escalation),
+        });
+        if (taken === "signalled") return { status: "signalled" };
+        if (taken === "applied") return { status: "manual" };
+        return settledCompStatus(exec, db, lookup);
+      });
     },
 
     subscribeRequestCompNotify(requestName, callback) {

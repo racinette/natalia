@@ -376,6 +376,19 @@ export interface RequestCompensationAttemptArchiveTable
   started_at: Timestamp;
 }
 
+/**
+ * An outsider's action on a request (`target` `request`) or request
+ * compensation (`comp`) a worker holds, in arrival order, for that worker to
+ * apply: the signal itself is the payload.
+ */
+export interface RequestInboxTable {
+  seq: BigIntColumn;
+  target: string;
+  target_id: string;
+  kind: string;
+  payload: Jsonb;
+}
+
 /** Tables of one request definition, by the names queries refer to them. */
 export interface RequestTables {
   live: RequestLiveTable;
@@ -386,6 +399,7 @@ export interface RequestTables {
   comp_archive: RequestCompensationArchiveTable;
   comp_attempts_live: RequestCompensationAttemptLiveTable;
   comp_attempts_archive: RequestCompensationAttemptArchiveTable;
+  inbox: RequestInboxTable;
 }
 
 export function requestDb<TRaw>(
@@ -402,6 +416,7 @@ export function requestDb<TRaw>(
     comp_archive: t.compArchive,
     comp_attempts_live: t.compAttemptsLive,
     comp_attempts_archive: t.compAttemptsArchive,
+    inbox: t.inbox,
   });
 }
 

@@ -20,7 +20,7 @@ Physical table layout, write paths, HOT-update discipline, fencing, and retentio
 | --- | --- | --- |
 | **Workflow (`<wf>`)** | `wf_<wf>_live`, `wf_<wf>_events_live`, `wf_<wf>_children_live`, `wf_<wf>_links_live`, `wf_<wf>_comp_live` | `wf_<wf>_archive`, `wf_<wf>_events_archive`, `wf_<wf>_children_archive`, `wf_<wf>_links_archive`, `wf_<wf>_comp_archive` |
 | **Queue (`<q>`)** | `queue_<q>_live` (active/delayed), `queue_<q>_dead_letters`, `queue_<q>_attempts_live` | `queue_<q>_archive` (`processed`), `queue_<q>_attempts_archive` |
-| **Request (`<req>`)** | `req_<req>_live` (`pending` / `manual`), `req_<req>_attempts_live`, `req_<req>_comp_live` | `req_<req>_archive` (`resolved` / `cancelled`), `req_<req>_attempts_archive`, `req_<req>_comp_archive` |
+| **Request (`<req>`)** | `req_<req>_live` (`pending` / `manual`), `req_<req>_attempts_live`, `req_<req>_comp_live`, `req_<req>_inbox` | `req_<req>_archive` (`resolved` / `cancelled`), `req_<req>_attempts_archive`, `req_<req>_comp_archive` |
 | **Topic (`<topic>`)** | `topic_<topic>_consumers` (`fillfactor = 50`), `topic_<topic>_attempts` | `topic_<topic>` (append-only record log) |
 | **Schedule (`<sched>`)** | `sched_<sched>_live` (`active` / `paused`) | `sched_<sched>_archive` (`deleted`) |
 
@@ -226,16 +226,26 @@ Every definition carries a flat declarative `retention?: number | null` (seconds
 
 ### Leftover inbox entries (both modes)
 
-A workflow's inbox entry can race with the workflow settling and outlive it; the sweeper deletes `wf_<wf>_inbox` rows whose workflow is no longer in `wf_<wf>_live`.
+A workflow's inbox entry can race with the workflow settling and outlive it; the sweeper deletes `wf_<wf>_inbox` rows whose workflow is no longer in `wf_<wf>_live`, and `req_<req>_inbox` rows whose request or compensation is no longer live.
 
 ## Workflow Inbox
 
 A root workflow's row is written only by the engine that holds its lease. Anything else that has to reach the workflow goes through `wf_<wf>_inbox` (`seq`, `workflow_id`, `kind`, `payload`):
 
 - **Wakes.** A channel message, a settled request or any other change a workflow may be waiting on inserts a `wake` entry in the transaction that makes the change. The claim query treats a workflow with an inbox entry as due, so a parked workflow is claimed at once; the workflow's own row is never written.
-- **Signals.** `sigterm`, `sigkill` and a compensation skip first try to lock the workflow's row with `FOR UPDATE SKIP LOCKED`, where its lease is free (no owner, or the lease has run out). If they get it, they apply the change directly. Otherwise they insert an entry (`sigterm`, `sigkill`, or `comp_skip` with the block, step name and result as payload) and notify the engine channel with `inbox:<definition>:<workflowId>`.
+- **Signals.** `sigterm`, `sigkill` and a compensation skip lock the workflow's row with `FOR UPDATE`, waiting for a transaction that has it, and read under the lock whether an engine holds its lease. If none does, they apply the change directly. Otherwise they insert an entry (`sigterm`, `sigkill`, or `comp_skip` with the block, step name and result as payload) and notify the engine channel with `inbox:<definition>:<workflowId>`. Deciding under the lock means an owner letting go of the row cannot miss the entry: either it commits first and the signaller sees the row free, or it waits for the signaller and then finds the entry.
 
 The owner applies its inbox in three places, always under its lease: when the `inbox:` notification arrives (`applyWorkflowInbox`, which then interrupts the run, its unwind or the skipped compensation); in `haltWorkflow` before it lets go of the row, since a halted workflow is claimed by nobody (a skip of the block it would halt on, or a `sigterm`, turns the halt into a requeue); and in the claim, which takes the inboxes of the workflows it claims and applies them before returning them. An engine that receives an `inbox:` notification for a workflow it has not registered yet keeps its id and applies the inbox once the run is registered, so a signal that lands between a claim's snapshot and its commit is not missed.
+
+## Request Inbox
+
+A claimed request, or a running request compensation, is written only by the worker that holds its lease. An outsider's action on one goes through `req_<req>_inbox` (`seq`, `target` (`request` or `comp`), `target_id`, `kind`, `payload`), the same way as the workflow inbox:
+
+- **Outsiders.** A cancel (from the workflow that owns the request, including the cancels of a workflow that ends), an operator's resolve, skip or escalation to manual locks the row with `FOR UPDATE` and reads whether its lease is held. If it is, the action is inserted as an entry (`cancel`, `resolve`, `skip` or `escalate`, the action itself as payload; nothing is inserted while an entry of the same kind waits) and the handler is told to abort on the request's abort channel; the call returns `signalled`. If it is not, the outsider first applies whatever a lost holder left in the inbox and then its own action.
+- **The holder.** Completing or ending an attempt locks the row on that attempt and then takes the inbox; if anything was left, it is applied in arrival order instead of the worker's own outcome. A worker whose handler was aborted by something other than its own timeout or shutdown applies the inbox (`applyRequestInbox`, `applyRequestCompInbox`) and keeps the claim while nothing is there yet, as after a request's deadline, until its workflow's cancel arrives.
+- **Lost holders.** The claim first applies the inboxes of rows whose lease ran out, ending the abandoned attempt as `lease_expired`.
+
+A cancel, resolve or skip settles the row, so later entries have nothing to act on; an escalation moves it to `manual` and the entries after it still apply. Applying an entry sends the settlement notification, so the unbound client and the workflow that left it try again and see how the row ended.
 
 ## Notifications and Due Times
 

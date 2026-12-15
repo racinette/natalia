@@ -169,7 +169,15 @@ export interface BackendQuerySpec {
  * How a terminate signal for a root workflow was taken: handled at once, or
  * `signalled` to the workflow's owner through its inbox.
  */
-export type WorkflowSignalOutcome = SigkillOutcome | { readonly status: "signalled" };
+export type WorkflowSignalOutcome = SigkillOutcome | SignalledOutcome;
+
+/**
+ * An outsider's action on a row someone holds, left in the row's inbox for
+ * its holder to apply.
+ */
+export interface SignalledOutcome {
+  readonly status: "signalled";
+}
 
 /**
  * A signal an outsider left for the owner of a root workflow: `sigterm` (unwind
@@ -762,6 +770,12 @@ export type RequestCancelResult =
     }
   | { readonly status: "already_cancelled"; readonly attemptCount: number }
   | { readonly status: "not_found" };
+
+/**
+ * How an outsider's cancel of a request was taken: at once, or `signalled`
+ * to the worker holding it.
+ */
+export type RequestCancelOutcome = RequestCancelResult | SignalledOutcome;
 
 export interface RequestManualEscalationRecord {
   readonly code: string | null;
@@ -1553,6 +1567,25 @@ export interface StorageBackend<TRaw> {
   endRequestAttempt(input: RequestAttemptEndInput): Promise<boolean>;
 
   /**
+   * Apply, as the worker holding a request on `attemptNumber`, what
+   * outsiders left in its inbox while it was held: a cancel, a resolve or an
+   * escalation to manual, in arrival order. Resolves `true` while the
+   * attempt still holds the request, nothing having been left; `false` once
+   * it no longer does.
+   *
+   * An outsider acting on a request nobody holds applies its action itself,
+   * and a claim applies what a lost holder left behind, so only a holder
+   * sees the inbox. Each entry is announced on the request's abort channel.
+   * Completing or ending an attempt applies the inbox first, and then
+   * resolves `false` if it held anything.
+   */
+  applyRequestInbox(
+    requestName: string,
+    requestId: string,
+    attemptNumber: number,
+  ): Promise<boolean>;
+
+  /**
    * Push out the lease of a claimed request to `leaseSeconds` from now.
    * Resolves `false`, changing nothing, unless `attemptNumber` is still the
    * request's current, unsettled attempt.
@@ -1564,26 +1597,34 @@ export interface StorageBackend<TRaw> {
     leaseSeconds: number,
   ): Promise<boolean>;
 
+  /**
+   * Cancel a request. One nobody holds is settled at once; otherwise the
+   * cancel goes to its inbox for its holder to apply (see
+   * `applyRequestInbox`) and the outcome is `signalled`. Calling again while
+   * it waits there leaves nothing more.
+   */
   cancelRequest(
     requestName: string,
     requestId: string,
     reason: RequestCancellationReason,
-  ): Promise<RequestCancelResult>;
+  ): Promise<RequestCancelOutcome>;
 
+  /** Resolve a request as an operator; like `cancelRequest` for one someone holds. */
   resolveRequest(
     raw: TRaw,
     requestName: string,
     requestId: string,
     response: unknown,
     responseDefined: boolean,
-  ): Promise<RequestResolveOutcome>;
+  ): Promise<RequestResolveOutcome | SignalledOutcome>;
 
+  /** Hand a request to manual handling; like `cancelRequest` for one someone holds. */
   escalateRequestToManual(
     raw: TRaw,
     requestName: string,
     requestId: string,
     escalation: RequestManualEscalationRecord,
-  ): Promise<RequestEscalateToManualOutcome>;
+  ): Promise<RequestEscalateToManualOutcome | SignalledOutcome>;
 
   subscribeRequestNotify(
     requestName: string,
@@ -1630,6 +1671,17 @@ export interface StorageBackend<TRaw> {
   endRequestCompAttempt(input: RequestCompAttemptEndInput): Promise<boolean>;
 
   /**
+   * Apply, as the worker holding a request compensation on `attemptNumber`,
+   * the skips and escalations outsiders left in its inbox; see
+   * `applyRequestInbox`.
+   */
+  applyRequestCompInbox(
+    requestName: string,
+    compId: string,
+    attemptNumber: number,
+  ): Promise<boolean>;
+
+  /**
    * Push out the lease of a claimed request compensation to `leaseSeconds`
    * from now. Resolves `false`, changing nothing, unless `attemptNumber` is
    * still the compensation's current, unsettled attempt.
@@ -1641,20 +1693,22 @@ export interface StorageBackend<TRaw> {
     leaseSeconds: number,
   ): Promise<boolean>;
 
+  /** Skip a compensation as an operator; like `cancelRequest` for one someone holds. */
   skipRequestComp(
     raw: TRaw,
     requestName: string,
     lookup: { readonly compId?: string; readonly requestId?: string },
     result: unknown,
     resultDefined: boolean,
-  ): Promise<SkipOutcome<RequestCompensationTerminalStatus>>;
+  ): Promise<SkipOutcome<RequestCompensationTerminalStatus> | SignalledOutcome>;
 
+  /** Hand a compensation to manual handling; like `cancelRequest` for one someone holds. */
   escalateRequestCompToManual(
     raw: TRaw,
     requestName: string,
     lookup: { readonly compId?: string; readonly requestId?: string },
     escalation: RequestManualEscalationRecord,
-  ): Promise<RequestCompensationEscalateToManualOutcome>;
+  ): Promise<RequestCompensationEscalateToManualOutcome | SignalledOutcome>;
 
   subscribeRequestCompNotify(
     requestName: string,

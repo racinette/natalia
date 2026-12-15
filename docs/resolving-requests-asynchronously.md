@@ -44,6 +44,10 @@ When the domain effect lives in an external service:
 - Pass `request.id` as the external provider's idempotency key.
 - Handle `{ status: "already_terminal", current: "resolved" | "cancelled" }` from `request.resolve(response)` cleanly on webhook or worker retries (reconciling or releasing the external reservation if the workflow already cancelled the request).
 
+### Resolving a request a handler is running
+
+A request a handler is working on is changed only by the worker running that handler. `resolve`, `escalateToManual` and a cancel by the workflow are left for that worker, which aborts the handler and applies them, in the order they arrived; whatever the handler returns afterwards is discarded. An unbound `request.resolve(...)` waits until the worker has applied it. Inside a session or an adopted transaction it reports `resolved` at once, and the worker applies it after the transaction commits. See [Operator sessions](operator-sessions.md#signals-to-running-workflows-and-requests).
+
 ## Timeouts, escalation, and compensation
 
 - **Call-time `timeout`** — when the workflow call passed `{ timeout }` and the boundary elapses before `resolve`, the engine transitions the request to `status: "cancelled"` (`cancelledReason: "timeout"`), aborts any in-flight handler attempt, and delivers `{ ok: false, status: "timeout" }` to the workflow. If the request is compensable and at least one attempt started, eager compensation runs immediately.
