@@ -571,8 +571,9 @@ export function startTopicConsumerWorker<TRaw>(params: {
         return;
       }
       releaseLock = acquired;
-      // Reload fresh state after taking leadership (failover case!)
-      const fresh = await backend.fetchTopicConsumerState(
+      // Reload fresh state after taking leadership (failover case!), first
+      // applying what outsiders left for the last holder.
+      const fresh = await backend.applyTopicConsumerInbox(
         topicMeta.name,
         consumerName,
       );
@@ -586,8 +587,9 @@ export function startTopicConsumerWorker<TRaw>(params: {
       resetCursors(fresh.lastXid, fresh.lastId);
     }
 
-    // 2. Refresh consumer status & detect operator `skip()` or `delete()`
-    const state = await backend.fetchTopicConsumerState(
+    // 2. Apply an operator's `skip()` or `delete()` left in the consumer's
+    // inbox, between batches, and refresh its status.
+    const state = await backend.applyTopicConsumerInbox(
       topicMeta.name,
       consumerName,
     );

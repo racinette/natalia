@@ -94,13 +94,15 @@ await deadLetter.retry();
 await request.resolve(response);
 ```
 
-### Signals to running workflows and requests
+### Signals to running workflows, requests and topic consumers
 
 A `sigterm`, `sigkill` or compensation `skip` for a workflow no engine is running takes effect in the call (or the session) itself. A workflow an engine is running is changed only by that engine: the signal is left in the workflow's inbox, and the engine applies it as soon as the call or session commits. Either way the call reports the signal as taken (`terminated`, `skipped`).
 
-The same goes for a request a handler is working on and a request compensation being run: a `resolve`, `escalateToManual` or compensation `skip` is left for the worker running it, which aborts the handler and applies it. An unbound call waits until it has, and reports what happened (`resolved`, `manual`, `skipped`, or `already_terminal` if a cancel left before it settled the request first). Inside a session the call reports the action as taken. If the worker is gone, the action is applied once its lease runs out, by the next claim or by the call itself.
-
 An unbound `sigkill()` waits until the workflow has actually been archived, and reports `already_terminal` if it settled some other way first. Inside a session nothing can be waited for, so the kill is applied after the session commits: read the workflow's status afterwards with `handle.wait()` or `fetchRow()`. If the engine running the workflow is gone, the signal is applied by whichever engine claims the workflow once its lease runs out.
+
+A request a handler is working on, and a request compensation being run, are likewise changed only by the worker running them: a `resolve`, `escalateToManual` or compensation `skip` is left for that worker, which aborts the handler and applies it. An unbound call waits until it has, and reports what happened (`resolved`, `manual`, `skipped`, or `already_terminal` if a cancel left before it settled the request first). Inside a session the call reports the action as taken. If the worker is gone, the action is applied once its lease runs out, by the next claim or by the call itself.
+
+A topic consumer a worker is running is changed only by that worker too: `skip()` and `delete()` are left for it and applied between batches. An unbound call waits until they have been applied; inside a session it reports `skipped` or `deleted` at once.
 
 ### Watch methods and worker registrations (available on unbound `client.*` only)
 

@@ -886,6 +886,27 @@ export abstract class AbstractWorkflowClient<
     });
   }
 
+  /**
+   * Wait until the worker holding a topic consumer has applied what was left
+   * in its inbox, or, if it lets go first, until that is applied here.
+   */
+  private async awaitTopicConsumerInbox(
+    topicName: string,
+    consumerName: string,
+    assertAvailable: () => void,
+  ): Promise<void> {
+    const backend = getStorageBackend(this.driver) as StorageBackend<
+      InferSessionRaw<TDriver>
+    >;
+    await runWatchLoop({
+      subscribe: (triggerWake) => backend.subscribeTopicNotify(topicName, triggerWake),
+      checkOnce: async () =>
+        (await backend.settleTopicConsumerInbox(topicName, consumerName)) ? true : null,
+      pollMs: this.getFallbackIntervalMs(),
+      assertAvailable,
+    });
+  }
+
   protected getFallbackIntervalMs(): number {
     return DEFAULT_FALLBACK_INTERVAL_MS;
   }
@@ -2842,14 +2863,20 @@ export abstract class AbstractWorkflowClient<
         );
       }) as TopicConsumerHandleExternal["fetchRow"],
       skip: async () => {
-        return runTx((backend, raw) =>
+        const outcome = await runTx((backend, raw) =>
           backend.skipTopicConsumer(raw, topicName, name),
         );
+        if (!isSignalled(outcome)) return outcome;
+        if (mode === "unbound") await this.awaitTopicConsumerInbox(topicName, name, assertAvailable);
+        return { status: "skipped" };
       },
       delete: async () => {
-        return runTx((backend, raw) =>
+        const outcome = await runTx((backend, raw) =>
           backend.deleteTopicConsumer(raw, topicName, name),
         );
+        if (!isSignalled(outcome)) return outcome;
+        if (mode === "unbound") await this.awaitTopicConsumerInbox(topicName, name, assertAvailable);
+        return { status: "deleted" };
       },
     });
 

@@ -563,11 +563,22 @@ export interface TopicAttemptTable {
 }
 
 /** Tables of one topic definition, by the names queries refer to them. */
+/**
+ * A skip or delete an outsider left for the worker holding consumer
+ * `consumer_name`, in arrival order.
+ */
+export interface TopicInboxTable {
+  seq: BigIntColumn;
+  consumer_name: string;
+  kind: string;
+}
+
 export interface TopicTables {
   records: TopicRecordTable;
   consumers: TopicConsumerTable;
   meta: TopicMetaTable;
   attempts: TopicAttemptTable;
+  inbox: TopicInboxTable;
 }
 
 export function topicDb<TRaw>(
@@ -580,6 +591,7 @@ export function topicDb<TRaw>(
     consumers: t.consumers,
     meta: t.meta,
     attempts: t.attempts,
+    inbox: t.inbox,
   });
 }
 

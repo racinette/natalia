@@ -46,7 +46,7 @@ When the domain effect lives in an external service:
 
 ### Resolving a request a handler is running
 
-A request a handler is working on is changed only by the worker running that handler. `resolve`, `escalateToManual` and a cancel by the workflow are left for that worker, which aborts the handler and applies them, in the order they arrived; whatever the handler returns afterwards is discarded. An unbound `request.resolve(...)` waits until the worker has applied it. Inside a session or an adopted transaction it reports `resolved` at once, and the worker applies it after the transaction commits. See [Operator sessions](operator-sessions.md#signals-to-running-workflows-and-requests).
+A request a handler is working on is changed only by the worker running that handler. `resolve`, `escalateToManual` and a cancel by the workflow are left for that worker, which aborts the handler and applies them, in the order they arrived; whatever the handler returns afterwards is discarded. An unbound `request.resolve(...)` waits until the worker has applied it. Inside a session or an adopted transaction it reports `resolved` at once, and the worker applies it after the transaction commits. See [Operator sessions](operator-sessions.md#signals-to-running-workflows-requests-and-topic-consumers).
 
 ## Timeouts, escalation, and compensation
 

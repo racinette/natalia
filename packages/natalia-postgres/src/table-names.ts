@@ -101,6 +101,7 @@ export interface TopicTableNames {
   readonly consumers: string;
   readonly attempts: string;
   readonly meta: string;
+  readonly inbox: string;
   readonly notifyChannel: string;
 }
 
@@ -258,6 +259,7 @@ export class TableNaming {
       consumers: `${base}_consumers`,
       attempts: `${base}_attempts`,
       meta: `${base}_meta`,
+      inbox: `${base}_inbox`,
       notifyChannel: `nt_${base}`,
     };
   }

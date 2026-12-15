@@ -593,6 +593,13 @@ CREATE TABLE IF NOT EXISTS ${q(t.attempts)} (
   interruption    TEXT
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attempts}_consumer_idx`)} ON ${q(t.attempts)} (consumer_name, attempt_number);
+
+CREATE TABLE IF NOT EXISTS ${q(t.inbox)} (
+  seq            BIGSERIAL PRIMARY KEY,
+  consumer_name  TEXT NOT NULL,
+  kind           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.inbox}_consumer_idx`)} ON ${q(t.inbox)} (consumer_name, seq);
 `;
 }
 
@@ -877,6 +884,23 @@ export async function sweepPostgresExpiredRows(
            AND NOT EXISTS (
              SELECT 1 FROM ${qCompLive} c WHERE i.target = 'comp' AND c.id = i.target_id
            )
+         LIMIT $1::int
+       )`,
+      [batchSize],
+    );
+    totalDeleted += res.rowCount;
+  }
+
+  // And an entry for a topic consumer deleted meanwhile.
+  for (const topic of catalog.topicsByName.values()) {
+    const t = naming.topicTableNames(topic.name);
+    const qInbox = qualifiedTable(schemaName, t.inbox);
+    const qConsumers = qualifiedTable(schemaName, t.consumers);
+    const res = await exec.query(
+      `DELETE FROM ${qInbox}
+       WHERE ctid IN (
+         SELECT i.ctid FROM ${qInbox} i
+         WHERE NOT EXISTS (SELECT 1 FROM ${qConsumers} c WHERE c.name = i.consumer_name)
          LIMIT $1::int
        )`,
       [batchSize],

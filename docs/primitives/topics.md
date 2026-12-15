@@ -126,6 +126,8 @@ for (const consumer of halted) {
 await client.topics.orderEvents.consumers.get("legacy-sync").delete();
 ```
 
+A consumer that a worker is running is changed only by that worker: `skip()` and `delete()` are handed to it and applied between batches, and the unbound call returns once they have been. Inside a session the call returns at once and the worker applies the change after the session commits.
+
 ## Reference
 
 ### Consumer statuses

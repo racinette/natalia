@@ -9,7 +9,7 @@ import {
 } from "../../src";
 import { eq, gt } from "../../src/search";
 import type { AttemptInterruption, AttemptStatus } from "../../src";
-import { crashable } from "./crash";
+import { crashable, reportingSignalled } from "./crash";
 import {
   EVENTS,
   FAST_RETRY as TOPIC_RETRY,
@@ -684,6 +684,62 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           await consumer.attempts.count(({ attemptNumber }) => eq(attemptNumber, 2)),
           1,
         );
+      } finally {
+        hold.resolve();
+        await a.shutdown().catch(() => undefined);
+        await b.shutdown();
+      }
+    });
+
+    scenario("an operator's skip left for a consumer whose engine then crashed is applied once its lock is let go", async (driver) => {
+      const publishWorkflow = definePublishWorkflow();
+      const topicEngine = (on: ConformanceDriver) =>
+        new WorkflowEngine({
+          driver: on,
+          workflows: { publish: publishWorkflow },
+          gcIntervalSeconds: null,
+          polling: NO_POLLING,
+          leaseSeconds: LEASE_SECONDS,
+        });
+      const view = crashable(driver);
+      const operator = reportingSignalled(driver, "skipTopicConsumer");
+      const a = topicEngine(view.driver);
+      const b = topicEngine(operator.driver);
+      const hold = deferred<void>();
+      await a.start();
+      await b.start();
+      try {
+        const seenByA: number[] = [];
+        a.topics[EVENTS].registerConsumer(
+          "skipped-over",
+          async (ctx) => {
+            seenByA.push(ctx.record.seq);
+            if (ctx.record.seq === 2) await hold.promise;
+          },
+          { retryPolicy: TOPIC_RETRY },
+        );
+        await publish(a, "skip-crash", [1, 2, 3]);
+        await until(() => seenByA.length === 2);
+
+        // A is busy with record 2, so the skip waits in the consumer's inbox
+        // until A's lock goes with the crash.
+        const skipping = b.topics[EVENTS].consumers.get("skipped-over").skip();
+        await operator.signalled;
+        await view.crash();
+        hold.resolve();
+        assert.deepEqual(await skipping, { status: "skipped" });
+
+        const seenByB: number[] = [];
+        b.topics[EVENTS].registerConsumer(
+          "skipped-over",
+          async (ctx) => {
+            seenByB.push(ctx.record.seq);
+          },
+          { retryPolicy: TOPIC_RETRY },
+        );
+        await until(() => seenByB.length === 1, RECOVERY_MS);
+        assert.deepEqual(seenByA, [1, 2]);
+        assert.deepEqual(seenByB, [3]);
       } finally {
         hold.resolve();
         await a.shutdown().catch(() => undefined);

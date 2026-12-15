@@ -94,7 +94,12 @@ interface TopicTables {
   /** `topic_<name>_meta`: high-water mark of records removed by the retention sweep. */
   purgedXid: number;
   purgedId: number;
+  /** Skips and deletes left for the holders of consumers, by consumer, in arrival order. */
+  inbox: Map<string, ConsumerSignal[]>;
 }
+
+/** What an outsider left for the worker holding a consumer. */
+type ConsumerSignal = "skip" | "delete";
 
 function topicTables(store: MemoryStore, topicName: string): TopicTables {
   return store.state<TopicTables>(`topic:${topicName}`, () => ({
@@ -103,6 +108,7 @@ function topicTables(store: MemoryStore, topicName: string): TopicTables {
     attempts: [],
     purgedXid: 0,
     purgedId: 0,
+    inbox: new Map(),
   }))();
 }
 
@@ -284,6 +290,8 @@ type TopicOps = Pick<
   | "startTopicConsumerAttempt"
   | "skipTopicConsumer"
   | "deleteTopicConsumer"
+  | "applyTopicConsumerInbox"
+  | "settleTopicConsumerInbox"
   | "subscribeTopicNotify"
 >;
 
@@ -655,41 +663,45 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       const t = topicTables(store, topicName);
       const consumer = t.consumers.get(consumerName);
       if (!consumer) return { status: "not_found" };
-
-      let next = { xid: consumer.lastXid, id: consumer.lastId };
-      if (consumer.haltedToXid !== null && consumer.haltedToId !== null) {
-        // Jump past the batch the consumer halted on.
-        next = { xid: consumer.haltedToXid, id: consumer.haltedToId };
-      } else if (consumer.status === "offset_expired") {
-        next = { xid: t.purgedXid, id: t.purgedId };
-        const oldest = t.records[0];
-        if (oldest) {
-          const before = cursorBefore(oldest);
-          if (compareCursor(before.xid, before.id, next.xid, next.id) > 0) {
-            next = before;
-          }
-        }
-      } else {
-        // Not halted: skip exactly the next record, if there is one.
-        const nextRecord = t.records.find(
-          (r) => compareCursor(r.xid, r.id, next.xid, next.id) > 0,
-        );
-        if (nextRecord) next = { xid: nextRecord.xid, id: nextRecord.id };
+      if (heldLocks.has(consumer.lockId)) {
+        queueConsumerSignal(store, t, topicName, consumerName, "skip");
+        return { status: "signalled" };
       }
-
-      consumer.status = "active";
-      resetConsumerCursor(consumer, next.xid, next.id, store.nowMs());
-      store.notify(MEMORY_CHANNELS.topic(topicName), `skipped:${consumerName}`);
+      if (!applyConsumerSignals(store, t, topicName, consumerName, ["skip"])) {
+        return { status: "not_found" };
+      }
       return { status: "skipped" };
     },
 
     async deleteTopicConsumer(raw, topicName, consumerName) {
       await store.enter(raw);
       const t = topicTables(store, topicName);
-      if (!t.consumers.delete(consumerName)) return { status: "not_found" };
-      t.attempts = t.attempts.filter((row) => row.consumerName !== consumerName);
-      store.notify(MEMORY_CHANNELS.topic(topicName), `deleted:${consumerName}`);
+      const consumer = t.consumers.get(consumerName);
+      if (!consumer) return { status: "not_found" };
+      if (heldLocks.has(consumer.lockId)) {
+        queueConsumerSignal(store, t, topicName, consumerName, "delete");
+        return { status: "signalled" };
+      }
+      applyConsumerSignals(store, t, topicName, consumerName, ["delete"]);
       return { status: "deleted" };
+    },
+
+    async applyTopicConsumerInbox(topicName, consumerName) {
+      await store.enter();
+      const t = topicTables(store, topicName);
+      applyConsumerSignals(store, t, topicName, consumerName, []);
+      const consumer = t.consumers.get(consumerName);
+      return consumer ? mapConsumerState(consumer) : null;
+    },
+
+    async settleTopicConsumerInbox(topicName, consumerName) {
+      await store.enter();
+      const t = topicTables(store, topicName);
+      if (!t.inbox.has(consumerName)) return true;
+      const consumer = t.consumers.get(consumerName);
+      if (consumer && heldLocks.has(consumer.lockId)) return false;
+      applyConsumerSignals(store, t, topicName, consumerName, []);
+      return true;
     },
 
     async subscribeTopicNotify(topicName, callback) {
@@ -697,6 +709,92 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       return store.subscribe(MEMORY_CHANNELS.topic(topicName), callback);
     },
   };
+}
+
+// =============================================================================
+// CONSUMER INBOX
+//
+// The worker holding a consumer's lock is the only one that changes it. An
+// outsider's skip or delete of a held consumer waits in its inbox until the
+// holder applies it, between batches; one nobody holds is applied by the
+// outsider, after anything a lost holder left behind.
+// =============================================================================
+
+/** Leave `signal` for the holder of `consumerName`, unless one of its kind already waits. */
+function queueConsumerSignal(
+  store: MemoryStore,
+  t: TopicTables,
+  topicName: string,
+  consumerName: string,
+  signal: ConsumerSignal,
+): void {
+  const waiting = t.inbox.get(consumerName) ?? [];
+  if (!waiting.includes(signal)) waiting.push(signal);
+  t.inbox.set(consumerName, waiting);
+  store.notify(MEMORY_CHANNELS.topic(topicName), `inbox:${consumerName}`);
+}
+
+/**
+ * Apply what waits in the inbox of `consumerName`, then `more`, in order.
+ * Returns whether the consumer still exists.
+ */
+function applyConsumerSignals(
+  store: MemoryStore,
+  t: TopicTables,
+  topicName: string,
+  consumerName: string,
+  more: readonly ConsumerSignal[],
+): boolean {
+  const signals = [...(t.inbox.get(consumerName) ?? []), ...more];
+  t.inbox.delete(consumerName);
+  for (const signal of signals) {
+    const consumer = t.consumers.get(consumerName);
+    if (!consumer) return false;
+    if (signal === "skip") {
+      skipConsumer(store, t, topicName, consumer);
+    } else {
+      t.consumers.delete(consumerName);
+      t.attempts = t.attempts.filter((row) => row.consumerName !== consumerName);
+      store.notify(MEMORY_CHANNELS.topic(topicName), `deleted:${consumerName}`);
+    }
+  }
+  return t.consumers.has(consumerName);
+}
+
+/**
+ * Reactivate a consumer past whatever stopped it: the batch it halted on, the
+ * purged gap of an expired offset, or otherwise its next record.
+ */
+function skipConsumer(
+  store: MemoryStore,
+  t: TopicTables,
+  topicName: string,
+  consumer: TopicConsumerRecord,
+): void {
+  let next = { xid: consumer.lastXid, id: consumer.lastId };
+  if (consumer.haltedToXid !== null && consumer.haltedToId !== null) {
+    // Jump past the batch the consumer halted on.
+    next = { xid: consumer.haltedToXid, id: consumer.haltedToId };
+  } else if (consumer.status === "offset_expired") {
+    next = { xid: t.purgedXid, id: t.purgedId };
+    const oldest = t.records[0];
+    if (oldest) {
+      const before = cursorBefore(oldest);
+      if (compareCursor(before.xid, before.id, next.xid, next.id) > 0) {
+        next = before;
+      }
+    }
+  } else {
+    // Not halted: skip exactly the next record, if there is one.
+    const nextRecord = t.records.find(
+      (r) => compareCursor(r.xid, r.id, next.xid, next.id) > 0,
+    );
+    if (nextRecord) next = { xid: nextRecord.xid, id: nextRecord.id };
+  }
+
+  consumer.status = "active";
+  resetConsumerCursor(consumer, next.xid, next.id, store.nowMs());
+  store.notify(MEMORY_CHANNELS.topic(topicName), `skipped:${consumer.name}`);
 }
 
 // =============================================================================

@@ -1835,17 +1835,43 @@ export interface StorageBackend<TRaw> {
   /** End an attempt that did not succeed; see `startTopicConsumerAttempt`. */
   endTopicConsumerAttempt(input: TopicAttemptEndInput): Promise<boolean>;
 
+  /**
+   * Move a consumer past whatever stopped it. One no worker holds (see
+   * `tryAcquireTopicConsumerLock`) is moved at once, after anything a lost
+   * holder left behind; otherwise the skip goes to the consumer's inbox for
+   * its holder to apply (see `applyTopicConsumerInbox`), the holder is told
+   * with `inbox:<consumer>` on the topic channel, and the outcome is
+   * `signalled`. Nothing more is left while a skip already waits there.
+   */
   skipTopicConsumer(
     raw: TRaw,
     topicName: string,
     consumerName: string,
-  ): Promise<TopicConsumerSkipOutcome>;
+  ): Promise<TopicConsumerSkipOutcome | SignalledOutcome>;
 
+  /** Delete a consumer and its attempts; like `skipTopicConsumer` for one a worker holds. */
   deleteTopicConsumer(
     raw: TRaw,
     topicName: string,
     consumerName: string,
-  ): Promise<TopicConsumerDeleteOutcome>;
+  ): Promise<TopicConsumerDeleteOutcome | SignalledOutcome>;
+
+  /**
+   * Apply, as the worker holding a consumer's lock, the skips and deletes
+   * outsiders left in its inbox, in arrival order, and resolve the
+   * consumer's state afterwards: `null` once it is deleted. Applying a skip
+   * announces `skipped:<consumer>`, a delete `deleted:<consumer>`.
+   */
+  applyTopicConsumerInbox(
+    topicName: string,
+    consumerName: string,
+  ): Promise<TopicConsumerState | null>;
+
+  /**
+   * Whether nothing outsiders left for a consumer still waits in its inbox.
+   * What waits for a consumer no worker holds any more is applied here.
+   */
+  settleTopicConsumerInbox(topicName: string, consumerName: string): Promise<boolean>;
 
   subscribeTopicNotify(
     topicName: string,

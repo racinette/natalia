@@ -21,7 +21,7 @@ Physical table layout, write paths, HOT-update discipline, fencing, and retentio
 | **Workflow (`<wf>`)** | `wf_<wf>_live`, `wf_<wf>_events_live`, `wf_<wf>_children_live`, `wf_<wf>_links_live`, `wf_<wf>_comp_live` | `wf_<wf>_archive`, `wf_<wf>_events_archive`, `wf_<wf>_children_archive`, `wf_<wf>_links_archive`, `wf_<wf>_comp_archive` |
 | **Queue (`<q>`)** | `queue_<q>_live` (active/delayed), `queue_<q>_dead_letters`, `queue_<q>_attempts_live` | `queue_<q>_archive` (`processed`), `queue_<q>_attempts_archive` |
 | **Request (`<req>`)** | `req_<req>_live` (`pending` / `manual`), `req_<req>_attempts_live`, `req_<req>_comp_live`, `req_<req>_inbox` | `req_<req>_archive` (`resolved` / `cancelled`), `req_<req>_attempts_archive`, `req_<req>_comp_archive` |
-| **Topic (`<topic>`)** | `topic_<topic>_consumers` (`fillfactor = 50`), `topic_<topic>_attempts` | `topic_<topic>` (append-only record log) |
+| **Topic (`<topic>`)** | `topic_<topic>_consumers` (`fillfactor = 50`), `topic_<topic>_attempts`, `topic_<topic>_inbox` | `topic_<topic>` (append-only record log) |
 | **Schedule (`<sched>`)** | `sched_<sched>_live` (`active` / `paused`) | `sched_<sched>_archive` (`deleted`) |
 
 ### Table names
@@ -226,7 +226,7 @@ Every definition carries a flat declarative `retention?: number | null` (seconds
 
 ### Leftover inbox entries (both modes)
 
-A workflow's inbox entry can race with the workflow settling and outlive it; the sweeper deletes `wf_<wf>_inbox` rows whose workflow is no longer in `wf_<wf>_live`, and `req_<req>_inbox` rows whose request or compensation is no longer live.
+A workflow's inbox entry can race with the workflow settling and outlive it; the sweeper deletes `wf_<wf>_inbox` rows whose workflow is no longer in `wf_<wf>_live`, `req_<req>_inbox` rows whose request or compensation is no longer live, and `topic_<topic>_inbox` rows whose consumer was deleted.
 
 ## Workflow Inbox
 
@@ -246,6 +246,12 @@ A claimed request, or a running request compensation, is written only by the wor
 - **Lost holders.** The claim first applies the inboxes of rows whose lease ran out, ending the abandoned attempt as `lease_expired`.
 
 A cancel, resolve or skip settles the row, so later entries have nothing to act on; an escalation moves it to `manual` and the entries after it still apply. Applying an entry sends the settlement notification, so the unbound client and the workflow that left it try again and see how the row ended.
+
+## Topic Consumer Inbox
+
+A topic consumer is written only by the worker holding its session advisory lock (namespace 2, the consumer's `lock_id`). An operator's `skip` or `delete` locks the consumer's row and then reads `pg_locks` for that lock; if nobody holds it, it takes the lock for its own transaction with `pg_try_advisory_xact_lock`, so no worker can start holding it before the change commits. (The lock table is read first because on a single shared connection, as with PGlite, taking a lock the session already holds succeeds.) A consumer nobody holds is changed at once, after anything left in its inbox. A held one gets an entry in `topic_<topic>_inbox` (`seq`, `consumer_name`, `kind`; nothing is added while one of the same kind waits) and `inbox:<consumer>` on the topic channel; the call returns `signalled`.
+
+The holder applies its inbox at the start of every tick, between batches, and when it takes the lock over from a lost holder (`applyTopicConsumerInbox`), announcing `skipped:<consumer>` or `deleted:<consumer>`. An unbound client waits with `settleTopicConsumerInbox`, which reports whether anything still waits and applies it itself once nobody holds the lock any more, so a skip left for a worker that died is applied when its connection lets go of the lock.
 
 ## Notifications and Due Times
 

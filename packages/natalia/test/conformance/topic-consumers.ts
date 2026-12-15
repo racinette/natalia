@@ -282,6 +282,32 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("a skip from an operator session reaches the worker holding the consumer once the session commits", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        const processed: number[] = [];
+        engine.topics[EVENTS].registerConsumer(
+          "session-skip",
+          async (ctx) => {
+            if (ctx.record.seq === 2) {
+              throw ctx.errors.Frozen("ledger frozen", { action: "halt" });
+            }
+            processed.push(ctx.record.seq);
+          },
+          { retryPolicy: FAST_RETRY, errors: { Frozen: true } },
+        );
+        await publish(engine, "session-skip", [1, 2, 3]);
+        const consumer = engine.topics[EVENTS].consumers.get("session-skip");
+        await statusIs(consumer, "halted");
+
+        const outcome = await engine.session((s) =>
+          s.topics[EVENTS].consumers.get("session-skip").skip(),
+        );
+        assert.deepEqual(outcome, { status: "skipped" });
+        await until(() => processed.length === 2);
+        assert.deepEqual(processed, [1, 3]);
+      });
+    });
+
     scenario("deletes a retired consumer's cursor and attempts, so the name starts over", async (driver) => {
       await withEngine(driver, async (engine) => {
         const first: number[] = [];

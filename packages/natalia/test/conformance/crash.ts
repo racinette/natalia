@@ -5,6 +5,40 @@ import {
 } from "../../src/internal/storage-backend";
 import type { ConformanceDriver } from "./harness";
 
+/**
+ * A view of `driver` whose `method` reports, through `signalled`, the first
+ * time it left an action for the worker holding a row.
+ */
+export function reportingSignalled(driver: ConformanceDriver, method: string) {
+  const backend = getStorageBackend(driver);
+  let open!: () => void;
+  const signalled = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const watched = new Proxy(backend, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (property !== method || typeof value !== "function") return value;
+      return async (...args: unknown[]) => {
+        const outcome = (await (value as (...a: unknown[]) => Promise<unknown>).apply(
+          target,
+          args,
+        )) as { status: string };
+        if (outcome.status === "signalled") open();
+        return outcome;
+      };
+    },
+  }) as StorageBackend<unknown>;
+  const view = new Proxy(driver, {
+    get(target, property, receiver) {
+      if (property === STORAGE_BACKEND_SYMBOL) return watched;
+      if (property === "close") return async () => undefined;
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  return { driver: view, signalled };
+}
+
 /** What a crashed engine gets back from storage. */
 export class StorageSevered extends Error {
   constructor() {
