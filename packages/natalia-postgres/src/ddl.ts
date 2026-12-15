@@ -1,6 +1,7 @@
 import type { RetentionValue } from "natalia";
 import type { StorageSchemaCatalog } from "natalia/driver";
 import { quotePgIdentifier, type TableNaming } from "./table-names";
+import { sweepFreedKeys } from "./idempotency-keys";
 import type { SqlExecutor } from "./sql-transport";
 
 function qualifiedTable(schemaName: string, tableName: string): string {
@@ -74,7 +75,7 @@ CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.
 
 CREATE TABLE IF NOT EXISTS ${q(t.keys)} (
   idempotency_key  TEXT PRIMARY KEY,
-  workflow_id      TEXT NOT NULL
+  id               TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS ${q(t.eventsLive)} (
@@ -646,6 +647,12 @@ CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_idem_idx`)} ON ${q(t.archive)} (idempotency_key, finished_at DESC);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON ${q(t.archive)} (finished_at);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.archive)} (id);
+
+CREATE TABLE IF NOT EXISTS ${q(t.keys)} (
+  idempotency_key  TEXT PRIMARY KEY,
+  id               TEXT NOT NULL
+);
 `;
 }
 
@@ -855,24 +862,15 @@ export async function sweepPostgresExpiredRows(
     }
   }
 
-  // An idempotency key is held while its workflow is live or archived, and
-  // becomes free once retention removes the archived workflow.
+  // An idempotency key is held while its record is live or archived, and
+  // becomes free once retention removes the archived record.
   for (const wf of catalog.workflowsByName.values()) {
     const t = naming.workflowTableNames(wf.name);
-    const qKeys = qualifiedTable(schemaName, t.keys);
-    const qLive = qualifiedTable(schemaName, t.live);
-    const qArchive = qualifiedTable(schemaName, t.archive);
-    const res = await exec.query(
-      `DELETE FROM ${qKeys}
-       WHERE ctid IN (
-         SELECT k.ctid FROM ${qKeys} k
-         WHERE NOT EXISTS (SELECT 1 FROM ${qLive} l WHERE l.id = k.workflow_id)
-           AND NOT EXISTS (SELECT 1 FROM ${qArchive} a WHERE a.id = k.workflow_id)
-         LIMIT $1::int
-       )`,
-      [batchSize],
-    );
-    totalDeleted += res.rowCount;
+    totalDeleted += await sweepFreedKeys(exec, { schemaName, ...t }, batchSize);
+  }
+  for (const sched of catalog.schedulesByName.values()) {
+    const t = naming.scheduleTableNames(sched.name);
+    totalDeleted += await sweepFreedKeys(exec, { schemaName, ...t }, batchSize);
   }
 
   // An inbox entry that raced with its workflow settling can outlive the

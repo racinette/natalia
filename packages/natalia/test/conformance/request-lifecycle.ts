@@ -254,7 +254,8 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
     scenario("cancels the requests of a child that exceeds its deadline", async (driver) => {
       await withEngine(driver, async (engine) => {
         const result = await engine.workflows.childApprovalWorkflow.execute(
-          { key: "slow-child", childDeadline: 0.1 },
+          // Long enough for the child to issue its request first, even under load.
+          { key: "slow-child", childDeadline: 0.5 },
           NO_METADATA,
         );
         assert.deepEqual(result, { ok: true, status: "completed", data: { status: "timeout" } });

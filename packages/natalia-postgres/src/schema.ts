@@ -227,12 +227,12 @@ export interface WorkflowInboxTable {
 }
 
 /**
- * The workflow each idempotency key started, held while the workflow is live
- * or archived, so concurrent starts with one key agree on one workflow.
+ * The record each idempotency key started, held while the record is live or
+ * archived, so concurrent starts with one key agree on one record.
  */
-export interface WorkflowKeyTable {
+export interface IdempotencyKeyTable {
   idempotency_key: string;
-  workflow_id: string;
+  id: string;
 }
 
 /** Tables of one workflow definition, by the names queries refer to them. */
@@ -251,7 +251,7 @@ export interface WorkflowTables {
   halts_archive: HaltArchiveTable;
   channels_live: ChannelMessageTable;
   inbox: WorkflowInboxTable;
-  keys: WorkflowKeyTable;
+  keys: IdempotencyKeyTable;
 }
 
 export function workflowDb<TRaw>(
@@ -639,6 +639,7 @@ export interface ScheduleArchiveTable extends ScheduleColumns {
 export interface ScheduleTables {
   live: ScheduleLiveTable;
   archive: ScheduleArchiveTable;
+  keys: IdempotencyKeyTable;
 }
 
 export function scheduleDb<TRaw>(
@@ -649,5 +650,6 @@ export function scheduleDb<TRaw>(
   return queryBuilder<ScheduleTables>(ctx.schemaName, {
     live: t.live,
     archive: t.archive,
+    keys: t.keys,
   });
 }

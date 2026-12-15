@@ -17,7 +17,6 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import {
-  advisoryXactLock,
   databaseNow,
   jsonb,
   notify,
@@ -34,6 +33,7 @@ import {
   type TableColumnMap,
 } from "./predicate-compiler";
 import { scheduleDb } from "./schema";
+import { takeIdempotencyKey } from "./idempotency-keys";
 import type { SqlExecutor } from "./sql-transport";
 
 const SCHEDULE_COLUMNS: TableColumnMap = {
@@ -213,7 +213,8 @@ async function isScheduleArchived<TRaw>(
 
 /**
  * Create an active schedule unless one with the same idempotency key exists,
- * live or deleted; concurrent creators of one key are serialized.
+ * live or deleted. Run it in a transaction: the key and the schedule it
+ * created are written together.
  */
 export async function createSchedule<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -221,46 +222,17 @@ export async function createSchedule<TRaw>(
   input: ScheduleCreateRecordInput,
 ): Promise<ScheduleCreateRecordResult> {
   const db = scheduleDb(ctx, input.scheduleName);
-
-  await advisoryXactLock(
-    exec,
-    `sched:${input.scheduleName}:${input.idempotencyKey}`,
-  );
-
-  const existingLive = await run(
-    exec,
-    db
-      .selectFrom("live")
-      .select("id")
-      .where("idempotency_key", "=", input.idempotencyKey)
-      .limit(1),
-  );
-  if (existingLive.rows[0]) {
-    return {
-      id: existingLive.rows[0].id,
-      idempotencyKey: input.idempotencyKey,
-      created: false,
-    };
-  }
-
-  const existingArchived = await run(
-    exec,
-    db
-      .selectFrom("archive")
-      .select("id")
-      .where("idempotency_key", "=", input.idempotencyKey)
-      .orderBy("finished_at", "desc")
-      .limit(1),
-  );
-  if (existingArchived.rows[0]) {
-    return {
-      id: existingArchived.rows[0].id,
-      idempotencyKey: input.idempotencyKey,
-      created: false,
-    };
-  }
-
   const id = randomUUID();
+  const key = await takeIdempotencyKey(
+    exec,
+    { schemaName: ctx.schemaName, ...ctx.naming.scheduleTableNames(input.scheduleName) },
+    input.idempotencyKey,
+    id,
+  );
+  if (!key.taken) {
+    return { id: key.id, idempotencyKey: input.idempotencyKey, created: false };
+  }
+
   const nextTickAt =
     input.nextTickAt ??
     getNextCronTick(input.expression, input.timezone, await databaseNow(exec));
@@ -426,7 +398,7 @@ export function scheduleMethods<TRaw>(
 ): ScheduleMethods<TRaw> {
   return {
     createSchedule(raw, input) {
-      return createSchedule(ctx, ctx.execFor(raw), input);
+      return ctx.atomic(raw, (exec) => createSchedule(ctx, exec, input));
     },
 
     /** The schedule with this key, preferring the most recently created. */
@@ -492,12 +464,8 @@ export function scheduleMethods<TRaw>(
     },
 
     resumeSchedule(raw, scheduleName, idempotencyKey, nextTickAt) {
-      return resumeSchedule(
-        ctx,
-        ctx.execFor(raw),
-        scheduleName,
-        idempotencyKey,
-        nextTickAt,
+      return ctx.atomic(raw, (exec) =>
+        resumeSchedule(ctx, exec, scheduleName, idempotencyKey, nextTickAt),
       );
     },
 

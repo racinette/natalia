@@ -47,6 +47,7 @@ import {
   type WorkflowLiveTable,
   type WorkflowTables,
 } from "./schema";
+import { findIdByKey, takeIdempotencyKey } from "./idempotency-keys";
 import type { SqlExecutor } from "./sql-transport";
 
 /** Searchable fields of a workflow row, over the row source aliased `r`. */
@@ -351,21 +352,9 @@ function rootWorkflows(
   return live.unionAll(archive);
 }
 
-/** The id of the workflow `idempotencyKey` started, if it is still kept. */
-async function findWorkflowIdByKey<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  definitionName: string,
-  idempotencyKey: string,
-): Promise<string | undefined> {
-  const res = await run(
-    exec,
-    workflowDb(ctx, definitionName)
-      .selectFrom("keys")
-      .select("workflow_id")
-      .where("idempotency_key", "=", idempotencyKey),
-  );
-  return res.rows[0]?.workflow_id;
+/** The tables workflows of `definitionName` are keyed in. */
+function workflowKeyTables<TRaw>(ctx: BackendContext<TRaw>, definitionName: string) {
+  return { schemaName: ctx.schemaName, ...ctx.naming.workflowTableNames(definitionName) };
 }
 
 /** Resolve a workflow reference to its id; `null` when the key matches nothing. */
@@ -377,10 +366,9 @@ export async function resolveWorkflowId<TRaw>(
 ): Promise<string | null> {
   if (ref.workflowId) return ref.workflowId;
   if (!ref.idempotencyKey) return null;
-  const id = await findWorkflowIdByKey(
-    ctx,
+  const id = await findIdByKey(
     exec,
-    definitionName,
+    workflowKeyTables(ctx, definitionName),
     ref.idempotencyKey,
   );
   return id ?? null;
@@ -405,61 +393,14 @@ export async function startWorkflowRecord<TRaw>(
 ): Promise<WorkflowStartRecordResult> {
   const db = workflowDb(ctx, input.definitionName);
   const id = randomUUID() as WorkflowId;
-  // A start with the same key that has not committed yet makes the insert
-  // wait for it. A key whose workflow retention removed but the sweep has not
-  // freed yet is taken over.
-  for (;;) {
-    const taken = await run(
-      exec,
-      db
-        .insertInto("keys")
-        .values({ idempotency_key: input.idempotencyKey, workflow_id: id })
-        .onConflict((oc) => oc.column("idempotency_key").doNothing())
-        .returning("workflow_id"),
-    );
-    if (taken.rows[0]) break;
-
-    const existing = await run(
-      exec,
-      db
-        .selectFrom("keys")
-        .select((eb) => [
-          "workflow_id",
-          eb
-            .or([
-              eb.exists(
-                eb.selectFrom("live").select("live.id").whereRef("live.id", "=", "keys.workflow_id"),
-              ),
-              eb.exists(
-                eb
-                  .selectFrom("archive")
-                  .select("archive.id")
-                  .whereRef("archive.id", "=", "keys.workflow_id"),
-              ),
-            ])
-            .as("kept"),
-        ])
-        .where("idempotency_key", "=", input.idempotencyKey),
-    );
-    const key = existing.rows[0];
-    if (!key) continue;
-    if (key.kept) {
-      return {
-        id: key.workflow_id as WorkflowId,
-        idempotencyKey: input.idempotencyKey,
-        created: false,
-      };
-    }
-    const takenOver = await run(
-      exec,
-      db
-        .updateTable("keys")
-        .set({ workflow_id: id })
-        .where("idempotency_key", "=", input.idempotencyKey)
-        .where("workflow_id", "=", key.workflow_id)
-        .returning("workflow_id"),
-    );
-    if (takenOver.rows[0]) break;
+  const key = await takeIdempotencyKey(
+    exec,
+    workflowKeyTables(ctx, input.definitionName),
+    input.idempotencyKey,
+    id,
+  );
+  if (!key.taken) {
+    return { id: key.id as WorkflowId, idempotencyKey: input.idempotencyKey, created: false };
   }
 
   await run(

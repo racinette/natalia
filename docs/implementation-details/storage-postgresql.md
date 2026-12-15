@@ -22,7 +22,7 @@ Physical table layout, write paths, HOT-update discipline, fencing, and retentio
 | **Queue (`<q>`)** | `queue_<q>_live` (active/delayed), `queue_<q>_dead_letters`, `queue_<q>_attempts_live` | `queue_<q>_archive` (`processed`), `queue_<q>_attempts_archive` |
 | **Request (`<req>`)** | `req_<req>_live` (`pending` / `manual`), `req_<req>_attempts_live`, `req_<req>_comp_live`, `req_<req>_inbox` | `req_<req>_archive` (`resolved` / `cancelled`), `req_<req>_attempts_archive`, `req_<req>_comp_archive` |
 | **Topic (`<topic>`)** | `topic_<topic>_consumers` (`fillfactor = 50`), `topic_<topic>_attempts`, `topic_<topic>_inbox` | `topic_<topic>` (append-only record log) |
-| **Schedule (`<sched>`)** | `sched_<sched>_live` (`active` / `paused`) | `sched_<sched>_archive` (`deleted`) |
+| **Schedule (`<sched>`)** | `sched_<sched>_live` (`active` / `paused`), `sched_<sched>_keys` | `sched_<sched>_archive` (`deleted`) |
 
 ### Table names
 
@@ -185,21 +185,21 @@ FROM moved_events;
 
 ## Cross-Table Idempotency & Introspection
 
-### Duplicate `start`
+### Duplicate `start` and `create`
 
-A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Each idempotency key is therefore recorded in `wf_<wf>_keys` (`idempotency_key` primary key, `workflow_id`), written in the same transaction as the workflow it starts:
+A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Each idempotency key of a workflow or schedule is therefore recorded in `wf_<wf>_keys` or `sched_<sched>_keys` (`idempotency_key` primary key, `id` of the record it started), written in the same transaction as the record:
 
 ```sql
-INSERT INTO wf_<wf>_keys (idempotency_key, workflow_id) VALUES ($key, $new_id)
+INSERT INTO wf_<wf>_keys (idempotency_key, id) VALUES ($key, $new_id)
 ON CONFLICT (idempotency_key) DO NOTHING
-RETURNING workflow_id;
+RETURNING id;
 -- A row back: INSERT INTO wf_<wf>_live, return { handle, created: true }.
--- None: read the key's workflow_id and attach, return { handle, created: false }.
+-- None: read the key's id and attach, return { handle, created: false }.
 ```
 
-A start racing another start with the same key waits on the conflicting insert until that transaction ends, then attaches to its workflow (or inserts, if it rolled back). Lookups by key (`get(identity)` on a handle) read the same table.
+A start racing another start with the same key waits on the conflicting insert until that transaction ends, then attaches to its record (or inserts, if it rolled back). Workflow lookups by key read the same table.
 
-A key is held while its workflow is live or archived. The sweeper deletes keys whose workflow is in neither table, so once retention purges the archived row the identity can be started again. A key whose workflow was removed outside the sweep (a TimescaleDB chunk drop) is taken over by the next start with a compare-and-set on `workflow_id`.
+A key is held while its record is live or archived. The sweeper deletes keys whose record is in neither table, so once retention purges the archived row the identity can be started again. A key whose record was removed outside the sweep (a TimescaleDB chunk drop) is taken over by the next start with a compare-and-set on `id`.
 
 ### Operator queries (`find`, `count`, `fetchRow`)
 

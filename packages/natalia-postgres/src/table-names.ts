@@ -110,6 +110,7 @@ export interface ScheduleTableNames {
   readonly base: string;
   readonly live: string;
   readonly archive: string;
+  readonly keys: string;
 }
 
 export class InvalidTableNameError extends Error {
@@ -272,6 +273,7 @@ export class TableNaming {
       base,
       live: `${base}_live`,
       archive: `${base}_archive`,
+      keys: `${base}_keys`,
     };
   }
 }

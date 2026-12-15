@@ -397,6 +397,23 @@ export function scheduleScenarios(target: ConformanceTarget): void {
       });
     });
 
+    scenario("concurrent creates of one schedule agree on a single schedule", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        const minute = farMinute();
+        const creates = await Promise.all(
+          Array.from({ length: 8 }, () =>
+            engine.schedules[REPORT].create(
+              { team: "racing", minute },
+              { metadata: { owner: "ops" } },
+            ),
+          ),
+        );
+        assert.equal(new Set(creates.map((c) => c.handle.id)).size, 1);
+        assert.equal(creates.filter((c) => c.created).length, 1);
+        assert.equal(await engine.schedules[REPORT].count(), 1);
+      });
+    });
+
     scenario("grounds a handle from the schedule's identity", async (driver) => {
       await withEngine(driver, async (engine) => {
         const { handle: created } = await createReport(engine, "alpha");
