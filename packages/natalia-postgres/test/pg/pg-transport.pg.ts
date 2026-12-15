@@ -87,11 +87,17 @@ describe("pg transport: one connection, committed in batches", () => {
     const transport = createPgTransport({ connection: CONNECTION_STRING });
     try {
       await withTable(admin, async (table) => {
+        // Every fifth operation fails in the database, and every seventh from
+        // its own code, each after writing a row.
+        const fails = (i: number) => i % 5 === 0 || i % 7 === 3;
+        const runs = new Map<number, number>();
         const outcomes = await Promise.allSettled(
           Array.from({ length: 20 }, (_, i) =>
             transport.transaction(async (_raw, tx) => {
+              runs.set(i, (runs.get(i) ?? 0) + 1);
               await tx.query(`INSERT INTO ${table} (id) VALUES ($1)`, [String(i)]);
               if (i % 5 === 0) await tx.query("SELECT 1 / 0");
+              if (i % 7 === 3) throw new Error(`operation ${i} gave up`);
               const res = await tx.query<{ xid: string }>(
                 "SELECT pg_current_xact_id()::text AS xid",
               );
@@ -100,16 +106,24 @@ describe("pg transport: one connection, committed in batches", () => {
           ),
         );
         const failed = outcomes.flatMap((o, i) => (o.status === "rejected" ? [i] : []));
-        assert.deepEqual(failed, [0, 5, 10, 15]);
+        assert.deepEqual(failed, [0, 3, 5, 10, 15, 17]);
+        for (const i of failed) {
+          const outcome = outcomes[i];
+          assert.ok(outcome?.status === "rejected");
+          if (i % 5 === 0) assert.equal((outcome.reason as { code?: string }).code, "22012");
+          else assert.equal((outcome.reason as Error).message, `operation ${i} gave up`);
+          // Once in a batch, then once alone.
+          assert.equal(runs.get(i), 2, `operation ${i} ran ${runs.get(i)} times`);
+        }
         const xids = new Set(
           outcomes.flatMap((o) => (o.status === "fulfilled" ? [o.value] : [])),
         );
-        assert.ok(xids.size < 16, `operations shared transactions (${xids.size} for 16)`);
+        assert.ok(xids.size < 14, `operations shared transactions (${xids.size} for 14)`);
 
         const rows = await admin.query<{ id: string }>(`SELECT id FROM ${table}`);
         assert.deepEqual(
           rows.rows.map((r) => Number(r.id)).sort((a, b) => a - b),
-          Array.from({ length: 20 }, (_, i) => i).filter((i) => i % 5 !== 0),
+          Array.from({ length: 20 }, (_, i) => i).filter((i) => !fails(i)),
         );
       });
     } finally {

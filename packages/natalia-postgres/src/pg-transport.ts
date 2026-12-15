@@ -129,8 +129,10 @@ function pgExecutor(client: {
 
 /** A unit of work on the connection. */
 interface Operation {
-  /** Run inside the batch's transaction, under a savepoint of its own. */
+  /** Run inside the batch's transaction. */
   readonly transactional: boolean;
+  /** Failed in a batch with others: run in a transaction of its own. */
+  alone: boolean;
   run(client: ClientBase, exec: SqlExecutor): Promise<unknown>;
   resolve(value: unknown): void;
   reject(err: unknown): void;
@@ -145,8 +147,10 @@ const runningOperation = new AsyncLocalStorage<true>();
  * A SQL transport for `pg` that does all of the driver's own work over one
  * connection of its own: its reads and writes, its session
  * advisory locks and its LISTENs. Work waiting for the connection is
- * committed together, in one transaction with a savepoint per operation;
- * each result is released once the transaction commits. The connection
+ * committed together, in one transaction; each result is released once the
+ * transaction commits. An operation that fails rolls the batch back: the
+ * others run again without it, and it runs again alone, failing for good only
+ * if it fails there too. The connection
  * carries a heartbeat, and the server ends it if it goes quiet for the
  * liveness timeout; a lost connection loses its locks, which is how the
  * driver's workers learn they are lost.
@@ -321,9 +325,32 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
   };
 
   /**
-   * Run `batch` on `client`. Transactional operations share one transaction,
-   * each under a savepoint, so one failing leaves the others; the rest run
-   * alone. Operations that lost a lock conflict go back to the queue.
+   * Take `failed` out of `batch`, which was rolled back: the others go back to
+   * the front of the queue, and `failed` after them, to run alone. One that
+   * lost a lock conflict runs again as before; one that failed alone fails.
+   */
+  const withdraw = (batch: Operation[], failed: Operation, err: unknown) => {
+    const others = batch.filter((op) => op !== failed);
+    const code = (err as { code?: unknown } | null)?.code;
+    if (typeof code === "string" && CONTENTION.has(code) && failed.retries < MAX_CONTENTION_RETRIES) {
+      failed.retries += 1;
+    } else if (others.length > 0) {
+      failed.alone = true;
+    } else {
+      failed.reject(err);
+      return;
+    }
+    queue.unshift(...others, failed);
+  };
+
+  /** Release each operation's result, once its batch has committed. */
+  const settle = (batch: Operation[], values: unknown[]) => {
+    batch.forEach((op, i) => op.resolve(values[i]));
+  };
+
+  /**
+   * Run `batch` on `client`: transactional operations together in one
+   * transaction, anything else alone.
    */
   const runBatch = async (client: ClientBase, batch: Operation[]): Promise<void> => {
     const exec = pgExecutor(client);
@@ -342,40 +369,19 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
       }
       return;
     }
-    const outcomes: Array<{ ok: true; value: unknown } | { ok: false; err: unknown }> = [];
-    const retry: Operation[] = [];
-    const settled: Operation[] = [];
-    const settle = () => {
-      settled.forEach((op, i) => {
-        const outcome = outcomes[i]!;
-        if (outcome.ok) op.resolve(outcome.value);
-        else op.reject(outcome.err);
-      });
-      queue.unshift(...retry);
-    };
+    const values: unknown[] = [];
     let xid: string | null = null;
     let commitSent = false;
     try {
       await client.query("BEGIN");
       for (const op of batch) {
-        await client.query("SAVEPOINT natalia_op");
         try {
-          const value = await runningOperation.run(true, () => op.run(client, exec));
-          await client.query("RELEASE SAVEPOINT natalia_op");
-          settled.push(op);
-          outcomes.push({ ok: true, value });
+          values.push(await runningOperation.run(true, () => op.run(client, exec)));
         } catch (err) {
           if (isConnectionLoss(err)) throw err;
-          await client.query("ROLLBACK TO SAVEPOINT natalia_op");
-          await client.query("RELEASE SAVEPOINT natalia_op");
-          const code = (err as { code?: unknown } | null)?.code;
-          if (typeof code === "string" && CONTENTION.has(code) && op.retries < MAX_CONTENTION_RETRIES) {
-            op.retries += 1;
-            retry.push(op);
-          } else {
-            settled.push(op);
-            outcomes.push({ ok: false, err });
-          }
+          await client.query("ROLLBACK");
+          withdraw(batch, op, err);
+          return;
         }
       }
       // A batch that wrote has a transaction id: if the connection is lost
@@ -406,7 +412,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
       if (commitSent && xid !== null) {
         inDoubt.push({
           xid,
-          settle,
+          settle: () => settle(batch, values),
           retry: again,
           fail: (failure) => {
             for (const op of batch) op.reject(failure);
@@ -418,7 +424,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
       }
       return;
     }
-    settle();
+    settle(batch, values);
   };
 
   /**
@@ -472,9 +478,11 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         losses = 0;
         if (queue.length === 0) break;
         // A bare operation runs alone; transactional ones run together.
-        const batch = queue[0]!.transactional
-          ? takeWhile(queue, (op) => op.transactional, MAX_BATCH)
-          : queue.splice(0, 1);
+        const head = queue[0]!;
+        const batch =
+          head.transactional && !head.alone
+            ? takeWhile(queue, (op) => op.transactional && !op.alone, MAX_BATCH)
+            : queue.splice(0, 1);
         await runBatch(client, batch);
       }
     } finally {
@@ -498,6 +506,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         run,
         resolve: resolve as (value: unknown) => void,
         reject,
+        alone: false,
         retries: 0,
         connectionRetries: 0,
       });
