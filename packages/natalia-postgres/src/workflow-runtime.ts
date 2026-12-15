@@ -83,37 +83,63 @@ export function workflowRuntimeMethods<TRaw>(
     /**
      * Put every halted instance of the definition back to running and make
      * the halted root workflows claimable at once; returns how many roots.
+     * A halted root is held by nobody; children and compensation blocks of a
+     * root an engine holds are left to that engine.
      */
     async requeueHaltedWorkflows(definitionName) {
       const db = workflowDb(ctx, definitionName);
-      await run(
-        ctx.transport,
-        db
-          .updateTable("children_live")
-          .set({ status: "running" })
-          .where("status", "=", "halted"),
-      );
-      await run(
-        ctx.transport,
-        db
-          .updateTable("comp_live")
-          .set({ status: "running" })
-          .where("status", "=", "halted"),
-      );
-      const requeued = await run(
-        ctx.transport,
-        db
-          .updateTable("live")
-          .set({
-            status: "running",
-            wake_at: now,
-            lease_owner: null,
-            lease_expires_at: null,
-          })
-          .where("status", "=", "halted")
-          .returning("id"),
-      );
-      return requeued.rowCount;
+      const heldRoots = db
+        .selectFrom("live")
+        .select("id")
+        .where("lease_owner", "is not", null)
+        .where("lease_expires_at", ">", now);
+      return ctx.transport.transaction(async (_raw, tx) => {
+        await run(
+          tx,
+          db
+            .withRecursive("owned(id)", (qb) =>
+              qb
+                .selectFrom("live")
+                .select("id")
+                .where("id", "in", heldRoots)
+                .union(
+                  qb.selectFrom("comp_live").select("id").where("workflow_id", "in", heldRoots),
+                )
+                .union(
+                  qb
+                    .selectFrom("children_live as c")
+                    .innerJoin("owned as o", "c.parent_id", "o.id")
+                    .select("c.id"),
+                ),
+            )
+            .updateTable("children_live")
+            .set({ status: "running" })
+            .where("status", "=", "halted")
+            .where("id", "not in", (eb) => eb.selectFrom("owned").select("id")),
+        );
+        await run(
+          tx,
+          db
+            .updateTable("comp_live")
+            .set({ status: "running" })
+            .where("status", "=", "halted")
+            .where("workflow_id", "not in", heldRoots),
+        );
+        const requeued = await run(
+          tx,
+          db
+            .updateTable("live")
+            .set({
+              status: "running",
+              wake_at: now,
+              lease_owner: null,
+              lease_expires_at: null,
+            })
+            .where("status", "=", "halted")
+            .returning("id"),
+        );
+        return requeued.rowCount;
+      });
     },
 
     /**
@@ -130,11 +156,18 @@ export function workflowRuntimeMethods<TRaw>(
           tx,
           archiveAsTerminated(
             db,
+            // A workflow an engine holds is ended by that engine when its
+            // deadline passes.
             (eb) =>
               eb.and([
                 eb("deadline_at", "is not", null),
                 eb("deadline_at", "<=", now),
                 eb("status", "in", ["pending", "running"]),
+                eb.or([
+                  eb("lease_owner", "is", null),
+                  eb("lease_expires_at", "is", null),
+                  eb("lease_expires_at", "<=", now),
+                ]),
               ]),
             "deadline_exceeded",
             finishedAt,

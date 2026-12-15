@@ -188,7 +188,12 @@ export function requestLifecycleScenarios(target: ConformanceTarget): void {
         const handle = client.workflows.approvalWorkflow.get({ key: "killed" });
         await handle.sigkill();
 
-        const row = await request.fetchRow();
+        // The cancel of a request its handler is running is applied by the
+        // worker running it, after the workflow is gone.
+        const row = await eventually(async () => {
+          const current = await request.fetchRow();
+          return current?.status === "claimed" ? undefined : current;
+        });
         assert.equal(row?.status, "cancelled");
         assert.equal(row?.cancelledReason, "workflow_ended");
         await eventually(() => (aborted ? true : undefined));

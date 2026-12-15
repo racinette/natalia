@@ -1446,11 +1446,32 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
     async requeueHaltedWorkflows(definitionName) {
       await store.enter();
       const t = tables(definitionName);
-      for (const child of t.childrenLive.values()) {
-        if (child.status === "halted") child.status = "running";
+      // A halted root is held by nobody; children and compensation blocks of
+      // a root an engine holds are left to that engine.
+      const nowMs = store.nowMs();
+      const owned = new Set<string>();
+      for (const row of t.live.values()) {
+        if (row.leaseOwner !== null && (row.leaseExpiresAt?.getTime() ?? 0) > nowMs) {
+          owned.add(row.id);
+        }
       }
       for (const comp of t.compLive.values()) {
-        if (comp.status === "halted") comp.status = "running";
+        if (owned.has(comp.workflowId)) owned.add(comp.id);
+      }
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const child of t.childrenLive.values()) {
+          if (!owned.has(child.id) && owned.has(child.parentId)) {
+            owned.add(child.id);
+            grew = true;
+          }
+        }
+      }
+      for (const child of t.childrenLive.values()) {
+        if (child.status === "halted" && !owned.has(child.id)) child.status = "running";
+      }
+      for (const comp of t.compLive.values()) {
+        if (comp.status === "halted" && !owned.has(comp.workflowId)) comp.status = "running";
       }
       let requeued = 0;
       for (const row of t.live.values()) {
@@ -1468,11 +1489,16 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       await store.enter();
       const t = tables(definitionName);
       const finishedAt = store.now();
+      // A workflow an engine holds is ended by that engine when its
+      // deadline passes.
       const overdue = [...t.live.values()].filter(
         (row) =>
           row.deadlineAt !== null &&
           row.deadlineAt.getTime() <= finishedAt.getTime() &&
-          (row.status === "pending" || row.status === "running"),
+          (row.status === "pending" || row.status === "running") &&
+          (row.leaseOwner === null ||
+            row.leaseExpiresAt === null ||
+            row.leaseExpiresAt.getTime() <= finishedAt.getTime()),
       );
       for (const row of overdue) {
         archiveRoot(t, row, {

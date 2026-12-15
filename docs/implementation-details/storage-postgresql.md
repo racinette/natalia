@@ -237,6 +237,8 @@ A root workflow's row is written only by the engine that holds its lease. Anythi
 
 The owner applies its inbox in three places, always under its lease: when the `inbox:` notification arrives (`applyWorkflowInbox`, which then interrupts the run, its unwind or the skipped compensation); in `haltWorkflow` before it lets go of the row, since a halted workflow is claimed by nobody (a skip of the block it would halt on, or a `sigterm`, turns the halt into a requeue); and in the claim, which takes the inboxes of the workflows it claims and applies them before returning them. An engine that receives an `inbox:` notification for a workflow it has not registered yet keeps its id and applies the inbox once the run is registered, so a signal that lands between a claim's snapshot and its commit is not missed.
 
+The passes an engine makes over all of a definition's workflows leave held ones alone too. The deadline sweep archives as `deadline_exceeded` only workflows nobody holds; an engine running one ends it itself when its deadline passes. The requeue of halted workflows at engine start runs in one transaction and skips the children and compensation blocks of roots another engine holds.
+
 ## Request Inbox
 
 A claimed request, or a running request compensation, is written only by the worker that holds its lease. An outsider's action on one goes through `req_<req>_inbox` (`seq`, `target` (`request` or `comp`), `target_id`, `kind`, `payload`), the same way as the workflow inbox:
