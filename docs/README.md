@@ -23,6 +23,12 @@ await engine.start(); // provisions the tables, then runs workflows and handlers
 
 Storage is provisioned explicitly: `engine.start()` creates the schema and tables its definitions need, and a process that only uses a client calls `ensureClientSchema(workflows, driver, options)` instead. Using storage that was never provisioned throws `SchemaNotProvisionedError`.
 
+`natalia-postgres` needs PostgreSQL 14 or later, reached directly or through a pooler in session mode: each engine holds a session advisory lock for as long as it runs, and listens for notifications. The lock session is how other engines know an engine is alive. `liveness.timeoutMs` (default 30 seconds) bounds how long that session may go without a sign of life before the server ends it and other engines take over the engine's work; the driver sends a heartbeat every third of it, and an engine that stops getting replies stops its runs before the server ends its session.
+
+```typescript
+const driver = createPostgresDriver({ pool, liveness: { timeoutMs: 30_000 } });
+```
+
 ## Start here
 
 - [Workflow identity](./primitives/workflow-identity.md) — identity block, child-only workflows, start options, and `.get` lookup

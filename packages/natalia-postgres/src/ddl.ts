@@ -21,8 +21,8 @@ async function detectTimescaleDb(exec: SqlExecutor): Promise<boolean> {
 }
 
 /**
- * Registered workers. Each holds the session advisory lock `(3, lock_key)`
- * while it lives; one whose lock is free is gone, and is reaped.
+ * Registered workers. Each holds a session advisory lock on `lock_key`, in
+ * the schema's worker namespace, while it lives; one whose lock is free is gone, and is reaped.
  */
 function buildWorkersDdl(schemaName: string): string {
   return `

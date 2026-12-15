@@ -18,9 +18,18 @@ export interface PostgresDriverConfig {
   /** Table names for definitions whose own name cannot be used as one. */
   readonly tableNames?: TableNameOverrides;
   /**
+   * How a worker's liveness is enforced. `timeoutMs` (default 30 s, at least
+   * 3 s) bounds how long a worker's database session may go without a sign
+   * of life before the server ends it, which frees its work for other
+   * engines. The driver sends a heartbeat every third of it, and a worker
+   * that gets no reply stops its runs a sixth of it before the server can
+   * end its session.
+   */
+  readonly liveness?: { readonly timeoutMs?: number };
+  /**
    * For tests: a `VirtualClock` (from `natalia/testing`) to run storage on
    * instead of the database clock, so moving the clock moves every stored and
-   * compared time (sleeps, retries, leases, deadlines, schedule ticks,
+   * compared time (sleeps, retries, deadlines, schedule ticks,
    * retention). Default: the database clock.
    */
   readonly clock?: RuntimeClock;
@@ -36,7 +45,9 @@ export type PostgresStorageDriver = BackendStorageDriver<PoolClient>;
 export function createPostgresDriver(
   config: PostgresDriverConfig,
 ): PostgresStorageDriver {
-  const transport = createPgPoolTransport(config.pool);
+  const transport = createPgPoolTransport(config.pool, {
+    livenessTimeoutMs: config.liveness?.timeoutMs,
+  });
   return createSqlStorageDriver(
     transport,
     config.schemaName ?? "workflows",

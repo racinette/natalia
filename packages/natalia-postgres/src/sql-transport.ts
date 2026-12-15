@@ -84,12 +84,50 @@ function wrapPgQueryable(client: {
 const LISTEN_RECONNECT_MIN_MS = 100;
 const LISTEN_RECONNECT_MAX_MS = 5_000;
 
-export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
+/** Default for `PgTransportOptions.livenessTimeoutMs`. */
+export const DEFAULT_LIVENESS_TIMEOUT_MS = 30_000;
+
+export interface PgTransportOptions {
+  /**
+   * How long the lock session may go without a sign of life before the
+   * server ends it, releasing its locks. The transport sends a heartbeat
+   * every third of it, and declares its locks lost by itself once a sixth of
+   * it is left without a reply, before the server can end the session.
+   */
+  readonly livenessTimeoutMs?: number;
+}
+
+/**
+ * The session settings that bound every state of the lock session by
+ * `timeoutMs`: idle, idle in a transaction, running a query (the server
+ * checks the client is still there) and sending unacknowledged data.
+ */
+function livenessSettings(timeoutMs: number): string {
+  const checkMs = Math.max(1000, Math.floor(timeoutMs / 3));
+  return [
+    `SET idle_session_timeout = ${timeoutMs}`,
+    `SET idle_in_transaction_session_timeout = ${timeoutMs}`,
+    `SET client_connection_check_interval = ${checkMs}`,
+    `SET tcp_user_timeout = ${timeoutMs}`,
+  ].join("; ");
+}
+
+export function createPgPoolTransport(
+  pool: Pool,
+  options: PgTransportOptions = {},
+): SqlTransport<PoolClient> {
+  const livenessTimeoutMs = options.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS;
+  if (!Number.isInteger(livenessTimeoutMs) || livenessTimeoutMs < 3000) {
+    throw new RangeError("livenessTimeoutMs must be an integer of at least 3000");
+  }
+  const heartbeatMs = Math.floor(livenessTimeoutMs / 3);
+  const fenceAfterMs = livenessTimeoutMs - Math.floor(livenessTimeoutMs / 6);
   const rootExec = wrapPgQueryable(pool);
   let listenerClient: PoolClient | null = null;
   let listenerPromise: Promise<PoolClient> | null = null;
   let lockClient: PoolClient | null = null;
   let lockClientPromise: Promise<PoolClient> | null = null;
+  let endLockSession: ((err?: Error) => void) | null = null;
   /** Held locks, with what to call if their session is lost. */
   const heldLocks = new Map<string, (() => void) | undefined>();
   const channelSubscribers = new Map<string, Set<(payload: string) => void>>();
@@ -100,21 +138,73 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
     }
     if (!lockClientPromise) {
       lockClientPromise = pool.connect().then(
-        (client) => {
-          // The session's locks end with it; an unhandled "error" would
-          // crash the process.
-          const onLost = (err?: Error) => {
+        async (client) => {
+          let ended = false;
+          let heartbeat: NodeJS.Timeout | undefined = undefined;
+          let fence: NodeJS.Timeout | undefined;
+          // Ends the session for good, and its locks with it. The client is
+          // destroyed rather than returned to the pool, where its session
+          // settings would end it while idle.
+          const end = (err?: Error) => {
+            if (ended) return;
+            ended = true;
+            clearInterval(heartbeat);
+            clearTimeout(fence);
+            client.release(err ?? true);
             if (lockClient !== client) return;
             lockClient = null;
             lockClientPromise = null;
+            endLockSession = null;
             const lost = [...heldLocks.values()];
             heldLocks.clear();
-            client.release(err ?? true);
             for (const onLost of lost) onLost?.();
           };
-          client.on("error", (err) => onLost(err));
-          client.on("end", () => onLost());
+          // An unhandled "error" would crash the process.
+          client.on("error", (err) => end(err));
+          client.on("end", () => end());
+          // The server ends the session `livenessTimeoutMs` after it last
+          // answered, which is after the last reply was sent for: ending it
+          // here that long after the send, less a margin, stops this side
+          // first.
+          const armFence = (sentAt: number) => {
+            clearTimeout(fence);
+            fence = setTimeout(
+              () => end(new Error("Lock session went without a heartbeat reply")),
+              Math.max(0, sentAt + fenceAfterMs - Date.now()),
+            );
+            fence.unref();
+          };
+          let beating = false;
+          const beat = () => {
+            if (beating || ended) return;
+            beating = true;
+            const sentAt = Date.now();
+            client.query("SELECT 1").then(
+              () => {
+                beating = false;
+                if (!ended) armFence(sentAt);
+              },
+              (err: unknown) => {
+                beating = false;
+                end(err instanceof Error ? err : new Error(String(err)));
+              },
+            );
+          };
+          const settingsSentAt = Date.now();
+          try {
+            await client.query(livenessSettings(livenessTimeoutMs));
+          } catch (err) {
+            end(err instanceof Error ? err : new Error(String(err)));
+          }
+          if (ended) {
+            lockClientPromise = null;
+            throw new Error("The lock session ended while it was being set up");
+          }
           lockClient = client;
+          endLockSession = end;
+          armFence(settingsSentAt);
+          heartbeat = setInterval(beat, heartbeatMs);
+          heartbeat.unref();
           return client;
         },
         (err: unknown) => {
@@ -322,11 +412,13 @@ export function createPgPoolTransport(pool: Pool): SqlTransport<PoolClient> {
       }
       if (lockClient) {
         const client = lockClient;
+        const end = endLockSession;
         lockClient = null;
         lockClientPromise = null;
+        endLockSession = null;
         heldLocks.clear();
         await client.query("SELECT pg_advisory_unlock_all()").catch(() => undefined);
-        client.release();
+        end?.();
       }
     },
   };

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { sql, type RawBuilder } from "kysely";
 import type { StorageBackend, WorkerRegistration } from "natalia/driver";
 import type { BackendContext } from "./context";
@@ -8,8 +8,16 @@ import { quotePgIdentifier } from "./table-names";
 export const WORKERS_TABLE = "natalia_workers";
 export const WORKERS_LOCK_KEY_SEQUENCE = "natalia_workers_lock_key_seq";
 
-/** Advisory lock namespace of worker registrations (topic consumers use 2). */
-const WORKER_LOCK_NAMESPACE = 3;
+/**
+ * The advisory lock namespace of the worker registrations in `schemaName`.
+ * Lock keys come from a sequence of the schema, while advisory locks are
+ * shared by the whole database: the namespace keeps two schemas' keys apart.
+ * It lies in [2^30, 2^31), clear of the topic consumers' namespace 2.
+ */
+export function workerLockNamespace(schemaName: string): number {
+  const digest = createHash("sha256").update(`natalia:workers:${schemaName}`).digest();
+  return (digest.readUInt32BE(0) & 0x3fffffff) | 0x40000000;
+}
 
 /** How many fresh lock keys to try before giving up on registering. */
 const REGISTER_ATTEMPTS = 10;
@@ -40,8 +48,8 @@ export function freeOfWorkers<TRaw>(
 
 /**
  * Worker registrations. A worker holds the session advisory lock
- * `(3, lock_key)` on the transport's lock session for as long as it is
- * registered; a registration whose lock is free belongs to a worker that is
+ * `(workerLockNamespace(schema), lock_key)` on the transport's lock session
+ * for as long as it is registered; a registration whose lock is free belongs to a worker that is
  * gone, and `reapLostWorkers` removes it.
  */
 export function workerMethods<TRaw>(
@@ -49,6 +57,7 @@ export function workerMethods<TRaw>(
 ): Pick<StorageBackend<TRaw>, "registerWorker" | "reapLostWorkers"> {
   const workers = qualified(ctx, WORKERS_TABLE);
   const sequence = qualified(ctx, WORKERS_LOCK_KEY_SEQUENCE);
+  const namespace = workerLockNamespace(ctx.schemaName);
 
   return {
     async registerWorker(): Promise<WorkerRegistration> {
@@ -75,7 +84,7 @@ export function workerMethods<TRaw>(
         // skipped. Locked first, registered second: a reaper never sees the
         // registration of a live worker without its lock.
         unlock = await ctx.transport.acquireAdvisoryLock(
-          WORKER_LOCK_NAMESPACE,
+          namespace,
           key,
           onSessionLost,
         );
@@ -124,7 +133,7 @@ export function workerMethods<TRaw>(
              WHERE NOT EXISTS (
                SELECT 1 FROM pg_locks l
                WHERE l.locktype = 'advisory' AND l.granted
-                 AND l.classid = ${WORKER_LOCK_NAMESPACE}
+                 AND l.classid = ${namespace}
                  AND l.objid = w.lock_key::oid
                  AND l.objsubid = 2
              )
