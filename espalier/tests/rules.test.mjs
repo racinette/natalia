@@ -289,10 +289,10 @@ describe("[...path]/max-file-length", () => {
   });
 });
 
-test("repository conforms to structural and semantic espalier rules (excluding known file_too_long backlog)", async () => {
+test("repository conforms to all structural and semantic espalier rules", async () => {
   const issues = await check({ cwd: process.cwd() });
   assert.deepEqual(
-    issues.filter((i) => i.severity === "error" && i.code !== "file_too_long"),
+    issues.filter((i) => i.severity === "error"),
     [],
   );
 });

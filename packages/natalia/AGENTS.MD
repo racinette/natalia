@@ -40,6 +40,12 @@ Run `pnpm --filter natalia test` for unit and memory-conformance tests, and `pnp
     │  ├─ internal/                        Internal engine runtime, storage
     │  │                                   backend protocol, and worker loops
     │  │  │
+    │  │  ├─ workflow-runner/              Durable workflow execution, replay
+    │  │  │                                indexing, and context primitive
+    │  │  │                                modules
+    │  │  │  │
+    │  │  │  └─ [module@kebab].ts 1+       a workflow runner runtime module
+    │  │  │
     │  │  ├─ storage-backend.ts            canonical `StorageBackend` and
     │  │  │                                `BackendStorageDriver` protocol
     │  │  │
@@ -232,6 +238,16 @@ Reference implementation: packages/natalia/src/internal/queue-worker.ts
 Focused internal helper (clocks, cron parsing, deterministic RNG, due timers, errors, field paths, predicate evaluation, saga helpers, schema catalog, storable checks, or Standard Schema validation).
 
 Reference implementation: packages/natalia/src/internal/clock.ts
+
+## `src/internal/workflow-runner/` — Durable workflow execution, replay indexing, and context primitive modules
+
+Cohesive runtime modules backing `internal/workflow-runner.ts`. Separates control-flow signals, replay history indexing, channel notifications, instance batch/passivation state, saga compensations, and per-primitive workflow context builders.
+
+### `[module@kebab].ts` — a workflow runner runtime module
+
+Focused execution or replay module for one workflow-runner concern (signals, history indexing, channel hub, instance runtime state, compensations, steps, requests, child/external workflows, I/O, messaging, select/join, scopes, or instance execution loop).
+
+Reference implementation: packages/natalia/src/internal/workflow-runner/signals.ts
 
 ## `src/types/` — Public TypeScript type system modules
 
