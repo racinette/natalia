@@ -67,7 +67,7 @@ function isConnectionLoss(err: unknown): boolean {
     return code.startsWith("08") || ["57P01", "57P02", "57P03", "57P05", "25P03"].includes(code);
   }
   const message = err instanceof Error ? err.message : "";
-  return /Connection terminated|connection is closed|ECONNRESET|EPIPE|went without a reply/i.test(message);
+  return /Connection terminated|connection is closed|not queryable|ECONNRESET|EPIPE|went without a reply/i.test(message);
 }
 
 /** Not known to be committed or not: the connection was lost during COMMIT. */
