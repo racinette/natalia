@@ -321,4 +321,61 @@ describe("In-memory driver", () => {
       await driver.close();
     }
   });
+
+  it("execute() skips the initial wait snapshot for a newly created workflow and still resolves duplicates", async () => {
+    const simpleWf = defineWorkflow({
+      name: "mem-exec-snap",
+      args: z.object({ id: z.string() }),
+      metadata: z.undefined(),
+      result: z.string(),
+      identity: {
+        schema: z.object({ id: z.string() }),
+        deriveIdentity: ({ args }) => ({ id: args.id }),
+        deriveIdempotencyKey: ({ id }) => `exec-snap:${id}`,
+      },
+      async execute(ctx) {
+        return `done:${ctx.args.id}`;
+      },
+    });
+
+    const driver = createMemoryDriver();
+    const backend = driver[STORAGE_BACKEND_SYMBOL];
+    let snapshotReads = 0;
+    const origFetch = backend.fetchWorkflowWaitSnapshot.bind(backend);
+    (
+      backend as {
+        fetchWorkflowWaitSnapshot: typeof backend.fetchWorkflowWaitSnapshot;
+      }
+    ).fetchWorkflowWaitSnapshot = async (...args) => {
+      snapshotReads += 1;
+      return origFetch(...args);
+    };
+
+    const engine = new WorkflowEngine({
+      driver,
+      workflows: { simpleWf },
+      gcIntervalSeconds: null,
+      polling: { fallbackIntervalMs: 60_000 },
+    });
+    await engine.start();
+    try {
+      const first = await engine.workflows.simpleWf.execute(
+        { id: "1" },
+        { metadata: undefined },
+      );
+      assert.deepEqual(first, { ok: true, status: "completed", data: "done:1" });
+      assert.equal(snapshotReads, 1);
+
+      // Duplicate execute() attaches to the already-completed run and reads immediately.
+      const dup = await engine.workflows.simpleWf.execute(
+        { id: "1" },
+        { metadata: undefined },
+      );
+      assert.deepEqual(dup, { ok: true, status: "completed", data: "done:1" });
+      assert.equal(snapshotReads, 2);
+    } finally {
+      await engine.shutdown();
+      await driver.close();
+    }
+  });
 });

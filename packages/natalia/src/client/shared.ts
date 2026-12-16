@@ -290,12 +290,22 @@ export function isSignalled(
 
 export async function runWatchLoop<TResult>(params: {
   readonly subscribe: (triggerWake: () => void) => Promise<() => Promise<void>>;
+  readonly onSubscribed?: () => Promise<
+    { readonly skipInitialCheck?: boolean } | void
+  >;
   readonly checkOnce: () => Promise<TResult | null>;
   readonly pollMs: number;
   readonly signal?: AbortSignal;
   readonly assertAvailable: () => void;
 }): Promise<TResult> {
-  const { subscribe, checkOnce, pollMs, signal, assertAvailable } = params;
+  const {
+    subscribe,
+    onSubscribed,
+    checkOnce,
+    pollMs,
+    signal,
+    assertAvailable,
+  } = params;
   assertAvailable();
   throwIfAborted(signal);
 
@@ -312,14 +322,24 @@ export async function runWatchLoop<TResult>(params: {
 
   const unlisten = await subscribe(triggerWake);
   try {
+    let skipInitialCheck = false;
+    if (onSubscribed) {
+      const res = await onSubscribed();
+      skipInitialCheck = Boolean(res?.skipInitialCheck);
+    }
     for (;;) {
       assertAvailable();
       throwIfAborted(signal);
       const seenWakeSeq = wakeSeq;
 
-      const settled = await checkOnce();
-      if (settled !== null) {
-        return settled;
+      if (skipInitialCheck && seenWakeSeq === 0) {
+        skipInitialCheck = false;
+      } else {
+        skipInitialCheck = false;
+        const settled = await checkOnce();
+        if (settled !== null) {
+          return settled;
+        }
       }
 
       if (wakeSeq !== seenWakeSeq) {

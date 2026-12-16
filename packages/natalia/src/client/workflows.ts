@@ -129,6 +129,67 @@ export function buildExternalLineageNamespace<TRaw, TMode extends ClientMode>(
   };
 }
 
+async function decodeWaitSnapshot(
+  wfMeta: RegisteredWorkflowMeta,
+  rawWf: RawPrimitiveMapsLike | undefined,
+  snap: Awaited<
+    ReturnType<
+      ClientRuntimeContext<unknown>["getBackend"]
+    >["fetchWorkflowWaitSnapshot"] extends (...args: never[]) => infer R
+      ? R
+      : never
+  >,
+) {
+  if (snap.state === "not_found") {
+    return { ok: false as const, status: "not_found" as const };
+  }
+  if (snap.state === "live") {
+    return null;
+  }
+  if (snap.status === "completed") {
+    const data =
+      wfMeta.resultSchema && snap.resultDefined
+        ? await validateStandardSchema(
+            wfMeta.resultSchema,
+            snap.result,
+            `${wfMeta.name}.result`,
+          )
+        : snap.result;
+    return {
+      ok: true as const,
+      status: "completed" as const,
+      data,
+    };
+  }
+  if (snap.status === "failed") {
+    const code = snap.error?.code ?? snap.error?.type ?? "UnknownError";
+    const errDef = rawWf?.errors?.[code];
+    const decodedDetails =
+      errDef && typeof errDef === "object" && "~standard" in errDef
+        ? await validateStandardSchema(
+            errDef as StandardSchemaV1,
+            snap.error?.details,
+            `${wfMeta.name}.errors.${code}`,
+          )
+        : snap.error?.details;
+    return {
+      ok: false as const,
+      status: "failed" as const,
+      error: {
+        type: "ExplicitError" as const,
+        code,
+        message: snap.error?.message ?? "",
+        details: decodedDetails,
+      },
+    };
+  }
+  return {
+    ok: false as const,
+    status: "terminated" as const,
+    reason: snap.terminationReason ?? "terminated_by_signal",
+  };
+}
+
 export function buildWorkflowHandle<TRaw, TMode extends ClientMode>(
   ctx: ClientRuntimeContext<TRaw>,
   wfMeta: RegisteredWorkflowMeta,
@@ -327,54 +388,7 @@ export function buildWorkflowHandle<TRaw, TMode extends ClientMode>(
           const snap = await runTx((b, raw) =>
             b.fetchWorkflowWaitSnapshot(raw, wfMeta.name, grounding),
           );
-          if (snap.state === "not_found") {
-            return { ok: false as const, status: "not_found" as const };
-          }
-          if (snap.state === "live") {
-            return null;
-          }
-          if (snap.status === "completed") {
-            const data =
-              wfMeta.resultSchema && snap.resultDefined
-                ? await validateStandardSchema(
-                    wfMeta.resultSchema,
-                    snap.result,
-                    `${wfMeta.name}.result`,
-                  )
-                : snap.result;
-            return {
-              ok: true as const,
-              status: "completed" as const,
-              data,
-            };
-          }
-          if (snap.status === "failed") {
-            const code = snap.error?.code ?? snap.error?.type ?? "UnknownError";
-            const errDef = rawWf?.errors?.[code];
-            const decodedDetails =
-              errDef && typeof errDef === "object" && "~standard" in errDef
-                ? await validateStandardSchema(
-                    errDef as StandardSchemaV1,
-                    snap.error?.details,
-                    `${wfMeta.name}.errors.${code}`,
-                  )
-                : snap.error?.details;
-            return {
-              ok: false as const,
-              status: "failed" as const,
-              error: {
-                type: "ExplicitError" as const,
-                code,
-                message: snap.error?.message ?? "",
-                details: decodedDetails,
-              },
-            };
-          }
-          return {
-            ok: false as const,
-            status: "terminated" as const,
-            reason: snap.terminationReason ?? "terminated_by_signal",
-          };
+          return decodeWaitSnapshot(wfMeta, rawWf, snap);
         },
         pollMs: ctx.getFallbackIntervalMs(),
         signal: options?.signal,
@@ -556,17 +570,43 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
           new DOMException("The operation was aborted.", "AbortError")
         );
       }
-      const started = await (
-        accessor.start as (
-          a: unknown,
-          o: Record<string, unknown>,
-        ) => Promise<{
-          readonly handle: {
-            wait(opts?: { readonly signal?: AbortSignal }): Promise<unknown>;
+      const startInput = await deriveStartInput(args, options);
+      const backend = ctx.getBackend();
+      let grounding: {
+        readonly id?: WorkflowId;
+        readonly idempotencyKey: string;
+      } = { idempotencyKey: startInput.idempotencyKey };
+
+      // Subscribe before starting so a brand-new workflow skips the redundant
+      // initial snapshot read while still catching settlements that finish
+      // before startWorkflow resolves.
+      return runWatchLoop({
+        subscribe: (triggerWake) =>
+          backend.subscribeWorkflowSettlement(wfMeta.name, (notifiedKey) => {
+            if (!notifiedKey || notifiedKey === startInput.idempotencyKey) {
+              triggerWake();
+            }
+          }),
+        onSubscribed: async () => {
+          const started = await runTx((b, raw) =>
+            b.startWorkflow(raw, startInput),
+          );
+          grounding = {
+            id: started.id,
+            idempotencyKey: started.idempotencyKey,
           };
-        }>
-      )(args, options);
-      return started.handle.wait({ signal });
+          return { skipInitialCheck: started.created };
+        },
+        checkOnce: async () => {
+          const snap = await runTx((b, raw) =>
+            b.fetchWorkflowWaitSnapshot(raw, wfMeta.name, grounding),
+          );
+          return decodeWaitSnapshot(wfMeta, rawWf, snap);
+        },
+        pollMs: ctx.getFallbackIntervalMs(),
+        signal,
+        assertAvailable,
+      });
     };
   }
 
