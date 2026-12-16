@@ -165,7 +165,8 @@ export class WorkflowEngine<
   private currentWorkerId: string | null = null;
   /** The pump pass in progress, which shutdown waits for. */
   private pumpPass: Promise<void> = Promise.resolve();
-  private pumpRequested = false;
+  private pumpSlotRequested = false;
+  private pumpExternalRequested = false;
   private isStarted = false;
   private isShutdown = false;
 
@@ -354,20 +355,31 @@ export class WorkflowEngine<
     return this.config.polling?.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
   }
 
-  private schedulePump(): void {
+  private schedulePump(reason: "slot" | "external" = "external"): void {
     if (this.isShutdown || !this.isStarted) {
       return;
     }
     if (this.pumpInProgress) {
-      this.pumpRequested = true;
+      if (reason === "external") {
+        this.pumpExternalRequested = true;
+      } else {
+        this.pumpSlotRequested = true;
+      }
       return;
     }
     this.pumpInProgress = true;
     this.pumpPass = this.pumpLoop().finally(() => {
       this.pumpInProgress = false;
-      if (this.pumpRequested && !this.isShutdown) {
-        this.pumpRequested = false;
-        this.schedulePump();
+      const runExternal = this.pumpExternalRequested;
+      const runSlot = this.pumpSlotRequested;
+      this.pumpExternalRequested = false;
+      this.pumpSlotRequested = false;
+      if (this.isShutdown) return;
+      const maxConcurrent = this.config.maxConcurrentExecutions ?? 10;
+      if (runExternal) {
+        this.schedulePump("external");
+      } else if (runSlot && this.activeRuns.size < maxConcurrent) {
+        this.schedulePump("slot");
       }
     });
   }
@@ -466,7 +478,7 @@ export class WorkflowEngine<
             .finally(() => {
               stopWatching();
               this.activeRuns.delete(snapshot.id);
-              this.schedulePump();
+              this.schedulePump("slot");
             });
 
           this.activeRuns.set(snapshot.id, {

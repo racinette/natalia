@@ -410,6 +410,12 @@ export interface WorkflowFinalizeInput {
   readonly patches: Readonly<Record<string, boolean>>;
   readonly newEvents: readonly WorkflowNewEventInput[];
   readonly outboundCommands?: readonly WorkflowOutboundCommand[];
+  /** Hint that this workflow may own child workflow or step compensation rows (defaults to true). */
+  readonly mayHaveNestedInstances?: boolean;
+  /** Hint that this workflow may own external lineage link rows (defaults to true). */
+  readonly mayHaveExternalLinks?: boolean;
+  /** Hint that this workflow may already have rows in `events_live` (defaults to true). */
+  readonly mayHaveLiveEvents?: boolean;
 }
 
 export interface TryPopChannelAndCommitInput {

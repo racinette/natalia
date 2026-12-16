@@ -5,6 +5,7 @@ import {
   type Kysely,
   type QueryCreator,
   type RawBuilder,
+  type Selectable,
   type SqlBool,
 } from "kysely";
 import type {
@@ -405,6 +406,196 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
 }
 
 /**
+ * Build the flat (non-recursive) single-statement archive CTE chain for a root
+ * workflow that owns no attached children or step compensation blocks. Omitting
+ * the recursive `descendants` CTE and nested tables cuts Postgres planning and
+ * execution overhead roughly 10x.
+ */
+function archiveFlatFromRoot<TRaw>(
+  ctx: BackendContext<TRaw>,
+  db: QueryCreator<ArchiveRootDb>,
+  definitionName: string,
+  finished: RawBuilder<Date>,
+  terminated: boolean,
+  options: {
+    readonly newEvents: readonly WorkflowNewEventInput[];
+    readonly mayHaveLiveEvents: boolean;
+    readonly mayHaveExternalLinks: boolean;
+    readonly settlement: { readonly channel: string; readonly idempotencyKey: string };
+  },
+) {
+  let q = db
+    .with("moved_halts", (qb) =>
+      qb
+        .deleteFrom("halts_live")
+        .where("workflow_id", "in", (eb) => eb.selectFrom("root").select("root.id"))
+        .returningAll(),
+    )
+    .with("archived_halts", (qb) =>
+      qb
+        .insertInto("halts_archive")
+        .columns([
+          "finished_at",
+          "id",
+          "workflow_id",
+          "comp_id",
+          "after_step_id",
+          "status",
+          "error_type",
+          "error_message",
+          "error_stacktrace",
+          "error_details",
+          "created_at",
+          "updated_at",
+        ])
+        .expression((eb) => {
+          const closes = eb.and([eb("comp_id", "is", null), eb("status", "=", "pending")]);
+          return eb
+            .selectFrom("moved_halts")
+            .select([
+              finished.as("finished_at"),
+              "id",
+              "workflow_id",
+              "comp_id",
+              "after_step_id",
+              eb
+                .case()
+                .when(closes)
+                .then(terminated ? "abandoned" : "resolved")
+                .else(eb.ref("status"))
+                .end()
+                .as("status"),
+              "error_type",
+              "error_message",
+              "error_stacktrace",
+              "error_details",
+              "created_at",
+              eb.case().when(closes).then(finished).else(eb.ref("updated_at")).end().as("updated_at"),
+            ]);
+        }),
+    );
+
+  if (options.mayHaveLiveEvents) {
+    q = q
+      .with("moved_events", (qb) =>
+        qb
+          .deleteFrom("events_live")
+          .where("workflow_id", "in", (eb) => eb.selectFrom("root").select("root.id"))
+          .returningAll(),
+      )
+      .with("archived_events", (qb) =>
+        qb
+          .insertInto("events_archive")
+          .columns(["finished_at", "workflow_id", "seq", "kind", "slot", "payload", "created_at"])
+          .expression((eb) => {
+            const existing = eb
+              .selectFrom("moved_events")
+              .select([
+                finished.as("finished_at"),
+                "workflow_id",
+                "seq",
+                "kind",
+                "slot",
+                "payload",
+                "created_at",
+              ]);
+            if (options.newEvents.length === 0) return existing;
+            return existing.unionAll(
+              eb
+                .selectFrom(["root", eventRows(options.newEvents)])
+                .select([
+                  finished.as("finished_at"),
+                  "root.id as workflow_id",
+                  sql<number>`(e.value->>'seq')::int`.as("seq"),
+                  sql<string>`e.value->>'kind'`.as("kind"),
+                  sql<string | null>`e.value->>'slot'`.as("slot"),
+                  sql<unknown>`e.value->'payload'`.as("payload"),
+                  now.as("created_at"),
+                ]),
+            );
+          }),
+      ) as unknown as typeof q;
+  } else if (options.newEvents.length > 0) {
+    q = q.with("archived_events", (qb) =>
+      qb
+        .insertInto("events_archive")
+        .columns(["finished_at", "workflow_id", "seq", "kind", "slot", "payload", "created_at"])
+        .expression((eb) =>
+          eb
+            .selectFrom(["root", eventRows(options.newEvents)])
+            .select([
+              finished.as("finished_at"),
+              "root.id as workflow_id",
+              sql<number>`(e.value->>'seq')::int`.as("seq"),
+              sql<string>`e.value->>'kind'`.as("kind"),
+              sql<string | null>`e.value->>'slot'`.as("slot"),
+              sql<unknown>`e.value->'payload'`.as("payload"),
+              now.as("created_at"),
+            ]),
+        ),
+    ) as unknown as typeof q;
+  }
+
+  if (options.mayHaveExternalLinks) {
+    q = q
+      .with("moved_links", (qb) =>
+        qb
+          .deleteFrom("links_live")
+          .where("workflow_id", "in", (eb) => eb.selectFrom("root").select("root.id"))
+          .returningAll(),
+      )
+      .with("archived_links", (qb) =>
+        qb
+          .insertInto("links_archive")
+          .columns([
+            "finished_at",
+            "workflow_id",
+            "slot",
+            "target_definition_name",
+            "target_idempotency_key",
+            "target_workflow_id",
+            "created_at",
+          ])
+          .expression((eb) =>
+            eb
+              .selectFrom("moved_links")
+              .select([
+                finished.as("finished_at"),
+                "workflow_id",
+                "slot",
+                "target_definition_name",
+                "target_idempotency_key",
+                "target_workflow_id",
+                "created_at",
+              ]),
+          ),
+      ) as unknown as typeof q;
+  }
+
+  return q
+    .with("dropped_messages", (qb) =>
+      qb
+        .deleteFrom("channels_live")
+        .where("target_id", "in", (eb) => eb.selectFrom("root").select("root.id")),
+    )
+    .with("dropped_inbox", (qb) =>
+      qb
+        .deleteFrom("inbox")
+        .where("workflow_id", "in", (eb) => eb.selectFrom("root").select("root.id")),
+    )
+    .selectFrom("root")
+    .select([
+      "id",
+      sql<void>`pg_notify(${ctx.channels.workflowWatch(definitionName)}::text, root.id)`.as(
+        "watch_notified",
+      ),
+      sql<void>`pg_notify(${options.settlement.channel}::text, ${options.settlement.idempotencyKey}::text)`.as(
+        "settlement_notified",
+      ),
+    ]);
+}
+
+/**
  * Settle a root workflow and archive everything it owns in one fenced
  * statement, writing its final `newEvents` straight into `events_archive`
  * without touching `events_live`. Returns `false` (writing nothing) if the
@@ -419,91 +610,117 @@ export async function finalizeAndArchiveWorkflow<TRaw>(
   const db = workflowDb(ctx, input.definitionName);
   const settledAt = (status: WorkflowTerminalStatus) =>
     timestampOrNull(input.status === status ? finishedAt : null);
+  const flat = input.mayHaveNestedInstances === false;
+  const archiveColumns = [
+    "finished_at",
+    "id",
+    "idempotency_key",
+    "status",
+    "result",
+    "result_defined",
+    "error",
+    "termination_reason",
+    "seed",
+    "args",
+    "metadata",
+    "attributes",
+    "events",
+    "patches",
+    "created_at",
+    "started_at",
+    "completed_at",
+    "failed_at",
+    "terminated_at",
+    "scheduled_at",
+    "deadline_at",
+  ] as const;
 
-  const withRoot = db
-    .withRecursive("deleted_wf", (qb) =>
-      qb
-        .deleteFrom("live")
-        .where("id", "=", input.workflowId)
-        .where("lease_epoch", "=", input.expectedLeaseEpoch)
-        .where("lease_owner", "is not", null)
-        .returningAll(),
-    )
-    .with("root", (qb) =>
-      qb
-        .insertInto("archive")
-        .columns([
-          "finished_at",
-          "id",
-          "idempotency_key",
-          "status",
-          "result",
-          "result_defined",
-          "error",
-          "termination_reason",
-          "seed",
-          "args",
-          "metadata",
-          "attributes",
-          "events",
-          "patches",
-          "created_at",
-          "started_at",
-          "completed_at",
-          "failed_at",
-          "terminated_at",
-          "scheduled_at",
-          "deadline_at",
-        ])
-        .expression((eb) =>
-          eb
-            .selectFrom("deleted_wf")
-            .select([
-              finishedAt.as("finished_at"),
-              "id",
-              "idempotency_key",
-              eb.cast<string>(eb.val(input.status), "text").as("status"),
-              jsonb(input.result).as("result"),
-              eb.cast<boolean>(eb.val(Boolean(input.resultDefined)), "boolean").as(
-                "result_defined",
-              ),
-              jsonb(input.error ? input.error : undefined).as("error"),
-              eb
-                .cast<string | null>(eb.val(input.terminationReason ?? null), "text")
-                .as("termination_reason"),
-              "seed",
-              "args",
-              "metadata",
-              jsonb(input.attributes).as("attributes"),
-              jsonb(input.events).as("events"),
-              jsonb(input.patches).as("patches"),
-              "created_at",
-              "started_at",
-              settledAt("completed").as("completed_at"),
-              settledAt("failed").as("failed_at"),
-              settledAt("terminated").as("terminated_at"),
-              "scheduled_at",
-              "deadline_at",
-            ]),
-        )
-        .returning("id"),
-    );
+  const insertRoot = (
+    qb: QueryCreator<WorkflowTables & { deleted_wf: Selectable<WorkflowTables["live"]> }>,
+  ) =>
+    qb
+      .insertInto("archive")
+      .columns([...archiveColumns])
+      .expression((eb) =>
+        eb
+          .selectFrom("deleted_wf")
+          .select([
+            finishedAt.as("finished_at"),
+            "id",
+            "idempotency_key",
+            eb.cast<string>(eb.val(input.status), "text").as("status"),
+            jsonb(input.result).as("result"),
+            eb.cast<boolean>(eb.val(Boolean(input.resultDefined)), "boolean").as(
+              "result_defined",
+            ),
+            jsonb(input.error ? input.error : undefined).as("error"),
+            eb
+              .cast<string | null>(eb.val(input.terminationReason ?? null), "text")
+              .as("termination_reason"),
+            "seed",
+            "args",
+            "metadata",
+            jsonb(input.attributes).as("attributes"),
+            jsonb(input.events).as("events"),
+            jsonb(input.patches).as("patches"),
+            "created_at",
+            "started_at",
+            settledAt("completed").as("completed_at"),
+            settledAt("failed").as("failed_at"),
+            settledAt("terminated").as("terminated_at"),
+            "scheduled_at",
+            "deadline_at",
+          ]),
+      )
+      .returning("id");
 
-  const moved = await run(
-    tx,
-    archiveOwnedFromRoot(
-      ctx,
-      withRoot as unknown as QueryCreator<ArchiveRootDb>,
-      input.definitionName,
-      finishedAt,
-      input.status === "terminated",
-      input.newEvents,
-      {
-        channel: ctx.channels.workflowSettlement(input.definitionName),
-        idempotencyKey: input.idempotencyKey,
-      },
-    ),
-  );
+  const settlement = {
+    channel: ctx.channels.workflowSettlement(input.definitionName),
+    idempotencyKey: input.idempotencyKey,
+  };
+  const query = flat
+    ? archiveFlatFromRoot(
+        ctx,
+        db
+          .with("deleted_wf", (qb) =>
+            qb
+              .deleteFrom("live")
+              .where("id", "=", input.workflowId)
+              .where("lease_epoch", "=", input.expectedLeaseEpoch)
+              .where("lease_owner", "is not", null)
+              .returningAll(),
+          )
+          .with("root", (qb) => insertRoot(qb)) as unknown as QueryCreator<ArchiveRootDb>,
+        input.definitionName,
+        finishedAt,
+        input.status === "terminated",
+        {
+          newEvents: input.newEvents,
+          mayHaveLiveEvents: input.mayHaveLiveEvents !== false,
+          mayHaveExternalLinks: input.mayHaveExternalLinks !== false,
+          settlement,
+        },
+      )
+    : archiveOwnedFromRoot(
+        ctx,
+        db
+          .withRecursive("deleted_wf", (qb) =>
+            qb
+              .deleteFrom("live")
+              .where("id", "=", input.workflowId)
+              .where("lease_epoch", "=", input.expectedLeaseEpoch)
+              .where("lease_owner", "is not", null)
+              .returningAll(),
+          )
+          .with("root", (qb) => insertRoot(qb)) as unknown as QueryCreator<ArchiveRootDb>,
+        input.definitionName,
+        finishedAt,
+        input.status === "terminated",
+        input.newEvents,
+        settlement,
+      );
+
+  const moved = await run(tx, query);
   return moved.rowCount > 0;
 }
 

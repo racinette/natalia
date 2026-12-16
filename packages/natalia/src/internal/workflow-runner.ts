@@ -40,6 +40,30 @@ export async function runClaimedWorkflow<TRaw>(
   const channelHub = new ChannelNotificationHub(backend, wfDef.name);
   const definitionLookup = buildWorkflowDefinitionLookup(wfDef);
 
+  let hasCommittedLiveEvents = snapshot.lastSeq > 0;
+  const mayHaveNestedInstances =
+    Boolean(
+      wfDef.childWorkflows && Object.keys(wfDef.childWorkflows).length > 0,
+    ) ||
+    Object.values(wfDef.steps ?? {}).some(
+      (step) => step.compensation !== undefined,
+    ) ||
+    snapshot.history.some(
+      (ev) =>
+        ev.kind === "child_dispatched" ||
+        ev.kind === "compensation_settled" ||
+        (ev.kind === "step_attempt_started" &&
+          Boolean(
+            (ev.payload as { readonly compensable?: boolean } | null)
+              ?.compensable,
+          )),
+    );
+  let mayHaveExternalLinks =
+    Boolean(
+      wfDef.externalWorkflows &&
+        Object.keys(wfDef.externalWorkflows).length > 0,
+    ) || snapshot.history.some((ev) => ev.kind === "outbound_command");
+
   const rootAdapter: ExecutionInstanceAdapter = {
     instanceKind: "root",
     instanceId: snapshot.id,
@@ -59,8 +83,12 @@ export async function runClaimedWorkflow<TRaw>(
     deadlineAt: snapshot.deadlineAt,
     history: snapshot.history,
     lastSeq: snapshot.lastSeq,
-    commitBatch: (p) =>
-      backend.commitWorkflowBatch({
+    commitBatch: (p) => {
+      if (p.newEvents.length > 0) hasCommittedLiveEvents = true;
+      if (p.outboundCommands?.some((c) => c.kind === "start_external")) {
+        mayHaveExternalLinks = true;
+      }
+      return backend.commitWorkflowBatch({
         definitionName: wfDef.name,
         workflowId: snapshot.id,
         expectedLeaseEpoch: snapshot.leaseEpoch,
@@ -72,9 +100,14 @@ export async function runClaimedWorkflow<TRaw>(
         patches: p.patches,
         newEvents: p.newEvents,
         outboundCommands: p.outboundCommands,
-      }),
-    tryPopChannel: (p) =>
-      backend.tryPopChannelAndCommitBatch({
+      });
+    },
+    tryPopChannel: (p) => {
+      hasCommittedLiveEvents = true;
+      if (p.outboundCommands?.some((c) => c.kind === "start_external")) {
+        mayHaveExternalLinks = true;
+      }
+      return backend.tryPopChannelAndCommitBatch({
         target: {
           kind: "workflow",
           definitionName: wfDef.name,
@@ -92,7 +125,8 @@ export async function runClaimedWorkflow<TRaw>(
         buildConsumedEvent: p.buildConsumedEvent,
         buildEmptyEvent: p.buildEmptyEvent,
         parkIfEmpty: p.parkIfEmpty,
-      }),
+      });
+    },
     halt: (p) =>
       backend.haltWorkflow({
         definitionName: wfDef.name,
@@ -126,6 +160,12 @@ export async function runClaimedWorkflow<TRaw>(
         patches: p.patches,
         newEvents: p.newEvents,
         outboundCommands: p.outboundCommands,
+        mayHaveNestedInstances,
+        mayHaveExternalLinks:
+          mayHaveExternalLinks ||
+          (p.outboundCommands?.some((c) => c.kind === "start_external") ??
+            false),
+        mayHaveLiveEvents: hasCommittedLiveEvents,
       }),
   };
 

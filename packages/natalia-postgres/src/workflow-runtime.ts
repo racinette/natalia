@@ -44,6 +44,7 @@ import {
   lockLiveRoot,
   queueWorkflowSignal,
   takeWorkflowInboxes,
+  type InboxEntry,
 } from "./workflow-inbox";
 
 type WorkflowRuntimeMethods<TRaw> = Pick<
@@ -234,57 +235,83 @@ export function workflowRuntimeMethods<TRaw>(
             .forUpdate()
             .skipLocked(),
         )
-        .updateTable("live as w")
-        .from("candidates")
-        .set((eb) => ({
-          status: "running",
-          lease_owner: executorId,
-          lease_epoch: eb("w.lease_epoch", "+", eb.lit(1)),
-          started_at: eb.fn.coalesce("w.started_at", now),
-        }))
-        .whereRef("w.id", "=", "candidates.id")
-        .returning((eb) => [
-          "w.id",
-          "w.idempotency_key",
-          "w.sigterm_requested",
-          "w.lease_epoch",
-          "w.last_seq",
-          "w.seed",
-          "w.args",
-          eb("w.args", "is", null).as("args_is_null"),
-          "w.metadata",
-          eb("w.metadata", "is", null).as("metadata_is_null"),
-          "w.attributes",
-          "w.events",
-          "w.patches",
-          "w.created_at",
-          "w.started_at",
-          "w.scheduled_at",
-          "w.deadline_at",
-        ]);
+        .with("claimed", (qb) =>
+          qb
+            .updateTable("live as w")
+            .from("candidates")
+            .set((eb) => ({
+              status: "running",
+              lease_owner: executorId,
+              lease_epoch: eb("w.lease_epoch", "+", eb.lit(1)),
+              started_at: eb.fn.coalesce("w.started_at", now),
+            }))
+            .whereRef("w.id", "=", "candidates.id")
+            .returning((eb) => [
+              "w.id",
+              "w.idempotency_key",
+              "w.sigterm_requested",
+              "w.lease_epoch",
+              "w.last_seq",
+              "w.seed",
+              "w.args",
+              eb("w.args", "is", null).as("args_is_null"),
+              "w.metadata",
+              eb("w.metadata", "is", null).as("metadata_is_null"),
+              "w.attributes",
+              "w.events",
+              "w.patches",
+              "w.created_at",
+              "w.started_at",
+              "w.scheduled_at",
+              "w.deadline_at",
+            ]),
+        )
+        .with("taken_inbox", (qb) =>
+          qb
+            .deleteFrom("inbox")
+            .where("workflow_id", "in", (eb) =>
+              eb.selectFrom("claimed").select("id"),
+            )
+            .returning(["seq", "workflow_id", "kind", "payload"]),
+        )
+        .with("inbox_by_wf", (qb) =>
+          qb
+            .selectFrom("taken_inbox")
+            .select([
+              "workflow_id",
+              sql<
+                readonly InboxEntry[]
+              >`jsonb_agg(jsonb_build_object('kind', kind, 'payload', payload) ORDER BY seq ASC)`.as(
+                "inbox_entries",
+              ),
+            ])
+            .groupBy("workflow_id"),
+        )
+        .selectFrom("claimed as c")
+        .leftJoin("inbox_by_wf as i", "i.workflow_id", "c.id")
+        .selectAll("c")
+        .select("i.inbox_entries");
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
-        const inboxes = await takeWorkflowInboxes(
-          ctx,
-          tx,
-          definitionName,
-          claimed.rows.map((row) => row.id),
-        );
 
         const alive: Array<{
           readonly row: (typeof claimed.rows)[number];
           readonly sigtermRequested: boolean;
         }> = [];
         for (const row of claimed.rows) {
-          const applied = await applyWorkflowInboxEntries(
-            ctx,
-            tx,
-            definitionName,
-            row.id,
-            inboxes.get(row.id) ?? [],
-          );
+          const entries = row.inbox_entries ?? [];
+          const applied =
+            entries.length > 0
+              ? await applyWorkflowInboxEntries(
+                  ctx,
+                  tx,
+                  definitionName,
+                  row.id,
+                  entries,
+                )
+              : [];
           if (applied.some((signal) => signal.kind === "sigkill")) continue;
           const sigtermRequested =
             Boolean(row.sigterm_requested) ||

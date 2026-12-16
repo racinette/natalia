@@ -179,6 +179,8 @@ export function createInstanceRuntime<TRaw>(
   const pendingOutboundCommands: WorkflowOutboundCommand[] = [];
   let activeWaits = 0;
   let commitTail: Promise<unknown> = Promise.resolve();
+  let commitInFlight = false;
+  let fatalCommitError: unknown = null;
 
   const runtime: InstanceRuntime<TRaw> = {
     params,
@@ -323,6 +325,8 @@ export function createInstanceRuntime<TRaw>(
       onlyIfDirty?: boolean;
     }): Promise<void> {
       if (
+        !commitInFlight &&
+        fatalCommitError === null &&
         options?.onlyIfDirty &&
         pendingEvents.length === 0 &&
         pendingOutboundCommands.length === 0
@@ -330,6 +334,9 @@ export function createInstanceRuntime<TRaw>(
         return;
       }
       await runtime.withCommitLock(async () => {
+        if (fatalCommitError !== null) {
+          throw fatalCommitError;
+        }
         if (abortSignal.aborted) {
           throw new WorkflowYieldSignal("fenced_or_aborted");
         }
@@ -341,18 +348,30 @@ export function createInstanceRuntime<TRaw>(
         ) {
           return;
         }
-        const ok = await adapter.commitBatch({
-          newLastSeq: runtime.currentSeq,
-          releaseLease: Boolean(options?.releaseLease),
-          wakeAt: options?.wakeAt ?? null,
-          attributes: attributesState,
-          events: eventsState,
-          patches: patchesState,
-          newEvents: events,
-          outboundCommands: commands,
-        });
+        commitInFlight = true;
+        let ok: boolean;
+        try {
+          ok = await adapter.commitBatch({
+            newLastSeq: runtime.currentSeq,
+            releaseLease: Boolean(options?.releaseLease),
+            wakeAt: options?.wakeAt ?? null,
+            attributes: attributesState,
+            events: eventsState,
+            patches: patchesState,
+            newEvents: events,
+            outboundCommands: commands,
+          });
+        } catch (err) {
+          fatalCommitError = err;
+          throw err;
+        } finally {
+          commitInFlight = false;
+        }
         if (!ok) {
-          throw new WorkflowYieldSignal("fenced_or_aborted");
+          const fencedErr = new WorkflowYieldSignal("fenced_or_aborted");
+          fatalCommitError = fencedErr;
+          instanceStopAbort.abort();
+          throw fencedErr;
         }
       });
     },

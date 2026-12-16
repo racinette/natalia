@@ -304,7 +304,7 @@ export function buildStepsAccessors<TRaw>(
                 stepName: stepDef.name,
                 attempt: currentAttemptObj,
               });
-              await runtime.flushBatch({ wakeAt: null });
+              await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
 
               // Now durably eligible for compensation!
               ensureStepSagaRegistered();
@@ -499,7 +499,7 @@ export function buildStepsAccessors<TRaw>(
                 // the sibling runs; otherwise piggyback onto the next commit
                 // boundary (next step's write-ahead, suspension, or finalize).
                 if (runtime.getActiveWaits() > 1) {
-                  await runtime.flushBatch({ wakeAt: null });
+                  await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
                 }
 
                 if (stepSagaEntry) {
