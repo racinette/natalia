@@ -108,8 +108,12 @@ import { WorkerSession } from "./internal/worker-session";
 // INTERNAL HELPERS
 // =============================================================================
 
+/**
+ * Runs `fn` with the backend, in the caller's session (`raw`) or, with `raw`
+ * undefined, with each backend call a transaction of its own.
+ */
 type TxRunner<TRaw> = <R>(
-  fn: (backend: StorageBackend<TRaw>, raw: TRaw) => Promise<R>,
+  fn: (backend: StorageBackend<TRaw>, raw: TRaw | undefined) => Promise<R>,
 ) => Promise<R>;
 
 /**
@@ -661,9 +665,7 @@ export abstract class AbstractWorkflowClient<
       const backend = getStorageBackend(this.driver) as StorageBackend<
         InferSessionRaw<TDriver>
       >;
-      return this.driver.session(async (opSession) =>
-        fn(backend, opSession.raw as InferSessionRaw<TDriver>),
-      );
+      return fn(backend, undefined);
     };
 
     const surface = this.buildSurface("unbound", unboundRunner, () =>
@@ -828,12 +830,10 @@ export abstract class AbstractWorkflowClient<
           if (!key || key === target.idempotencyKey) triggerWake();
         }),
       checkOnce: async () => {
-        const snap = await this.driver.session((opSession) =>
-          backend.fetchWorkflowWaitSnapshot(
-            opSession.raw as InferSessionRaw<TDriver>,
-            definitionName,
-            target,
-          ),
+        const snap = await backend.fetchWorkflowWaitSnapshot(
+          undefined,
+          definitionName,
+          target,
         );
         if (snap.state === "live") return null;
         if (snap.state === "not_found") return { status: "not_found" } as const;
@@ -860,7 +860,7 @@ export abstract class AbstractWorkflowClient<
     readonly runTx: TxRunner<InferSessionRaw<TDriver>>;
     readonly act: (
       backend: StorageBackend<InferSessionRaw<TDriver>>,
-      raw: InferSessionRaw<TDriver>,
+      raw: InferSessionRaw<TDriver> | undefined,
     ) => Promise<TOutcome | SignalledOutcome>;
     readonly subscribe: (
       backend: StorageBackend<InferSessionRaw<TDriver>>,
@@ -1626,7 +1626,7 @@ export abstract class AbstractWorkflowClient<
     },
     resolveParentId: (
       backend: StorageBackend<InferSessionRaw<TDriver>>,
-      raw: InferSessionRaw<TDriver>,
+      raw: InferSessionRaw<TDriver> | undefined,
     ) => Promise<string | null>,
     childMeta: RegisteredChildWorkflowMeta,
     rawChild: RawPrimitiveMapsLike | undefined,
@@ -1732,7 +1732,7 @@ export abstract class AbstractWorkflowClient<
   ): AttachedChildWorkflowNamespaceExternal<AnyWorkflowHeader, TMode> {
     const resolveParentId = async (
       backend: StorageBackend<InferSessionRaw<TDriver>>,
-      raw: InferSessionRaw<TDriver>,
+      raw: InferSessionRaw<TDriver> | undefined,
     ): Promise<string | null> => {
       if (parentRef.parentIsComp) {
         return parentRef.compId ?? null;
@@ -2586,7 +2586,6 @@ export abstract class AbstractWorkflowClient<
           InferSessionRaw<TDriver>
         >;
         const worker = startRequestHandlerWorker({
-          driver: this.driver as StorageDriver<InferSessionRaw<TDriver>>,
           backend,
           requestMeta: reqMeta,
           forwardHandler: handler,

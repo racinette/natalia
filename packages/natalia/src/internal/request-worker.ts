@@ -6,7 +6,6 @@ import type {
   RequestHandlerAttempt,
   RequestHandlerRetryPolicy,
   RequestCompensationRetryOptions,
-  StorageDriver,
   RequestEscalation,
 } from "../types";
 import { RequestHandlerDeclaredError } from "../types/results";
@@ -78,7 +77,6 @@ export function buildRequestErrorFactories(
 }
 
 function createDbRequestAttemptsReadNamespace<TRaw>(
-  driver: StorageDriver<TRaw>,
   backend: StorageBackend<TRaw>,
   requestName: string,
   requestId: string,
@@ -87,14 +85,12 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
     attemptNumber: number,
     fields?: Readonly<Record<string, true | undefined>>,
   ) =>
-    driver.session((s) =>
-      backend.fetchRequestAttemptRow(
-        s.raw,
-        requestName,
-        { requestId },
-        attemptNumber,
-        fields,
-      ),
+    backend.fetchRequestAttemptRow(
+      undefined,
+      requestName,
+      { requestId },
+      attemptNumber,
+      fields,
     );
 
   const findFn = async (
@@ -123,34 +119,32 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
       opts = arg0;
     }
 
-    return driver.session(async (s) => {
-      const items = await backend.findRequestAttempts(
-        s.raw,
+    const items = await backend.findRequestAttempts(
+      undefined,
+      requestName,
+      { requestId },
+      {
+        where,
+        sort: resolveSortOption(opts?.sort),
+        limit: opts?.limit,
+        fields: opts?.fields,
+      },
+    );
+    if (opts?.fields) {
+      return items.map((item) => item.row);
+    }
+    // Fetch full rows when `fields` was omitted
+    const fullRows = [];
+    for (const item of items) {
+      const full = await backend.fetchRequestAttemptRow(
+        undefined,
         requestName,
         { requestId },
-        {
-          where,
-          sort: resolveSortOption(opts?.sort),
-          limit: opts?.limit,
-          fields: opts?.fields,
-        },
+        item.id,
       );
-      if (opts?.fields) {
-        return items.map((item) => item.row);
-      }
-      // Fetch full rows when `fields` was omitted
-      const fullRows = [];
-      for (const item of items) {
-        const full = await backend.fetchRequestAttemptRow(
-          s.raw,
-          requestName,
-          { requestId },
-          item.id,
-        );
-        if (full) fullRows.push(full);
-      }
-      return fullRows;
-    });
+      if (full) fullRows.push(full);
+    }
+    return fullRows;
   };
 
   const countFn = async (
@@ -162,9 +156,7 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
       typeof arg0 === "function"
         ? (arg0 as (s: unknown) => Predicate | true)(createWhereScopeProxy(""))
         : undefined;
-    return driver.session((s) =>
-      backend.countRequestAttempts(s.raw, requestName, { requestId }, where),
-    );
+    return backend.countRequestAttempts(undefined, requestName, { requestId }, where);
   };
 
   return {
@@ -211,7 +203,6 @@ function activeClaim(): ActiveClaim {
  * optional nested request compensation handler).
  */
 export function startRequestHandlerWorker<TRaw>(params: {
-  readonly driver: StorageDriver<TRaw>;
   readonly backend: StorageBackend<TRaw>;
   readonly requestMeta: RegisteredRequestMeta;
   readonly forwardHandler: (ctx: unknown) => Promise<unknown>;
@@ -219,7 +210,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
   readonly fallbackIntervalMs?: number;
   readonly session: WorkerSession;
 }): RunningRequestWorker {
-  const { driver, backend, requestMeta, forwardHandler, options } = params;
+  const { backend, requestMeta, forwardHandler, options } = params;
   const { session } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
   const maxConcurrent = options?.maxConcurrent ?? 10;
@@ -613,7 +604,6 @@ export function startRequestHandlerWorker<TRaw>(params: {
         : task.payload;
 
       const attempts = createDbRequestAttemptsReadNamespace(
-        driver,
         backend,
         requestMeta.name,
         task.requestId,

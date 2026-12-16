@@ -39,7 +39,7 @@ Give such a definition its own table name through the driver's `tableNames` opti
 
 ```typescript
 const driver = createPostgresDriver({
-  pool,
+  connection,
   tableNames: {
     workflows: { ship_order: "ship_order_v2" }, // -> wf_ship_order_v2_live, ...
     queues: { "customer-notification-delivery-retries-eu-west": "notify_retries_eu" },
@@ -126,7 +126,7 @@ A driver does all of its own work over one connection, which it opens and keeps:
 - **Group commit.** Operations waiting for the connection run together in one transaction, and each result is released once the transaction commits. An operation that fails rolls the transaction back: the others run again without it in the next batch, and it runs again in a transaction of its own, failing only if it fails there too. One that hits a deadlock or `lock_timeout` (5 s) is queued again behind the others. Advisory locks, `LISTEN` and the heartbeat run outside transactions, one at a time.
 - **Liveness.** The connection sets `idle_session_timeout`, `idle_in_transaction_session_timeout`, `client_connection_check_interval` and `tcp_user_timeout` from the liveness timeout (30 s by default), so the server ends it when it goes quiet. It sends `SELECT 1` when it has been quiet for a third of the timeout. The driver ends the connection itself, losing its workers, once five sixths of the timeout pass after a statement was sent without a reply: before the server can end the session and other engines take its work over.
 - **A lost connection.** A batch whose connection is lost before `COMMIT` is sent committed nothing and runs again on a new connection. Before `COMMIT`, the batch reads `pg_current_xact_id_if_assigned()`; if the connection is lost during `COMMIT`, the driver asks `pg_xact_status` on the new connection, keeps the batch's results if it committed and runs it again if it aborted. A batch still in progress after 10 s, or one the driver cannot ask about, fails with `CommitOutcomeUnknownError` rather than run twice.
-- **The operator pool.** Operator reads (`find`, `count`, `fetchRow`, wait snapshots) run on a separate `pg` pool, opened on first use with `default_transaction_read_only=on` and a `statement_timeout` of 60 s unless configured otherwise, so a slow read holds up nothing the driver runs. `driver.session(fn)` runs the caller's code, so it runs in a `BEGIN READ WRITE` transaction on a connection of that pool.
+- **The operator pool.** Operator reads (`find`, `count`, `fetchRow`, wait snapshots) run on a separate `pg` pool, opened on first use with `default_transaction_read_only=on` and a `statement_timeout` of 60 s unless configured otherwise, so a slow read holds up nothing the driver runs. An unbound client call is no session: its reads run on this pool, and its writes (starts, signals, operator actions) are committed with the driver's other work on its connection. `driver.session(fn)` runs the caller's code, so it runs in a `BEGIN READ WRITE` transaction on a connection of that pool.
 
 ### Worker registration
 

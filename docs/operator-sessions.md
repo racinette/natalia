@@ -34,7 +34,7 @@ await client.session(async (s) => {
 Inside `client.session(async (s) => ...)`, call methods on `s.*` (and on handles obtained from `s.*`). The driver opens the transaction before the callback runs, commits when the callback resolves, and rolls back if the callback throws. Using `s` or any handle bound to `s` after the callback settles throws `SessionClosedError`.
 
 > [!WARNING]
-> Inside a `client.session(async (s) => ...)` callback, always call `s.*` rather than unbound `client.*`. Unbound `client.*` calls (including watch calls like `execute` and `wait`) acquire a separate connection from the pool, which bypasses the open transaction snapshot and will self-deadlock on a single-connection pool. To rebind an existing identity inside a session without I/O, call `s.workflows.<def>.get(identity)`.
+> Inside a `client.session(async (s) => ...)` callback, always call `s.*` rather than unbound `client.*`. Unbound `client.*` calls (including watch calls like `execute` and `wait`) run outside the session's transaction: they do not see its uncommitted writes, and one that needs a row the session has locked waits for the session, which is waiting for it. To rebind an existing identity inside a session without I/O, call `s.workflows.<def>.get(identity)`.
 
 ## Obtaining a session
 

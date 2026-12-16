@@ -716,9 +716,10 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       },
       async execute() {},
     });
+    const driver = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
     try {
       const engine = new WorkflowEngine({
-        driver: createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+        driver,
         workflows: { unprovisioned },
         gcIntervalSeconds: null,
       });
@@ -727,6 +728,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         SchemaNotProvisionedError,
       );
     } finally {
+      await driver.close();
       await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
       await pool.end();
     }

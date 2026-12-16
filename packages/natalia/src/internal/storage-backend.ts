@@ -1015,6 +1015,9 @@ export const STORAGE_BACKEND_SYMBOL: unique symbol = Symbol.for(
  *
  * Custom storage drivers implement `BackendStorageDriver<TRaw>`, keeping the
  * engine and client completely independent of any specific database client.
+ *
+ * A method that takes `raw` runs inside that open transaction; given
+ * `undefined`, it is a transaction of its own.
  */
 export interface StorageBackend<TRaw> {
   /** Optional clock override (set by `createMemoryDriver({ clock })` for virtual time). */
@@ -1038,39 +1041,39 @@ export interface StorageBackend<TRaw> {
 
   // --- Workflows (root) ---
   startWorkflow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     input: WorkflowStartRecordInput,
   ): Promise<WorkflowStartRecordResult>;
 
   fetchWorkflowRowByKey(
-    raw: TRaw,
+    raw: TRaw | undefined,
     definitionName: string,
     idempotencyKey: string,
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<WorkflowRow> | undefined>;
 
   fetchWorkflowRowById(
-    raw: TRaw,
+    raw: TRaw | undefined,
     definitionName: string,
     workflowId: string,
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<WorkflowRow> | undefined>;
 
   findWorkflows(
-    raw: TRaw,
+    raw: TRaw | undefined,
     definitionName: string,
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: WorkflowId; readonly idempotencyKey: string; readonly row: Partial<WorkflowRow> }[]>;
 
   countWorkflows(
-    raw: TRaw,
+    raw: TRaw | undefined,
     definitionName: string,
     where?: Predicate | true,
   ): Promise<number>;
 
   // --- Attached child workflows ---
   fetchChildWorkflowRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     parentDefinitionName: string,
     parentId: string,
     parentIsComp: boolean,
@@ -1080,7 +1083,7 @@ export interface StorageBackend<TRaw> {
   ): Promise<Partial<WorkflowRow> | undefined>;
 
   findChildWorkflows(
-    raw: TRaw,
+    raw: TRaw | undefined,
     parentDefinitionName: string,
     parentId: string,
     parentIsComp: boolean,
@@ -1089,7 +1092,7 @@ export interface StorageBackend<TRaw> {
   ): Promise<readonly { readonly id: string; readonly row: Partial<WorkflowRow> }[]>;
 
   countChildWorkflows(
-    raw: TRaw,
+    raw: TRaw | undefined,
     parentDefinitionName: string,
     parentId: string,
     parentIsComp: boolean,
@@ -1099,7 +1102,7 @@ export interface StorageBackend<TRaw> {
 
   // --- External workflow lineage (`callerHandle.externalWorkflows.<slot>`) ---
   findExternalLineageWorkflows(
-    raw: TRaw,
+    raw: TRaw | undefined,
     callerDefinitionName: string,
     callerWorkflowKey: { readonly id?: string; readonly idempotencyKey?: string },
     slot: string,
@@ -1108,7 +1111,7 @@ export interface StorageBackend<TRaw> {
   ): Promise<readonly { readonly id: WorkflowId; readonly idempotencyKey: string; readonly row: Partial<WorkflowRow> }[]>;
 
   countExternalLineageWorkflows(
-    raw: TRaw,
+    raw: TRaw | undefined,
     callerDefinitionName: string,
     callerWorkflowKey: { readonly id?: string; readonly idempotencyKey?: string },
     slot: string,
@@ -1118,7 +1121,7 @@ export interface StorageBackend<TRaw> {
 
   // --- Halts (`wfHandle.halts` / `compHandle.halts`) ---
   fetchHaltRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     workflowDefinitionName: string,
     owner: {
       readonly workflowId?: string;
@@ -1130,7 +1133,7 @@ export interface StorageBackend<TRaw> {
   ): Promise<Partial<HaltRecord> | undefined>;
 
   findHalts(
-    raw: TRaw,
+    raw: TRaw | undefined,
     workflowDefinitionName: string,
     owner: {
       readonly workflowId?: string;
@@ -1141,7 +1144,7 @@ export interface StorageBackend<TRaw> {
   ): Promise<readonly { readonly id: number; readonly row: Partial<HaltRecord> }[]>;
 
   countHalts(
-    raw: TRaw,
+    raw: TRaw | undefined,
     workflowDefinitionName: string,
     owner: {
       readonly workflowId?: string;
@@ -1153,7 +1156,7 @@ export interface StorageBackend<TRaw> {
 
   // --- Step compensation blocks (`client.compensations.steps.<step>` & `wfHandle.compensations.steps.<slot>`) ---
   fetchStepCompensationRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     workflowDefinitionNames: readonly string[],
     stepName: string,
     compId: string,
@@ -1162,7 +1165,7 @@ export interface StorageBackend<TRaw> {
   ): Promise<{ readonly workflowDefinitionName: string; readonly row: Partial<CompensationBlockRow<unknown>> } | undefined>;
 
   findStepCompensations(
-    raw: TRaw,
+    raw: TRaw | undefined,
     workflowDefinitionNames: readonly string[],
     stepName: string,
     query: BackendQuerySpec,
@@ -1170,7 +1173,7 @@ export interface StorageBackend<TRaw> {
   ): Promise<readonly { readonly id: string; readonly workflowDefinitionName: string; readonly row: Partial<CompensationBlockRow<unknown>> }[]>;
 
   countStepCompensations(
-    raw: TRaw,
+    raw: TRaw | undefined,
     workflowDefinitionNames: readonly string[],
     stepName: string,
     where?: Predicate | true,
@@ -1179,34 +1182,34 @@ export interface StorageBackend<TRaw> {
 
   // --- Requests (`client.requests.<req>`) ---
   fetchRequestRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     requestId: string,
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<RequestRow> | undefined>;
 
   findRequests(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: string; readonly row: Partial<RequestRow> }[]>;
 
   countRequests(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     where?: Predicate | true,
   ): Promise<number>;
 
   // --- Request compensations (`client.compensations.requests.<req>`, `wfHandle.compensations.requests.<slot>`, `reqHandle.compensation`) ---
   fetchRequestCompensationRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     lookup: { readonly compId?: string; readonly requestId?: string },
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<{ readonly id: string; readonly row: Partial<RequestCompensationRow> } | undefined>;
 
   findRequestCompensations(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     query: BackendQuerySpec,
     parentFilter?: {
@@ -1217,7 +1220,7 @@ export interface StorageBackend<TRaw> {
   ): Promise<readonly { readonly id: string; readonly row: Partial<RequestCompensationRow> }[]>;
 
   countRequestCompensations(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     where?: Predicate | true,
     parentFilter?: {
@@ -1229,7 +1232,7 @@ export interface StorageBackend<TRaw> {
 
   // --- Request & Request-Compensation Attempts ---
   fetchRequestAttemptRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     owner: { readonly requestId?: string; readonly compId?: string; readonly compByRequestId?: string },
     attemptNumber: number,
@@ -1237,14 +1240,14 @@ export interface StorageBackend<TRaw> {
   ): Promise<Partial<RequestHandlerAttempt> | undefined>;
 
   findRequestAttempts(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     owner: { readonly requestId?: string; readonly compId?: string; readonly compByRequestId?: string },
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: number; readonly row: Partial<RequestHandlerAttempt> }[]>;
 
   countRequestAttempts(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     owner: { readonly requestId?: string; readonly compId?: string; readonly compByRequestId?: string },
     where?: Predicate | true,
@@ -1252,26 +1255,26 @@ export interface StorageBackend<TRaw> {
 
   // --- Queue Dead Letters & Queue Attempts ---
   fetchDeadLetterRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     queueName: string,
     deadLetterId: string,
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<DeadLetterRow> | undefined>;
 
   findDeadLetters(
-    raw: TRaw,
+    raw: TRaw | undefined,
     queueName: string,
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: string; readonly row: Partial<DeadLetterRow> }[]>;
 
   countDeadLetters(
-    raw: TRaw,
+    raw: TRaw | undefined,
     queueName: string,
     where?: Predicate | true,
   ): Promise<number>;
 
   fetchQueueAttemptRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     queueName: string,
     messageId: string,
     attemptNumber: number,
@@ -1279,14 +1282,14 @@ export interface StorageBackend<TRaw> {
   ): Promise<Partial<QueueHandlerAttempt> | undefined>;
 
   findQueueAttempts(
-    raw: TRaw,
+    raw: TRaw | undefined,
     queueName: string,
     messageId: string,
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: number; readonly row: Partial<QueueHandlerAttempt> }[]>;
 
   countQueueAttempts(
-    raw: TRaw,
+    raw: TRaw | undefined,
     queueName: string,
     messageId: string,
     where?: Predicate | true,
@@ -1294,27 +1297,27 @@ export interface StorageBackend<TRaw> {
 
   // --- Topic Consumers & Topic Consumer Attempts ---
   fetchTopicConsumerRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     topicName: string,
     consumerName: string,
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<TopicConsumerRow> | undefined>;
 
   findTopicConsumers(
-    raw: TRaw,
+    raw: TRaw | undefined,
     topicName: string,
     query: BackendQuerySpec,
   ): Promise<readonly { readonly name: string; readonly row: Partial<TopicConsumerRow> }[]>;
 
   countTopicConsumers(
-    raw: TRaw,
+    raw: TRaw | undefined,
     topicName: string,
     where?: Predicate | true,
   ): Promise<number>;
 
   /** One recorded attempt of a consumer, by the id `findTopicAttempts` returns. */
   fetchTopicAttemptRow(
-    raw: TRaw,
+    raw: TRaw | undefined,
     topicName: string,
     consumerName: string,
     attemptId: number,
@@ -1322,14 +1325,14 @@ export interface StorageBackend<TRaw> {
   ): Promise<Partial<TopicConsumerAttempt> | undefined>;
 
   findTopicAttempts(
-    raw: TRaw,
+    raw: TRaw | undefined,
     topicName: string,
     consumerName: string,
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: number; readonly row: Partial<TopicConsumerAttempt> }[]>;
 
   countTopicAttempts(
-    raw: TRaw,
+    raw: TRaw | undefined,
     topicName: string,
     consumerName: string,
     where?: Predicate | true,
@@ -1337,44 +1340,44 @@ export interface StorageBackend<TRaw> {
 
   // --- Schedules ---
   createSchedule(
-    raw: TRaw,
+    raw: TRaw | undefined,
     input: ScheduleCreateRecordInput,
   ): Promise<ScheduleCreateRecordResult>;
 
   fetchScheduleRowByKey(
-    raw: TRaw,
+    raw: TRaw | undefined,
     scheduleName: string,
     idempotencyKey: string,
     fields?: Readonly<Record<string, true | undefined>>,
   ): Promise<Partial<ScheduleRow> | undefined>;
 
   findSchedules(
-    raw: TRaw,
+    raw: TRaw | undefined,
     scheduleName: string,
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: string; readonly idempotencyKey: string; readonly row: Partial<ScheduleRow> }[]>;
 
   countSchedules(
-    raw: TRaw,
+    raw: TRaw | undefined,
     scheduleName: string,
     where?: Predicate | true,
   ): Promise<number>;
 
   pauseSchedule(
-    raw: TRaw,
+    raw: TRaw | undefined,
     scheduleName: string,
     idempotencyKey: string,
   ): Promise<{ readonly status: "paused" } | { readonly status: "already_terminal"; readonly current: "deleted" } | { readonly status: "not_found" }>;
 
   resumeSchedule(
-    raw: TRaw,
+    raw: TRaw | undefined,
     scheduleName: string,
     idempotencyKey: string,
     nextTickAt?: Date | null,
   ): Promise<{ readonly status: "active" } | { readonly status: "already_terminal"; readonly current: "deleted" } | { readonly status: "not_found" }>;
 
   deleteSchedule(
-    raw: TRaw,
+    raw: TRaw | undefined,
     scheduleName: string,
     idempotencyKey: string,
   ): Promise<{ readonly status: "deleted" } | { readonly status: "already_terminal"; readonly current: "deleted" } | { readonly status: "not_found" }>;
@@ -1464,41 +1467,41 @@ export interface StorageBackend<TRaw> {
    * apply (see `applyWorkflowInbox`) and the outcome is `signalled`.
    */
   signalWorkflowTerminate(
-    raw: TRaw,
+    raw: TRaw | undefined,
     definitionName: string,
     target: { readonly id?: string; readonly idempotencyKey?: string },
     signalKind: "sigkill" | "sigterm",
   ): Promise<WorkflowSignalOutcome>;
 
   fetchWorkflowWaitSnapshot(
-    raw: TRaw,
+    raw: TRaw | undefined,
     definitionName: string,
     target: { readonly id?: string; readonly idempotencyKey?: string },
   ): Promise<WorkflowWaitSnapshot>;
 
   // --- Instance I/O primitive plane (channels, streams, events, attributes) ---
   sendChannelMessage(
-    raw: TRaw,
+    raw: TRaw | undefined,
     target: PrimitivePlaneTarget,
     channel: string,
     payload: unknown,
   ): Promise<ChannelSendResult>;
 
   readStreamOffset(
-    raw: TRaw,
+    raw: TRaw | undefined,
     target: PrimitivePlaneTarget,
     streamName: string,
     offset: number,
   ): Promise<StreamReadNowaitResult<unknown>>;
 
   checkEventSet(
-    raw: TRaw,
+    raw: TRaw | undefined,
     target: PrimitivePlaneTarget,
     eventName: string,
   ): Promise<EventCheckResult>;
 
   getAttributeSnapshot(
-    raw: TRaw,
+    raw: TRaw | undefined,
     target: PrimitivePlaneTarget,
     attrName: string,
     afterVersion?: number,
@@ -1549,7 +1552,7 @@ export interface StorageBackend<TRaw> {
   ): Promise<boolean>;
 
   skipStepCompensation(
-    raw: TRaw,
+    raw: TRaw | undefined,
     workflowDefinitionNames: readonly string[],
     stepName: string,
     compId: string,
@@ -1616,7 +1619,7 @@ export interface StorageBackend<TRaw> {
 
   /** Resolve a request as an operator; like `cancelRequest` for one someone holds. */
   resolveRequest(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     requestId: string,
     response: unknown,
@@ -1625,7 +1628,7 @@ export interface StorageBackend<TRaw> {
 
   /** Hand a request to manual handling; like `cancelRequest` for one someone holds. */
   escalateRequestToManual(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     requestId: string,
     escalation: RequestManualEscalationRecord,
@@ -1687,7 +1690,7 @@ export interface StorageBackend<TRaw> {
 
   /** Skip a compensation as an operator; like `cancelRequest` for one someone holds. */
   skipRequestComp(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     lookup: { readonly compId?: string; readonly requestId?: string },
     result: unknown,
@@ -1696,7 +1699,7 @@ export interface StorageBackend<TRaw> {
 
   /** Hand a compensation to manual handling; like `cancelRequest` for one someone holds. */
   escalateRequestCompToManual(
-    raw: TRaw,
+    raw: TRaw | undefined,
     requestName: string,
     lookup: { readonly compId?: string; readonly requestId?: string },
     escalation: RequestManualEscalationRecord,
@@ -1738,14 +1741,14 @@ export interface StorageBackend<TRaw> {
   endQueueAttempt(input: QueueAttemptEndInput): Promise<boolean>;
 
   retryDeadLetter(
-    raw: TRaw,
+    raw: TRaw | undefined,
     queueName: string,
     deadLetterId: string,
     spec?: DeadLetterRetrySpec,
   ): Promise<DeadLetterRetryOutcome>;
 
   purgeDeadLetter(
-    raw: TRaw,
+    raw: TRaw | undefined,
     queueName: string,
     deadLetterId: string,
   ): Promise<DeadLetterPurgeOutcome>;
@@ -1823,14 +1826,14 @@ export interface StorageBackend<TRaw> {
    * `signalled`. Nothing more is left while a skip already waits there.
    */
   skipTopicConsumer(
-    raw: TRaw,
+    raw: TRaw | undefined,
     topicName: string,
     consumerName: string,
   ): Promise<TopicConsumerSkipOutcome | SignalledOutcome>;
 
   /** Delete a consumer and its attempts; like `skipTopicConsumer` for one a worker holds. */
   deleteTopicConsumer(
-    raw: TRaw,
+    raw: TRaw | undefined,
     topicName: string,
     consumerName: string,
   ): Promise<TopicConsumerDeleteOutcome | SignalledOutcome>;
