@@ -295,20 +295,25 @@ export function queueMethods<TRaw>(
         if (claimed.rows.length === 0) return [];
 
         // An attempt still running on a claimed row was abandoned: its lease
-        // ran out.
-        await run(
-          tx,
-          db
-            .updateTable("attempts_live")
-            .set(
-              attemptEndingColumns({
-                status: "interrupted",
-                interruption: "worker_lost",
-              }),
-            )
-            .where("message_id", "in", claimed.rows.map((row) => row.id))
-            .where("status", "=", "running"),
-        );
+        // ran out. Rows on their first attempt have no prior attempt to mark.
+        const retriedIds = claimed.rows
+          .filter((row) => Number(row.attempt_count) > 1)
+          .map((row) => row.id);
+        if (retriedIds.length > 0) {
+          await run(
+            tx,
+            db
+              .updateTable("attempts_live")
+              .set(
+                attemptEndingColumns({
+                  status: "interrupted",
+                  interruption: "worker_lost",
+                }),
+              )
+              .where("message_id", "in", retriedIds)
+              .where("status", "=", "running"),
+          );
+        }
 
         // A message whose earlier attempts (the last one interrupted) used up
         // the limit goes to the dead letters without another attempt.
@@ -360,7 +365,7 @@ export function queueMethods<TRaw>(
       const db = queueDb(ctx, queueName);
       const finishedAt = now;
 
-      const archiveMessage = db
+      const complete = db
         .with("deleted", (qb) =>
           qb
             .deleteFrom("live")
@@ -368,58 +373,76 @@ export function queueMethods<TRaw>(
             .where("attempt_count", "=", attemptNumber)
             .returningAll(),
         )
-        .insertInto("archive")
-        .columns([
-          "finished_at",
-          "id",
-          "payload",
-          "priority",
-          "attempt_count",
-          "created_at",
-        ])
-        .expression((eb) =>
-          eb
-            .selectFrom("deleted")
-            .select([
-              finishedAt.as("finished_at"),
+        .with("archived_msg", (qb) =>
+          qb
+            .insertInto("archive")
+            .columns([
+              "finished_at",
               "id",
               "payload",
               "priority",
               "attempt_count",
               "created_at",
-            ]),
+            ])
+            .expression((eb) =>
+              eb
+                .selectFrom("deleted")
+                .select([
+                  finishedAt.as("finished_at"),
+                  "id",
+                  "payload",
+                  "priority",
+                  "attempt_count",
+                  "created_at",
+                ]),
+            )
+            .returning("id"),
         )
-        .returning("id");
-
-      const markAttemptSucceeded = db
-        .updateTable("attempts_live")
-        .set(attemptEndingColumns({ status: "succeeded" }))
-        .where("message_id", "=", messageId)
-        .where("attempt_number", "=", attemptNumber)
-        .where("status", "=", "running");
-
-      const archiveAttempts = db
-        .with("moved", (qb) =>
+        .with("moved_attempts", (qb) =>
           qb
             .deleteFrom("attempts_live")
-            .where("message_id", "=", messageId)
+            .where("message_id", "in", (eb) =>
+              eb.selectFrom("archived_msg").select("id"),
+            )
             .returningAll(),
         )
-        .insertInto("attempts_archive")
-        .columns(["finished_at", ...QUEUE_ATTEMPT_ROW])
-        .expression((eb) =>
-          eb
-            .selectFrom("moved")
-            .select([finishedAt.as("finished_at"), ...QUEUE_ATTEMPT_ROW]),
-        );
+        .with("archived_attempts", (qb) =>
+          qb
+            .insertInto("attempts_archive")
+            .columns(["finished_at", ...QUEUE_ATTEMPT_ROW])
+            .expression((eb) =>
+              eb.selectFrom("moved_attempts").select([
+                finishedAt.as("finished_at"),
+                "message_id",
+                "dead_letter",
+                "attempt_number",
+                sql<string>`case when attempt_number = ${attemptNumber} and status = 'running' then 'succeeded' else status end`.as(
+                  "status",
+                ),
+                "started_at",
+                sql<Date | null>`case when attempt_number = ${attemptNumber} and status = 'running' then ${finishedAt} else ended_at end`.as(
+                  "ended_at",
+                ),
+                "code",
+                "message",
+                "error_type",
+                "details",
+                sql<string | null>`case when attempt_number = ${attemptNumber} and status = 'running' then null else interruption end`.as(
+                  "interruption",
+                ),
+                sql<string | null>`case when attempt_number = ${attemptNumber} and status = 'running' then null else cancel_reason end`.as(
+                  "cancel_reason",
+                ),
+              ]),
+            ),
+        )
+        .selectFrom("archived_msg")
+        .select("id");
 
-      return ctx.transport.transaction(async (_raw, tx) => {
-        const moved = await run(tx, archiveMessage);
-        if (moved.rowCount === 0) return false;
-        await run(tx, markAttemptSucceeded);
-        await run(tx, archiveAttempts);
-        return true;
-      });
+      const moved = await ctx.transport.transaction((_raw, tx) =>
+        run(tx, complete),
+      );
+      return moved.rowCount > 0;
     },
 
     /**

@@ -184,7 +184,7 @@ export function buildRequestsAccessors<TRaw>(
                 dispatchedAtMs: dispatchAnchorMs,
                 deadlineMs,
               });
-              await runtime.flushBatch({ wakeAt: null });
+              await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
             } else {
               await runtime.flushBatch({ onlyIfDirty: true });
             }
@@ -193,16 +193,6 @@ export function buildRequestsAccessors<TRaw>(
             liveRequestsToCancel.set(requestId, {
               reqName: reqDef.name,
               requestId,
-            });
-
-            let state = await backend.upsertRequest({
-              requestName: reqDef.name,
-              requestId,
-              workflowId: adapter.rootWorkflowId,
-              workflowDefinitionName: adapter.rootDefinitionName,
-              priority,
-              payload: rawPayload,
-              deadlineAt: deadlineMs !== null ? new Date(deadlineMs) : null,
             });
 
             const settleResolved = async (
@@ -232,17 +222,18 @@ export function buildRequestsAccessors<TRaw>(
                 responseDefined: respDefined,
                 atMs,
               });
-              await runtime.flushBatch({ wakeAt: null });
+              // When another wait runs concurrently, persist now so the result
+              // is not lost while the sibling runs; otherwise piggyback onto
+              // the next commit boundary (the request itself is already
+              // durably archived in storage).
+              if (runtime.getActiveWaits() > 1) {
+                await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
+              }
               return hasTimeout
                 ? { ok: true as const, result: decodedResp }
                 : decodedResp;
             };
 
-            if (state.status === "resolved") {
-              return settleResolved(state.response, state.responseDefined);
-            }
-
-            const waitStartedAtMs = clock.now();
             let wakeResolve: (() => void) | null = null;
             // Counts settlement notifications, so one arriving between a
             // read and the wait that follows it is not lost.
@@ -256,14 +247,42 @@ export function buildRequestsAccessors<TRaw>(
               }
             };
 
-            const unsub = await backend.subscribeRequestSettlement(
-              reqDef.name,
-              (settledId) => {
+            const subscribeSettlement = () =>
+              backend.subscribeRequestSettlement(reqDef.name, (settledId) => {
                 if (!settledId || settledId === requestId) triggerWake();
-              },
-            );
+              });
 
+            // On fresh dispatch, subscribe before upserting so we can reuse
+            // the state returned by upsertRequest on iteration 0 without a
+            // redundant fetchRequestState. On replay, upsert first so already-
+            // resolved requests skip LISTEN/UNLISTEN altogether.
+            let unsub: (() => Promise<void>) | null = null;
+            let skipInitialFetch = false;
             try {
+              if (!existingDispatch) {
+                unsub = await subscribeSettlement();
+                skipInitialFetch = true;
+              }
+
+              let state = await backend.upsertRequest({
+                requestName: reqDef.name,
+                requestId,
+                workflowId: adapter.rootWorkflowId,
+                workflowDefinitionName: adapter.rootDefinitionName,
+                priority,
+                payload: rawPayload,
+                deadlineAt: deadlineMs !== null ? new Date(deadlineMs) : null,
+              });
+
+              if (state.status === "resolved") {
+                return settleResolved(state.response, state.responseDefined);
+              }
+
+              const waitStartedAtMs = clock.now();
+              if (!unsub) {
+                unsub = await subscribeSettlement();
+              }
+
               for (;;) {
                 if (cancelledByScope || entryAbort.signal.aborted) {
                   return { ok: false as const, status: "cancelled" as const };
@@ -271,11 +290,16 @@ export function buildRequestsAccessors<TRaw>(
                 await runtime.checkDeadlineOrAbort(scopeAbortSignal);
 
                 const seenWakeSeq = wakeSeq;
-                const latest = await backend.fetchRequestState(
-                  reqDef.name,
-                  requestId,
-                );
-                if (latest) state = latest;
+                if (skipInitialFetch && seenWakeSeq === 0) {
+                  skipInitialFetch = false;
+                } else {
+                  skipInitialFetch = false;
+                  const latest = await backend.fetchRequestState(
+                    reqDef.name,
+                    requestId,
+                  );
+                  if (latest) state = latest;
+                }
 
                 if (state.status === "resolved") {
                   return settleResolved(state.response, state.responseDefined);
@@ -423,7 +447,7 @@ export function buildRequestsAccessors<TRaw>(
                 });
               }
             } finally {
-              await unsub();
+              if (unsub) await unsub();
             }
           });
 

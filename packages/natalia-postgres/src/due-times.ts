@@ -16,14 +16,6 @@ function earliestAfterNow(...times: RawBuilder<unknown>[]): RawBuilder<Date | nu
     : sql<Date | null>`least(${sql.join(parts)})`;
 }
 
-function earliest(...dates: (Date | null)[]): Date | null {
-  let found: Date | null = null;
-  for (const at of dates) {
-    if (at !== null && (found === null || at < found)) found = at;
-  }
-  return found;
-}
-
 /**
  * When work of a definition that no registered worker holds next becomes due
  * with no write announcing it, read with the conditions its claim uses: a
@@ -62,14 +54,19 @@ export function dueTimeMethods<TRaw>(
   const requestDue = async (name: string): Promise<Date | null> => {
     const db = requestDb(ctx, name);
     const due = earliestAfterNow(sql.ref("eligible_at")).as("due");
-    const [forward, comps] = await Promise.all([
-      run(ctx.transport, db.selectFrom("live").select(due).where("status", "=", "pending")),
-      run(ctx.transport, db.selectFrom("comp_live").select(due).where("status", "=", "pending")),
-    ]);
-    return earliest(
-      toDateOrNull(forward.rows[0]?.due),
-      toDateOrNull(comps.rows[0]?.due),
+    const res = await run(
+      ctx.transport,
+      db.selectNoFrom((eb) =>
+        sql<Date | null>`least(${eb
+          .selectFrom("live")
+          .select(due)
+          .where("status", "=", "pending")}, ${eb
+          .selectFrom("comp_live")
+          .select(due)
+          .where("status", "=", "pending")})`.as("due"),
+      ),
     );
+    return toDateOrNull(res.rows[0]?.due);
   };
 
   const scheduleDue = async (name: string): Promise<Date | null> => {

@@ -480,7 +480,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
   };
 
   const scheduleForwardPump = () => {
-    if (stopped) return;
+    if (stopped || activeForward.size >= maxConcurrent) return;
     if (fwdPumpBusy) {
       fwdPumpQueued = true;
       return;
@@ -490,9 +490,9 @@ export function startRequestHandlerWorker<TRaw>(params: {
       try {
         const worker = await session.acquire();
         await session.reapLostPeers(clock.now());
-        const nextDue = await readNextDue();
         const available = maxConcurrent - activeForward.size;
         if (available <= 0 || stopped) return;
+        const nextDue = await readNextDue();
 
         const policy = options?.retryPolicy;
         const claimed = await backend.claimEligibleRequests(
@@ -760,7 +760,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
   };
 
   const scheduleCompPump = () => {
-    if (stopped || !compHandler) return;
+    if (stopped || !compHandler || activeComp.size >= compMaxConcurrent) return;
     if (compPumpBusy) {
       compPumpQueued = true;
       return;
@@ -769,9 +769,9 @@ export function startRequestHandlerWorker<TRaw>(params: {
     compPumpRun = (async () => {
       try {
         const worker = await session.acquire();
-        const nextDue = await readNextDue();
         const available = compMaxConcurrent - activeComp.size;
         if (available <= 0 || stopped) return;
+        const nextDue = await readNextDue();
 
         const policy = options?.compensation?.retryPolicy;
         const claimed = await backend.claimEligibleRequestComps(

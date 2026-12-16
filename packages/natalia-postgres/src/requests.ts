@@ -1,21 +1,9 @@
-import { sql, type Kysely, type RawBuilder } from "kysely";
-import type {
-  RequestCancellationReason,
-  RequestEscalation,
-  RequestStatus,
-} from "natalia";
+import { sql } from "kysely";
 import {
   RETRY_LIMIT_ESCALATION,
-  type AttemptLimits,
-  type RequestManualEscalationRecord,
-  type RequestStateSnapshot,
   type StorageBackend,
 } from "natalia/driver";
-import {
-  ATTEMPT_ROW_COLUMNS,
-  attemptEndingColumns,
-  type StoredAttemptEnding,
-} from "./attempts";
+import { attemptEndingColumns } from "./attempts";
 import {
   decodeJsonbValue,
   decodeSettledResult,
@@ -23,26 +11,50 @@ import {
   toDateOrNull,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, timestampOrNull, timestamptz } from "./kysely";
+import {
+  jsonb,
+  notify,
+  now,
+  queryBuilder,
+  run,
+  timestampOrNull,
+  timestamptz,
+} from "./kysely";
 import {
   lockHeldRequest,
-  lockLiveRequest,
-  queueSignal,
   takeSignals,
   type RequestSignal,
 } from "./request-inbox";
+import { requestQueryMethods, text } from "./request-queries";
 import {
-  isNull,
-  requestQueryMethods,
-  text,
-} from "./request-queries";
-import { requestDb, type RequestTables } from "./schema";
-import type { SqlExecutor } from "./sql-transport";
-import { quotePgIdentifier } from "./table-names";
-import { wakeWorkflow } from "./workflow-wake";
+  actOnRequest,
+  applyRequestSignals,
+  applyStrandedRequestSignals,
+  archivedRequestState,
+  boolean,
+  limitsReached,
+  mapRequestStateSnapshot,
+  operatorEscalation,
+  REQUEST_ARCHIVE_COLUMNS,
+  REQUEST_ATTEMPT_ROW,
+  REQUEST_STATE_COLUMNS,
+  settledRequestStatus,
+} from "./request-settlement";
+import {
+  requestDb,
+  type RequestTables,
+  type WorkflowInboxTable,
+  type WorkflowLiveTable,
+} from "./schema";
 import { freeOfWorkers } from "./workers";
 
 export { isNull, REQUEST_ATTEMPT_COLUMNS, type SubqueryRow } from "./request-queries";
+export {
+  cancelRequestsOwnedBy,
+  limitsReached,
+  operatorEscalation,
+  wakeOwningWorkflowForRequest,
+} from "./request-settlement";
 
 type RequestMethods<TRaw> = Pick<
   StorageBackend<TRaw>,
@@ -66,535 +78,20 @@ type RequestMethods<TRaw> = Pick<
   | "subscribeRequestAbort"
 >;
 
-function boolean(value: boolean) {
-  return sql<boolean>`${value}::boolean`;
+interface CompleteAttemptTables extends RequestTables {
+  wf_live: WorkflowLiveTable;
+  wf_inbox: WorkflowInboxTable;
 }
 
-/**
- * Make the workflow waiting on a request or request compensation runnable
- * again and tell the engines about it.
- */
-export async function wakeOwningWorkflowForRequest<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  workflowDefinitionName: string | null,
-  workflowId: string | null,
-): Promise<void> {
-  if (!workflowDefinitionName || !workflowId) return;
-  await wakeWorkflow(ctx, exec, workflowDefinitionName, workflowId);
-  await notify(
-    exec,
-    ctx.channels.engine,
-    `req:${workflowDefinitionName}:${workflowId}`,
-  );
-}
-
-// -----------------------------------------------------------------------------
-// Runtime
-// -----------------------------------------------------------------------------
-
-const REQUEST_STATE_COLUMNS = [
+const REQUEST_STATE_SELECT = [
   "id",
   "status",
   "attempt_count",
   "response",
-  isNull("response").as("response_is_null"),
+  "response_is_null",
   "response_defined",
   "cancelled_reason",
 ] as const;
-
-function liveRequestState(db: Kysely<RequestTables>, requestId: string) {
-  return db
-    .selectFrom("live")
-    .select(REQUEST_STATE_COLUMNS)
-    .where("id", "=", requestId)
-    .limit(1);
-}
-
-function archivedRequestState(db: Kysely<RequestTables>, requestId: string) {
-  return db
-    .selectFrom("archive")
-    .select(REQUEST_STATE_COLUMNS)
-    .where("id", "=", requestId)
-    .orderBy("finished_at", "desc")
-    .limit(1);
-}
-
-function archivedRequestStatus(db: Kysely<RequestTables>, requestId: string) {
-  return db
-    .selectFrom("archive")
-    .select("status")
-    .where("id", "=", requestId)
-    .orderBy("finished_at", "desc")
-    .limit(1);
-}
-
-function mapRequestStateSnapshot(row: {
-  id: string;
-  status: string;
-  attempt_count: number | null;
-  response: unknown;
-  response_is_null: boolean;
-  response_defined: boolean;
-  cancelled_reason: string | null;
-}): RequestStateSnapshot {
-  return {
-    id: row.id,
-    status: row.status as RequestStatus,
-    attemptCount: Number(row.attempt_count ?? 0),
-    response: decodeSettledResult(
-      row.response,
-      Boolean(row.response_is_null),
-      Boolean(row.response_defined),
-    ),
-    responseDefined: Boolean(row.response_defined),
-    cancelledReason:
-      (row.cancelled_reason as RequestCancellationReason | null) ?? null,
-  };
-}
-
-type RequestOutcome =
-  | {
-      readonly status: "resolved";
-      readonly response: unknown;
-      readonly responseDefined: boolean;
-    }
-  | { readonly status: "cancelled"; readonly reason: RequestCancellationReason };
-
-/**
- * Move a live request to the archive with its outcome. With `claimedAttempt`
- * the request moves only while it is claimed on that attempt.
- */
-function archiveRequest(
-  db: Kysely<RequestTables>,
-  requestId: string,
-  claimedAttempt: number | null,
-  finishedAt: RawBuilder<Date>,
-  outcome: RequestOutcome,
-) {
-  const settled =
-    outcome.status === "resolved"
-      ? {
-          response: outcome.response,
-          responseDefined: outcome.responseDefined,
-          cancelledReason: null,
-          resolvedAt: finishedAt,
-          cancelledAt: null,
-        }
-      : {
-          response: undefined,
-          responseDefined: false,
-          cancelledReason: outcome.reason,
-          resolvedAt: null,
-          cancelledAt: finishedAt,
-        };
-
-  return db
-    .with("deleted_req", (qb) => {
-      const deleted = qb.deleteFrom("live").where("id", "=", requestId);
-      return (
-        claimedAttempt === null
-          ? deleted
-          : deleted
-              .where("status", "=", "claimed")
-              .where("attempt_count", "=", claimedAttempt)
-      ).returningAll();
-    })
-    .insertInto("archive")
-    .columns([
-      "finished_at",
-      "id",
-      "workflow_id",
-      "workflow_definition",
-      "status",
-      "priority",
-      "attempt_count",
-      "payload",
-      "response",
-      "response_defined",
-      "cancelled_reason",
-      "created_at",
-      "claimed_at",
-      "resolved_at",
-      "manual_at",
-      "cancelled_at",
-      "deadline_at",
-      "escalation",
-    ])
-    .expression((eb) =>
-      eb
-        .selectFrom("deleted_req")
-        .select([
-          finishedAt.as("finished_at"),
-          "id",
-          "workflow_id",
-          "workflow_definition",
-          text(outcome.status).as("status"),
-          "priority",
-          "attempt_count",
-          "payload",
-          jsonb(settled.response).as("response"),
-          boolean(settled.responseDefined).as("response_defined"),
-          text(settled.cancelledReason).as("cancelled_reason"),
-          "created_at",
-          "claimed_at",
-          timestampOrNull(settled.resolvedAt).as("resolved_at"),
-          "manual_at",
-          timestampOrNull(settled.cancelledAt).as("cancelled_at"),
-          "deadline_at",
-          "escalation",
-        ]),
-    )
-    .returning(["id", "workflow_id", "workflow_definition", "attempt_count"]);
-}
-
-/**
- * Move a settling request's attempts to the archive, first ending the one
- * still running, if any, as `runningAttempt` says.
- */
-async function archiveRequestAttempts(
-  exec: SqlExecutor,
-  db: Kysely<RequestTables>,
-  requestId: string,
-  finishedAt: RawBuilder<Date>,
-  runningAttempt: StoredAttemptEnding,
-): Promise<void> {
-  await run(
-    exec,
-    db
-      .updateTable("attempts_live")
-      .set(attemptEndingColumns(runningAttempt))
-      .where("request_id", "=", requestId)
-      .where("status", "=", "running"),
-  );
-  await run(
-    exec,
-    db
-      .with("moved", (qb) =>
-        qb
-          .deleteFrom("attempts_live")
-          .where("request_id", "=", requestId)
-          .returningAll(),
-      )
-      .insertInto("attempts_archive")
-      .columns(["finished_at", ...REQUEST_ATTEMPT_ROW])
-      .expression((eb) =>
-        eb
-          .selectFrom("moved")
-          .select([finishedAt.as("finished_at"), ...REQUEST_ATTEMPT_ROW]),
-      ),
-  );
-}
-
-/** The stored columns of a request attempt, as moved to the archive. */
-const REQUEST_ATTEMPT_ROW = ["request_id", "manual", ...ATTEMPT_ROW_COLUMNS] as const;
-
-/**
- * Archive the live request `requestId` as cancelled or resolved, ending its
- * running attempt as cancelled, and tell its handler and those waiting on it;
- * a resolve also wakes its workflow. Returns the archived row, or nothing if
- * the request is not live.
- */
-async function settleRequest<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  requestId: string,
-  outcome: RequestOutcome,
-  finishedAt: RawBuilder<Date> = now,
-) {
-  const db = requestDb(ctx, requestName);
-  const moved = await run(exec, archiveRequest(db, requestId, null, finishedAt, outcome));
-  const request = moved.rows[0];
-  if (!request) return undefined;
-  await archiveRequestAttempts(
-    exec,
-    db,
-    requestId,
-    finishedAt,
-    outcome.status === "resolved"
-      ? { status: "cancelled", cancelReason: "resolved" }
-      : { status: "cancelled", cancelReason: "request_cancelled" },
-  );
-  if (outcome.status === "resolved") {
-    await wakeOwningWorkflowForRequest(
-      ctx,
-      exec,
-      request.workflow_definition,
-      request.workflow_id,
-    );
-  }
-  await notify(exec, ctx.channels.request("ntra", requestName), requestId);
-  await notify(exec, ctx.channels.request("ntrs", requestName), requestId);
-  return request;
-}
-
-/**
- * Hand the live request `requestId` to manual handling, ending its running
- * attempt as cancelled, and tell its handler and those waiting on it. An
- * already-manual request keeps its first escalation.
- */
-async function escalateRequest<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  requestId: string,
-  escalation: RequestEscalation,
-): Promise<void> {
-  const db = requestDb(ctx, requestName);
-  const updated = await run(
-    exec,
-    db
-      .updateTable("live")
-      .set((eb) => ({
-        status: "manual",
-        lease_owner: null,
-        manual_at: eb.fn.coalesce("manual_at", now),
-        escalation: jsonb(escalation),
-      }))
-      .where("id", "=", requestId)
-      .where("status", "!=", "manual")
-      .returning("id"),
-  );
-  if (updated.rowCount === 0) return;
-  await run(
-    exec,
-    db
-      .updateTable("attempts_live")
-      .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
-      .where("request_id", "=", requestId)
-      .where("status", "=", "running"),
-  );
-  await notify(exec, ctx.channels.request("ntra", requestName), requestId);
-  await notify(exec, ctx.channels.request("ntrs", requestName), requestId);
-}
-
-/**
- * Apply `signals` to the live request `requestId`, locked by the caller, in
- * order. Returns whether one of them settled it.
- */
-async function applyRequestSignals<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  requestId: string,
-  signals: readonly RequestSignal[],
-  finishedAt: RawBuilder<Date> = now,
-): Promise<boolean> {
-  for (const signal of signals) {
-    if (signal.kind === "escalate") {
-      await escalateRequest(ctx, exec, requestName, requestId, signal.escalation);
-      continue;
-    }
-    await settleRequest(
-      ctx,
-      exec,
-      requestName,
-      requestId,
-      signal.kind === "cancel"
-        ? { status: "cancelled", reason: signal.reason }
-        : {
-            status: "resolved",
-            response: signal.response,
-            responseDefined: signal.responseDefined,
-          },
-      finishedAt,
-    );
-    return true;
-  }
-  return false;
-}
-
-/**
- * Take an outsider's action on a request: lock it, and leave the action for
- * the worker holding it, if one does (`signalled`); otherwise apply what a
- * lost holder left behind and then the action itself. Resolves `settled`
- * when the request was settled already or by what was left behind, and
- * `applied` when the action was applied.
- */
-async function actOnRequest<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  requestId: string,
-  signal: RequestSignal,
-): Promise<{ readonly status: "signalled" | "settled" } | {
-  readonly status: "applied";
-  readonly attemptCount: number;
-}> {
-  const db = requestDb(ctx, requestName);
-  const request = await lockLiveRequest(ctx, exec, db, requestId);
-  if (!request) return { status: "settled" };
-  if (request.held) {
-    await queueSignal(ctx, exec, requestName, "request", requestId, signal);
-    return { status: "signalled" };
-  }
-  await endAbandonedRequestAttempt(exec, db, requestId);
-  const leftBehind = await takeSignals<RequestSignal>(exec, db, "request", requestId);
-  if (await applyRequestSignals(ctx, exec, requestName, requestId, leftBehind)) {
-    return { status: "settled" };
-  }
-  await applyRequestSignals(ctx, exec, requestName, requestId, [signal]);
-  return { status: "applied", attemptCount: Number(request.attempt_count) };
-}
-
-/**
- * End the attempt a lost worker left running on a request no registered
- * worker holds, as abandoned. Does nothing if no attempt is running.
- */
-async function endAbandonedRequestAttempt(
-  exec: SqlExecutor,
-  db: Kysely<RequestTables>,
-  requestId: string,
-): Promise<void> {
-  await run(
-    exec,
-    db
-      .updateTable("attempts_live")
-      .set(attemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
-      .where("request_id", "=", requestId)
-      .where("status", "=", "running"),
-  );
-}
-
-/**
- * Apply what lost holders left for up to `limit` requests no registered
- * worker holds, ending the attempts they abandoned first.
- */
-async function applyStrandedRequestSignals<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  limit: number,
-): Promise<void> {
-  const db = requestDb(ctx, requestName);
-  const stranded = await run(
-    exec,
-    db
-      .selectFrom("live")
-      .select("id")
-      .where("status", "=", "claimed")
-      .where(freeOfWorkers(ctx, "lease_owner"))
-      .where(({ exists, selectFrom }) =>
-        exists(
-          selectFrom("inbox")
-            .select("seq")
-            .where("inbox.target", "=", "request")
-            .whereRef("inbox.target_id", "=", "live.id"),
-        ),
-      )
-      .limit(limit)
-      .forUpdate()
-      .skipLocked(),
-  );
-  for (const { id } of stranded.rows) {
-    await endAbandonedRequestAttempt(exec, db, id);
-    await applyRequestSignals(
-      ctx,
-      exec,
-      requestName,
-      id,
-      await takeSignals<RequestSignal>(exec, db, "request", id),
-    );
-  }
-}
-
-/** How a request that is no longer live settled, for an operator. */
-async function settledRequestStatus(
-  exec: SqlExecutor,
-  db: Kysely<RequestTables>,
-  requestId: string,
-) {
-  const arch = await run(exec, archivedRequestStatus(db, requestId));
-  if (arch.rows[0]) {
-    return {
-      status: "already_terminal",
-      current: arch.rows[0].status as "resolved" | "cancelled",
-    } as const;
-  }
-  return { status: "not_found" } as const;
-}
-
-/**
- * Cancel every live request owned by the root workflow `workflowId` as
- * `workflow_ended` and tell its handler to abort. Only request tables that exist are searched:
- * a client may register definitions no engine has provisioned yet.
- */
-export async function cancelRequestsOwnedBy<TRaw>(
-  ctx: BackendContext<TRaw>,
-  tx: SqlExecutor,
-  workflowId: string,
-  finishedAt: RawBuilder<Date>,
-): Promise<void> {
-  if (ctx.requestNames.size === 0) return;
-  const byTable = new Map<string, string>();
-  for (const requestName of ctx.requestNames) {
-    const live = ctx.naming.requestTableNames(requestName).live;
-    byTable.set(
-      `${quotePgIdentifier(ctx.schemaName)}.${quotePgIdentifier(live)}`,
-      requestName,
-    );
-  }
-  const existing = await tx.query<{ table_name: string }>(
-    "SELECT table_name FROM unnest($1::text[]) AS table_name WHERE to_regclass(table_name) IS NOT NULL",
-    [[...byTable.keys()]],
-  );
-
-  for (const { table_name } of existing.rows) {
-    const requestName = byTable.get(table_name)!;
-    const db = requestDb(ctx, requestName);
-    const owned = await run(
-      tx,
-      db.selectFrom("live").select("id").where("workflow_id", "=", workflowId),
-    );
-    const cancel = { kind: "cancel", reason: "workflow_ended" } as const;
-    for (const { id } of owned.rows) {
-      const request = await lockLiveRequest(ctx, tx, db, id);
-      if (!request) continue;
-      if (request.held) {
-        await queueSignal(ctx, tx, requestName, "request", id, cancel);
-        continue;
-      }
-      await endAbandonedRequestAttempt(tx, db, id);
-      await applyRequestSignals(ctx, tx, requestName, id, [
-        ...(await takeSignals<RequestSignal>(tx, db, "request", id)),
-        cancel,
-      ], finishedAt);
-    }
-  }
-}
-
-/** The escalation an operator's move to manual records. */
-export function operatorEscalation(
-  escalation: RequestManualEscalationRecord,
-): RequestEscalation {
-  return {
-    source: "operator",
-    code: escalation.code,
-    type: escalation.errorType,
-    message: escalation.message,
-    details: escalation.details,
-  };
-}
-
-/**
- * Whether work with `attemptCount` attempts behind it, created at
- * `createdAt`, already reached the claiming worker's limits.
- */
-export function limitsReached(
-  limits: AttemptLimits,
-  attemptCount: number,
-  createdAt: Date,
-  now: Date,
-): boolean {
-  return (
-    (limits.maxAttempts !== null && attemptCount >= limits.maxAttempts) ||
-    (limits.totalTimeoutSeconds !== null &&
-      attemptCount >= 1 &&
-      toDate(now).getTime() - toDate(createdAt).getTime() >=
-        limits.totalTimeoutSeconds * 1000)
-  );
-}
 
 /** Request records, their attempts, and their handling by workers and operators. */
 export function requestMethods<TRaw>(
@@ -609,53 +106,188 @@ export function requestMethods<TRaw>(
      */
     async upsertRequest(input) {
       const db = requestDb(ctx, input.requestName);
-      const archived = archivedRequestState(db, input.requestId);
+      const ntrChannel = ctx.channels.request("ntr", input.requestName);
 
-      const insert = db
-        .insertInto("live")
-        .values({
-          created_at: now,
-          eligible_at: now,
-          id: input.requestId,
-          workflow_id: input.workflowId,
-          workflow_definition: input.workflowDefinitionName,
-          status: "pending",
-          priority: input.priority,
-          payload: jsonb(input.payload),
-          deadline_at: timestamptz(input.deadlineAt),
-        })
-        .onConflict((oc) => oc.column("id").doNothing())
-        .returning("id");
+      const attempt = db
+        .with("arch_before", (qb) =>
+          qb
+            .selectFrom("archive")
+            .select(REQUEST_STATE_COLUMNS)
+            .where("id", "=", input.requestId)
+            .orderBy("finished_at", "desc")
+            .limit(1),
+        )
+        .with("inserted", (qb) =>
+          qb
+            .insertInto("live")
+            .columns([
+              "created_at",
+              "eligible_at",
+              "id",
+              "workflow_id",
+              "workflow_definition",
+              "status",
+              "priority",
+              "payload",
+              "deadline_at",
+            ])
+            .expression(
+              qb
+                .selectNoFrom((eb) => [
+                  now.as("created_at"),
+                  now.as("eligible_at"),
+                  eb.cast<string>(eb.val(input.requestId), "text").as("id"),
+                  eb
+                    .cast<string | null>(eb.val(input.workflowId), "text")
+                    .as("workflow_id"),
+                  eb
+                    .cast<string | null>(
+                      eb.val(input.workflowDefinitionName),
+                      "text",
+                    )
+                    .as("workflow_definition"),
+                  eb.cast<string>(eb.val("pending"), "text").as("status"),
+                  eb.cast<number>(eb.val(input.priority), "integer").as("priority"),
+                  jsonb(input.payload).as("payload"),
+                  timestamptz(input.deadlineAt).as("deadline_at"),
+                ])
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("arch_before").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                ),
+            )
+            .onConflict((oc) => oc.column("id").doNothing())
+            .returning(REQUEST_STATE_COLUMNS),
+        )
+        .with("live_existing", (qb) =>
+          qb
+            .selectFrom("live")
+            .select(REQUEST_STATE_COLUMNS)
+            .where("id", "=", input.requestId)
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb.selectFrom("arch_before").select(eb.lit(1).as("one")),
+                ),
+              ),
+            )
+            .where((eb) =>
+              eb.not(
+                eb.exists(eb.selectFrom("inserted").select(eb.lit(1).as("one"))),
+              ),
+            )
+            .limit(1),
+        )
+        .selectFrom("arch_before")
+        .select([...REQUEST_STATE_SELECT, sql<boolean>`false`.as("created")])
+        .unionAll((eb) =>
+          eb
+            .selectFrom("inserted")
+            .select([...REQUEST_STATE_SELECT, sql<boolean>`true`.as("created")]),
+        )
+        .unionAll((eb) =>
+          eb
+            .selectFrom("live_existing")
+            .select([...REQUEST_STATE_SELECT, sql<boolean>`false`.as("created")]),
+        );
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const arch = await run(tx, archived);
-        if (arch.rows[0]) return mapRequestStateSnapshot(arch.rows[0]);
+        const first = await run(tx, attempt);
+        const row = first.rows[0];
+        if (row) {
+          if (!row.created) return mapRequestStateSnapshot(row);
 
-        const inserted = await run(tx, insert);
-        if (inserted.rowCount > 0) {
-          // The insert waits for a transaction that is settling the same
-          // request and then succeeds, because the live row is gone by then.
-          const settled = await run(tx, archived);
-          if (settled.rows[0]) {
-            await run(
-              tx,
-              db.deleteFrom("live").where("id", "=", input.requestId),
-            );
-            return mapRequestStateSnapshot(settled.rows[0]);
-          }
-          await notify(
+          // A separate statement gets a fresh READ COMMITTED snapshot: if the
+          // insert waited for a transaction settling the same request and then
+          // succeeded, the archived row is visible now; revert the duplicate
+          // insert, otherwise announce the new request to workers.
+          const check = await run(
             tx,
-            ctx.channels.request("ntr", input.requestName),
-            input.requestId,
+            db
+              .with("settled", (qb) =>
+                qb
+                  .selectFrom("archive")
+                  .select(REQUEST_STATE_COLUMNS)
+                  .where("id", "=", input.requestId)
+                  .orderBy("finished_at", "desc")
+                  .limit(1),
+              )
+              .with("reverted", (qb) =>
+                qb
+                  .deleteFrom("live")
+                  .where("id", "=", input.requestId)
+                  .where((eb) =>
+                    eb.exists(
+                      eb.selectFrom("settled").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+              )
+              .with("seed", (qb) => qb.selectNoFrom((eb) => eb.lit(1).as("one")))
+              .selectFrom("seed")
+              .leftJoin("settled as s", (join) => join.onTrue())
+              .select([
+                "s.id",
+                "s.status",
+                "s.attempt_count",
+                "s.response",
+                "s.response_is_null",
+                "s.response_defined",
+                "s.cancelled_reason",
+                sql<void>`case when s.id is null then pg_notify(${ntrChannel}::text, ${input.requestId}::text) end`.as(
+                  "notified",
+                ),
+              ]),
           );
+          const settled = check.rows[0];
+          if (settled?.id) {
+            return mapRequestStateSnapshot({
+              id: settled.id,
+              status: settled.status!,
+              attempt_count: settled.attempt_count,
+              response: settled.response,
+              response_is_null: Boolean(settled.response_is_null),
+              response_defined: Boolean(settled.response_defined),
+              cancelled_reason: settled.cancelled_reason,
+            });
+          }
+          return mapRequestStateSnapshot(row);
         }
 
-        const live = await run(tx, liveRequestState(db, input.requestId));
-        if (live.rows[0]) return mapRequestStateSnapshot(live.rows[0]);
-
-        // Settled by another session between the two reads above.
-        const archAfter = await run(tx, archived);
-        if (archAfter.rows[0]) return mapRequestStateSnapshot(archAfter.rows[0]);
+        // Another session inserted or settled the row while ON CONFLICT waited,
+        // invisible in the first statement's snapshot.
+        const fallback = await run(
+          tx,
+          db
+            .with("live_row", (qb) =>
+              qb
+                .selectFrom("live")
+                .select(REQUEST_STATE_COLUMNS)
+                .where("id", "=", input.requestId)
+                .limit(1),
+            )
+            .with("arch_row", (qb) =>
+              qb
+                .selectFrom("archive")
+                .select(REQUEST_STATE_COLUMNS)
+                .where("id", "=", input.requestId)
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("live_row").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                )
+                .orderBy("finished_at", "desc")
+                .limit(1),
+            )
+            .selectFrom("live_row")
+            .selectAll()
+            .unionAll((eb) => eb.selectFrom("arch_row").selectAll()),
+        );
+        if (fallback.rows[0]) return mapRequestStateSnapshot(fallback.rows[0]);
 
         throw new Error(
           `Failed to upsert request "${input.requestName}" (${input.requestId})`,
@@ -665,10 +297,36 @@ export function requestMethods<TRaw>(
 
     async fetchRequestState(requestName, requestId) {
       const db = requestDb(ctx, requestName);
-      const live = await run(ctx.transport, liveRequestState(db, requestId));
-      if (live.rows[0]) return mapRequestStateSnapshot(live.rows[0]);
-      const arch = await run(ctx.transport, archivedRequestState(db, requestId));
-      return arch.rows[0] ? mapRequestStateSnapshot(arch.rows[0]) : null;
+      const res = await run(
+        ctx.transport,
+        db
+          .with("live_row", (qb) =>
+            qb
+              .selectFrom("live")
+              .select(REQUEST_STATE_COLUMNS)
+              .where("id", "=", requestId)
+              .limit(1),
+          )
+          .with("arch_row", (qb) =>
+            qb
+              .selectFrom("archive")
+              .select(REQUEST_STATE_COLUMNS)
+              .where("id", "=", requestId)
+              .where((eb) =>
+                eb.not(
+                  eb.exists(
+                    eb.selectFrom("live_row").select(eb.lit(1).as("one")),
+                  ),
+                ),
+              )
+              .orderBy("finished_at", "desc")
+              .limit(1),
+          )
+          .selectFrom("live_row")
+          .selectAll()
+          .unionAll((eb) => eb.selectFrom("arch_row").selectAll()),
+      );
+      return res.rows[0] ? mapRequestStateSnapshot(res.rows[0]) : null;
     },
 
     /**
@@ -734,26 +392,36 @@ export function requestMethods<TRaw>(
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
-        // An attempt still running on a claimed row was abandoned: its
-        // worker was lost.
-        await run(
-          tx,
-          db
-            .updateTable("attempts_live")
-            .set(
-              attemptEndingColumns({
-                status: "interrupted",
-                interruption: "worker_lost",
-              }),
-            )
-            .where("request_id", "in", claimed.rows.map((row) => row.id))
-            .where("status", "=", "running"),
-        );
+        // An attempt still running on a claimed row was abandoned: its worker
+        // was lost. Rows on their first attempt have no prior attempt to mark.
+        const retriedIds = claimed.rows
+          .filter((row) => Number(row.attempt_count) > 1)
+          .map((row) => row.id);
+        if (retriedIds.length > 0) {
+          await run(
+            tx,
+            db
+              .updateTable("attempts_live")
+              .set(
+                attemptEndingColumns({
+                  status: "interrupted",
+                  interruption: "worker_lost",
+                }),
+              )
+              .where("request_id", "in", retriedIds)
+              .where("status", "=", "running"),
+          );
+        }
 
         // A request whose earlier attempts used up the limits goes to manual
         // without another attempt.
         const exhausted = claimed.rows.filter((row) =>
-          limitsReached(limits, Number(row.attempt_count) - 1, row.created_at, row.now),
+          limitsReached(
+            limits,
+            Number(row.attempt_count) - 1,
+            row.created_at,
+            row.now,
+          ),
         );
         if (exhausted.length > 0) {
           await run(
@@ -811,37 +479,202 @@ export function requestMethods<TRaw>(
       responseDefined,
     ) {
       const db = requestDb(ctx, requestName);
+      const reqTables = ctx.naming.requestTableNames(requestName);
+      const ntrsChannel = ctx.channels.request("ntrs", requestName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        if (!(await lockHeldRequest(tx, db, requestId, attemptNumber))) return false;
-        const left = await takeSignals<RequestSignal>(tx, db, "request", requestId);
-        if (left.length > 0) {
-          await applyRequestSignals(ctx, tx, requestName, requestId, left);
+        // Acquire the row lock first so the CTE below takes a fresh READ
+        // COMMITTED snapshot guaranteed to observe any signal an outsider
+        // queued under the same lock.
+        const locked = await run(
+          tx,
+          db
+            .selectFrom("live")
+            .select(["id", "workflow_id", "workflow_definition"])
+            .where("id", "=", requestId)
+            .where("status", "=", "claimed")
+            .where("attempt_count", "=", attemptNumber)
+            .forUpdate(),
+        );
+        const held = locked.rows[0];
+        if (!held) return false;
+
+        const wfDef = held.workflow_definition;
+        const wfId = held.workflow_id;
+        const wfTables = wfDef ? ctx.naming.workflowTableNames(wfDef) : null;
+        const cdb = queryBuilder<CompleteAttemptTables>(ctx.schemaName, {
+          live: reqTables.live,
+          archive: reqTables.archive,
+          attempts_live: reqTables.attemptsLive,
+          attempts_archive: reqTables.attemptsArchive,
+          comp_live: reqTables.compLive,
+          comp_archive: reqTables.compArchive,
+          comp_attempts_live: reqTables.compAttemptsLive,
+          comp_attempts_archive: reqTables.compAttemptsArchive,
+          inbox: reqTables.inbox,
+          wf_live: wfTables?.live ?? "",
+          wf_inbox: wfTables?.inbox ?? "",
+        });
+
+        const finishedAt = now;
+        const base = cdb
+          .with("taken_inbox", (qb) =>
+            qb
+              .deleteFrom("inbox")
+              .where("target", "=", "request")
+              .where("target_id", "=", requestId)
+              .returning(["seq", "payload"]),
+          )
+          .with("inbox_list", (qb) =>
+            qb
+              .selectFrom("taken_inbox")
+              .select(
+                sql<RequestSignal[] | null>`jsonb_agg(payload order by seq asc)`.as(
+                  "signals",
+                ),
+              ),
+          )
+          .with("deleted_req", (qb) =>
+            qb
+              .deleteFrom("live")
+              .where("id", "=", requestId)
+              .where("status", "=", "claimed")
+              .where("attempt_count", "=", attemptNumber)
+              .where((eb) =>
+                eb.not(
+                  eb.exists(
+                    eb.selectFrom("taken_inbox").select(eb.lit(1).as("one")),
+                  ),
+                ),
+              )
+              .returningAll(),
+          )
+          .with("archived_req", (qb) =>
+            qb
+              .insertInto("archive")
+              .columns([...REQUEST_ARCHIVE_COLUMNS])
+              .expression((eb) =>
+                eb
+                  .selectFrom("deleted_req")
+                  .select([
+                    finishedAt.as("finished_at"),
+                    "id",
+                    "workflow_id",
+                    "workflow_definition",
+                    text("resolved").as("status"),
+                    "priority",
+                    "attempt_count",
+                    "payload",
+                    jsonb(response).as("response"),
+                    boolean(responseDefined).as("response_defined"),
+                    text(null).as("cancelled_reason"),
+                    "created_at",
+                    "claimed_at",
+                    timestampOrNull(finishedAt).as("resolved_at"),
+                    "manual_at",
+                    timestampOrNull(null).as("cancelled_at"),
+                    "deadline_at",
+                    "escalation",
+                  ]),
+              )
+              .returning("id"),
+          )
+          .with("moved_attempts", (qb) =>
+            qb
+              .deleteFrom("attempts_live")
+              .where("request_id", "in", (eb) =>
+                eb.selectFrom("archived_req").select("id"),
+              )
+              .returningAll(),
+          )
+          .with("archived_attempts", (qb) =>
+            qb
+              .insertInto("attempts_archive")
+              .columns(["finished_at", ...REQUEST_ATTEMPT_ROW])
+              .expression((eb) =>
+                eb.selectFrom("moved_attempts").select([
+                  finishedAt.as("finished_at"),
+                  "request_id",
+                  "manual",
+                  "attempt_number",
+                  sql<string>`case when status = 'running' then 'succeeded' else status end`.as(
+                    "status",
+                  ),
+                  "started_at",
+                  sql<Date | null>`case when status = 'running' then ${finishedAt} else ended_at end`.as(
+                    "ended_at",
+                  ),
+                  "code",
+                  "message",
+                  "error_type",
+                  "details",
+                  sql<string | null>`case when status = 'running' then null else interruption end`.as(
+                    "interruption",
+                  ),
+                  sql<string | null>`case when status = 'running' then null else cancel_reason end`.as(
+                    "cancel_reason",
+                  ),
+                ]),
+              ),
+          );
+
+        const res =
+          wfDef && wfId
+            ? await run(
+                tx,
+                base
+                  .with("woken_wf", (qb) =>
+                    qb
+                      .insertInto("wf_inbox")
+                      .columns(["workflow_id", "kind"])
+                      .expression(
+                        qb
+                          .selectFrom("wf_live")
+                          .select((eb) => ["id", eb.val("wake").as("kind")])
+                          .where("id", "=", wfId)
+                          .where((eb) =>
+                            eb.exists(
+                              eb
+                                .selectFrom("archived_req")
+                                .select(eb.lit(1).as("one")),
+                            ),
+                          ),
+                      ),
+                  )
+                  .selectFrom("inbox_list as i")
+                  .leftJoin("archived_req as a", (join) => join.onTrue())
+                  .select([
+                    "i.signals",
+                    "a.id as archived_id",
+                    sql<void>`case when a.id is not null then pg_notify(${ntrsChannel}::text, ${requestId}::text) end`.as(
+                      "notified_settled",
+                    ),
+                    sql<void>`case when a.id is not null then pg_notify(${ctx.channels.engine}::text, ${`req:${wfDef}:${wfId}`}::text) end`.as(
+                      "notified_engine",
+                    ),
+                  ]),
+              )
+            : await run(
+                tx,
+                base
+                  .selectFrom("inbox_list as i")
+                  .leftJoin("archived_req as a", (join) => join.onTrue())
+                  .select([
+                    "i.signals",
+                    "a.id as archived_id",
+                    sql<void>`case when a.id is not null then pg_notify(${ntrsChannel}::text, ${requestId}::text) end`.as(
+                      "notified_settled",
+                    ),
+                  ]),
+              );
+
+        const outcome = res.rows[0];
+        const signals = outcome?.signals;
+        if (Array.isArray(signals) && signals.length > 0) {
+          await applyRequestSignals(ctx, tx, requestName, requestId, signals);
           return false;
         }
-        const finishedAt = now;
-        const moved = await run(
-          tx,
-          archiveRequest(db, requestId, attemptNumber, finishedAt, {
-            status: "resolved",
-            response,
-            responseDefined,
-          }),
-        );
-        const request = moved.rows[0];
-        if (!request) return false;
-
-        await archiveRequestAttempts(tx, db, requestId, finishedAt, {
-          status: "succeeded",
-        });
-        await wakeOwningWorkflowForRequest(
-          ctx,
-          tx,
-          request.workflow_definition,
-          request.workflow_id,
-        );
-        await notify(tx, ctx.channels.request("ntrs", requestName), requestId);
-        return true;
+        return Boolean(outcome?.archived_id);
       });
     },
 
@@ -883,9 +716,20 @@ export function requestMethods<TRaw>(
         if (!(await lockHeldRequest(tx, db, input.requestId, input.attemptNumber))) {
           return false;
         }
-        const left = await takeSignals<RequestSignal>(tx, db, "request", input.requestId);
+        const left = await takeSignals<RequestSignal>(
+          tx,
+          db,
+          "request",
+          input.requestId,
+        );
         if (left.length > 0) {
-          await applyRequestSignals(ctx, tx, input.requestName, input.requestId, left);
+          await applyRequestSignals(
+            ctx,
+            tx,
+            input.requestName,
+            input.requestId,
+            left,
+          );
           return false;
         }
         const released = await run(tx, release);
@@ -893,7 +737,11 @@ export function requestMethods<TRaw>(
         await run(tx, endAttempt);
         // Eligible at once: tell the workers rather than leave it to a poll.
         if (!manual && input.nextEligibleAt === null) {
-          await notify(tx, ctx.channels.request("ntr", input.requestName), input.requestId);
+          await notify(
+            tx,
+            ctx.channels.request("ntr", input.requestName),
+            input.requestId,
+          );
         }
         return true;
       });

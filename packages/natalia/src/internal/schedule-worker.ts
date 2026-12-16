@@ -133,6 +133,8 @@ export function startScheduleDispatcher<TRaw>(params: {
 
     const executorId = (await session.acquire()).workerId;
     let anyCatchupRemaining = false;
+    let anyTickCompleted = false;
+    const claimLimit = 10;
     // Ticks become due by time alone: wake when the next one does. Read
     // before claiming, so a tick coming due during the claim is not missed.
     const dues = await Promise.all(
@@ -151,84 +153,102 @@ export function startScheduleDispatcher<TRaw>(params: {
       const claimed = await backend.claimDueSchedules(
         schedMeta.name,
         executorId,
-        10,
+        claimLimit,
       );
-
-      for (const task of claimed) {
-        if (stopped) {
-          await backend
-            .releaseScheduleLease(schedMeta.name, task.id, executorId)
-            .catch(() => undefined);
-          return;
-        }
-
-        try {
-          const decodedParams = schedMeta.paramsSchema
-            ? await validateStandardSchema(
-                schedMeta.paramsSchema,
-                task.params,
-                `${schedMeta.name}.params`,
-              )
-            : task.params;
-
-          const decodedMetadata = schedMeta.metadataSchema
-            ? await validateStandardSchema(
-                schedMeta.metadataSchema,
-                task.metadata,
-                `${schedMeta.name}.metadata`,
-              )
-            : task.metadata;
-
-          const nextScheduledAt = getNextCronTick(
-            task.expression,
-            task.timezone,
-            task.scheduledAt,
-          );
-          const secondsUntilNext =
-            (nextScheduledAt.getTime() - task.scheduledAt.getTime()) / 1000;
-
-          const tick: ScheduleTick = {
-            scheduledAt: task.scheduledAt,
-            nextScheduledAt,
-            secondsUntilNext,
-            index: task.tickIndex,
-          };
-
-          const startPayload = schedMeta.start({
-            tick,
-            params: decodedParams,
-            metadata: decodedMetadata,
-          });
-
-          const targetWorkflowStart = await buildTargetWorkflowStartInput(
-            clock,
-            targetWfMeta,
-            startPayload,
-          );
-
-          await backend.completeScheduleTick({
-            scheduleName: schedMeta.name,
-            scheduleId: task.id,
-            workerId: executorId,
-            scheduledAt: task.scheduledAt,
-            nextScheduledAt,
-            targetWorkflowStart,
-          });
-
-          if (nextScheduledAt.getTime() <= clock.now()) {
-            anyCatchupRemaining = true;
-          }
-        } catch (err) {
-          logger?.error(`Schedule "${schedMeta.name}" tick failed`, {
-            scheduleId: task.id,
-            idempotencyKey: task.idempotencyKey,
-            error: err,
-          });
-          await backend
-            .releaseScheduleLease(schedMeta.name, task.id, executorId)
-            .catch(() => undefined);
-        }
+      if (claimed.length === 0) continue;
+      if (claimed.length >= claimLimit) {
+        anyCatchupRemaining = true;
       }
+
+      if (stopped) {
+        await Promise.all(
+          claimed.map((task) =>
+            backend
+              .releaseScheduleLease(schedMeta.name, task.id, executorId)
+              .catch(() => undefined),
+          ),
+        );
+        return;
+      }
+
+      await Promise.all(
+        claimed.map(async (task) => {
+          if (stopped) {
+            await backend
+              .releaseScheduleLease(schedMeta.name, task.id, executorId)
+              .catch(() => undefined);
+            return;
+          }
+
+          try {
+            const decodedParams = schedMeta.paramsSchema
+              ? await validateStandardSchema(
+                  schedMeta.paramsSchema,
+                  task.params,
+                  `${schedMeta.name}.params`,
+                )
+              : task.params;
+
+            const decodedMetadata = schedMeta.metadataSchema
+              ? await validateStandardSchema(
+                  schedMeta.metadataSchema,
+                  task.metadata,
+                  `${schedMeta.name}.metadata`,
+                )
+              : task.metadata;
+
+            const nextScheduledAt = getNextCronTick(
+              task.expression,
+              task.timezone,
+              task.scheduledAt,
+            );
+            const secondsUntilNext =
+              (nextScheduledAt.getTime() - task.scheduledAt.getTime()) / 1000;
+
+            const tick: ScheduleTick = {
+              scheduledAt: task.scheduledAt,
+              nextScheduledAt,
+              secondsUntilNext,
+              index: task.tickIndex,
+            };
+
+            const startPayload = schedMeta.start!({
+              tick,
+              params: decodedParams,
+              metadata: decodedMetadata,
+            });
+
+            const targetWorkflowStart = await buildTargetWorkflowStartInput(
+              clock,
+              targetWfMeta,
+              startPayload,
+            );
+
+            await backend.completeScheduleTick({
+              scheduleName: schedMeta.name,
+              scheduleId: task.id,
+              workerId: executorId,
+              scheduledAt: task.scheduledAt,
+              nextScheduledAt,
+              targetWorkflowStart,
+            });
+            anyTickCompleted = true;
+
+            if (nextScheduledAt.getTime() <= clock.now()) {
+              anyCatchupRemaining = true;
+            }
+          } catch (err) {
+            logger?.error(`Schedule "${schedMeta.name}" tick failed`, {
+              scheduleId: task.id,
+              idempotencyKey: task.idempotencyKey,
+              error: err,
+            });
+            await backend
+              .releaseScheduleLease(schedMeta.name, task.id, executorId)
+              .catch(() => undefined);
+          }
+        }),
+      );
     }
 
     if (anyCatchupRemaining && !stopped) {
@@ -237,12 +257,16 @@ export function startScheduleDispatcher<TRaw>(params: {
 
     if (stopped) return;
     // Completing a tick wrote the schedule's next one: read again for it.
-    const nextTicks = await Promise.all(
-      runnableSchedules.map((schedMeta) =>
-        backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
-      ),
-    );
-    dueTimer?.arm(earliestDate([...dues, ...nextTicks]));
+    if (anyTickCompleted) {
+      const nextTicks = await Promise.all(
+        runnableSchedules.map((schedMeta) =>
+          backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
+        ),
+      );
+      dueTimer?.arm(earliestDate([...dues, ...nextTicks]));
+    } else {
+      dueTimer?.arm(earliestDate(dues));
+    }
   };
 
   const triggerPump = () => {

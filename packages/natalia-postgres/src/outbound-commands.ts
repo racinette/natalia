@@ -172,35 +172,45 @@ async function enqueueQueueMessage<TRaw>(
           windowSecs: sql<number | null>`null::double precision`,
         };
 
+  const channel = ctx.channels.queue(cmd.queueName);
   await run(
     tx,
     queueDb(ctx, cmd.queueName)
       .with("base", (qb) => qb.selectNoFrom(eligibleAt.as("eligible_at")))
-      .insertInto("live")
-      .columns([
-        "id",
-        "payload",
-        "priority",
-        "eligible_at",
-        "expires_at",
-        "original_window_secs",
-        "created_at",
-      ])
-      .expression((eb) =>
-        eb
-          .selectFrom("base")
-          .select([
-            eb.val(messageId).as("id"),
-            jsonb(cmd.payload).as("payload"),
-            eb.cast<number>(eb.val(cmd.priority), "integer").as("priority"),
-            "base.eligible_at",
-            expiry.expiresAt.as("expires_at"),
-            expiry.windowSecs.as("original_window_secs"),
-            now.as("created_at"),
-          ]),
+      .with("inserted", (qb) =>
+        qb
+          .insertInto("live")
+          .columns([
+            "id",
+            "payload",
+            "priority",
+            "eligible_at",
+            "expires_at",
+            "original_window_secs",
+            "created_at",
+          ])
+          .expression((eb) =>
+            eb
+              .selectFrom("base")
+              .select([
+                eb.val(messageId).as("id"),
+                jsonb(cmd.payload).as("payload"),
+                eb.cast<number>(eb.val(cmd.priority), "integer").as("priority"),
+                "base.eligible_at",
+                expiry.expiresAt.as("expires_at"),
+                expiry.windowSecs.as("original_window_secs"),
+                now.as("created_at"),
+              ]),
+          )
+          .returning("id"),
+      )
+      .selectFrom("inserted")
+      .select(
+        sql<void>`pg_notify(${channel}::text, ${messageId}::text)`.as(
+          "notified",
+        ),
       ),
   );
-  await notify(tx, ctx.channels.queue(cmd.queueName), messageId);
 }
 
 type ChannelSendChildCommand = Extract<
@@ -325,17 +335,27 @@ export async function executeOutboundCommands<TRaw>(
         break;
       }
       case "topic_publish": {
+        const channel = ctx.channels.topic(cmd.topicName);
         await run(
           tx,
           topicDb(ctx, cmd.topicName)
-            .insertInto("records")
-            .values({
-              created_at: now,
-              record: jsonb(cmd.record),
-              metadata: jsonb(cmd.metadata),
-            }),
+            .with("inserted", (qb) =>
+              qb
+                .insertInto("records")
+                .values({
+                  created_at: now,
+                  record: jsonb(cmd.record),
+                  metadata: jsonb(cmd.metadata),
+                })
+                .returning("id"),
+            )
+            .selectFrom("inserted")
+            .select(
+              sql<void>`pg_notify(${channel}::text, 'published'::text)`.as(
+                "notified",
+              ),
+            ),
         );
-        await notify(tx, ctx.channels.topic(cmd.topicName), "published");
         break;
       }
       case "schedule_create": {
