@@ -52,13 +52,10 @@ export function scenarios(
   describe(`${area} [${target.name}]`, () => {
     declare((title, body, options) => {
       const todo = options?.knownFailures?.[target.name];
-      it(title, { todo }, async () => {
+      it(title, { todo }, async (t) => {
         const driver = await target.createDriver();
-        try {
-          await body(driver);
-        } finally {
-          await driver.close();
-        }
+        t.after(() => driver.close());
+        await body(driver);
       });
     });
   });

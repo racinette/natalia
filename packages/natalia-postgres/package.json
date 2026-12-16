@@ -19,8 +19,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "test": "node --import tsx --test \"test/**/*.test.ts\"",
-    "test:pg": "node --import tsx --test \"test/pg/**/*.pg.ts\"",
+    "test": "node --import tsx --import ../../scripts/test-exit-guard.ts --test --test-timeout=60000 \"test/**/*.test.ts\"",
+    "test:pg": "node --import tsx --import ../../scripts/test-exit-guard.ts --test --test-timeout=60000 \"test/pg/**/*.pg.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [],

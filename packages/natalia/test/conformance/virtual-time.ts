@@ -141,14 +141,11 @@ export function virtualTimeScenarios(target: ConformanceTarget): void {
       title: string,
       body: (clock: VirtualClock, driver: ConformanceDriver) => Promise<void>,
     ) =>
-      it(title, async () => {
+      it(title, async (t) => {
         const clock = new VirtualClock(START);
         const driver = await target.createDriver({ clock });
-        try {
-          await body(clock, driver);
-        } finally {
-          await driver.close();
-        }
+        t.after(() => driver.close());
+        await body(clock, driver);
       });
 
     const withEngine = async (

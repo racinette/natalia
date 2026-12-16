@@ -12,27 +12,44 @@ const CONNECTION_STRING =
 // One pool for the whole run; each scenario gets its own schema, dropped at the end.
 const pool = new Pool({ connectionString: CONNECTION_STRING, max: 20 });
 const runId = randomUUID().slice(0, 8);
-const schemas: string[] = [];
+let schemaCount = 0;
+const openSchemas = new Set<string>();
 
 // The pool keeps the process alive, so it is closed when the suite ends.
 describe("Driver conformance", () => {
   after(async () => {
-    for (const schema of schemas) {
-      await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    try {
+      for (const schema of [...openSchemas]) {
+        await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+        openSchemas.delete(schema);
+      }
+    } finally {
+      await pool.end();
     }
-    await pool.end();
   });
 
   runDriverConformance({
     name: "postgres",
     createDriver: async (options) => {
-      const schemaName = `conformance_${runId}_${schemas.length + 1}`;
-      schemas.push(schemaName);
-      return createPostgresDriver({
+      const schemaName = `conformance_${runId}_${++schemaCount}`;
+      openSchemas.add(schemaName);
+      const driver = createPostgresDriver({
         connection: CONNECTION_STRING,
         schemaName,
         clock: options?.clock,
       });
+      return {
+        ...driver,
+        async close() {
+          try {
+            await driver.close();
+          } finally {
+            if (openSchemas.delete(schemaName)) {
+              await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+            }
+          }
+        },
+      };
     },
   });
 });

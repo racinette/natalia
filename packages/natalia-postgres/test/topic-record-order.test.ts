@@ -40,7 +40,7 @@ async function topicAcrossDigitBoundary(schemaName: string) {
 
 describe("Topic record order across transaction id lengths", () => {
   it("skips an active consumer to the next record by transaction id", async () => {
-    const { driver, backend } = await topicAcrossDigitBoundary("order_skip");
+    const { db, driver, backend } = await topicAcrossDigitBoundary("order_skip");
     try {
       const outcome = await driver.session((session) =>
         backend.skipTopicConsumer(session.raw, "events", "reader"),
@@ -52,6 +52,7 @@ describe("Topic record order across transaction id lengths", () => {
       assert.equal(state?.lastId, 3);
     } finally {
       await driver.close();
+      await db.close();
     }
   });
 
@@ -74,6 +75,7 @@ describe("Topic record order across transaction id lengths", () => {
       assert.equal(result?.lastId, 2);
     } finally {
       await driver.close();
+      await db.close();
     }
   });
 });

@@ -166,6 +166,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
       : options.connection;
   let operatorPool: Pool | null = null;
   const operator = (): Pool => {
+    if (closed) throw new Error("The transport is closed");
     if (!operatorPool) {
       const { options: serverOptions, ...rest } = options.operator ?? {};
       operatorPool = new Pool({
@@ -198,7 +199,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
   let draining = false;
   let closed = false;
 
-  let connection: { client: ClientBase; end(err?: Error): void } | null = null;
+  let connection: { client: ClientBase; end(err?: Error): Promise<void> } | null = null;
   let connecting: Promise<ClientBase> | null = null;
   /** The connection was lost with listeners on it: notifications may be gone. */
   let lostWhileListening = false;
@@ -230,18 +231,19 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         throw err;
       });
       let ended = false;
+      let endPromise: Promise<void> | null = null;
       let heartbeat: NodeJS.Timeout | undefined = undefined;
       let fence: NodeJS.Timeout | undefined = undefined;
       let lastActivityAt = Date.now();
 
       // Ends the connection for good, and its locks with it.
-      const end = (_err?: Error) => {
-        if (ended) return;
+      const end = (_err?: Error): Promise<void> => {
+        if (ended) return endPromise ?? Promise.resolve();
         ended = true;
         clearInterval(heartbeat);
         clearTimeout(fence);
-        client.end().catch(() => undefined);
-        if (connection?.client !== client) return;
+        endPromise = client.end().catch(() => undefined);
+        if (connection?.client !== client) return endPromise;
         connection = null;
         const lost = [...heldLocks.values()];
         heldLocks.clear();
@@ -250,6 +252,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
           lostWhileListening = true;
           scheduleReconnect();
         }
+        return endPromise;
       };
       // An unhandled "error" would crash the process.
       client.on("error", (err) => end(err));
@@ -295,7 +298,10 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         end(toError(err));
         throw err;
       }
-      if (ended) throw new Error("The connection ended while it was being set up");
+      if (ended || closed) {
+        await end();
+        throw new Error("The connection ended while it was being set up");
+      }
 
       connection = { client, end };
       reconnectDelayMs = RECONNECT_MIN_MS;
@@ -629,7 +635,8 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
       }
       closed = true;
       heldLocks.clear();
-      connection?.end();
+      if (connecting) await connecting.catch(() => undefined);
+      await connection?.end();
       const pool = operatorPool;
       operatorPool = null;
       await pool?.end();

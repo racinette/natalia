@@ -27,7 +27,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "test": "node --import tsx --test \"test/**/*.test.ts\"",
+    "test": "node --import tsx --import ../../scripts/test-exit-guard.ts --test --test-timeout=60000 \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [],
