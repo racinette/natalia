@@ -4,7 +4,7 @@ import type {
   WorkflowTerminationReason,
 } from "natalia";
 import type { StorageBackend } from "natalia/driver";
-import { sql } from "kysely";
+import { sql, type SqlBool } from "kysely";
 import {
   decodeJsonbValue,
   decodeSettledResult,
@@ -13,7 +13,15 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import { recordPendingHalt } from "./halts";
-import { jsonb, notify, now, run, timestampOrNull, timestamptz } from "./kysely";
+import {
+  anyOf,
+  jsonb,
+  notify,
+  now,
+  run,
+  timestampOrNull,
+  timestamptz,
+} from "./kysely";
 import { freeOfWorkers, heldByWorker } from "./workers";
 import {
   eventColumns,
@@ -26,6 +34,7 @@ import {
 import { workflowDb } from "./schema";
 import {
   archiveAsTerminated,
+  finalizeAndArchiveWorkflow,
   moveLiveWorkflowChildrenToArchive,
 } from "./workflow-archive";
 import {
@@ -256,6 +265,7 @@ export function workflowRuntimeMethods<TRaw>(
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const claimed = await run(tx, claim);
+        if (claimed.rows.length === 0) return [];
         const inboxes = await takeWorkflowInboxes(
           ctx,
           tx,
@@ -263,7 +273,10 @@ export function workflowRuntimeMethods<TRaw>(
           claimed.rows.map((row) => row.id),
         );
 
-        const snapshots = [];
+        const alive: Array<{
+          readonly row: (typeof claimed.rows)[number];
+          readonly sigtermRequested: boolean;
+        }> = [];
         for (const row of claimed.rows) {
           const applied = await applyWorkflowInboxEntries(
             ctx,
@@ -276,12 +289,29 @@ export function workflowRuntimeMethods<TRaw>(
           const sigtermRequested =
             Boolean(row.sigterm_requested) ||
             applied.some((signal) => signal.kind === "sigterm");
+          alive.push({ row, sigtermRequested });
+        }
 
+        const withHistoryIds = alive
+          .filter(({ row }) => Number(row.last_seq) > 0)
+          .map(({ row }) => row.id);
+        const historyByWorkflow = new Map<
+          string,
+          Array<{
+            readonly seq: number;
+            readonly kind: string;
+            readonly slot: string | null;
+            readonly payload: unknown;
+            readonly createdAt: Date;
+          }>
+        >();
+        if (withHistoryIds.length > 0) {
           const history = await run(
             tx,
             db
               .selectFrom("events_live")
               .select((eb) => [
+                "workflow_id",
                 "seq",
                 "kind",
                 "slot",
@@ -289,32 +319,17 @@ export function workflowRuntimeMethods<TRaw>(
                 eb("payload", "is", null).as("payload_is_null"),
                 "created_at",
               ])
-              .where("workflow_id", "=", row.id)
+              .where("workflow_id", "=", anyOf(withHistoryIds))
+              .orderBy("workflow_id", "asc")
               .orderBy("seq", "asc"),
           );
-
-          snapshots.push({
-            id: row.id as WorkflowId,
-            definitionName,
-            idempotencyKey: row.idempotency_key,
-            sigtermRequested,
-            leaseEpoch: Number(row.lease_epoch),
-            lastSeq: Number(row.last_seq),
-            seed: row.seed ?? null,
-            args: decodeJsonbValue(row.args, Boolean(row.args_is_null)),
-            metadata: decodeJsonbValue(
-              row.metadata,
-              Boolean(row.metadata_is_null),
-            ),
-            attributes:
-              (row.attributes as Record<string, unknown> | null) ?? {},
-            events: (row.events as Record<string, boolean> | null) ?? {},
-            patches: (row.patches as Record<string, boolean> | null) ?? {},
-            createdAt: toDate(row.created_at),
-            startedAt: toDate(row.started_at),
-            scheduledAt: toDateOrNull(row.scheduled_at),
-            deadlineAt: toDateOrNull(row.deadline_at),
-            history: history.rows.map((ev) => ({
+          for (const ev of history.rows) {
+            let list = historyByWorkflow.get(ev.workflow_id);
+            if (!list) {
+              list = [];
+              historyByWorkflow.set(ev.workflow_id, list);
+            }
+            list.push({
               seq: Number(ev.seq),
               kind: ev.kind,
               slot: ev.slot ?? null,
@@ -323,11 +338,33 @@ export function workflowRuntimeMethods<TRaw>(
                 Boolean(ev.payload_is_null),
               ),
               createdAt: toDate(ev.created_at),
-            })),
-          });
+            });
+          }
         }
 
-        return snapshots;
+        return alive.map(({ row, sigtermRequested }) => ({
+          id: row.id as WorkflowId,
+          definitionName,
+          idempotencyKey: row.idempotency_key,
+          sigtermRequested,
+          leaseEpoch: Number(row.lease_epoch),
+          lastSeq: Number(row.last_seq),
+          seed: row.seed ?? null,
+          args: decodeJsonbValue(row.args, Boolean(row.args_is_null)),
+          metadata: decodeJsonbValue(
+            row.metadata,
+            Boolean(row.metadata_is_null),
+          ),
+          attributes:
+            (row.attributes as Record<string, unknown> | null) ?? {},
+          events: (row.events as Record<string, boolean> | null) ?? {},
+          patches: (row.patches as Record<string, boolean> | null) ?? {},
+          createdAt: toDate(row.created_at),
+          startedAt: toDate(row.started_at),
+          scheduledAt: toDateOrNull(row.scheduled_at),
+          deadlineAt: toDateOrNull(row.deadline_at),
+          history: historyByWorkflow.get(row.id) ?? [],
+        }));
       });
     },
 
@@ -541,10 +578,32 @@ export function workflowRuntimeMethods<TRaw>(
      */
     async finalizeWorkflow(input) {
       const db = workflowDb(ctx, input.definitionName);
+      // Terminations must cancel live requests before archiving, and outbound
+      // commands that write to this workflow's own tables (`start_external`
+      // inserts into `links_live`, `channel_send_child` into `channels_live`)
+      // must run before those tables are moved to archive.
+      const writesOwnTables =
+        input.outboundCommands?.some(
+          (cmd) =>
+            cmd.kind === "start_external" || cmd.kind === "channel_send_child",
+        ) ?? false;
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const finished = now;
         const finishedAt = now;
+
+        if (input.status !== "terminated" && !writesOwnTables) {
+          const moved = await finalizeAndArchiveWorkflow(
+            ctx,
+            tx,
+            input,
+            finishedAt,
+          );
+          if (!moved) return false;
+          await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
+          return true;
+        }
+
+        const finished = now;
         const settledAt = (status: WorkflowTerminalStatus) =>
           timestampOrNull(input.status === status ? finishedAt : null);
 
@@ -758,42 +817,65 @@ export function workflowRuntimeMethods<TRaw>(
       const db = workflowDb(ctx, definitionName);
       const { column, value } = targetFilter(target);
 
-      const live = await run(
+      // Single-statement lookup: short-circuits the archive scan when live,
+      // and reads live and archive from one consistent snapshot.
+      const res = await run(
         exec,
         db
-          .selectFrom("live")
-          .select(["id", "idempotency_key"])
-          .where(column, "=", value)
-          .limit(1),
+          .with("live_row", (qb) =>
+            qb
+              .selectFrom("live")
+              .select([
+                sql<boolean>`true`.as("is_live"),
+                "id",
+                "idempotency_key",
+                sql<string | null>`null::text`.as("status"),
+                sql<unknown>`null::jsonb`.as("result"),
+                sql<SqlBool>`true`.as("result_is_null"),
+                sql<boolean>`false`.as("result_defined"),
+                sql<unknown>`null::jsonb`.as("error"),
+                sql<string | null>`null::text`.as("termination_reason"),
+              ])
+              .where(column, "=", value)
+              .limit(1),
+          )
+          .with("archive_row", (qb) =>
+            qb
+              .selectFrom("archive")
+              .select((eb) => [
+                sql<boolean>`false`.as("is_live"),
+                "id",
+                "idempotency_key",
+                eb.ref("status").$castTo<string | null>().as("status"),
+                "result",
+                eb("result", "is", null).as("result_is_null"),
+                "result_defined",
+                "error",
+                "termination_reason",
+              ])
+              .where(column, "=", value)
+              .where((eb) =>
+                eb.not(
+                  eb.exists(eb.selectFrom("live_row").select(eb.lit(1).as("one"))),
+                ),
+              )
+              .orderBy("finished_at", "desc")
+              .limit(1),
+          )
+          .selectFrom("live_row")
+          .selectAll()
+          .unionAll((eb) => eb.selectFrom("archive_row").selectAll()),
       );
-      if (live.rows[0]) {
+
+      const row = res.rows[0];
+      if (!row) return { state: "not_found" };
+      if (row.is_live) {
         return {
           state: "live",
-          id: live.rows[0].id as WorkflowId,
-          idempotencyKey: live.rows[0].idempotency_key,
+          id: row.id as WorkflowId,
+          idempotencyKey: row.idempotency_key,
         };
       }
-
-      const archived = await run(
-        exec,
-        db
-          .selectFrom("archive")
-          .select((eb) => [
-            "id",
-            "idempotency_key",
-            "status",
-            "result",
-            eb("result", "is", null).as("result_is_null"),
-            "result_defined",
-            "error",
-            "termination_reason",
-          ])
-          .where(column, "=", value)
-          .orderBy("finished_at", "desc")
-          .limit(1),
-      );
-      const row = archived.rows[0];
-      if (!row) return { state: "not_found" };
 
       return {
         state: "terminal",

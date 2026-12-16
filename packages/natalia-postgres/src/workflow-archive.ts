@@ -3,17 +3,372 @@ import {
   type Expression,
   type ExpressionBuilder,
   type Kysely,
+  type QueryCreator,
   type RawBuilder,
   type SqlBool,
 } from "kysely";
-import type { WorkflowTerminationReason } from "natalia";
+import type {
+  WorkflowTerminalStatus,
+  WorkflowTerminationReason,
+} from "natalia";
+import type { WorkflowFinalizeInput, WorkflowNewEventInput } from "natalia/driver";
 import type { BackendContext } from "./context";
-import { run } from "./kysely";
+import { jsonb, now, run, timestampOrNull } from "./kysely";
+import { eventRows } from "./outbound-commands";
 import { cancelRequestsOwnedBy } from "./requests";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 
 const SETTLED_CHILD_STATUSES = ["completed", "failed", "terminated"];
+
+type ArchiveRootDb = WorkflowTables & { root: { id: string } };
+
+/**
+ * Build the single-statement archive CTE chain over a `db` that already defines
+ * a `root(id)` CTE (the workflow id to archive, empty when a fenced delete did
+ * not match). Moves children, halts, events (plus any `newEvents` straight into
+ * `events_archive`), links, compensations, drops live channels and inbox, and
+ * emits watch (and optional settlement) notifications.
+ */
+function archiveOwnedFromRoot<TRaw>(
+  ctx: BackendContext<TRaw>,
+  db: QueryCreator<ArchiveRootDb>,
+  definitionName: string,
+  finished: RawBuilder<Date>,
+  terminated: boolean,
+  newEvents?: readonly WorkflowNewEventInput[],
+  settlement?: { readonly channel: string; readonly idempotencyKey: string },
+) {
+  return db
+    .withRecursive("descendants(id)", (qb) =>
+      qb
+        .selectFrom("children_live")
+        .select("id")
+        .where((eb) =>
+          eb.or([
+            eb("parent_id", "in", eb.selectFrom("root").select("root.id")),
+            eb(
+              "parent_id",
+              "in",
+              eb
+                .selectFrom("comp_live")
+                .select("comp_live.id")
+                .where(
+                  "comp_live.workflow_id",
+                  "in",
+                  eb.selectFrom("root").select("root.id"),
+                ),
+            ),
+          ]),
+        )
+        .unionAll(
+          qb
+            .selectFrom("children_live as c")
+            .innerJoin("descendants as d", "c.parent_id", "d.id")
+            .select("c.id"),
+        ),
+    )
+    // The workflow, its step compensations and its descendants.
+    .with("scope", (qb) =>
+      qb
+        .selectFrom("root")
+        .select("id")
+        .unionAll(
+          qb
+            .selectFrom("comp_live")
+            .select("id")
+            .where("workflow_id", "in", (eb) => eb.selectFrom("root").select("root.id")),
+        )
+        .unionAll(qb.selectFrom("descendants").select("id")),
+    )
+    .with("moved_children", (qb) =>
+      qb
+        .deleteFrom("children_live")
+        .where("id", "in", (eb) => eb.selectFrom("descendants").select("descendants.id"))
+        .returningAll(),
+    )
+    .with("archived_children", (qb) =>
+      qb
+        .insertInto("children_archive")
+        .columns([
+          "finished_at",
+          "id",
+          "parent_id",
+          "parent_is_comp",
+          "child_slot",
+          "definition_name",
+          "status",
+          "seed",
+          "args",
+          "metadata",
+          "result",
+          "result_defined",
+          "error",
+          "termination_reason",
+          "attributes",
+          "events",
+          "patches",
+          "created_at",
+          "started_at",
+          "completed_at",
+          "failed_at",
+          "terminated_at",
+          "scheduled_at",
+          "deadline_at",
+        ])
+        .expression((eb) => {
+          const settled = eb("status", "in", SETTLED_CHILD_STATUSES);
+          return eb
+            .selectFrom("moved_children")
+            .select([
+              finished.as("finished_at"),
+              "id",
+              "parent_id",
+              "parent_is_comp",
+              "child_slot",
+              "definition_name",
+              eb.case().when(settled).then(eb.ref("status")).else("terminated").end().as("status"),
+              "seed",
+              "args",
+              "metadata",
+              "result",
+              "result_defined",
+              "error",
+              eb
+                .case()
+                .when(settled)
+                .then(eb.ref("termination_reason"))
+                .else("terminated_by_parent")
+                .end()
+                .as("termination_reason"),
+              "attributes",
+              "events",
+              "patches",
+              "created_at",
+              "started_at",
+              "completed_at",
+              "failed_at",
+              eb
+                .case()
+                .when(settled)
+                .then(eb.ref("terminated_at"))
+                .else(finished)
+                .end()
+                .as("terminated_at"),
+              "scheduled_at",
+              "deadline_at",
+            ]);
+        }),
+    )
+    .with("moved_halts", (qb) =>
+      qb
+        .deleteFrom("halts_live")
+        .where("workflow_id", "in", (eb) => eb.selectFrom("scope").select("scope.id"))
+        .returningAll(),
+    )
+    .with("archived_halts", (qb) =>
+      qb
+        .insertInto("halts_archive")
+        .columns([
+          "finished_at",
+          "id",
+          "workflow_id",
+          "comp_id",
+          "after_step_id",
+          "status",
+          "error_type",
+          "error_message",
+          "error_stacktrace",
+          "error_details",
+          "created_at",
+          "updated_at",
+        ])
+        .expression((eb) => {
+          // A pending halt of a workflow closes as the workflow did; those
+          // of step compensations stay as they are.
+          const closes = eb.and([eb("comp_id", "is", null), eb("status", "=", "pending")]);
+          return eb
+            .selectFrom("moved_halts")
+            .select([
+              finished.as("finished_at"),
+              "id",
+              "workflow_id",
+              "comp_id",
+              "after_step_id",
+              eb
+                .case()
+                .when(closes)
+                .then(terminated ? "abandoned" : "resolved")
+                .else(eb.ref("status"))
+                .end()
+                .as("status"),
+              "error_type",
+              "error_message",
+              "error_stacktrace",
+              "error_details",
+              "created_at",
+              eb.case().when(closes).then(finished).else(eb.ref("updated_at")).end().as("updated_at"),
+            ]);
+        }),
+    )
+    .with("moved_events", (qb) =>
+      qb
+        .deleteFrom("events_live")
+        .where("workflow_id", "in", (eb) => eb.selectFrom("scope").select("scope.id"))
+        .returningAll(),
+    )
+    .with("archived_events", (qb) =>
+      qb
+        .insertInto("events_archive")
+        .columns(["finished_at", "workflow_id", "seq", "kind", "slot", "payload", "created_at"])
+        .expression((eb) => {
+          const existing = eb
+            .selectFrom("moved_events")
+            .select([
+              finished.as("finished_at"),
+              "workflow_id",
+              "seq",
+              "kind",
+              "slot",
+              "payload",
+              "created_at",
+            ]);
+          if (!newEvents || newEvents.length === 0) return existing;
+          return existing.unionAll(
+            eb
+              .selectFrom(["root", eventRows(newEvents)])
+              .select([
+                finished.as("finished_at"),
+                "root.id as workflow_id",
+                sql<number>`(e.value->>'seq')::int`.as("seq"),
+                sql<string>`e.value->>'kind'`.as("kind"),
+                sql<string | null>`e.value->>'slot'`.as("slot"),
+                sql<unknown>`e.value->'payload'`.as("payload"),
+                now.as("created_at"),
+              ]),
+          );
+        }),
+    )
+    .with("moved_links", (qb) =>
+      qb
+        .deleteFrom("links_live")
+        .where("workflow_id", "in", (eb) => eb.selectFrom("scope").select("scope.id"))
+        .returningAll(),
+    )
+    .with("archived_links", (qb) =>
+      qb
+        .insertInto("links_archive")
+        .columns([
+          "finished_at",
+          "workflow_id",
+          "slot",
+          "target_definition_name",
+          "target_idempotency_key",
+          "target_workflow_id",
+          "created_at",
+        ])
+        .expression((eb) =>
+          eb
+            .selectFrom("moved_links")
+            .select([
+              finished.as("finished_at"),
+              "workflow_id",
+              "slot",
+              "target_definition_name",
+              "target_idempotency_key",
+              "target_workflow_id",
+              "created_at",
+            ]),
+        ),
+    )
+    .with("moved_comps", (qb) =>
+      qb
+        .deleteFrom("comp_live")
+        .where("workflow_id", "in", (eb) => eb.selectFrom("scope").select("scope.id"))
+        .returningAll(),
+    )
+    .with("archived_comps", (qb) =>
+      qb
+        .insertInto("comp_archive")
+        .columns([
+          "finished_at",
+          "id",
+          "workflow_id",
+          "step_name",
+          "status",
+          "args",
+          "result",
+          "result_defined",
+          "info",
+          "attributes",
+          "events",
+          "patches",
+          "created_at",
+          "started_at",
+          "completed_at",
+          "halted_at",
+          "skipped_at",
+        ])
+        .expression((eb) =>
+          eb
+            .selectFrom("moved_comps")
+            .select([
+              finished.as("finished_at"),
+              "id",
+              "workflow_id",
+              "step_name",
+              "status",
+              "args",
+              "result",
+              "result_defined",
+              "info",
+              "attributes",
+              "events",
+              "patches",
+              "created_at",
+              "started_at",
+              "completed_at",
+              "halted_at",
+              "skipped_at",
+            ]),
+        ),
+    )
+    .with("dropped_messages", (qb) =>
+      qb
+        .deleteFrom("channels_live")
+        .where("target_id", "in", (eb) => eb.selectFrom("scope").select("scope.id")),
+    )
+    .with("dropped_inbox", (qb) =>
+      qb
+        .deleteFrom("inbox")
+        .where("workflow_id", "in", (eb) => eb.selectFrom("root").select("root.id")),
+    )
+    // Watchers of the workflow and of each child.
+    .with("watched", (qb) =>
+      qb
+        .selectFrom("root")
+        .select(["id", sql<boolean>`true`.as("is_root")])
+        .unionAll(
+          qb
+            .selectFrom("descendants")
+            .select(["id", sql<boolean>`false`.as("is_root")]),
+        ),
+    )
+    .selectFrom("watched")
+    .select([
+      "id",
+      sql<void>`pg_notify(${ctx.channels.workflowWatch(definitionName)}::text, watched.id)`.as(
+        "watch_notified",
+      ),
+    ])
+    .$if(settlement !== undefined, (qb) =>
+      qb.select(
+        sql<void>`case when is_root then pg_notify(${settlement!.channel}::text, ${settlement!.idempotencyKey}::text) end`.as(
+          "settlement_notified",
+        ),
+      ),
+    );
+}
 
 /**
  * Archive everything a settled root workflow leaves behind in the live tables:
@@ -33,7 +388,6 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
   terminated: boolean,
 ): Promise<void> {
   const db = workflowDb(ctx, definitionName);
-  const finished = finishedAt;
 
   if (terminated) {
     await cancelRequestsOwnedBy(ctx, tx, workflowId, finishedAt);
@@ -41,285 +395,116 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
 
   // One statement: every part of it sees the live tables as they were before
   // it, and no two parts touch the same row.
+  const withRoot = db.withRecursive("root", (qb) =>
+    qb.selectNoFrom(sql<string>`${workflowId}::text`.as("id")),
+  );
   await run(
     tx,
-    db
-      .withRecursive("descendants(id)", (qb) =>
-        qb
-          .selectFrom("children_live")
-          .select("id")
-          .where((eb) =>
-            eb.or([
-              eb("parent_id", "=", workflowId),
-              eb(
-                "parent_id",
-                "in",
-                eb
-                  .selectFrom("comp_live")
-                  .select("comp_live.id")
-                  .where("comp_live.workflow_id", "=", workflowId),
-              ),
-            ]),
-          )
-          .unionAll(
-            qb
-              .selectFrom("children_live as c")
-              .innerJoin("descendants as d", "c.parent_id", "d.id")
-              .select("c.id"),
-          ),
-      )
-      // The workflow, its step compensations and its descendants.
-      .with("scope", (qb) =>
-        qb
-          .selectNoFrom(sql<string>`${workflowId}::text`.as("id"))
-          .unionAll(
-            qb.selectFrom("comp_live").select("id").where("workflow_id", "=", workflowId),
-          )
-          .unionAll(qb.selectFrom("descendants").select("id")),
-      )
-      .with("moved_children", (qb) =>
-        qb
-          .deleteFrom("children_live")
-          .where("id", "in", (eb) => eb.selectFrom("descendants").select("descendants.id"))
-          .returningAll(),
-      )
-      .with("archived_children", (qb) =>
-        qb
-          .insertInto("children_archive")
-          .columns([
-            "finished_at",
-            "id",
-            "parent_id",
-            "parent_is_comp",
-            "child_slot",
-            "definition_name",
-            "status",
-            "seed",
-            "args",
-            "metadata",
-            "result",
-            "result_defined",
-            "error",
-            "termination_reason",
-            "attributes",
-            "events",
-            "patches",
-            "created_at",
-            "started_at",
-            "completed_at",
-            "failed_at",
-            "terminated_at",
-            "scheduled_at",
-            "deadline_at",
-          ])
-          .expression((eb) => {
-            const settled = eb("status", "in", SETTLED_CHILD_STATUSES);
-            return eb
-              .selectFrom("moved_children")
-              .select([
-                finished.as("finished_at"),
-                "id",
-                "parent_id",
-                "parent_is_comp",
-                "child_slot",
-                "definition_name",
-                eb.case().when(settled).then(eb.ref("status")).else("terminated").end().as("status"),
-                "seed",
-                "args",
-                "metadata",
-                "result",
-                "result_defined",
-                "error",
-                eb
-                  .case()
-                  .when(settled)
-                  .then(eb.ref("termination_reason"))
-                  .else("terminated_by_parent")
-                  .end()
-                  .as("termination_reason"),
-                "attributes",
-                "events",
-                "patches",
-                "created_at",
-                "started_at",
-                "completed_at",
-                "failed_at",
-                eb
-                  .case()
-                  .when(settled)
-                  .then(eb.ref("terminated_at"))
-                  .else(finished)
-                  .end()
-                  .as("terminated_at"),
-                "scheduled_at",
-                "deadline_at",
-              ]);
-          }),
-      )
-      .with("moved_halts", (qb) =>
-        qb.deleteFrom("halts_live").where("workflow_id", "in", (eb) => eb.selectFrom("scope").select("scope.id")).returningAll(),
-      )
-      .with("archived_halts", (qb) =>
-        qb
-          .insertInto("halts_archive")
-          .columns([
-            "finished_at",
-            "id",
-            "workflow_id",
-            "comp_id",
-            "after_step_id",
-            "status",
-            "error_type",
-            "error_message",
-            "error_stacktrace",
-            "error_details",
-            "created_at",
-            "updated_at",
-          ])
-          .expression((eb) => {
-            // A pending halt of a workflow closes as the workflow did; those
-            // of step compensations stay as they are.
-            const closes = eb.and([eb("comp_id", "is", null), eb("status", "=", "pending")]);
-            return eb
-              .selectFrom("moved_halts")
-              .select([
-                finished.as("finished_at"),
-                "id",
-                "workflow_id",
-                "comp_id",
-                "after_step_id",
-                eb
-                  .case()
-                  .when(closes)
-                  .then(terminated ? "abandoned" : "resolved")
-                  .else(eb.ref("status"))
-                  .end()
-                  .as("status"),
-                "error_type",
-                "error_message",
-                "error_stacktrace",
-                "error_details",
-                "created_at",
-                eb.case().when(closes).then(finished).else(eb.ref("updated_at")).end().as("updated_at"),
-              ]);
-          }),
-      )
-      .with("moved_events", (qb) =>
-        qb.deleteFrom("events_live").where("workflow_id", "in", (eb) => eb.selectFrom("scope").select("scope.id")).returningAll(),
-      )
-      .with("archived_events", (qb) =>
-        qb
-          .insertInto("events_archive")
-          .columns(["finished_at", "workflow_id", "seq", "kind", "slot", "payload", "created_at"])
-          .expression((eb) =>
-            eb
-              .selectFrom("moved_events")
-              .select([
-                finished.as("finished_at"),
-                "workflow_id",
-                "seq",
-                "kind",
-                "slot",
-                "payload",
-                "created_at",
-              ]),
-          ),
-      )
-      .with("moved_links", (qb) =>
-        qb.deleteFrom("links_live").where("workflow_id", "in", (eb) => eb.selectFrom("scope").select("scope.id")).returningAll(),
-      )
-      .with("archived_links", (qb) =>
-        qb
-          .insertInto("links_archive")
-          .columns([
-            "finished_at",
-            "workflow_id",
-            "slot",
-            "target_definition_name",
-            "target_idempotency_key",
-            "target_workflow_id",
-            "created_at",
-          ])
-          .expression((eb) =>
-            eb
-              .selectFrom("moved_links")
-              .select([
-                finished.as("finished_at"),
-                "workflow_id",
-                "slot",
-                "target_definition_name",
-                "target_idempotency_key",
-                "target_workflow_id",
-                "created_at",
-              ]),
-          ),
-      )
-      .with("moved_comps", (qb) =>
-        qb.deleteFrom("comp_live").where("workflow_id", "in", (eb) => eb.selectFrom("scope").select("scope.id")).returningAll(),
-      )
-      .with("archived_comps", (qb) =>
-        qb
-          .insertInto("comp_archive")
-          .columns([
-            "finished_at",
-            "id",
-            "workflow_id",
-            "step_name",
-            "status",
-            "args",
-            "result",
-            "result_defined",
-            "info",
-            "attributes",
-            "events",
-            "patches",
-            "created_at",
-            "started_at",
-            "completed_at",
-            "halted_at",
-            "skipped_at",
-          ])
-          .expression((eb) =>
-            eb
-              .selectFrom("moved_comps")
-              .select([
-                finished.as("finished_at"),
-                "id",
-                "workflow_id",
-                "step_name",
-                "status",
-                "args",
-                "result",
-                "result_defined",
-                "info",
-                "attributes",
-                "events",
-                "patches",
-                "created_at",
-                "started_at",
-                "completed_at",
-                "halted_at",
-                "skipped_at",
-              ]),
-          ),
-      )
-      .with("dropped_messages", (qb) =>
-        qb.deleteFrom("channels_live").where("target_id", "in", (eb) => eb.selectFrom("scope").select("scope.id")),
-      )
-      .with("dropped_inbox", (qb) => qb.deleteFrom("inbox").where("workflow_id", "=", workflowId))
-      // Watchers of the workflow and of each child.
-      .with("watched", (qb) =>
-        qb
-          .selectNoFrom(sql<string>`${workflowId}::text`.as("id"))
-          .unionAll(qb.selectFrom("descendants").select("id")),
-      )
-      .selectFrom("watched")
-      .select(
-        sql<void>`pg_notify(${ctx.channels.workflowWatch(definitionName)}::text, watched.id)`.as(
-          "notified",
-        ),
-      ),
+    archiveOwnedFromRoot(ctx, withRoot, definitionName, finishedAt, terminated),
   );
+}
+
+/**
+ * Settle a root workflow and archive everything it owns in one fenced
+ * statement, writing its final `newEvents` straight into `events_archive`
+ * without touching `events_live`. Returns `false` (writing nothing) if the
+ * caller no longer holds the lease epoch.
+ */
+export async function finalizeAndArchiveWorkflow<TRaw>(
+  ctx: BackendContext<TRaw>,
+  tx: SqlExecutor,
+  input: WorkflowFinalizeInput,
+  finishedAt: RawBuilder<Date>,
+): Promise<boolean> {
+  const db = workflowDb(ctx, input.definitionName);
+  const settledAt = (status: WorkflowTerminalStatus) =>
+    timestampOrNull(input.status === status ? finishedAt : null);
+
+  const withRoot = db
+    .withRecursive("deleted_wf", (qb) =>
+      qb
+        .deleteFrom("live")
+        .where("id", "=", input.workflowId)
+        .where("lease_epoch", "=", input.expectedLeaseEpoch)
+        .where("lease_owner", "is not", null)
+        .returningAll(),
+    )
+    .with("root", (qb) =>
+      qb
+        .insertInto("archive")
+        .columns([
+          "finished_at",
+          "id",
+          "idempotency_key",
+          "status",
+          "result",
+          "result_defined",
+          "error",
+          "termination_reason",
+          "seed",
+          "args",
+          "metadata",
+          "attributes",
+          "events",
+          "patches",
+          "created_at",
+          "started_at",
+          "completed_at",
+          "failed_at",
+          "terminated_at",
+          "scheduled_at",
+          "deadline_at",
+        ])
+        .expression((eb) =>
+          eb
+            .selectFrom("deleted_wf")
+            .select([
+              finishedAt.as("finished_at"),
+              "id",
+              "idempotency_key",
+              eb.cast<string>(eb.val(input.status), "text").as("status"),
+              jsonb(input.result).as("result"),
+              eb.cast<boolean>(eb.val(Boolean(input.resultDefined)), "boolean").as(
+                "result_defined",
+              ),
+              jsonb(input.error ? input.error : undefined).as("error"),
+              eb
+                .cast<string | null>(eb.val(input.terminationReason ?? null), "text")
+                .as("termination_reason"),
+              "seed",
+              "args",
+              "metadata",
+              jsonb(input.attributes).as("attributes"),
+              jsonb(input.events).as("events"),
+              jsonb(input.patches).as("patches"),
+              "created_at",
+              "started_at",
+              settledAt("completed").as("completed_at"),
+              settledAt("failed").as("failed_at"),
+              settledAt("terminated").as("terminated_at"),
+              "scheduled_at",
+              "deadline_at",
+            ]),
+        )
+        .returning("id"),
+    );
+
+  const moved = await run(
+    tx,
+    archiveOwnedFromRoot(
+      ctx,
+      withRoot as unknown as QueryCreator<ArchiveRootDb>,
+      input.definitionName,
+      finishedAt,
+      input.status === "terminated",
+      input.newEvents,
+      {
+        channel: ctx.channels.workflowSettlement(input.definitionName),
+        idempotencyKey: input.idempotencyKey,
+      },
+    ),
+  );
+  return moved.rowCount > 0;
 }
 
 /**
