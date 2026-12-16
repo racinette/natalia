@@ -55,6 +55,9 @@ Run `pnpm --filter natalia test` for unit and memory-conformance tests, and `pnp
     │  │  │                                isolated compensation-block test
     │  │  │                                runner
     │  │  │
+    │  │  ├─ harness-types.ts              public mock, spy, and run type
+    │  │  │                                definitions for `createTestHarness`
+    │  │  │
     │  │  ├─ harness.ts                    `createTestHarness` workflow
     │  │  │                                unit-test runner with mocks and
     │  │  │                                virtual clock
