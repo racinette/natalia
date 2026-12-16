@@ -15,7 +15,8 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import { recordPendingHalt } from "./halts";
-import { jsonb, notify, now, run } from "./kysely";
+import { jsonb, notify, now, run, timestamptz } from "./kysely";
+import { eventColumns, eventRows } from "./outbound-commands";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 
@@ -44,6 +45,58 @@ type ChildWorkflowRuntimeMethods<TRaw> = Pick<
 >;
 
 const TERMINAL_STATUSES = ["completed", "failed", "terminated"] as const;
+
+const CHILD_SNAPSHOT_COLUMNS = [
+  "id",
+  "parent_id",
+  "child_slot",
+  "definition_name",
+  "status",
+  "last_seq",
+  "seed",
+  "args",
+  sql<boolean>`args is null`.as("args_is_null"),
+  "metadata",
+  sql<boolean>`metadata is null`.as("metadata_is_null"),
+  "result",
+  sql<boolean>`result is null`.as("result_is_null"),
+  "result_defined",
+  "error",
+  "termination_reason",
+  "attributes",
+  "events",
+  "patches",
+  "created_at",
+  "started_at",
+  "scheduled_at",
+  "deadline_at",
+] as const;
+
+const CHILD_SNAPSHOT_SELECT = [
+  "id",
+  "parent_id",
+  "child_slot",
+  "definition_name",
+  "status",
+  "last_seq",
+  "seed",
+  "args",
+  "args_is_null",
+  "metadata",
+  "metadata_is_null",
+  "result",
+  "result_is_null",
+  "result_defined",
+  "error",
+  "termination_reason",
+  "attributes",
+  "events",
+  "patches",
+  "created_at",
+  "started_at",
+  "scheduled_at",
+  "deadline_at",
+] as const;
 
 /** Whether the root workflow is still on the lease epoch the caller holds. */
 export async function rootLeaseIsCurrent(
@@ -83,95 +136,126 @@ export function childWorkflowRuntimeMethods<TRaw>(
       const db = workflowDb(ctx, input.rootDefinitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        if (!(await rootLeaseIsCurrent(tx, db, input))) {
-          return null;
-        }
-
-        await run(
+        const upserted = await run(
           tx,
           db
-            .insertInto("children_live")
-            .values({
-              created_at: now,
-              id: input.childId,
-              parent_id: input.parentId,
-              parent_is_comp: input.parentIsComp,
-              child_slot: input.childSlot,
-              definition_name: input.childDefinitionName,
-              status: "running",
-              seed: input.seed,
-              args: jsonb(input.args),
-              metadata: jsonb(input.metadata),
-              started_at: now,
-              scheduled_at: input.scheduledAt
-                ? input.scheduledAt.toISOString()
-                : null,
-              deadline_at: input.deadlineAt
-                ? input.deadlineAt.toISOString()
-                : null,
-            })
-            .onConflict((oc) => oc.column("id").doNothing()),
+            .with("lease_ok", (qb) =>
+              qb
+                .selectFrom("live")
+                .select("id")
+                .where("id", "=", input.rootWorkflowId)
+                .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
+            )
+            .with("inserted", (qb) =>
+              qb
+                .insertInto("children_live")
+                .columns([
+                  "created_at",
+                  "id",
+                  "parent_id",
+                  "parent_is_comp",
+                  "child_slot",
+                  "definition_name",
+                  "status",
+                  "seed",
+                  "args",
+                  "metadata",
+                  "started_at",
+                  "scheduled_at",
+                  "deadline_at",
+                ])
+                .expression((eb) =>
+                  eb
+                    .selectFrom("lease_ok")
+                    .select([
+                      now.as("created_at"),
+                      eb.cast<string>(eb.val(input.childId), "text").as("id"),
+                      eb
+                        .cast<string>(eb.val(input.parentId), "text")
+                        .as("parent_id"),
+                      eb
+                        .cast<boolean>(eb.val(input.parentIsComp), "boolean")
+                        .as("parent_is_comp"),
+                      eb
+                        .cast<string>(eb.val(input.childSlot), "text")
+                        .as("child_slot"),
+                      eb
+                        .cast<string>(eb.val(input.childDefinitionName), "text")
+                        .as("definition_name"),
+                      eb.cast<string>(eb.val("running"), "text").as("status"),
+                      eb.cast<string | null>(eb.val(input.seed), "text").as("seed"),
+                      jsonb(input.args).as("args"),
+                      jsonb(input.metadata).as("metadata"),
+                      now.as("started_at"),
+                      timestamptz(input.scheduledAt).as("scheduled_at"),
+                      timestamptz(input.deadlineAt).as("deadline_at"),
+                    ]),
+                )
+                .onConflict((oc) => oc.column("id").doNothing())
+                .returning(CHILD_SNAPSHOT_COLUMNS),
+            )
+            .with("existing", (qb) =>
+              qb
+                .selectFrom("children_live")
+                .select(CHILD_SNAPSHOT_COLUMNS)
+                .where("id", "=", input.childId)
+                .where((eb) =>
+                  eb.exists(
+                    eb.selectFrom("lease_ok").select(eb.lit(1).as("one")),
+                  ),
+                )
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("inserted").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                )
+                .limit(1),
+            )
+            .selectFrom("inserted")
+            .select([...CHILD_SNAPSHOT_SELECT, sql<boolean>`true`.as("created")])
+            .unionAll((eb) =>
+              eb
+                .selectFrom("existing")
+                .select([
+                  ...CHILD_SNAPSHOT_SELECT,
+                  sql<boolean>`false`.as("created"),
+                ]),
+            ),
         );
-
-        const childRes = await run(
-          tx,
-          db
-            .selectFrom("children_live")
-            .select((eb) => [
-              "id",
-              "parent_id",
-              "child_slot",
-              "definition_name",
-              "status",
-              "last_seq",
-              "seed",
-              "args",
-              eb("args", "is", null).as("args_is_null"),
-              "metadata",
-              eb("metadata", "is", null).as("metadata_is_null"),
-              "result",
-              eb("result", "is", null).as("result_is_null"),
-              "result_defined",
-              "error",
-              "termination_reason",
-              "attributes",
-              "events",
-              "patches",
-              "created_at",
-              "started_at",
-              "scheduled_at",
-              "deadline_at",
-            ])
-            .where("id", "=", input.childId)
-            .limit(1),
-        );
-        const row = childRes.rows[0];
+        const row = upserted.rows[0];
         if (!row) {
           return null;
         }
 
-        const evRes = await run(
-          tx,
-          db
-            .selectFrom("events_live")
-            .select((eb) => [
-              "seq",
-              "kind",
-              "slot",
-              "payload",
-              eb("payload", "is", null).as("payload_is_null"),
-              "created_at",
-            ])
-            .where("workflow_id", "=", input.childId)
-            .orderBy("seq", "asc"),
-        );
-        const history: WorkflowReplayEvent[] = evRes.rows.map((ev) => ({
-          seq: Number(ev.seq),
-          kind: ev.kind,
-          slot: ev.slot ?? null,
-          payload: decodeJsonbValue(ev.payload, Boolean(ev.payload_is_null)),
-          createdAt: toDate(ev.created_at),
-        }));
+        const needHistory =
+          !row.created && (Number(row.last_seq) > 0 || row.status !== "running");
+        let history: WorkflowReplayEvent[] = [];
+        if (needHistory) {
+          const evRes = await run(
+            tx,
+            db
+              .selectFrom("events_live")
+              .select((eb) => [
+                "seq",
+                "kind",
+                "slot",
+                "payload",
+                eb("payload", "is", null).as("payload_is_null"),
+                "created_at",
+              ])
+              .where("workflow_id", "=", input.childId)
+              .orderBy("seq", "asc"),
+          );
+          history = evRes.rows.map((ev) => ({
+            seq: Number(ev.seq),
+            kind: ev.kind,
+            slot: ev.slot ?? null,
+            payload: decodeJsonbValue(ev.payload, Boolean(ev.payload_is_null)),
+            createdAt: toDate(ev.created_at),
+          }));
+        }
 
         return {
           id: row.id,
@@ -212,60 +296,79 @@ export function childWorkflowRuntimeMethods<TRaw>(
       const db = workflowDb(ctx, input.rootDefinitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        if (!(await rootLeaseIsCurrent(tx, db, input))) {
-          return false;
-        }
-
         const updated = await run(
           tx,
           db
-            .updateTable("children_live")
-            .set({
-              last_seq: input.newLastSeq,
-              attributes: jsonb(input.attributes),
-              events: jsonb(input.events),
-              patches: jsonb(input.patches),
-            })
-            .where("id", "=", input.childId)
-            .where("status", "not in", TERMINAL_STATUSES)
-            .returning("id"),
+            .with("updated", (qb) =>
+              qb
+                .updateTable("children_live")
+                .set({
+                  last_seq: input.newLastSeq,
+                  attributes: jsonb(input.attributes),
+                  events: jsonb(input.events),
+                  patches: jsonb(input.patches),
+                })
+                .where("id", "=", input.childId)
+                .where("status", "not in", TERMINAL_STATUSES)
+                .where((eb) =>
+                  eb.exists(
+                    eb
+                      .selectFrom("live")
+                      .select(eb.lit(1).as("one"))
+                      .where("id", "=", input.rootWorkflowId)
+                      .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
+                  ),
+                )
+                .returning("id"),
+            )
+            .with("appended", (qb) =>
+              qb
+                .insertInto("events_live")
+                .columns([
+                  "workflow_id",
+                  "created_at",
+                  "seq",
+                  "kind",
+                  "slot",
+                  "payload",
+                ])
+                .expression((eb) =>
+                  eb
+                    .selectFrom(["updated", eventRows(input.newEvents)])
+                    .select(["updated.id", ...eventColumns]),
+                ),
+            )
+            .with("resolved", (qb) =>
+              qb
+                .updateTable("halts_live")
+                .set({ status: "resolved", updated_at: now })
+                .where("workflow_id", "in", (eb) =>
+                  eb.selectFrom("updated").select("updated.id"),
+                )
+                .where("comp_id", "is", null)
+                .where("status", "=", "pending")
+                .where((eb) =>
+                  eb.or([
+                    eb("after_step_id", "is", null),
+                    eb("after_step_id", "<", input.newLastSeq),
+                  ]),
+                ),
+            )
+            .selectFrom("updated")
+            .select("id")
+            .$if(deps.hasWatchRelevantEvents(input.newEvents), (qb) =>
+              qb.select(
+                sql<void>`pg_notify(${ctx.channels.workflowWatch(input.rootDefinitionName)}::text, updated.id)`.as(
+                  "notified",
+                ),
+              ),
+            ),
         );
         if (updated.rowCount === 0) {
           return false;
         }
 
-        await deps.insertWorkflowEvents(
-          tx,
-          eventsLiveTable(input.rootDefinitionName),
-          input.childId,
-          input.newEvents,
-        );
         await deps.executeOutboundCommands(tx, input.outboundCommands);
-
-        await run(
-          tx,
-          db
-            .updateTable("halts_live")
-            .set({ status: "resolved", updated_at: now })
-            .where("workflow_id", "=", input.childId)
-            .where("comp_id", "is", null)
-            .where("status", "=", "pending")
-            .where((eb) =>
-              eb.or([
-                eb("after_step_id", "is", null),
-                eb("after_step_id", "<", input.newLastSeq),
-              ]),
-            ),
-        );
-
-        if (deps.hasWatchRelevantEvents(input.newEvents)) {
-          await notify(
-            tx,
-            ctx.channels.workflowWatch(input.rootDefinitionName),
-            input.childId,
-          );
-        }
-
         return true;
       });
     },
@@ -333,69 +436,92 @@ export function childWorkflowRuntimeMethods<TRaw>(
      */
     async finalizeChildWorkflow(input) {
       const db = workflowDb(ctx, input.rootDefinitionName);
+      const watchChannel = ctx.channels.workflowWatch(input.rootDefinitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        if (!(await rootLeaseIsCurrent(tx, db, input))) {
-          return false;
-        }
-
         const updated = await run(
           tx,
           db
-            .updateTable("children_live")
-            .set({
-              status: input.status,
-              result: jsonb(input.result),
-              result_defined: Boolean(input.resultDefined),
-              error: jsonb(input.error ? input.error : undefined),
-              termination_reason: input.terminationReason ?? null,
-              attributes: jsonb(input.attributes),
-              events: jsonb(input.events),
-              patches: jsonb(input.patches),
-              completed_at: input.status === "completed" ? now : null,
-              failed_at: input.status === "failed" ? now : null,
-              terminated_at: input.status === "terminated" ? now : null,
-            })
-            .where("id", "=", input.childId)
-            .where("status", "not in", TERMINAL_STATUSES)
-            .returning("id"),
+            .with("updated", (qb) =>
+              qb
+                .updateTable("children_live")
+                .set({
+                  status: input.status,
+                  result: jsonb(input.result),
+                  result_defined: Boolean(input.resultDefined),
+                  error: jsonb(input.error ? input.error : undefined),
+                  termination_reason: input.terminationReason ?? null,
+                  attributes: jsonb(input.attributes),
+                  events: jsonb(input.events),
+                  patches: jsonb(input.patches),
+                  completed_at: input.status === "completed" ? now : null,
+                  failed_at: input.status === "failed" ? now : null,
+                  terminated_at: input.status === "terminated" ? now : null,
+                })
+                .where("id", "=", input.childId)
+                .where("status", "not in", TERMINAL_STATUSES)
+                .where((eb) =>
+                  eb.exists(
+                    eb
+                      .selectFrom("live")
+                      .select(eb.lit(1).as("one"))
+                      .where("id", "=", input.rootWorkflowId)
+                      .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
+                  ),
+                )
+                .returning("id"),
+            )
+            .with("appended", (qb) =>
+              qb
+                .insertInto("events_live")
+                .columns([
+                  "workflow_id",
+                  "created_at",
+                  "seq",
+                  "kind",
+                  "slot",
+                  "payload",
+                ])
+                .expression((eb) =>
+                  eb
+                    .selectFrom(["updated", eventRows(input.newEvents)])
+                    .select(["updated.id", ...eventColumns]),
+                ),
+            )
+            .with("closed_halts", (qb) =>
+              qb
+                .updateTable("halts_live")
+                .set({
+                  status:
+                    input.status === "terminated" ? "abandoned" : "resolved",
+                  updated_at: now,
+                })
+                .where("workflow_id", "in", (eb) =>
+                  eb.selectFrom("updated").select("updated.id"),
+                )
+                .where("comp_id", "is", null)
+                .where("status", "=", "pending"),
+            )
+            .with("dropped_channels", (qb) =>
+              qb
+                .deleteFrom("channels_live")
+                .where("target_id", "in", (eb) =>
+                  eb.selectFrom("updated").select("updated.id"),
+                ),
+            )
+            .selectFrom("updated")
+            .select([
+              "id",
+              sql<void>`pg_notify(${watchChannel}::text, updated.id)`.as(
+                "notified",
+              ),
+            ]),
         );
         if (updated.rowCount === 0) {
           return false;
         }
 
-        await deps.insertWorkflowEvents(
-          tx,
-          eventsLiveTable(input.rootDefinitionName),
-          input.childId,
-          input.newEvents,
-        );
         await deps.executeOutboundCommands(tx, input.outboundCommands);
-
-        await run(
-          tx,
-          db
-            .updateTable("halts_live")
-            .set({
-              status: input.status === "terminated" ? "abandoned" : "resolved",
-              updated_at: now,
-            })
-            .where("workflow_id", "=", input.childId)
-            .where("comp_id", "is", null)
-            .where("status", "=", "pending"),
-        );
-
-        await run(
-          tx,
-          db.deleteFrom("channels_live").where("target_id", "=", input.childId),
-        );
-
-        await notify(
-          tx,
-          ctx.channels.workflowWatch(input.rootDefinitionName),
-          input.childId,
-        );
-
         return true;
       });
     },

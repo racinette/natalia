@@ -387,11 +387,38 @@ export async function moveLiveWorkflowChildrenToArchive<TRaw>(
   workflowId: string,
   finishedAt: RawBuilder<Date>,
   terminated: boolean,
+  hints?: {
+    readonly mayHaveNestedInstances?: boolean;
+    readonly mayHaveLiveEvents?: boolean;
+    readonly mayHaveExternalLinks?: boolean;
+  },
 ): Promise<void> {
   const db = workflowDb(ctx, definitionName);
 
   if (terminated) {
     await cancelRequestsOwnedBy(ctx, tx, workflowId, finishedAt);
+  }
+
+  if (hints?.mayHaveNestedInstances === false) {
+    const withRoot = db.with("root", (qb) =>
+      qb.selectNoFrom(sql<string>`${workflowId}::text`.as("id")),
+    );
+    await run(
+      tx,
+      archiveFlatFromRoot(
+        ctx,
+        withRoot as unknown as QueryCreator<ArchiveRootDb>,
+        definitionName,
+        finishedAt,
+        terminated,
+        {
+          newEvents: [],
+          mayHaveLiveEvents: hints.mayHaveLiveEvents !== false,
+          mayHaveExternalLinks: hints.mayHaveExternalLinks !== false,
+        },
+      ),
+    );
+    return;
   }
 
   // One statement: every part of it sees the live tables as they were before
@@ -421,7 +448,7 @@ function archiveFlatFromRoot<TRaw>(
     readonly newEvents: readonly WorkflowNewEventInput[];
     readonly mayHaveLiveEvents: boolean;
     readonly mayHaveExternalLinks: boolean;
-    readonly settlement: { readonly channel: string; readonly idempotencyKey: string };
+    readonly settlement?: { readonly channel: string; readonly idempotencyKey: string };
   },
 ) {
   let q = db
@@ -589,10 +616,14 @@ function archiveFlatFromRoot<TRaw>(
       sql<void>`pg_notify(${ctx.channels.workflowWatch(definitionName)}::text, root.id)`.as(
         "watch_notified",
       ),
-      sql<void>`pg_notify(${options.settlement.channel}::text, ${options.settlement.idempotencyKey}::text)`.as(
-        "settlement_notified",
+    ])
+    .$if(options.settlement !== undefined, (qb) =>
+      qb.select(
+        sql<void>`pg_notify(${options.settlement!.channel}::text, ${options.settlement!.idempotencyKey}::text)`.as(
+          "settlement_notified",
+        ),
       ),
-    ]);
+    );
 }
 
 /**

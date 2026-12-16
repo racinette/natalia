@@ -1,3 +1,4 @@
+import { sql } from "kysely";
 import type {
   CompensationBlockStatus,
   StepCompensationTerminalStatus,
@@ -14,6 +15,7 @@ import { rootLeaseIsCurrent } from "./child-workflow-runtime";
 import type { BackendContext } from "./context";
 import { recordPendingHalt } from "./halts";
 import { jsonb, notify, now, run } from "./kysely";
+import { eventColumns, eventRows } from "./outbound-commands";
 import { workflowDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import {
@@ -48,6 +50,44 @@ type StepCompensationRuntimeMethods<TRaw> = Pick<
 
 const TERMINAL_STATUSES = ["completed", "skipped"] as const;
 
+const COMP_SNAPSHOT_COLUMNS = [
+  "id",
+  "workflow_id",
+  "step_name",
+  "status",
+  "last_seq",
+  "args",
+  sql<boolean>`args is null`.as("args_is_null"),
+  "result",
+  sql<boolean>`result is null`.as("result_is_null"),
+  "result_defined",
+  "info",
+  "attributes",
+  "events",
+  "patches",
+  "created_at",
+  "started_at",
+] as const;
+
+const COMP_SNAPSHOT_SELECT = [
+  "id",
+  "workflow_id",
+  "step_name",
+  "status",
+  "last_seq",
+  "args",
+  "args_is_null",
+  "result",
+  "result_is_null",
+  "result_defined",
+  "info",
+  "attributes",
+  "events",
+  "patches",
+  "created_at",
+  "started_at",
+] as const;
+
 /**
  * Step compensation blocks as driven by the executor of their root workflow,
  * plus the operator's skip. Executor writes are fenced on the root's lease
@@ -67,79 +107,112 @@ export function stepCompensationRuntimeMethods<TRaw>(
       const db = workflowDb(ctx, input.rootDefinitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        if (!(await rootLeaseIsCurrent(tx, db, input))) {
-          return null;
-        }
-
-        await run(
+        const upserted = await run(
           tx,
           db
-            .insertInto("comp_live")
-            .values({
-              created_at: now,
-              id: input.compId,
-              workflow_id: input.rootWorkflowId,
-              step_name: input.stepName,
-              status: "running",
-              args: jsonb(input.args),
-              info: jsonb(input.info),
-              started_at: now,
-            })
-            .onConflict((oc) => oc.column("id").doNothing()),
+            .with("lease_ok", (qb) =>
+              qb
+                .selectFrom("live")
+                .select("id")
+                .where("id", "=", input.rootWorkflowId)
+                .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
+            )
+            .with("inserted", (qb) =>
+              qb
+                .insertInto("comp_live")
+                .columns([
+                  "created_at",
+                  "id",
+                  "workflow_id",
+                  "step_name",
+                  "status",
+                  "args",
+                  "info",
+                  "started_at",
+                ])
+                .expression((eb) =>
+                  eb
+                    .selectFrom("lease_ok")
+                    .select([
+                      now.as("created_at"),
+                      eb.cast<string>(eb.val(input.compId), "text").as("id"),
+                      eb
+                        .cast<string>(eb.val(input.rootWorkflowId), "text")
+                        .as("workflow_id"),
+                      eb
+                        .cast<string>(eb.val(input.stepName), "text")
+                        .as("step_name"),
+                      eb.cast<string>(eb.val("running"), "text").as("status"),
+                      jsonb(input.args).as("args"),
+                      jsonb(input.info).as("info"),
+                      now.as("started_at"),
+                    ]),
+                )
+                .onConflict((oc) => oc.column("id").doNothing())
+                .returning(COMP_SNAPSHOT_COLUMNS),
+            )
+            .with("existing", (qb) =>
+              qb
+                .selectFrom("comp_live")
+                .select(COMP_SNAPSHOT_COLUMNS)
+                .where("id", "=", input.compId)
+                .where((eb) =>
+                  eb.exists(
+                    eb.selectFrom("lease_ok").select(eb.lit(1).as("one")),
+                  ),
+                )
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("inserted").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                )
+                .limit(1),
+            )
+            .selectFrom("inserted")
+            .select([...COMP_SNAPSHOT_SELECT, sql<boolean>`true`.as("created")])
+            .unionAll((eb) =>
+              eb
+                .selectFrom("existing")
+                .select([
+                  ...COMP_SNAPSHOT_SELECT,
+                  sql<boolean>`false`.as("created"),
+                ]),
+            ),
         );
-
-        const compRes = await run(
-          tx,
-          db
-            .selectFrom("comp_live")
-            .select((eb) => [
-              "id",
-              "workflow_id",
-              "step_name",
-              "status",
-              "last_seq",
-              "args",
-              eb("args", "is", null).as("args_is_null"),
-              "result",
-              eb("result", "is", null).as("result_is_null"),
-              "result_defined",
-              "info",
-              "attributes",
-              "events",
-              "patches",
-              "created_at",
-              "started_at",
-            ])
-            .where("id", "=", input.compId)
-            .limit(1),
-        );
-        const row = compRes.rows[0];
+        const row = upserted.rows[0];
         if (!row) {
           return null;
         }
 
-        const evRes = await run(
-          tx,
-          db
-            .selectFrom("events_live")
-            .select((eb) => [
-              "seq",
-              "kind",
-              "slot",
-              "payload",
-              eb("payload", "is", null).as("payload_is_null"),
-              "created_at",
-            ])
-            .where("workflow_id", "=", input.compId)
-            .orderBy("seq", "asc"),
-        );
-        const history: WorkflowReplayEvent[] = evRes.rows.map((ev) => ({
-          seq: Number(ev.seq),
-          kind: ev.kind,
-          slot: ev.slot ?? null,
-          payload: decodeJsonbValue(ev.payload, Boolean(ev.payload_is_null)),
-          createdAt: toDate(ev.created_at),
-        }));
+        const needHistory =
+          !row.created && (Number(row.last_seq) > 0 || row.status !== "running");
+        let history: WorkflowReplayEvent[] = [];
+        if (needHistory) {
+          const evRes = await run(
+            tx,
+            db
+              .selectFrom("events_live")
+              .select((eb) => [
+                "seq",
+                "kind",
+                "slot",
+                "payload",
+                eb("payload", "is", null).as("payload_is_null"),
+                "created_at",
+              ])
+              .where("workflow_id", "=", input.compId)
+              .orderBy("seq", "asc"),
+          );
+          history = evRes.rows.map((ev) => ({
+            seq: Number(ev.seq),
+            kind: ev.kind,
+            slot: ev.slot ?? null,
+            payload: decodeJsonbValue(ev.payload, Boolean(ev.payload_is_null)),
+            createdAt: toDate(ev.created_at),
+          }));
+        }
 
         return {
           id: row.id,
@@ -173,59 +246,78 @@ export function stepCompensationRuntimeMethods<TRaw>(
       const db = workflowDb(ctx, input.rootDefinitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        if (!(await rootLeaseIsCurrent(tx, db, input))) {
-          return false;
-        }
-
         const updated = await run(
           tx,
           db
-            .updateTable("comp_live")
-            .set({
-              last_seq: input.newLastSeq,
-              attributes: jsonb(input.attributes),
-              events: jsonb(input.events),
-              patches: jsonb(input.patches),
-            })
-            .where("id", "=", input.compId)
-            .where("status", "not in", TERMINAL_STATUSES)
-            .returning("id"),
+            .with("updated", (qb) =>
+              qb
+                .updateTable("comp_live")
+                .set({
+                  last_seq: input.newLastSeq,
+                  attributes: jsonb(input.attributes),
+                  events: jsonb(input.events),
+                  patches: jsonb(input.patches),
+                })
+                .where("id", "=", input.compId)
+                .where("status", "not in", TERMINAL_STATUSES)
+                .where((eb) =>
+                  eb.exists(
+                    eb
+                      .selectFrom("live")
+                      .select(eb.lit(1).as("one"))
+                      .where("id", "=", input.rootWorkflowId)
+                      .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
+                  ),
+                )
+                .returning("id"),
+            )
+            .with("appended", (qb) =>
+              qb
+                .insertInto("events_live")
+                .columns([
+                  "workflow_id",
+                  "created_at",
+                  "seq",
+                  "kind",
+                  "slot",
+                  "payload",
+                ])
+                .expression((eb) =>
+                  eb
+                    .selectFrom(["updated", eventRows(input.newEvents)])
+                    .select(["updated.id", ...eventColumns]),
+                ),
+            )
+            .with("resolved", (qb) =>
+              qb
+                .updateTable("halts_live")
+                .set({ status: "resolved", updated_at: now })
+                .where("comp_id", "in", (eb) =>
+                  eb.selectFrom("updated").select("updated.id"),
+                )
+                .where("status", "=", "pending")
+                .where((eb) =>
+                  eb.or([
+                    eb("after_step_id", "is", null),
+                    eb("after_step_id", "<", input.newLastSeq),
+                  ]),
+                ),
+            )
+            .selectFrom("updated")
+            .select("id")
+            .$if(deps.hasWatchRelevantEvents(input.newEvents), (qb) =>
+              qb.select(
+                sql<void>`pg_notify(${ctx.channels.workflowWatch(input.rootDefinitionName)}::text, updated.id)`.as(
+                  "notified",
+                ),
+              ),
+            ),
         );
         if (updated.rowCount === 0) {
           return false;
         }
 
-        await deps.insertWorkflowEvents(
-          tx,
-          eventsLiveTable(input.rootDefinitionName),
-          input.compId,
-          input.newEvents,
-        );
         await deps.executeOutboundCommands(tx, input.outboundCommands);
-
-        await run(
-          tx,
-          db
-            .updateTable("halts_live")
-            .set({ status: "resolved", updated_at: now })
-            .where("comp_id", "=", input.compId)
-            .where("status", "=", "pending")
-            .where((eb) =>
-              eb.or([
-                eb("after_step_id", "is", null),
-                eb("after_step_id", "<", input.newLastSeq),
-              ]),
-            ),
-        );
-
-        if (deps.hasWatchRelevantEvents(input.newEvents)) {
-          await notify(
-            tx,
-            ctx.channels.workflowWatch(input.rootDefinitionName),
-            input.compId,
-          );
-        }
-
         return true;
       });
     },
@@ -294,61 +386,83 @@ export function stepCompensationRuntimeMethods<TRaw>(
      */
     async finalizeStepCompensation(input) {
       const db = workflowDb(ctx, input.rootDefinitionName);
+      const watchChannel = ctx.channels.workflowWatch(input.rootDefinitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        if (!(await rootLeaseIsCurrent(tx, db, input))) {
-          return false;
-        }
-
         const updated = await run(
           tx,
           db
-            .updateTable("comp_live")
-            .set({
-              status: "completed",
-              result: jsonb(input.result),
-              result_defined: Boolean(input.resultDefined),
-              attributes: jsonb(input.attributes),
-              events: jsonb(input.events),
-              patches: jsonb(input.patches),
-              completed_at: now,
-            })
-            .where("id", "=", input.compId)
-            .where("status", "not in", TERMINAL_STATUSES)
-            .returning("id"),
+            .with("updated", (qb) =>
+              qb
+                .updateTable("comp_live")
+                .set({
+                  status: "completed",
+                  result: jsonb(input.result),
+                  result_defined: Boolean(input.resultDefined),
+                  attributes: jsonb(input.attributes),
+                  events: jsonb(input.events),
+                  patches: jsonb(input.patches),
+                  completed_at: now,
+                })
+                .where("id", "=", input.compId)
+                .where("status", "not in", TERMINAL_STATUSES)
+                .where((eb) =>
+                  eb.exists(
+                    eb
+                      .selectFrom("live")
+                      .select(eb.lit(1).as("one"))
+                      .where("id", "=", input.rootWorkflowId)
+                      .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
+                  ),
+                )
+                .returning("id"),
+            )
+            .with("appended", (qb) =>
+              qb
+                .insertInto("events_live")
+                .columns([
+                  "workflow_id",
+                  "created_at",
+                  "seq",
+                  "kind",
+                  "slot",
+                  "payload",
+                ])
+                .expression((eb) =>
+                  eb
+                    .selectFrom(["updated", eventRows(input.newEvents)])
+                    .select(["updated.id", ...eventColumns]),
+                ),
+            )
+            .with("resolved", (qb) =>
+              qb
+                .updateTable("halts_live")
+                .set({ status: "resolved", updated_at: now })
+                .where("comp_id", "in", (eb) =>
+                  eb.selectFrom("updated").select("updated.id"),
+                )
+                .where("status", "=", "pending"),
+            )
+            .with("dropped_channels", (qb) =>
+              qb
+                .deleteFrom("channels_live")
+                .where("target_id", "in", (eb) =>
+                  eb.selectFrom("updated").select("updated.id"),
+                ),
+            )
+            .selectFrom("updated")
+            .select([
+              "id",
+              sql<void>`pg_notify(${watchChannel}::text, updated.id)`.as(
+                "notified",
+              ),
+            ]),
         );
         if (updated.rowCount === 0) {
           return false;
         }
 
-        await deps.insertWorkflowEvents(
-          tx,
-          eventsLiveTable(input.rootDefinitionName),
-          input.compId,
-          input.newEvents,
-        );
         await deps.executeOutboundCommands(tx, input.outboundCommands);
-
-        await run(
-          tx,
-          db
-            .updateTable("halts_live")
-            .set({ status: "resolved", updated_at: now })
-            .where("comp_id", "=", input.compId)
-            .where("status", "=", "pending"),
-        );
-
-        await run(
-          tx,
-          db.deleteFrom("channels_live").where("target_id", "=", input.compId),
-        );
-
-        await notify(
-          tx,
-          ctx.channels.workflowWatch(input.rootDefinitionName),
-          input.compId,
-        );
-
         return true;
       });
     },

@@ -199,7 +199,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
                 hasDeadline,
                 dispatchedAtMs: dispatchAnchorMs,
               });
-              await runtime.flushBatch({ wakeAt: null });
+              await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
             } else {
               await runtime.flushBatch({ onlyIfDirty: true });
             }
@@ -256,7 +256,9 @@ export function buildChildWorkflowsAccessors<TRaw>(
                 childSagaRefs,
                 atMs,
               });
-              await runtime.flushBatch({ wakeAt: null });
+              if (runtime.getActiveWaits() > 1) {
+                await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
+              }
               return { ok: true as const, result: decodedRes };
             }
             if (childSnap.status === "failed") {
@@ -272,7 +274,9 @@ export function buildChildWorkflowsAccessors<TRaw>(
                 error: decodedErr,
                 atMs,
               });
-              await runtime.flushBatch({ wakeAt: null });
+              if (runtime.getActiveWaits() > 1) {
+                await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
+              }
               return {
                 ok: false as const,
                 status: "failed" as const,
@@ -292,7 +296,9 @@ export function buildChildWorkflowsAccessors<TRaw>(
                 outcome: isTimeout ? "timeout" : "terminated",
                 atMs,
               });
-              await runtime.flushBatch({ wakeAt: null });
+              if (runtime.getActiveWaits() > 1) {
+                await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
+              }
               return { ok: false as const, status: "timeout" as const };
             }
 
@@ -461,7 +467,13 @@ export function buildChildWorkflowsAccessors<TRaw>(
                 childSagaRefs,
                 atMs,
               });
-              await runtime.flushBatch({ wakeAt: null });
+              // When another wait runs concurrently, persist now so the result
+              // is not lost while the sibling runs; otherwise piggyback onto
+              // the next commit boundary (the child itself is already durably
+              // finalized in storage).
+              if (runtime.getActiveWaits() > 1) {
+                await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
+              }
               return { ok: true as const, result: childOutcome.decodedResult };
             }
 
@@ -479,7 +491,9 @@ export function buildChildWorkflowsAccessors<TRaw>(
                 error: errVal,
                 atMs,
               });
-              await runtime.flushBatch({ wakeAt: null });
+              if (runtime.getActiveWaits() > 1) {
+                await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
+              }
               return {
                 ok: false as const,
                 status: "failed" as const,
@@ -496,7 +510,9 @@ export function buildChildWorkflowsAccessors<TRaw>(
                   : "terminated",
               atMs,
             });
-            await runtime.flushBatch({ wakeAt: null });
+            if (runtime.getActiveWaits() > 1) {
+              await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
+            }
             return { ok: false as const, status: "timeout" as const };
           });
 

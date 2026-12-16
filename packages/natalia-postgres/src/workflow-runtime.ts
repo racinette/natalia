@@ -741,6 +741,13 @@ export function workflowRuntimeMethods<TRaw>(
           input.workflowId,
           finishedAt,
           input.status === "terminated",
+          {
+            mayHaveNestedInstances: input.mayHaveNestedInstances,
+            mayHaveLiveEvents:
+              input.mayHaveLiveEvents !== false || input.newEvents.length > 0,
+            mayHaveExternalLinks:
+              input.mayHaveExternalLinks !== false || writesOwnTables,
+          },
         );
         return true;
       });

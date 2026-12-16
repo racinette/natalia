@@ -112,7 +112,9 @@ export function createCompensationRunners<TRaw>(
         compId,
         status: compSnap.status,
       });
-      await runtime.flushBatch({ wakeAt: null });
+      if (runtime.getActiveWaits() > 1) {
+        await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
+      }
       return;
     }
 
@@ -311,7 +313,12 @@ export function createCompensationRunners<TRaw>(
         compId,
         status: "completed",
       });
-      await runtime.flushBatch({ wakeAt: null });
+      // The compensation block is already durably finalized in storage; flush
+      // immediately only if a sibling wait runs concurrently, otherwise let
+      // this ride onto the next commit boundary (halt or workflow finalize).
+      if (runtime.getActiveWaits() > 1) {
+        await runtime.flushBatch({ wakeAt: null, onlyIfDirty: true });
+      }
     } finally {
       unregSkip();
     }
