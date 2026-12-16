@@ -120,7 +120,7 @@ type _CompensationBlockHaltStatus = Assert<
 >;
 
 // =============================================================================
-// STEP TYPE CATALOG — persisted `step.type` values from REFACTOR.MD Part 8.
+// STEP TYPE CATALOG — persisted `step.type` values.
 // =============================================================================
 
 const allStepTypes: readonly StepType[] = [

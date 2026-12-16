@@ -68,9 +68,9 @@ if (!reservation.ok) {
 
 ## Write-ahead attempts and step compensation
 
-Before invoking `execute`, the worker durably records the **attempt start** (write-ahead). An attempt counts as started even if the worker crashes mid-flight before writing a completion or error. Forward `execute` implementations must therefore be idempotent (for example passing a deterministic idempotency key to downstream APIs).
+Before invoking `execute`, the worker durably records the **attempt start** (write-ahead). An attempt counts as started even if the worker crashes mid-flight before writing a completion or error. A step's completion commits with the next durable boundary (the next step's write-ahead attempt start, a suspension, compensation, shutdown, or workflow finalization) when no sibling wait is in flight, and immediately when another wait is running concurrently. Forward `execute` implementations must therefore be idempotent (for example passing a deterministic idempotency key to downstream APIs).
 
-A running workflow stays with its engine for as long as the engine is alive, however long a step runs. If the engine dies (the process crashed, or its database connection was lost), another engine finds it gone, claims the workflow and replays it: steps that finished are not run again, and the step that was in flight runs again.
+A running workflow stays with its engine for as long as the engine is alive, however long a step runs. If the engine dies (the process crashed, or its database connection was lost), another engine finds it gone, claims the workflow and replays it: steps whose completion was committed are not run again, and any in-flight or uncommitted step runs again.
 
 An attempt cut short this way is recorded with `status: "interrupted"`. An engine that shuts down records the attempts it interrupts with `interruption: "worker_shutdown"`, and the next engine retries them at once. An attempt left running by an engine that crashed is recorded with `interruption: "worker_lost"` when another engine resumes the workflow. Both count toward the call's `maxAttempts`: a step called with `{ timeout: { maxAttempts: 1 } }` is not run again after a crash, and settles with `reason: "attempts_exhausted"`.
 

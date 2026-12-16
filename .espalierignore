@@ -84,9 +84,3 @@ babel.config.*
 .nvmrc
 .node-version
 
-# Historical design plans and proposal notes superseded by `docs/` and
-# `packages/natalia/src/types/`. Kept for reference only; do not add new
-# documentation or specs here.
-CHANGESET.MD
-REFACTOR.MD
-

@@ -8,10 +8,9 @@ type IsAny<T> = 0 extends 1 & T ? true : false;
 // =============================================================================
 // SCHEMA-BACKED STEP DEFINITION
 //
-// Per REFACTOR.MD Part 18, every step has an `args` schema and a `result`
-// schema. The `execute` callback receives the *decoded* args
-// (`InferOutput<TArgs>`); the call site accepts the *encoded* args
-// (`InferInput<TArgs>`).
+// Every step has an `args` schema and a `result` schema. The `execute`
+// callback receives the *decoded* args (`InferOutput<TArgs>`); the call site
+// accepts the *encoded* args (`InferInput<TArgs>`).
 // =============================================================================
 
 const SerializableStepArgs = z.object({

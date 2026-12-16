@@ -18,7 +18,7 @@ Physical table layout, write paths, HOT-update discipline, fencing, and retentio
 
 | Entity | Live tables (working set) | Archive / log tables (append-only) |
 | --- | --- | --- |
-| **Workflow (`<wf>`)** | `wf_<wf>_live`, `wf_<wf>_events_live`, `wf_<wf>_children_live`, `wf_<wf>_links_live`, `wf_<wf>_comp_live`, `wf_<wf>_keys` | `wf_<wf>_archive`, `wf_<wf>_events_archive`, `wf_<wf>_children_archive`, `wf_<wf>_links_archive`, `wf_<wf>_comp_archive` |
+| **Workflow (`<wf>`)** | `wf_<wf>_live`, `wf_<wf>_events_live`, `wf_<wf>_children_live`, `wf_<wf>_links_live`, `wf_<wf>_comp_live`, `wf_<wf>_halts_live`, `wf_<wf>_channels_live`, `wf_<wf>_inbox`, `wf_<wf>_keys` | `wf_<wf>_archive`, `wf_<wf>_events_archive`, `wf_<wf>_children_archive`, `wf_<wf>_links_archive`, `wf_<wf>_comp_archive`, `wf_<wf>_halts_archive` |
 | **Queue (`<q>`)** | `queue_<q>_live` (active/delayed), `queue_<q>_dead_letters`, `queue_<q>_attempts_live` | `queue_<q>_archive` (`processed`), `queue_<q>_attempts_archive` |
 | **Request (`<req>`)** | `req_<req>_live` (`pending` / `manual`), `req_<req>_attempts_live`, `req_<req>_comp_live`, `req_<req>_inbox` | `req_<req>_archive` (`resolved` / `cancelled`), `req_<req>_attempts_archive`, `req_<req>_comp_archive` |
 | **Topic (`<topic>`)** | `topic_<topic>_consumers` (`fillfactor = 50`), `topic_<topic>_attempts`, `topic_<topic>_inbox` | `topic_<topic>` (append-only record log) |
@@ -61,19 +61,24 @@ const driver = createPostgresDriver({
 
 ```sql
 CREATE TABLE wf_order_live (
-  id                UUID PRIMARY KEY,
+  id                TEXT PRIMARY KEY,
   idempotency_key   TEXT NOT NULL UNIQUE,
-  status            TEXT NOT NULL,          -- 'running' | 'halted' | 'compensating'
+  status            TEXT NOT NULL,          -- 'pending' | 'running' | 'halted'
+  sigterm_requested BOOLEAN NOT NULL DEFAULT FALSE,
   lease_owner       TEXT,
   lease_epoch       BIGINT NOT NULL DEFAULT 0,
   wake_at           TIMESTAMPTZ,
   last_seq          INT NOT NULL DEFAULT 0,
-  args              JSONB NOT NULL,
+  seed              TEXT,
+  args              JSONB,
   metadata          JSONB,
   attributes        JSONB NOT NULL DEFAULT '{}'::jsonb,
+  events            JSONB NOT NULL DEFAULT '{}'::jsonb,
   patches           JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  started_at        TIMESTAMPTZ
+  started_at        TIMESTAMPTZ,
+  scheduled_at      TIMESTAMPTZ,
+  deadline_at       TIMESTAMPTZ
 ) WITH (fillfactor = 70);
 ```
 
@@ -81,7 +86,7 @@ CREATE TABLE wf_order_live (
 
 ```sql
 CREATE TABLE wf_order_events_live (
-  workflow_id  UUID NOT NULL,
+  workflow_id  TEXT NOT NULL,
   seq          INT NOT NULL,
   kind         TEXT NOT NULL,     -- 'step_attempt_started' | 'step_settled' | 'stream_written' | 'event_set' | 'patch_recorded' | ...
   slot         TEXT,
@@ -95,27 +100,42 @@ CREATE INDEX ON wf_order_events_live (workflow_id, seq);
 
 ### Batch commit & lease-epoch fencing
 
-A single worker owns an active workflow run at a time. To prevent a stalled worker that was reaped (see [Worker registration](#worker-registration)) from appending duplicate `seq` entries after a new worker has taken over, every batch commit fences on `lease_epoch` in the same transaction:
+A single worker owns an active workflow run at a time. When claiming a batch of runnable workflows, the engine skips reading `wf_<wf>_events_live` for rows with `last_seq = 0` and loads all non-empty replay histories for the batch in a single `WHERE workflow_id = ANY($ids)` query.
+
+To prevent a stalled worker that was reaped (see [Worker registration](#worker-registration)) from appending duplicate `seq` entries after a new worker has taken over, every batch commit fences on `lease_epoch` in a single data-modifying CTE statement:
 
 ```sql
-BEGIN;
-
-UPDATE wf_order_live
-SET last_seq = $new_seq,
-    attributes = $attributes,
-    patches = $patches
-WHERE id = $workflow_id
-  AND lease_epoch = $expected_epoch;
--- If 0 rows updated: another worker claimed the run; ROLLBACK immediately.
-
-INSERT INTO wf_order_events_live (workflow_id, seq, kind, slot, payload)
-SELECT $workflow_id, u.seq, u.kind, u.slot, u.payload
-FROM UNNEST($seqs::int[], $kinds::text[], $slots::text[], $payloads::jsonb[]) AS u(seq, kind, slot, payload);
-
-COMMIT;
+WITH updated AS (
+  UPDATE wf_order_live
+  SET last_seq = $new_seq,
+      lease_owner = $lease_owner,
+      wake_at = $wake_at,
+      attributes = $attributes,
+      events = $events,
+      patches = $patches
+  WHERE id = $workflow_id
+    AND lease_epoch = $expected_epoch
+    AND lease_owner IS NOT NULL
+  RETURNING id
+),
+appended AS (
+  INSERT INTO wf_order_events_live (workflow_id, created_at, seq, kind, slot, payload)
+  SELECT updated.id, NOW(), (e->>'seq')::int, e->>'kind', e->>'slot', e->'payload'
+  FROM updated, jsonb_array_elements($new_events::jsonb) AS e
+),
+resolved AS (
+  UPDATE wf_order_halts_live
+  SET status = 'resolved', updated_at = NOW()
+  WHERE workflow_id IN (SELECT id FROM updated)
+    AND comp_id IS NULL
+    AND status = 'pending'
+    AND (after_step_id IS NULL OR after_step_id < $new_seq)
+)
+SELECT id -- plus pg_notify on the watch channel when watch-relevant events are appended
+FROM updated;
 ```
 
-Because `UPDATE wf_order_live` acquires the row lock and validates `lease_epoch`, two transactions can never concurrently append events for the same `workflow_id`. No `UNIQUE (workflow_id, seq)` constraint is needed on either `_events_live` or `_events_archive`.
+Because `UPDATE wf_order_live` acquires the row lock and validates `lease_epoch`, two transactions can never concurrently append events for the same `workflow_id`; when `updated` is empty, `appended` and `resolved` write nothing and any outbound commands in the batch are skipped. No `UNIQUE (workflow_id, seq)` constraint is needed on either `_events_live` or `_events_archive`.
 
 Queue messages, requests and request compensations are fenced the same way on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose worker was reaped first ends the attempt still running on it with `status = 'interrupted'` and `interruption = 'worker_lost'`. If the claiming worker's retry limits are already used up, the same transaction exhausts the row instead of starting an attempt: it moves a message to the dead letters, or a request or compensation to `manual` with an `escalation` of source `retry_limit`.
 
@@ -158,33 +178,49 @@ To preserve HOT updates on `_live` tables:
 
 Keeping live events in `wf_<wf>_events_live` until the workflow settles ensures long-running workflows (e.g. waiting weeks on a human request) never lose early replay events to archive chunk expiration.
 
-When a workflow reaches a terminal status (`completed`, `failed`, or `terminated`), finalization moves the control row, its event log, attached children, lineage links (`wf_<wf>_links_*`), and compensation rows into `_archive` inside one transaction, stamping every archived row with the workflow's `finished_at`:
+When a workflow reaches a terminal status (`completed`, `failed`, or `terminated`), finalization moves the control row, its event log, attached descendants (walked with a recursive CTE over `wf_<wf>_children_live`), halts, lineage links (`wf_<wf>_links_*`), and compensation rows into `_archive`, deletes live channels and inbox entries, and emits watch and settlement notifications — stamping every archived row with the workflow's `finished_at`.
+
+For completions and failures whose outbound commands do not write to the workflow's own live tables, the entire move runs in **one recursive data-modifying CTE statement**, appending any final unpersisted events straight into `wf_<wf>_events_archive` without writing and deleting them in `wf_<wf>_events_live`:
 
 ```sql
-WITH deleted_wf AS (
+WITH RECURSIVE deleted_wf AS (
   DELETE FROM wf_order_live
-  WHERE id = $workflow_id AND lease_epoch = $expected_epoch
+  WHERE id = $workflow_id AND lease_epoch = $expected_epoch AND lease_owner IS NOT NULL
   RETURNING *
 ),
-ins_wf AS (
-  INSERT INTO wf_order_archive (
-    finished_at, id, idempotency_key, status, result, error, termination_reason,
-    args, metadata, attributes, patches, created_at, started_at
-  )
-  SELECT
-    $finished_at, id, idempotency_key, $terminal_status, $result, $error, $reason,
-    args, metadata, attributes, patches, created_at, started_at
+root AS (
+  INSERT INTO wf_order_archive (finished_at, id, idempotency_key, status, result, ...)
+  SELECT $finished_at, id, idempotency_key, $terminal_status, $result, ...
   FROM deleted_wf
+  RETURNING id
+),
+descendants(id) AS (
+  SELECT id FROM wf_order_children_live
+  WHERE parent_id IN (SELECT id FROM root)
+     OR parent_id IN (SELECT id FROM wf_order_comp_live WHERE workflow_id IN (SELECT id FROM root))
+  UNION ALL
+  SELECT c.id FROM wf_order_children_live c JOIN descendants d ON c.parent_id = d.id
+),
+scope AS (
+  SELECT id FROM root
+  UNION ALL SELECT id FROM wf_order_comp_live WHERE workflow_id IN (SELECT id FROM root)
+  UNION ALL SELECT id FROM descendants
 ),
 moved_events AS (
-  DELETE FROM wf_order_events_live
-  WHERE workflow_id = $workflow_id
-  RETURNING *
+  DELETE FROM wf_order_events_live WHERE workflow_id IN (SELECT id FROM scope) RETURNING *
+),
+archived_events AS (
+  INSERT INTO wf_order_events_archive (finished_at, workflow_id, seq, kind, slot, payload, created_at)
+  SELECT $finished_at, workflow_id, seq, kind, slot, payload, created_at FROM moved_events
+  UNION ALL
+  SELECT $finished_at, root.id, (e->>'seq')::int, e->>'kind', e->>'slot', e->'payload', NOW()
+  FROM root, jsonb_array_elements($final_events::jsonb) AS e
 )
-INSERT INTO wf_order_events_archive (finished_at, workflow_id, seq, kind, slot, payload, created_at)
-SELECT $finished_at, workflow_id, seq, kind, slot, payload, created_at
-FROM moved_events;
+-- plus CTEs moving children, halts, links, compensations, and clearing channels & inbox
+SELECT id, pg_notify($settlement_channel, $idempotency_key) FROM root;
 ```
+
+When a workflow is terminated (which must cancel live owned requests before archiving) or has outbound commands targeting its own live tables (`start_external`, `channel_send_child`), the fenced move to `wf_<wf>_archive` runs first, outbound commands and request cancellations execute, and then the recursive archive CTE moves owned live rows to `_archive` within the same transaction.
 
 ---
 
@@ -192,26 +228,48 @@ FROM moved_events;
 
 ### Duplicate `start` and `create`
 
-A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Each idempotency key of a workflow or schedule is therefore recorded in `wf_<wf>_keys` or `sched_<sched>_keys` (`idempotency_key` primary key, `id` of the record it started), written in the same transaction as the record:
+A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Each idempotency key of a workflow or schedule is therefore recorded in `wf_<wf>_keys` or `sched_<sched>_keys` (`idempotency_key` primary key, `id` of the record it started), written in the same transaction as the record.
+
+On the common path, starting a workflow runs in one CTE statement that claims the key, inserts the live row, checks any already-committed duplicate, and notifies the engine channel when a new workflow was created:
 
 ```sql
-INSERT INTO wf_<wf>_keys (idempotency_key, id) VALUES ($key, $new_id)
-ON CONFLICT (idempotency_key) DO NOTHING
-RETURNING id;
--- A row back: INSERT INTO wf_<wf>_live, return { handle, created: true }.
--- None: read the key's id and attach, return { handle, created: false }.
+WITH inserted_key AS (
+  INSERT INTO wf_<wf>_keys (idempotency_key, id) VALUES ($key, $new_id)
+  ON CONFLICT (idempotency_key) DO NOTHING
+  RETURNING id
+),
+inserted_live AS (
+  INSERT INTO wf_<wf>_live (created_at, id, idempotency_key, status, wake_at, ...)
+  SELECT NOW(), inserted_key.id, $key, 'pending', $wake_at, ...
+  FROM inserted_key
+  RETURNING id
+),
+outcome AS (
+  SELECT id, true AS created, true AS kept FROM inserted_live
+  UNION ALL
+  SELECT k.id, false AS created,
+         EXISTS (SELECT 1 FROM wf_<wf>_live l WHERE l.id = k.id)
+         OR EXISTS (SELECT 1 FROM wf_<wf>_archive a WHERE a.id = k.id) AS kept
+  FROM wf_<wf>_keys k
+  WHERE k.idempotency_key = $key
+    AND NOT EXISTS (SELECT 1 FROM inserted_live)
+)
+SELECT id, created, kept,
+       CASE WHEN created THEN pg_notify($engine_channel, $payload) END
+FROM outcome;
 ```
 
-A start racing another start with the same key waits on the conflicting insert until that transaction ends, then attaches to its record (or inserts, if it rolled back). Workflow lookups by key read the same table.
+A start racing another start with the same key waits on the conflicting insert until that transaction ends; when the winner commits after this statement's snapshot (or when a stale key's record was removed outside the sweep, such as by a TimescaleDB chunk drop), a fallback query reads the key and either attaches to the winner or takes over the stale key with a compare-and-set on `id`. Workflow lookups by key read the same table.
 
-A key is held while its record is live or archived. The sweeper deletes keys whose record is in neither table, so once retention purges the archived row the identity can be started again. A key whose record was removed outside the sweep (a TimescaleDB chunk drop) is taken over by the next start with a compare-and-set on `id`.
+A key is held while its record is live or archived. The sweeper deletes keys whose record is in neither table, so once retention purges the archived row the identity can be started again.
 
-### Operator queries (`find`, `count`, `fetchRow`)
+### Operator queries (`find`, `count`, `fetchRow`, wait snapshots)
 
 Each workflow, queue, request, and schedule exposes a `UNION ALL` read surface over `_live` and `_archive`:
-- Predicates filtering purely active statuses (`status IN ('running', 'halted')`) touch only `_live`.
+- Predicates filtering purely active statuses (`status IN ('pending', 'running', 'halted')`) touch only `_live`.
 - Predicates filtering purely terminal statuses (`status IN ('completed', 'failed', 'terminated')`) touch only `_archive`.
 - Unfiltered queries read `_live UNION ALL _archive`.
+- Workflow wait snapshots (`fetchWorkflowWaitSnapshot`) query `_live` and `_archive` in a single CTE statement that short-circuits `_archive` with `WHERE NOT EXISTS (SELECT 1 FROM live_row)` so live workflows avoid touching the archive while still reading both tables from one snapshot.
 
 ---
 

@@ -133,10 +133,8 @@ These paths are part of the repository but serve specific purposes outside the p
 | Paths | Purpose |
 | --- | --- |
 | `.git` | Version control metadata. Remove an entry to govern it explicitly. |
-| `.cursor/` | Editor, agent and operating system files. These defaults are editable. |
 | `package.json`<br>`pnpm-workspace.yaml` | Manifests and lockfiles. |
 | `tsconfig.json`<br>`tsconfig.*.json`<br>`eslint.config.*`<br>`.npmrc` | Tool configuration. The tool decides the filename; the project only decides the contents. |
-| `CHANGESET.MD`<br>`REFACTOR.MD` | Historical design plans and proposal notes superseded by `docs/` and `packages/natalia/src/types/`. Kept for reference only; do not add new documentation or specs here. |
 | `.espalierignore`<br>`.gitignore`<br>`espalier`<br>`espalier.config.yaml` | Sources used to generate and check this repository guidance. |
 | `AGENTS.MD` | Generated repository guidance; edits here will be overwritten. Modify [`ESPALIER.mjs`](espalier/ESPALIER.mjs) to change this document's persistent guidance. |
 
