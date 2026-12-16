@@ -4,6 +4,7 @@ import type {
   WorkflowTerminationReason,
 } from "natalia";
 import type { StorageBackend } from "natalia/driver";
+import { sql } from "kysely";
 import {
   decodeJsonbValue,
   decodeSettledResult,
@@ -15,6 +16,8 @@ import { recordPendingHalt } from "./halts";
 import { jsonb, notify, now, run, timestampOrNull, timestamptz } from "./kysely";
 import { freeOfWorkers, heldByWorker } from "./workers";
 import {
+  eventColumns,
+  eventRows,
   executeOutboundCommands,
   hasWatchRelevantEvents,
   insertWorkflowEvents,
@@ -355,61 +358,67 @@ export function workflowRuntimeMethods<TRaw>(
      */
     async commitWorkflowBatch(input) {
       const db = workflowDb(ctx, input.definitionName);
-      const t = ctx.naming.workflowTableNames(input.definitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        // The update is fenced on the lease epoch; the events and the
+        // resolved halts are written only if it went through.
         const updated = await run(
           tx,
           db
-            .updateTable("live")
-            .set({
-              last_seq: input.newLastSeq,
-              lease_owner: input.leaseOwner,
-              wake_at: timestamptz(input.wakeAt ? input.wakeAt : null),
-              attributes: jsonb(input.attributes),
-              events: jsonb(input.events),
-              patches: jsonb(input.patches),
-            })
-            .where("id", "=", input.workflowId)
-            .where("lease_epoch", "=", input.expectedLeaseEpoch)
-            .where("lease_owner", "is not", null)
-            .returning("id"),
-        );
-        if (updated.rowCount === 0) return false;
-
-        await insertWorkflowEvents(
-          ctx,
-          tx,
-          t.eventsLive,
-          input.workflowId,
-          input.newEvents,
-        );
-        await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
-
-        // Progress past the step a halt was recorded after resolves that halt.
-        await run(
-          tx,
-          db
-            .updateTable("halts_live")
-            .set({ status: "resolved", updated_at: now })
-            .where("workflow_id", "=", input.workflowId)
-            .where("comp_id", "is", null)
-            .where("status", "=", "pending")
-            .where((eb) =>
-              eb.or([
-                eb("after_step_id", "is", null),
-                eb("after_step_id", "<", input.newLastSeq),
-              ]),
+            .with("updated", (qb) =>
+              qb
+                .updateTable("live")
+                .set({
+                  last_seq: input.newLastSeq,
+                  lease_owner: input.leaseOwner,
+                  wake_at: timestamptz(input.wakeAt ? input.wakeAt : null),
+                  attributes: jsonb(input.attributes),
+                  events: jsonb(input.events),
+                  patches: jsonb(input.patches),
+                })
+                .where("id", "=", input.workflowId)
+                .where("lease_epoch", "=", input.expectedLeaseEpoch)
+                .where("lease_owner", "is not", null)
+                .returning("id"),
+            )
+            .with("appended", (qb) =>
+              qb
+                .insertInto("events_live")
+                .columns(["workflow_id", "created_at", "seq", "kind", "slot", "payload"])
+                .expression((eb) =>
+                  eb
+                    .selectFrom(["updated", eventRows(input.newEvents)])
+                    .select(["updated.id", ...eventColumns]),
+                ),
+            )
+            // Progress past the step a halt was recorded after resolves that
+            // halt.
+            .with("resolved", (qb) =>
+              qb
+                .updateTable("halts_live")
+                .set({ status: "resolved", updated_at: now })
+                .where("workflow_id", "in", (eb) => eb.selectFrom("updated").select("updated.id"))
+                .where("comp_id", "is", null)
+                .where("status", "=", "pending")
+                .where((eb) =>
+                  eb.or([
+                    eb("after_step_id", "is", null),
+                    eb("after_step_id", "<", input.newLastSeq),
+                  ]),
+                ),
+            )
+            .selectFrom("updated")
+            .select("id")
+            .$if(hasWatchRelevantEvents(input.newEvents), (qb) =>
+              qb.select(
+                sql<void>`pg_notify(${ctx.channels.workflowWatch(input.definitionName)}::text, updated.id)`.as(
+                  "notified",
+                ),
+              ),
             ),
         );
-
-        if (hasWatchRelevantEvents(input.newEvents)) {
-          await notify(
-            tx,
-            ctx.channels.workflowWatch(input.definitionName),
-            input.workflowId,
-          );
-        }
+        if (updated.rowCount === 0) return false;
+        await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
         return true;
       });
     },
@@ -532,7 +541,6 @@ export function workflowRuntimeMethods<TRaw>(
      */
     async finalizeWorkflow(input) {
       const db = workflowDb(ctx, input.definitionName);
-      const t = ctx.naming.workflowTableNames(input.definitionName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const finished = now;
@@ -540,9 +548,9 @@ export function workflowRuntimeMethods<TRaw>(
         const settledAt = (status: WorkflowTerminalStatus) =>
           timestampOrNull(input.status === status ? finishedAt : null);
 
-        // The lease epoch is checked by the move itself, before anything else
-        // is written, so a worker that lost its lease adds no events or
-        // outbound commands.
+        // The lease epoch is checked by the move itself, and the events are
+        // written only if it went through, so a worker that lost its lease
+        // adds no events or outbound commands.
         const moved = await run(
           tx,
           db
@@ -554,78 +562,91 @@ export function workflowRuntimeMethods<TRaw>(
                 .where("lease_owner", "is not", null)
                 .returningAll(),
             )
-            .insertInto("archive")
-            .columns([
-              "finished_at",
-              "id",
-              "idempotency_key",
-              "status",
-              "result",
-              "result_defined",
-              "error",
-              "termination_reason",
-              "seed",
-              "args",
-              "metadata",
-              "attributes",
-              "events",
-              "patches",
-              "created_at",
-              "started_at",
-              "completed_at",
-              "failed_at",
-              "terminated_at",
-              "scheduled_at",
-              "deadline_at",
-            ])
-            .expression((eb) =>
-              eb
-                .selectFrom("deleted_wf")
-                .select([
-                  finished.as("finished_at"),
+            .with("archived", (qb) =>
+              qb
+                .insertInto("archive")
+                .columns([
+                  "finished_at",
                   "id",
                   "idempotency_key",
-                  eb.cast<string>(eb.val(input.status), "text").as("status"),
-                  jsonb(input.result).as("result"),
-                  eb
-                    .cast<boolean>(
-                      eb.val(Boolean(input.resultDefined)),
-                      "boolean",
-                    )
-                    .as("result_defined"),
-                  jsonb(input.error ? input.error : undefined).as("error"),
-                  eb
-                    .cast<string | null>(
-                      eb.val(input.terminationReason ?? null),
-                      "text",
-                    )
-                    .as("termination_reason"),
+                  "status",
+                  "result",
+                  "result_defined",
+                  "error",
+                  "termination_reason",
                   "seed",
                   "args",
                   "metadata",
-                  jsonb(input.attributes).as("attributes"),
-                  jsonb(input.events).as("events"),
-                  jsonb(input.patches).as("patches"),
+                  "attributes",
+                  "events",
+                  "patches",
                   "created_at",
                   "started_at",
-                  settledAt("completed").as("completed_at"),
-                  settledAt("failed").as("failed_at"),
-                  settledAt("terminated").as("terminated_at"),
+                  "completed_at",
+                  "failed_at",
+                  "terminated_at",
                   "scheduled_at",
                   "deadline_at",
-                ]),
+                ])
+                .expression((eb) =>
+                  eb
+                    .selectFrom("deleted_wf")
+                    .select([
+                      finished.as("finished_at"),
+                      "id",
+                      "idempotency_key",
+                      eb.cast<string>(eb.val(input.status), "text").as("status"),
+                      jsonb(input.result).as("result"),
+                      eb
+                        .cast<boolean>(
+                          eb.val(Boolean(input.resultDefined)),
+                          "boolean",
+                        )
+                        .as("result_defined"),
+                      jsonb(input.error ? input.error : undefined).as("error"),
+                      eb
+                        .cast<string | null>(
+                          eb.val(input.terminationReason ?? null),
+                          "text",
+                        )
+                        .as("termination_reason"),
+                      "seed",
+                      "args",
+                      "metadata",
+                      jsonb(input.attributes).as("attributes"),
+                      jsonb(input.events).as("events"),
+                      jsonb(input.patches).as("patches"),
+                      "created_at",
+                      "started_at",
+                      settledAt("completed").as("completed_at"),
+                      settledAt("failed").as("failed_at"),
+                      settledAt("terminated").as("terminated_at"),
+                      "scheduled_at",
+                      "deadline_at",
+                    ]),
+                )
+                .returning("id"),
             )
-            .returning(["id", "idempotency_key"]),
+            .with("appended", (qb) =>
+              qb
+                .insertInto("events_live")
+                .columns(["workflow_id", "created_at", "seq", "kind", "slot", "payload"])
+                .expression((eb) =>
+                  eb
+                    .selectFrom(["archived", eventRows(input.newEvents)])
+                    .select(["archived.id", ...eventColumns]),
+                ),
+            )
+            .selectFrom("archived")
+            .select([
+              "id",
+              sql<void>`pg_notify(${ctx.channels.workflowSettlement(input.definitionName)}::text, ${input.idempotencyKey}::text)`.as(
+                "notified",
+              ),
+            ]),
         );
         if (moved.rowCount === 0) return false;
 
-        await insertWorkflowEvents(
-          ctx,
-          tx,
-          t.eventsLive,
-          input.workflowId,
-          input.newEvents,
-        );
         await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
         await moveLiveWorkflowChildrenToArchive(
           ctx,
@@ -634,11 +655,6 @@ export function workflowRuntimeMethods<TRaw>(
           input.workflowId,
           finishedAt,
           input.status === "terminated",
-        );
-        await notify(
-          tx,
-          ctx.channels.workflowSettlement(input.definitionName),
-          input.idempotencyKey,
         );
         return true;
       });

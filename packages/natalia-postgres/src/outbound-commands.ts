@@ -95,6 +95,32 @@ export async function insertWorkflowEvents<TRaw>(
   );
 }
 
+/**
+ * `newEvents` as a set of rows `e(value)`, for appending them in the same
+ * statement as another write: select from it joined to that write's
+ * returned rows, with {@link eventColumns}.
+ */
+export function eventRows(newEvents: readonly WorkflowNewEventInput[]) {
+  return sql<{ value: unknown }>`jsonb_array_elements(${jsonb(
+    newEvents.map((ev) => ({
+      seq: ev.seq,
+      kind: ev.kind,
+      slot: ev.slot ?? null,
+      // An undefined payload is left out, and reads back as SQL NULL.
+      payload: ev.payload,
+    })),
+  )})`.as("e");
+}
+
+/** The event columns of a row of {@link eventRows}, but its workflow id. */
+export const eventColumns = [
+  now.as("created_at"),
+  sql<number>`(e.value->>'seq')::int`.as("seq"),
+  sql<string>`e.value->>'kind'`.as("kind"),
+  sql<string | null>`e.value->>'slot'`.as("slot"),
+  sql<string | null>`e.value->'payload'`.as("payload"),
+] as const;
+
 /** Whether any of `newEvents` changes what watchers of the instance observe. */
 export function hasWatchRelevantEvents(
   newEvents: readonly WorkflowNewEventInput[],
