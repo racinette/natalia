@@ -150,7 +150,9 @@ export function createWorkflowPrimitiveOps(
         const data = payload.isUndefined === true ? undefined : jsonClone(payload.data);
         return { ok: true, status: "read", data, offset };
       }
-      return { ok: false, status: resolved.isTerminal ? "never" : "not_set" };
+      return resolved.isTerminal
+        ? { ok: false, status: "never" }
+        : { ok: false, status: "not_set", instanceId: resolved.instanceId };
     },
 
     async checkEventSet(raw, target, eventName) {
@@ -158,7 +160,9 @@ export function createWorkflowPrimitiveOps(
       const resolved = resolvePrimitiveTarget(target);
       if (!resolved) return { ok: false, status: "not_found" };
       if (resolved.events[eventName] === true) return { ok: true, status: "set" };
-      return { ok: false, status: resolved.isTerminal ? "never" : "not_set" };
+      return resolved.isTerminal
+        ? { ok: false, status: "never" }
+        : { ok: false, status: "not_set", instanceId: resolved.instanceId };
     },
 
     async getAttributeSnapshot(raw, target, attrName, afterVersion) {
@@ -187,7 +191,9 @@ export function createWorkflowPrimitiveOps(
           version: entry.version,
         };
       }
-      return { ok: false, status: resolved.isTerminal ? "never" : "not_set" };
+      return resolved.isTerminal
+        ? { ok: false, status: "never" }
+        : { ok: false, status: "not_set", instanceId: resolved.instanceId };
     },
 
     async tryPopChannelAndCommitBatch(input) {

@@ -583,20 +583,29 @@ export interface StorageBackend<TRaw> {
     target: PrimitivePlaneTarget,
     streamName: string,
     offset: number,
-  ): Promise<StreamReadNowaitResult<unknown>>;
+  ): Promise<
+    | Exclude<StreamReadNowaitResult<unknown>, { readonly status: "not_set" }>
+    | { readonly ok: false; readonly status: "not_set"; readonly instanceId?: string }
+  >;
 
   checkEventSet(
     raw: TRaw | undefined,
     target: PrimitivePlaneTarget,
     eventName: string,
-  ): Promise<EventCheckResult>;
+  ): Promise<
+    | Exclude<EventCheckResult, { readonly status: "not_set" }>
+    | { readonly ok: false; readonly status: "not_set"; readonly instanceId?: string }
+  >;
 
   getAttributeSnapshot(
     raw: TRaw | undefined,
     target: PrimitivePlaneTarget,
     attrName: string,
     afterVersion?: number,
-  ): Promise<AttributeGetNowaitResult<unknown>>;
+  ): Promise<
+    | Exclude<AttributeGetNowaitResult<unknown>, { readonly status: "not_set" }>
+    | { readonly ok: false; readonly status: "not_set"; readonly instanceId?: string }
+  >;
 
   subscribePrimitiveWatch(
     rootDefinitionName: string,

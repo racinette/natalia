@@ -1,4 +1,4 @@
-import { sql, type Kysely } from "kysely";
+import { sql, type Kysely, type QueryCreator } from "kysely";
 import type {
   PrimitivePlaneTarget,
   StorageBackend,
@@ -7,9 +7,10 @@ import type {
   WorkflowOutboundCommand,
 } from "natalia/driver";
 import type { ChannelSendResult } from "natalia";
-import { decodeJsonbValue } from "./codec";
+import { decodeJsonbValue, toDate } from "./codec";
 import type { BackendContext } from "./context";
-import { databaseNow, jsonb, notify, now, run } from "./kysely";
+import { jsonb, notify, now, run, timestamptz } from "./kysely";
+import { eventColumns, eventRows } from "./outbound-commands";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { wakeWorkflow } from "./workflow-wake";
@@ -117,32 +118,48 @@ async function resolvePrimitiveTarget<TRaw>(
       ? (["id", target.id] as const)
       : (["idempotency_key", target.idempotencyKey ?? ""] as const);
 
-    const live = await run(
+    const res = await run(
       exec,
       db
-        .selectFrom("live")
-        .select(["id", "attributes", "events"])
-        .where(column, "=", value)
-        .limit(1),
+        .with("live_row", (qb) =>
+          qb
+            .selectFrom("live")
+            .select([
+              sql<boolean>`true`.as("is_live"),
+              "id",
+              "attributes",
+              "events",
+            ])
+            .where(column, "=", value)
+            .limit(1),
+        )
+        .with("archive_row", (qb) =>
+          qb
+            .selectFrom("archive")
+            .select([
+              sql<boolean>`false`.as("is_live"),
+              "id",
+              "attributes",
+              "events",
+            ])
+            .where(column, "=", value)
+            .where((eb) =>
+              eb.not(
+                eb.exists(eb.selectFrom("live_row").select(eb.lit(1).as("one"))),
+              ),
+            )
+            .orderBy("finished_at", "desc")
+            .limit(1),
+        )
+        .selectFrom("live_row")
+        .selectAll()
+        .unionAll((eb) => eb.selectFrom("archive_row").selectAll()),
     );
-    const archived = live.rows[0]
-      ? undefined
-      : (
-          await run(
-            exec,
-            db
-              .selectFrom("archive")
-              .select(["id", "attributes", "events"])
-              .where(column, "=", value)
-              .orderBy("finished_at", "desc")
-              .limit(1),
-          )
-        ).rows[0];
-    const row = live.rows[0] ?? archived;
+    const row = res.rows[0];
     if (!row) return { found: false };
     return {
       found: true,
-      isTerminal: archived !== undefined,
+      isTerminal: !row.is_live,
       instanceId: row.id,
       rootWorkflowId: row.id,
       rootDefinitionName: target.definitionName,
@@ -285,6 +302,100 @@ export async function sendChannelMessage<TRaw>(
   channel: string,
   payload: unknown,
 ): Promise<ChannelSendResult> {
+  // Fast single-statement CTE for root workflow targets: resolves live vs
+  // archive, inserts the channel message and deduped wake inbox entry, and
+  // emits both notifications atomically.
+  if (target.kind === "workflow") {
+    const db = workflowDb(ctx, target.definitionName);
+    const [column, value] = target.id
+      ? (["id", target.id] as const)
+      : (["idempotency_key", target.idempotencyKey ?? ""] as const);
+    const enginePrefix = `ch:${target.definitionName}:`;
+    const msgChannel = ctx.channels.workflowChannelMessage(target.definitionName);
+
+    const res = await run(
+      exec,
+      db
+        .with("live_row", (qb) =>
+          qb.selectFrom("live").select("id").where(column, "=", value).limit(1),
+        )
+        .with("archive_row", (qb) =>
+          qb
+            .selectFrom("archive")
+            .select("id")
+            .where(column, "=", value)
+            .where((eb) =>
+              eb.not(
+                eb.exists(eb.selectFrom("live_row").select(eb.lit(1).as("one"))),
+              ),
+            )
+            .orderBy("finished_at", "desc")
+            .limit(1),
+        )
+        .with("ins_msg", (qb) =>
+          qb
+            .insertInto("channels_live")
+            .columns(["created_at", "target_id", "channel", "payload"])
+            .expression((eb) =>
+              eb
+                .selectFrom("live_row")
+                .select([
+                  now.as("created_at"),
+                  "id as target_id",
+                  eb.cast<string>(eb.val(channel), "text").as("channel"),
+                  jsonb(payload).as("payload"),
+                ]),
+            ),
+        )
+        .with("ins_wake", (qb) =>
+          qb
+            .insertInto("inbox")
+            .columns(["workflow_id", "kind"])
+            .expression((eb) =>
+              eb
+                .selectFrom("live_row as l")
+                .select(["l.id", eb.cast<string>(eb.val("wake"), "text").as("kind")])
+                .where((wb) =>
+                  wb.not(
+                    wb.exists(
+                      wb
+                        .selectFrom("inbox as i")
+                        .select(wb.lit(1).as("one"))
+                        .whereRef("i.workflow_id", "=", "l.id")
+                        .where("i.kind", "=", "wake"),
+                    ),
+                  ),
+                ),
+            ),
+        )
+        .with("target_row", (qb) =>
+          qb
+            .selectFrom("live_row")
+            .select(["id", sql<boolean>`true`.as("is_live")])
+            .unionAll(
+              qb
+                .selectFrom("archive_row")
+                .select(["id", sql<boolean>`false`.as("is_live")]),
+            ),
+        )
+        .selectFrom("target_row")
+        .select([
+          "id",
+          "is_live",
+          sql<void>`case when is_live then pg_notify(${ctx.channels.engine}::text, ${enginePrefix}::text || id) end`.as(
+            "engine_notified",
+          ),
+          sql<void>`case when is_live then pg_notify(${msgChannel}::text, id) end`.as(
+            "channel_notified",
+          ),
+        ]),
+    );
+    if (!res.rows[0]) {
+      return { ok: false, status: "not_found" };
+    }
+    return { ok: true, status: "sent" };
+  }
+
   const resolved = await resolvePrimitiveTarget(ctx, deps, exec, target);
   if (!resolved.found) {
     return { ok: false, status: "not_found" };
@@ -332,20 +443,28 @@ export async function sendChannelMessage<TRaw>(
 }
 
 /**
- * Persist the outcome of a channel pop: the root workflow's lease (and
- * `wake_at`, when `rootLease` carries one) plus the replay state of the
- * instance that popped, which is the root row itself for a workflow target.
+ * Commit the post-pop state in one CTE statement: root lease update, instance
+ * state update, appended events, optional halt resolution, and optional watch
+ * notification.
  */
-async function writePopState(
+async function commitPopBatch<TRaw>(
+  ctx: BackendContext<TRaw>,
   tx: SqlExecutor,
   db: Kysely<WorkflowTables>,
   input: TryPopChannelAndCommitInput,
-  ids: { readonly rootWorkflowId: string; readonly instanceId: string },
+  ids: {
+    readonly rootDefName: string;
+    readonly rootWorkflowId: string;
+    readonly instanceId: string;
+  },
   newLastSeq: number,
   rootLease: {
     readonly lease_owner: string | null;
-    readonly wake_at?: string | null;
+    readonly wake_at?: Date | null;
   },
+  finalEvents: readonly WorkflowNewEventInput[],
+  resolveHalts: boolean,
+  notifyWatch: boolean,
 ): Promise<void> {
   const state = {
     last_seq: newLastSeq,
@@ -353,27 +472,102 @@ async function writePopState(
     events: jsonb(input.events),
     patches: jsonb(input.patches),
   };
+  const leaseSet = {
+    lease_owner: rootLease.lease_owner,
+    ...(rootLease.wake_at !== undefined
+      ? { wake_at: timestamptz(rootLease.wake_at) }
+      : {}),
+  };
 
+  type PopUpdatedDb = WorkflowTables & { updated: { id: string } };
+  let q: QueryCreator<PopUpdatedDb>;
   if (input.target.kind === "workflow") {
-    await run(
-      tx,
-      db
+    q = db.with("updated", (qb) =>
+      qb
         .updateTable("live")
-        .set({ ...state, ...rootLease })
-        .where("id", "=", ids.rootWorkflowId),
-    );
-    return;
+        .set({ ...state, ...leaseSet })
+        .where("id", "=", ids.rootWorkflowId)
+        .returning("id"),
+    ) as unknown as QueryCreator<PopUpdatedDb>;
+  } else if (input.target.kind === "child") {
+    q = db
+      .with("updated_root", (qb) =>
+        qb
+          .updateTable("live")
+          .set(leaseSet)
+          .where("id", "=", ids.rootWorkflowId)
+          .returning("id"),
+      )
+      .with("updated", (qb) =>
+        qb
+          .updateTable("children_live")
+          .set(state)
+          .where("id", "=", ids.instanceId)
+          .returning("id"),
+      ) as unknown as QueryCreator<PopUpdatedDb>;
+  } else {
+    q = db
+      .with("updated_root", (qb) =>
+        qb
+          .updateTable("live")
+          .set(leaseSet)
+          .where("id", "=", ids.rootWorkflowId)
+          .returning("id"),
+      )
+      .with("updated", (qb) =>
+        qb
+          .updateTable("comp_live")
+          .set(state)
+          .where("id", "=", ids.instanceId)
+          .returning("id"),
+      ) as unknown as QueryCreator<PopUpdatedDb>;
+  }
+
+  if (finalEvents.length > 0) {
+    q = q.with("appended", (qb) =>
+      qb
+        .insertInto("events_live")
+        .columns(["workflow_id", "created_at", "seq", "kind", "slot", "payload"])
+        .expression((eb) =>
+          eb
+            .selectFrom(["updated", eventRows(finalEvents)])
+            .select([
+              eb.cast<string>(eb.val(ids.instanceId), "text").as("workflow_id"),
+              ...eventColumns,
+            ]),
+        ),
+    ) as unknown as typeof q;
+  }
+
+  if (resolveHalts) {
+    q = q.with("resolved", (qb) =>
+      qb
+        .updateTable("halts_live")
+        .set({ status: "resolved", updated_at: now })
+        .where("workflow_id", "=", ids.instanceId)
+        .where("comp_id", "is", null)
+        .where("status", "=", "pending")
+        .where((eb) =>
+          eb.or([
+            eb("after_step_id", "is", null),
+            eb("after_step_id", "<", newLastSeq),
+          ]),
+        ),
+    ) as unknown as typeof q;
   }
 
   await run(
     tx,
-    db.updateTable("live").set(rootLease).where("id", "=", ids.rootWorkflowId),
-  );
-  await run(
-    tx,
-    input.target.kind === "child"
-      ? db.updateTable("children_live").set(state).where("id", "=", ids.instanceId)
-      : db.updateTable("comp_live").set(state).where("id", "=", ids.instanceId),
+    q
+      .selectFrom("updated")
+      .select("id")
+      .$if(notifyWatch, (qb) =>
+        qb.select(
+          sql<void>`pg_notify(${ctx.channels.workflowWatch(ids.rootDefName)}::text, ${ids.instanceId}::text)`.as(
+            "notified",
+          ),
+        ),
+      ),
   );
 }
 
@@ -439,7 +633,7 @@ export function primitiveMethods<TRaw>(
       if (resolved.isTerminal) {
         return { ok: false, status: "never" };
       }
-      return { ok: false, status: "not_set" };
+      return { ok: false, status: "not_set", instanceId: resolved.instanceId };
     },
 
     async checkEventSet(raw, target, eventName) {
@@ -459,7 +653,7 @@ export function primitiveMethods<TRaw>(
       if (resolved.isTerminal) {
         return { ok: false, status: "never" };
       }
-      return { ok: false, status: "not_set" };
+      return { ok: false, status: "not_set", instanceId: resolved.instanceId };
     },
 
     /** The attribute's current value, if it is newer than `afterVersion`. */
@@ -496,7 +690,7 @@ export function primitiveMethods<TRaw>(
       if (resolved.isTerminal) {
         return { ok: false, status: "never" };
       }
-      return { ok: false, status: "not_set" };
+      return { ok: false, status: "not_set", instanceId: resolved.instanceId };
     },
 
     async subscribePrimitiveWatch(rootDefinitionName, callback) {
@@ -538,66 +732,107 @@ export function primitiveMethods<TRaw>(
             : target.compId;
 
       const db = workflowDb(ctx, rootDefName);
-      const eventsLiveTable =
-        ctx.naming.workflowTableNames(rootDefName).eventsLive;
-      const ids = { rootWorkflowId, instanceId };
+      const ids = { rootDefName, rootWorkflowId, instanceId };
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        // Lock the root workflow and fence on its lease before anything else.
-        const fenced = await run(
-          tx,
-          db
-            .selectFrom("live")
-            .select("id")
-            .where("id", "=", rootWorkflowId)
-            .where("lease_epoch", "=", rootExpectedLeaseEpoch)
-            .where("lease_owner", "is not", null)
-            .forUpdate(),
-        );
-        if (fenced.rowCount === 0) {
-          return { fenced: true };
+        // Statement 1: fence & lock the root row, read database now(), and
+        // atomically pop the oldest matching channel message (if any).
+        let atMs: number;
+        let msgRow:
+          | {
+              readonly channel: string;
+              readonly payload: unknown;
+              readonly payload_is_null: boolean;
+            }
+          | undefined;
+
+        if (input.channels.length === 0) {
+          const fenced = await run(
+            tx,
+            db
+              .selectFrom("live")
+              .select(["id", now.as("db_now")])
+              .where("id", "=", rootWorkflowId)
+              .where("lease_epoch", "=", rootExpectedLeaseEpoch)
+              .where("lease_owner", "is not", null)
+              .forUpdate(),
+          );
+          if (!fenced.rows[0]) return { fenced: true };
+          atMs = toDate(fenced.rows[0].db_now).getTime();
+        } else {
+          const popRes = await run(
+            tx,
+            db
+              .with("fenced", (qb) =>
+                qb
+                  .selectFrom("live")
+                  .select(["id", now.as("db_now")])
+                  .where("id", "=", rootWorkflowId)
+                  .where("lease_epoch", "=", rootExpectedLeaseEpoch)
+                  .where("lease_owner", "is not", null)
+                  .forUpdate(),
+              )
+              .with("candidate", (qb) =>
+                qb
+                  .selectFrom("channels_live")
+                  .select("seq")
+                  .where((eb) =>
+                    eb.exists(eb.selectFrom("fenced").select("fenced.id")),
+                  )
+                  .where("target_id", "=", instanceId)
+                  .where((eb) =>
+                    eb(
+                      "channel",
+                      "=",
+                      eb.fn.any(sql<string[]>`${[...input.channels]}::text[]`),
+                    ),
+                  )
+                  .where("consumed", "=", false)
+                  .orderBy("seq", "asc")
+                  .limit(1)
+                  .forUpdate(),
+              )
+              .with("popped", (qb) =>
+                qb
+                  .deleteFrom("channels_live")
+                  .where("seq", "in", (eb) =>
+                    eb.selectFrom("candidate").select("seq"),
+                  )
+                  .returning((eb) => [
+                    "seq",
+                    "channel",
+                    "payload",
+                    eb("payload", "is", null).as("payload_is_null"),
+                  ]),
+              )
+              .selectFrom("fenced as f")
+              .leftJoin("popped as p", (join) => join.onTrue())
+              .select([
+                "f.id as fenced_id",
+                "f.db_now",
+                "p.seq",
+                "p.channel",
+                "p.payload",
+                "p.payload_is_null",
+              ]),
+          );
+          const first = popRes.rows[0];
+          if (!first) return { fenced: true };
+          atMs = toDate(first.db_now).getTime();
+          if (first.seq !== null && first.channel !== null) {
+            msgRow = {
+              channel: first.channel,
+              payload: first.payload,
+              payload_is_null: Boolean(first.payload_is_null),
+            };
+          }
         }
 
-        const msgRow =
-          input.channels.length > 0
-            ? (
-                await run(
-                  tx,
-                  db
-                    .selectFrom("channels_live")
-                    .select((eb) => [
-                      "seq",
-                      "channel",
-                      "payload",
-                      eb("payload", "is", null).as("payload_is_null"),
-                    ])
-                    .where("target_id", "=", instanceId)
-                    .where((eb) =>
-                      eb(
-                        "channel",
-                        "=",
-                        eb.fn.any(sql<string[]>`${[...input.channels]}::text[]`),
-                      ),
-                    )
-                    .where("consumed", "=", false)
-                    .orderBy("seq", "asc")
-                    .limit(1)
-                    .forUpdate(),
-                )
-              ).rows[0]
-            : undefined;
-
-        // Event times come from the database clock, as every other stamp does.
-        const atMs = (await databaseNow(tx)).getTime();
         const finalEvents: WorkflowNewEventInput[] = [...input.precedingEvents];
         let newLastSeq = input.currentSeq;
 
         if (msgRow) {
-          await run(
-            tx,
-            db.deleteFrom("channels_live").where("seq", "=", msgRow.seq),
-          );
-          const payloadIsUndefined = Boolean(msgRow.payload_is_null);
+          const payloadIsUndefined = msgRow.payload_is_null;
           const payload = decodeJsonbValue(msgRow.payload, payloadIsUndefined);
           newLastSeq += 1;
           finalEvents.push(
@@ -610,43 +845,23 @@ export function primitiveMethods<TRaw>(
             }),
           );
 
-          // Only a root workflow's own pop clears its wake time.
-          await writePopState(tx, db, input, ids, newLastSeq, {
-            lease_owner: input.leaseOwner,
-            ...(target.kind === "workflow" ? { wake_at: null } : {}),
-          });
-
-          await deps.insertWorkflowEvents(
+          // Statement 2: persist state, events, halt resolution, and watch notify.
+          await commitPopBatch(
+            ctx,
             tx,
-            eventsLiveTable,
-            instanceId,
+            db,
+            input,
+            ids,
+            newLastSeq,
+            {
+              lease_owner: input.leaseOwner,
+              ...(target.kind === "workflow" ? { wake_at: null } : {}),
+            },
             finalEvents,
+            true,
+            deps.hasWatchRelevantEvents(finalEvents),
           );
           await deps.executeOutboundCommands(tx, input.outboundCommands);
-
-          await run(
-            tx,
-            db
-              .updateTable("halts_live")
-              .set({ status: "resolved", updated_at: now })
-              .where("workflow_id", "=", instanceId)
-              .where("comp_id", "is", null)
-              .where("status", "=", "pending")
-              .where((eb) =>
-                eb.or([
-                  eb("after_step_id", "is", null),
-                  eb("after_step_id", "<", newLastSeq),
-                ]),
-              ),
-          );
-
-          if (deps.hasWatchRelevantEvents(finalEvents)) {
-            await notify(
-              tx,
-              ctx.channels.workflowWatch(rootDefName),
-              instanceId,
-            );
-          }
 
           return {
             fenced: false,
@@ -666,22 +881,22 @@ export function primitiveMethods<TRaw>(
         }
 
         const park = input.parkIfEmpty;
-        await writePopState(tx, db, input, ids, newLastSeq, {
-          lease_owner: park ? null : input.leaseOwner,
-          wake_at: park ? park.wakeAt.toISOString() : null,
-        });
-
-        await deps.insertWorkflowEvents(
+        await commitPopBatch(
+          ctx,
           tx,
-          eventsLiveTable,
-          instanceId,
+          db,
+          input,
+          ids,
+          newLastSeq,
+          {
+            lease_owner: park ? null : input.leaseOwner,
+            wake_at: park ? park.wakeAt : null,
+          },
           finalEvents,
+          false,
+          deps.hasWatchRelevantEvents(finalEvents),
         );
         await deps.executeOutboundCommands(tx, input.outboundCommands);
-
-        if (deps.hasWatchRelevantEvents(finalEvents)) {
-          await notify(tx, ctx.channels.workflowWatch(rootDefName), instanceId);
-        }
 
         return {
           fenced: false,

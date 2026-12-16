@@ -44,6 +44,19 @@ function targetRootDefinitionName(target: PrimitivePlaneTarget): string {
   }
 }
 
+function initialTargetInstanceId(
+  target: PrimitivePlaneTarget,
+): string | undefined {
+  switch (target.kind) {
+    case "workflow":
+      return target.id;
+    case "child":
+      return target.childId;
+    case "comp":
+      return target.compId;
+  }
+}
+
 export function buildPrimitivePlane<TRaw>(params: {
   readonly decl: RawPrimitiveMapsLike | undefined;
   readonly target: PrimitivePlaneTarget;
@@ -65,6 +78,20 @@ export function buildPrimitivePlane<TRaw>(params: {
   const events: Record<string, unknown> = {};
   const attributes: Record<string, unknown> = {};
   const rootDefName = targetRootDefinitionName(target);
+  // Once resolved from a grounded handle's first read, cache the instance id
+  // so subsequent watches filter out notifications for sibling instances.
+  let cachedInstanceId = initialTargetInstanceId(target);
+
+  const subscribeTargetedWatch = (wake: () => void) =>
+    getBackend().subscribePrimitiveWatch(rootDefName, (notifiedId) => {
+      if (
+        !notifiedId ||
+        !cachedInstanceId ||
+        notifiedId === cachedInstanceId
+      ) {
+        wake();
+      }
+    });
 
   if (decl?.channels) {
     for (const [chName, rawSchema] of Object.entries(decl.channels)) {
@@ -88,11 +115,16 @@ export function buildPrimitivePlane<TRaw>(params: {
 
   if (decl?.streams) {
     for (const [stName, rawSchema] of Object.entries(decl.streams)) {
-      const readNowait = async (offset: number) => {
+      const readRaw = async (offset: number) => {
         const res = await runTx((backend, raw) =>
           backend.readStreamOffset(raw, target, stName, offset),
         );
-        if (!res.ok) return res;
+        if (!res.ok) {
+          if (res.status === "not_set" && res.instanceId) {
+            cachedInstanceId = res.instanceId;
+          }
+          return { ok: false as const, status: res.status };
+        }
         const decoded = isStandardSchema(rawSchema)
           ? await validateStandardSchema(
               rawSchema,
@@ -108,17 +140,16 @@ export function buildPrimitivePlane<TRaw>(params: {
         };
       };
 
-      const reader: Record<string, unknown> = { readNowait };
+      const reader: Record<string, unknown> = { readNowait: readRaw };
       if (mode === "unbound") {
         reader.read = async (
           offset: number,
           opts?: { readonly signal?: AbortSignal },
         ) =>
           runWatchLoop({
-            subscribe: (wake) =>
-              getBackend().subscribePrimitiveWatch(rootDefName, () => wake()),
+            subscribe: subscribeTargetedWatch,
             checkOnce: async () => {
-              const snap = await readNowait(offset);
+              const snap = await readRaw(offset);
               return snap.status === "not_set" ? null : snap;
             },
             pollMs: getPollMs(),
@@ -132,15 +163,22 @@ export function buildPrimitivePlane<TRaw>(params: {
 
   if (decl?.events) {
     for (const evName of Object.keys(decl.events)) {
-      const isSet = async () =>
-        runTx((backend, raw) => backend.checkEventSet(raw, target, evName));
+      const isSet = async () => {
+        const res = await runTx((backend, raw) =>
+          backend.checkEventSet(raw, target, evName),
+        );
+        if (!res.ok && res.status === "not_set") {
+          if (res.instanceId) cachedInstanceId = res.instanceId;
+          return { ok: false as const, status: "not_set" as const };
+        }
+        return res;
+      };
 
       const accessor: Record<string, unknown> = { isSet };
       if (mode === "unbound") {
         accessor.wait = async (opts?: { readonly signal?: AbortSignal }) =>
           runWatchLoop({
-            subscribe: (wake) =>
-              getBackend().subscribePrimitiveWatch(rootDefName, () => wake()),
+            subscribe: subscribeTargetedWatch,
             checkOnce: async () => {
               const snap = await isSet();
               return snap.status === "not_set" ? null : snap;
@@ -160,7 +198,12 @@ export function buildPrimitivePlane<TRaw>(params: {
         const res = await runTx((backend, raw) =>
           backend.getAttributeSnapshot(raw, target, attrName, afterVersion),
         );
-        if (!res.ok) return res;
+        if (!res.ok) {
+          if (res.status === "not_set" && res.instanceId) {
+            cachedInstanceId = res.instanceId;
+          }
+          return { ok: false as const, status: res.status };
+        }
         const decoded = isStandardSchema(rawSchema)
           ? await validateStandardSchema(
               rawSchema,
@@ -185,8 +228,7 @@ export function buildPrimitivePlane<TRaw>(params: {
           readonly afterVersion?: number;
         }) =>
           runWatchLoop({
-            subscribe: (wake) =>
-              getBackend().subscribePrimitiveWatch(rootDefName, () => wake()),
+            subscribe: subscribeTargetedWatch,
             checkOnce: async () => {
               const snap = await fetchAttr(opts?.afterVersion);
               return snap.status === "not_set" ? null : snap;
