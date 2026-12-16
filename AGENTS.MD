@@ -18,6 +18,7 @@ Natalia is a type-safe durable workflow engine implemented as a pnpm TypeScript 
 - `pnpm test:pg` — run real PostgreSQL integration and conformance tests (requires a running PostgreSQL instance)
 - `pnpm espalier:lint` — validate repository structure and rules
 - `pnpm espalier:check` — verify generated `AGENTS.MD` maps are up to date
+- `pnpm espalier:test` — run unit tests for custom espalier lint rules
 
 ## Repository conventions
 
@@ -81,6 +82,15 @@ Keep the package table, quickstart snippet, and links to top-level guides, primi
 Cover a cross-cutting concept (error model, retries, contracts, sessions, search, testing, work discovery). Lead with concrete usage examples and place exhaustive semantic tables in a reference section.
 
 Reference implementation: docs/error-model.md
+
+### Constraints
+
+#### linked-from-readme — every guide under docs/ is linked from docs/README.md with no broken links
+
+Together, files with exactly `.md` as their extension under `docs/` must follow
+this rule.
+
+Link every Markdown guide under `docs/` (including `docs/primitives/` and `docs/implementation-details/`) from `docs/README.md`, and remove or update links there when a guide is renamed or deleted.
 
 ## `docs/implementation-details/` — Storage architecture and settled API decision specifications
 

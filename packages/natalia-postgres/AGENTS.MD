@@ -92,6 +92,15 @@ Implements a cohesive subset of `StorageBackend` queries or mutations (workflows
 
 Reference implementation: packages/natalia-postgres/src/workflow-runtime.ts
 
+### Constraints
+
+#### no-core-internals — driver source imports core contracts only through public package entry points
+
+Each file with exactly `.ts` as its extension under
+`packages/natalia-postgres/src/` must follow this rule.
+
+Import core engine types and helpers from `"natalia"`, `"natalia/driver"`, or `"natalia/search"`. Never use relative imports that escape `packages/natalia-postgres/src/` or deep subpaths under `"natalia/..."`.
+
 ## `test/` — In-process PGlite tests and real PostgreSQL integration suites
 
 Always close `PGlite` instances, drivers, and engines in `finally` or `t.after` so `scripts/test-exit-guard.ts` passes cleanly. In-process PGlite tests live directly in `test/*.test.ts`; real PostgreSQL tests live in `test/pg/*.pg.ts`.

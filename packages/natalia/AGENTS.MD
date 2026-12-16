@@ -276,6 +276,15 @@ Register every new top-level scenario function in `test/conformance/index.ts`. C
 
 Reference implementation: packages/natalia/test/conformance/workflows.ts
 
+### Constraints
+
+#### registered-scenarios — every conformance module and exported *Scenarios function is wired into runDriverConformance
+
+Together, files with exactly `.ts` as their extension under
+`packages/natalia/test/conformance/` must follow this rule.
+
+Wire every module under `packages/natalia/test/conformance/` into the import graph rooted at `index.ts`, and invoke every exported `*Scenarios` function from `runDriverConformance` (directly or via a parent scenario group called by it).
+
 ## Other repository paths
 
 These paths are part of the repository but serve specific purposes outside the project layout. Use them only for the purpose stated here.

@@ -11,3 +11,4 @@ skip:
   - CLAUDE.md
   - .git
   - .gitkeep
+  - tests/

@@ -16,6 +16,7 @@ export const guidance = `Natalia is a type-safe durable workflow engine implemen
 - \`pnpm test:pg\` — run real PostgreSQL integration and conformance tests (requires a running PostgreSQL instance)
 - \`pnpm espalier:lint\` — validate repository structure and rules
 - \`pnpm espalier:check\` — verify generated \`AGENTS.MD\` maps are up to date
+- \`pnpm espalier:test\` — run unit tests for custom espalier lint rules
 
 ## Repository conventions
 

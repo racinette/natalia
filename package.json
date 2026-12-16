@@ -10,7 +10,8 @@
     "types:lineage": "tsx scripts/type-lineage.ts packages/natalia/tsconfig.json packages/natalia-postgres/tsconfig.json --implicit",
     "espalier:build": "espalier build",
     "espalier:check": "espalier build --check",
-    "espalier:lint": "espalier lint"
+    "espalier:lint": "espalier lint",
+    "espalier:test": "node --test \"espalier/tests/**/*.test.mjs\""
   },
   "packageManager": "pnpm@10.12.4",
   "devDependencies": {
