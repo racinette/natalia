@@ -17,8 +17,7 @@ Run `pnpm --filter natalia-postgres test` for in-process PGlite tests and `pnpm 
     │                                    implementation
     │  │
     │  ├─ ddl.ts                         explicit schema/table provisioning
-    │  │                                 (`ensurePostgresCatalogSchema`) and
-    │  │                                 retention sweeps
+    │  │                                 (`ensurePostgresCatalogSchema`)
     │  │
     │  ├─ index.ts                       public `natalia-postgres` entry point
     │  │                                 exporting `createPostgresDriver`

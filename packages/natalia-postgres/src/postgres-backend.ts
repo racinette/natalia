@@ -16,7 +16,8 @@ import {
   createBackendContext,
   type BackendContext,
 } from "./context";
-import { ensurePostgresCatalogSchema, sweepPostgresExpiredRows } from "./ddl";
+import { ensurePostgresCatalogSchema } from "./ddl";
+import { sweepPostgresExpiredRows } from "./retention-sweep";
 import { haltMethods } from "./halts";
 import { advisoryXactLock } from "./kysely";
 import type { SqlExecutor } from "./sql-transport";
