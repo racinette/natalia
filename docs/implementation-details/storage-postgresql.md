@@ -180,7 +180,7 @@ Keeping live events in `wf_<wf>_events_live` until the workflow settles ensures 
 
 When a workflow reaches a terminal status (`completed`, `failed`, or `terminated`), finalization moves the control row, its event log, attached descendants (walked with a recursive CTE over `wf_<wf>_children_live`), halts, lineage links (`wf_<wf>_links_*`), and compensation rows into `_archive`, deletes live channels and inbox entries, and emits watch and settlement notifications — stamping every archived row with the workflow's `finished_at`.
 
-For completions and failures whose outbound commands do not write to the workflow's own live tables, the entire move runs in **one recursive data-modifying CTE statement**, appending any final unpersisted events straight into `wf_<wf>_events_archive` without writing and deleting them in `wf_<wf>_events_live`:
+For completions and failures whose outbound commands do not write to the workflow's own live tables, the entire move runs in **one data-modifying CTE statement**, appending any final unpersisted events straight into `wf_<wf>_events_archive` without writing and deleting them in `wf_<wf>_events_live`. Workflows without attached children or step compensations use a non-recursive variant that omits `descendants`, `children_*`, and `comp_*` (and skips `events_live` / `links_live` when unused); nested workflows walk descendants with `WITH RECURSIVE`:
 
 ```sql
 WITH RECURSIVE deleted_wf AS (
@@ -220,7 +220,7 @@ archived_events AS (
 SELECT id, pg_notify($settlement_channel, $idempotency_key) FROM root;
 ```
 
-When a workflow is terminated (which must cancel live owned requests before archiving) or has outbound commands targeting its own live tables (`start_external`, `channel_send_child`), the fenced move to `wf_<wf>_archive` runs first, outbound commands and request cancellations execute, and then the recursive archive CTE moves owned live rows to `_archive` within the same transaction.
+When a workflow is terminated (which must cancel live owned requests before archiving) or has outbound commands targeting its own live tables (`start_external`, `channel_send_child`), the fenced move to `wf_<wf>_archive` runs first, outbound commands and request cancellations execute, and then the archive CTE (flat or recursive depending on whether the workflow can own nested instances) moves owned live rows to `_archive` within the same transaction.
 
 ---
 
@@ -230,7 +230,7 @@ When a workflow is terminated (which must cancel live owned requests before arch
 
 A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Each idempotency key of a workflow or schedule is therefore recorded in `wf_<wf>_keys` or `sched_<sched>_keys` (`idempotency_key` primary key, `id` of the record it started), written in the same transaction as the record.
 
-On the common path, starting a workflow runs in one CTE statement that claims the key, inserts the live row, checks any already-committed duplicate, and notifies the engine channel when a new workflow was created:
+On the common path, starting a workflow (or creating a schedule with a known `nextTickAt`) runs in one CTE statement that claims the key, inserts the live row, checks any already-committed duplicate, and notifies the engine or schedule channel when a new record was created:
 
 ```sql
 WITH inserted_key AS (
@@ -317,7 +317,7 @@ A cancel, resolve or skip settles the row, so later entries have nothing to act 
 
 A topic consumer is written only by the worker holding its session advisory lock (namespace 2, the consumer's `lock_id`). An operator's `skip` or `delete` locks the consumer's row and then reads `pg_locks` for that lock; if nobody holds it, it takes the lock for its own transaction with `pg_try_advisory_xact_lock`, so no worker can start holding it before the change commits. (The lock table is read first because on a single shared connection, as with PGlite, taking a lock the session already holds succeeds.) A consumer nobody holds is changed at once, after anything left in its inbox. A held one gets an entry in `topic_<topic>_inbox` (`seq`, `consumer_name`, `kind`; nothing is added while one of the same kind waits) and `inbox:<consumer>` on the topic channel; the call returns `signalled`.
 
-The holder applies its inbox at the start of every tick, between batches, and when it takes the lock over from a lost holder (`applyTopicConsumerInbox`), announcing `skipped:<consumer>` or `deleted:<consumer>`. An unbound client waits with `settleTopicConsumerInbox`, which reports whether anything still waits and applies it itself once nobody holds the lock any more, so a skip left for a worker that died is applied when its connection lets go of the lock.
+The holder applies its inbox when acquiring leadership, whenever notified (`inbox:<consumer>`, `skipped:<consumer>`, or reconnect), before subscription settles, and on fallback wakes (`applyTopicConsumerInbox`), announcing `skipped:<consumer>` or `deleted:<consumer>`. An unbound client waits with `settleTopicConsumerInbox`, which reports whether anything still waits and applies it itself once nobody holds the lock any more, so a skip left for a worker that died is applied when its connection lets go of the lock.
 
 ## Notifications and Due Times
 
