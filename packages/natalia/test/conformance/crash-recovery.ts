@@ -8,6 +8,7 @@ import {
   defineStep,
   defineWorkflow,
 } from "../../src";
+import { getStorageBackend } from "../../src/driver";
 import { eq, gt } from "../../src/search";
 import type { AttemptInterruption, AttemptStatus } from "../../src";
 import { crashable, reportingSignalled } from "./crash";
@@ -162,6 +163,21 @@ function defineWorkflows(log: StepLog) {
       return { first: firstResult, slow: slowResult };
     },
   });
+  const parallelSteps = defineWorkflow({
+    name: "conf-crash-parallel-steps",
+    args: idArgs,
+    metadata: z.undefined(),
+    result: z.object({ first: z.string(), slow: z.string() }),
+    identity: identity("conf-crash-parallel-steps"),
+    steps: { first, slow },
+    async execute(ctx) {
+      const [firstResult, slowResult] = await Promise.all([
+        ctx.steps.first(undefined),
+        ctx.steps.slow(undefined),
+      ]);
+      return { first: firstResult, slow: slowResult };
+    },
+  });
   const enqueue = defineWorkflow({
     name: "conf-crash-enqueue",
     args: idArgs,
@@ -191,7 +207,7 @@ function defineWorkflows(log: StepLog) {
       return reserved;
     },
   });
-  return { steps, enqueue, booking, charges };
+  return { steps, parallelSteps, enqueue, booking, charges };
 }
 
 function newLog(): StepLog {
@@ -305,6 +321,45 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           data: { first: "first@A", slow: "slow@B" },
         });
         assert.deepEqual(log.ran, ["first@A", "slow@A", "slow@B"]);
+      });
+    });
+
+    scenario("a sibling step that finishes while another runs is not re-run after a crash", async (driver) => {
+      const log = newLog();
+      const firstCommitted = deferred<void>();
+      const backend = getStorageBackend(driver);
+      const origCommit = backend.commitWorkflowBatch.bind(backend);
+      (backend as { commitWorkflowBatch: typeof backend.commitWorkflowBatch }).commitWorkflowBatch =
+        async (input) => {
+          const ok = await origCommit(input);
+          if (input.newEvents.some((e) => e.kind === "step_settled" && e.slot === "first")) {
+            firstCommitted.resolve();
+          }
+          return ok;
+        };
+      await withCrashingEngine(driver, log, async ({ a, crashA, startB }) => {
+        await a.workflows.parallelSteps.start({ id: "p" }, { metadata: undefined });
+        await Promise.all([log.slowStarted.promise, firstCommitted.promise]);
+        await crashA();
+        log.hold.resolve();
+
+        const b = await startB();
+        const result = await b.workflows.parallelSteps
+          .get({ id: "p" })
+          .wait({ signal: AbortSignal.timeout(RECOVERY_MS) });
+        assert.deepEqual(result, {
+          ok: true,
+          status: "completed",
+          data: { first: "first@A", slow: "slow@B" },
+        });
+        assert.deepEqual(
+          log.ran.filter((entry) => entry.startsWith("first@")),
+          ["first@A"],
+        );
+        assert.deepEqual(
+          log.ran.filter((entry) => entry.startsWith("slow@")),
+          ["slow@A", "slow@B"],
+        );
       });
     });
 

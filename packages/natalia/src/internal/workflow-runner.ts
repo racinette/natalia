@@ -1509,6 +1509,20 @@ async function executeWorkflowInstance<TRaw>(
     }
   >();
 
+  // Count of waiting operations (steps, requests, child workflows, timers,
+  // channel receives) currently in flight in this execution. When a step
+  // finishes with nothing else waiting (`activeWaits === 1`), its settlement
+  // stays buffered to commit with the next durable boundary.
+  let activeWaits = 0;
+  const trackWait = async <T>(fn: () => Promise<T>): Promise<T> => {
+    activeWaits += 1;
+    try {
+      return await fn();
+    } finally {
+      activeWaits -= 1;
+    }
+  };
+
   /** End the open attempt of the step at `opKey`, if it has one. */
   const endOpenStepAttempt = (
     opKey: string,
@@ -1545,7 +1559,13 @@ async function executeWorkflowInstance<TRaw>(
   // it at once instead of ending it as abandoned by a lost worker.
   const recordShutdownOfOpenAttempts = async (): Promise<void> => {
     await withCommitLock(async () => {
-      if (openStepAttempts.size === 0) return;
+      if (
+        openStepAttempts.size === 0 &&
+        pendingEvents.length === 0 &&
+        pendingOutboundCommands.length === 0
+      ) {
+        return;
+      }
       endAllOpenStepAttempts({
         status: "interrupted",
         interruption: "worker_shutdown",
@@ -1727,6 +1747,8 @@ async function executeWorkflowInstance<TRaw>(
             reason: entry.cancelReason ?? ("workflow_ended" as const),
             attempts: serializedAttempts,
           };
+
+    await flushBatch({ onlyIfDirty: true });
 
     const compSnap = await backend.upsertStepCompensation({
       rootDefinitionName: adapter.rootDefinitionName,
@@ -1972,6 +1994,8 @@ async function executeWorkflowInstance<TRaw>(
             status: "cancelled" as const,
             reason: entry.cancelReason ?? ("workflow_ended" as const),
           };
+
+    await flushBatch({ onlyIfDirty: true });
 
     const initial = await backend.upsertRequestCompensation({
       requestName: entry.reqDef.name,
@@ -2541,62 +2565,65 @@ async function executeWorkflowInstance<TRaw>(
     }
 
     // Durable timers
-    const executeDurableTimer = async (
+    const executeDurableTimer = (
       targetMsComputed: () => number,
       cancelSignal?: AbortSignal,
-    ): Promise<void> => {
-      if (cancelSignal?.aborted) {
-        throw new TicksCancelledError();
-      }
-      const opKey = nextOpKey();
-      const alreadyFired = indexed.timerFiredByOp.get(opKey);
-      if (alreadyFired) {
-        if (alreadyFired.atMs > currentTimestampMs) {
-          currentTimestampMs = alreadyFired.atMs;
-        }
-        if (localOpCounter >= maxLocalOp) isLive = true;
-        return;
-      }
-
-      isLive = true;
-      await checkDeadlineOrAbort(scopeAbortSignal);
-
-      let targetMs: number;
-      const scheduled = indexed.timerScheduledByOp.get(opKey);
-      if (scheduled) {
-        targetMs = scheduled.targetMs;
-      } else {
-        targetMs = targetMsComputed();
-        bufferEvent("timer_scheduled", null, { opId: opKey, targetMs });
-        await flushBatch({ wakeAt: null });
-      }
-
-      const waitAbort =
-        cancelSignal && scopeAbortSignal
-          ? AbortSignal.any([scopeAbortSignal, cancelSignal])
-          : (cancelSignal ?? scopeAbortSignal);
-      try {
-        await maybePassivateForWait(targetMs, waitAbort);
-      } catch (waitErr) {
+    ): Promise<void> =>
+      trackWait(async () => {
         if (cancelSignal?.aborted) {
           throw new TicksCancelledError();
         }
-        throw waitErr;
-      }
-      if (cancelSignal?.aborted) {
-        throw new TicksCancelledError();
-      }
+        const opKey = nextOpKey();
+        const alreadyFired = indexed.timerFiredByOp.get(opKey);
+        if (alreadyFired) {
+          if (alreadyFired.atMs > currentTimestampMs) {
+            currentTimestampMs = alreadyFired.atMs;
+          }
+          if (localOpCounter >= maxLocalOp) isLive = true;
+          return;
+        }
 
-      const firedAtMs = Math.max(clock.now(), targetMs);
-      if (firedAtMs > currentTimestampMs) currentTimestampMs = firedAtMs;
-      bufferEvent("timer_fired", null, { opId: opKey, atMs: firedAtMs });
-      await flushBatch({ wakeAt: null });
-    };
+        isLive = true;
+        await checkDeadlineOrAbort(scopeAbortSignal);
+
+        let targetMs: number;
+        const scheduled = indexed.timerScheduledByOp.get(opKey);
+        if (scheduled) {
+          targetMs = scheduled.targetMs;
+          await flushBatch({ onlyIfDirty: true });
+        } else {
+          targetMs = targetMsComputed();
+          bufferEvent("timer_scheduled", null, { opId: opKey, targetMs });
+          await flushBatch({ wakeAt: null });
+        }
+
+        const waitAbort =
+          cancelSignal && scopeAbortSignal
+            ? AbortSignal.any([scopeAbortSignal, cancelSignal])
+            : (cancelSignal ?? scopeAbortSignal);
+        try {
+          await maybePassivateForWait(targetMs, waitAbort);
+        } catch (waitErr) {
+          if (cancelSignal?.aborted) {
+            throw new TicksCancelledError();
+          }
+          throw waitErr;
+        }
+        if (cancelSignal?.aborted) {
+          throw new TicksCancelledError();
+        }
+
+        const firedAtMs = Math.max(clock.now(), targetMs);
+        if (firedAtMs > currentTimestampMs) currentTimestampMs = firedAtMs;
+        bufferEvent("timer_fired", null, { opId: opKey, atMs: firedAtMs });
+        await flushBatch({ wakeAt: null });
+      });
 
     // Standalone channel receive & receiveNowait
-    const executeStandaloneChannelReceive = async (
+    const executeStandaloneChannelReceive = (
       desc: ChannelReceiveCallDescriptor,
-    ): Promise<unknown> => {
+    ): Promise<unknown> =>
+      trackWait(async () => {
       const opKey = nextOpKey();
       const alreadyRecv = indexed.channelRecvByOp.get(opKey);
       if (alreadyRecv) {
@@ -2788,7 +2815,7 @@ async function executeWorkflowInstance<TRaw>(
           scopeAbortSignal,
         );
       }
-    };
+    });
 
     const executeChannelReceiveNowait = async (
       channelName: string,
@@ -3016,7 +3043,8 @@ async function executeWorkflowInstance<TRaw>(
             await runStepCompensation(saga);
           };
 
-          const runStepBody = async (): Promise<unknown> => {
+          const runStepBody = (): Promise<unknown> =>
+            trackWait(async () => {
             const histSettled = indexed.stepSettledByOp.get(opKey);
             if (histSettled) {
               if (histSettled.atMs > currentTimestampMs) {
@@ -3084,6 +3112,8 @@ async function executeWorkflowInstance<TRaw>(
             const dispatchAnchorMs =
               existingDispatch?.dispatchedAtMs ?? clock.now();
             if (!existingDispatch) {
+              // Buffered without flushing: commits together with attempt 1's
+              // write-ahead `step_attempt_started` (or immediate `step_settled`).
               bufferEvent("step_dispatched", slot, {
                 opId: opKey,
                 stepName: stepDef.name,
@@ -3091,7 +3121,6 @@ async function executeWorkflowInstance<TRaw>(
                 hasTimeout,
                 dispatchedAtMs: dispatchAnchorMs,
               });
-              await flushBatch({ wakeAt: null });
             }
 
             // If previous run already recorded >=1 attempts before crashing, ensure saga registered!
@@ -3381,7 +3410,13 @@ async function executeWorkflowInstance<TRaw>(
                   result: rawResult,
                   atMs,
                 });
-                await flushBatch({ wakeAt: null });
+                // If another wait is still running concurrently in this
+                // execution, persist this result now so it is not lost while
+                // the sibling runs; otherwise piggyback onto the next commit
+                // boundary (next step's write-ahead, suspension, or finalize).
+                if (activeWaits > 1) {
+                  await flushBatch({ wakeAt: null });
+                }
 
                 if (stepSagaEntry) {
                   stepSagaEntry.status = "completed";
@@ -3439,7 +3474,6 @@ async function executeWorkflowInstance<TRaw>(
                   },
                   failedAtMs,
                 );
-                await flushBatch({ wakeAt: null });
 
                 if (abortedByWallDeadline) {
                   if (failedAtMs > currentTimestampMs) {
@@ -3475,6 +3509,8 @@ async function executeWorkflowInstance<TRaw>(
                   await triggerEagerStepComp("attempts_exhausted");
                   return { ok: false as const, status: "timeout" as const };
                 }
+
+                await flushBatch({ wakeAt: null });
 
                 const rawBackoffSecs = Math.min(
                   retryPolicy.maxIntervalSeconds,
@@ -3538,7 +3574,7 @@ async function executeWorkflowInstance<TRaw>(
                 sigtermSignal?.removeEventListener("abort", onSigtermForward);
               }
             }
-          };
+          });
 
           const control: InternalEntryControl = {
             opKey,
@@ -3678,7 +3714,8 @@ async function executeWorkflowInstance<TRaw>(
             settledListeners.clear();
           };
 
-          const runRequestBody = async (): Promise<unknown> => {
+          const runRequestBody = (): Promise<unknown> =>
+            trackWait(async () => {
             const histSettled = indexed.requestSettledByOp.get(opKey);
             if (histSettled) {
               if (histSettled.atMs > currentTimestampMs) {
@@ -3762,6 +3799,8 @@ async function executeWorkflowInstance<TRaw>(
                 deadlineMs,
               });
               await flushBatch({ wakeAt: null });
+            } else {
+              await flushBatch({ onlyIfDirty: true });
             }
 
             ensureReqSagaRegistered(rawPayload);
@@ -3996,7 +4035,7 @@ async function executeWorkflowInstance<TRaw>(
             } finally {
               await unsub();
             }
-          };
+          });
 
           const control: InternalEntryControl = {
             opKey,
@@ -4168,7 +4207,8 @@ async function executeWorkflowInstance<TRaw>(
             };
           };
 
-          const runChildBody = async (): Promise<unknown> => {
+          const runChildBody = (): Promise<unknown> =>
+            trackWait(async () => {
             const histSettled = indexed.childSettledByOp.get(opKey);
             if (histSettled) {
               if (histSettled.atMs > currentTimestampMs) {
@@ -4256,6 +4296,8 @@ async function executeWorkflowInstance<TRaw>(
                 dispatchedAtMs: dispatchAnchorMs,
               });
               await flushBatch({ wakeAt: null });
+            } else {
+              await flushBatch({ onlyIfDirty: true });
             }
 
             const childSnap = await backend.upsertChildWorkflow({
@@ -4544,7 +4586,7 @@ async function executeWorkflowInstance<TRaw>(
             });
             await flushBatch({ wakeAt: null });
             return { ok: false as const, status: "timeout" as const };
-          };
+          });
 
           const buildChildChannelsSurface = () => {
             const channelsMap: Record<string, { send(data: unknown): void }> =
