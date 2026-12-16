@@ -3,6 +3,7 @@ import process from "node:process";
 import { describe, test } from "node:test";
 import { check, runAggregate, runRule } from "espalier";
 import * as linkedFromReadme from "../docs/[...path]/linked-from-readme.md.mjs";
+import * as maxFileLength from "../[...path]/max-file-length.mjs";
 import * as noCoreInternals from "../packages/natalia-postgres/src/[...path]/no-core-internals.ts.mjs";
 import * as registeredScenarios from "../packages/natalia/test/conformance/[...path]/registered-scenarios.ts.mjs";
 
@@ -246,10 +247,52 @@ describe("packages/natalia/test/conformance/[...path]/registered-scenarios.ts", 
   });
 });
 
-test("repository conforms to espalier rules", async () => {
+describe("[...path]/max-file-length", () => {
+  test("allows files at or below 1,000 non-import lines even when imports push total lines over 1,000", async () => {
+    const imports = [
+      'import {\n  a,\n  b,\n  c,\n} from "./one";',
+      ...Array.from(
+        { length: 20 },
+        (_, i) => `import { x${i} } from "./m${i}";`,
+      ),
+    ];
+    const body = Array.from({ length: 1000 }, (_, i) => `export const v${i} = ${i};`);
+    const filePath = "packages/natalia/src/internal/ok.ts";
+    const source = `${[...imports, ...body].join("\n")}\n`;
+
+    const issues = await runRule(maxFileLength, {
+      path: filePath,
+      tree: { [filePath]: source },
+    });
+    assert.deepEqual(issues, []);
+  });
+
+  test("rejects files exceeding 1,000 non-import lines", async () => {
+    const filePath = "packages/natalia/src/internal/too-long.ts";
+    const imports = ['import { a } from "./a";', 'import { b } from "./b";'];
+    const body = Array.from({ length: 1001 }, (_, i) => `export const v${i} = ${i};`);
+    const source = `${[...imports, ...body].join("\n")}\n`;
+
+    const issues = await runRule(maxFileLength, {
+      path: filePath,
+      tree: { [filePath]: source },
+    });
+    assert.deepEqual(
+      issues.map((i) => ({ code: i.code, metadata: i.metadata })),
+      [
+        {
+          code: "file_too_long",
+          metadata: { nonImportLines: 1001, maxNonImportLines: 1000 },
+        },
+      ],
+    );
+  });
+});
+
+test("repository conforms to structural and semantic espalier rules (excluding known file_too_long backlog)", async () => {
   const issues = await check({ cwd: process.cwd() });
   assert.deepEqual(
-    issues.filter((i) => i.severity === "error"),
+    issues.filter((i) => i.severity === "error" && i.code !== "file_too_long"),
     [],
   );
 });

@@ -69,6 +69,14 @@ A count after a pattern, such as `0+` or `1+`, is the fewest matching names that
 
 `[topic@kebab]` accepts a kebab-case name: lowercase words of letters and digits joined by dashes, starting with a letter. `espalier help matching` has the full grammar.
 
+## Constraints
+
+### max-file-length — TypeScript files stay at or below 1,000 lines excluding top-level imports
+
+Each file whose name ends in `.ts` in this project must follow this rule.
+
+Keep TypeScript files at or below 1000 lines (excluding top-level `import` declarations). When a file grows past the limit, split it along cohesive domain or lifecycle boundaries rather than mechanical part files or generic helper dumps.
+
 ## `docs/` — User-facing guides and implementation specifications
 
 Write for a reader with no prior design-discussion context. Describe what the feature does and how to use it; omit design history, rejected alternatives, and changelog prose. Link new guides from `docs/README.md`.
