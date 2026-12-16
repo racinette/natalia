@@ -16,6 +16,12 @@ Run `pnpm --filter natalia test` for unit and memory-conformance tests, and `pnp
     packages/natalia/
     ├─ src/                                Core engine source code
     │  │
+    │  ├─ client/                          Workflow client handle, namespace,
+    │  │                                   and watch-loop builders
+    │  │  │
+    │  │  └─ [module@kebab].ts 1+          a workflow client domain builder
+    │  │                                   module
+    │  │
     │  ├─ drivers/                         Built-in storage drivers shipped with
     │  │                                   `natalia`
     │  │  │
@@ -145,7 +151,7 @@ Run `pnpm --filter natalia test` for unit and memory-conformance tests, and `pnp
 
 A count after a pattern, such as `0+` or `1+`, is the fewest matching names that must exist.
 
-In `[seq=00]`, the text after `=` is a mask: each character matches one character of the name. `0` matches a digit. `[domain@kebab]` accepts a kebab-case name: lowercase words of letters and digits joined by dashes, starting with a letter. `[topic@snake]` accepts a snake_case name: lowercase words of letters and digits joined by underscores, starting with a letter. `espalier help matching` has the full grammar.
+In `[seq=00]`, the text after `=` is a mask: each character matches one character of the name. `0` matches a digit. `[module@kebab]` accepts a kebab-case name: lowercase words of letters and digits joined by dashes, starting with a letter. `[topic@snake]` accepts a snake_case name: lowercase words of letters and digits joined by underscores, starting with a letter. `espalier help matching` has the full grammar.
 
 ## `src/` — Core engine source code
 
@@ -176,6 +182,16 @@ Re-export `createTestHarness`, `createCompensationTestHarness`, `evaluateSchedul
 ### `workflow.ts` — definition authoring helpers (`defineWorkflow`, `defineStep`, etc.)
 
 Implements the authoring builders for workflows, headers, interfaces, steps, requests, queues, topics, and schedules.
+
+## `src/client/` — Workflow client handle, namespace, and watch-loop builders
+
+Domain-sliced implementation modules backing `src/client.ts` (`AbstractWorkflowClient`). Each module builds one operator surface (primitive plane & attached children, workflows & external lineage, step compensations, requests & request compensations, or messaging/schedules).
+
+### `[module@kebab].ts` — a workflow client domain builder module
+
+Implements operator handles, queryable namespaces, or shared watch/decoding helpers for one client domain, consuming `ClientRuntimeContext` from `shared.ts`.
+
+Reference implementation: packages/natalia/src/client/shared.ts
 
 ## `src/drivers/` — Built-in storage drivers shipped with `natalia`
 
