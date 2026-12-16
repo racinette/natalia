@@ -1,0 +1,92 @@
+# Version control metadata. Remove an entry to govern it explicitly.
+.git
+.hg/
+.svn/
+
+# Repository metadata. Tracked on purpose, and dictated by the tool that reads
+# them rather than by this project's architecture.
+.gitattributes
+.gitmodules
+.mailmap
+.git-blame-ignore-revs
+.editorconfig
+.dockerignore
+.tool-versions
+
+# Continuous integration.
+.github/
+.gitlab/
+.gitlab-ci.yml
+.circleci/
+.buildkite/
+.travis.yml
+azure-pipelines.yml
+Jenkinsfile
+.drone.yml
+.woodpecker.yml
+
+# Licence and legal.
+LICENSE
+LICENSE.*
+LICENCE
+LICENCE.*
+COPYING
+NOTICE
+AUTHORS
+CONTRIBUTORS
+
+# Editor, agent and operating system files. These defaults are editable.
+.vscode/
+.idea/
+.fleet/
+.zed/
+.claude/
+.cursor/
+.windsurf/
+.continue/
+.codeium/
+.aider*
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# javascript
+
+# Manifests and lockfiles.
+package.json
+package-lock.json
+npm-shrinkwrap.json
+yarn.lock
+pnpm-lock.yaml
+pnpm-workspace.yaml
+bun.lock
+bun.lockb
+deno.json
+deno.jsonc
+deno.lock
+
+# Tool configuration. The tool decides the filename; the project only decides
+# the contents.
+tsconfig.json
+tsconfig.*.json
+jsconfig.json
+.eslintrc
+.eslintrc.*
+eslint.config.*
+.prettierrc
+.prettierrc.*
+prettier.config.*
+.babelrc
+.babelrc.*
+babel.config.*
+.npmrc
+.nvmrc
+.node-version
+
+# Historical design plans and proposal notes superseded by `docs/` and
+# `packages/natalia/src/types/`. Kept for reference only; do not add new
+# documentation or specs here.
+CHANGESET.MD
+REFACTOR.MD
+

@@ -7,13 +7,17 @@
     "test:pg": "pnpm --filter natalia-postgres test:pg",
     "lint": "eslint .",
     "typecheck": "pnpm -r typecheck",
-    "types:lineage": "tsx scripts/type-lineage.ts packages/natalia/tsconfig.json packages/natalia-postgres/tsconfig.json --implicit"
+    "types:lineage": "tsx scripts/type-lineage.ts packages/natalia/tsconfig.json packages/natalia-postgres/tsconfig.json --implicit",
+    "espalier:build": "espalier build",
+    "espalier:check": "espalier build --check",
+    "espalier:lint": "espalier lint"
   },
   "packageManager": "pnpm@10.12.4",
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@types/node": "^25.0.10",
     "eslint": "10.12.0",
+    "espalier": "^0.15.2",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
     "typescript-eslint": "8.59.4"

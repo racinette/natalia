@@ -1,0 +1,13 @@
+name: natalia
+
+root: espalier
+
+ignoreFiles:
+  - .gitignore
+
+skip:
+  - AGENTS.MD
+  - AGENTS.md
+  - CLAUDE.md
+  - .git
+  - .gitkeep
