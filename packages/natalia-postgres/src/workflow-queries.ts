@@ -25,11 +25,11 @@ import {
 import type { BackendContext } from "./context";
 import {
   jsonb,
-  notify,
   now,
   queryBuilder,
   run,
   secondsFromNow,
+  timestampOrNull,
   timestamptz,
 } from "./kysely";
 import {
@@ -393,6 +393,126 @@ export async function startWorkflowRecord<TRaw>(
 ): Promise<WorkflowStartRecordResult> {
   const db = workflowDb(ctx, input.definitionName);
   const id = randomUUID() as WorkflowId;
+  const wakeAt = input.scheduledAt ? startTime(input.scheduledAt) : now;
+  const scheduledAt = timestampOrNull(
+    input.scheduledAt ? startTime(input.scheduledAt) : null,
+  );
+  const deadlineAt = timestampOrNull(
+    input.deadlineAt ? startTime(input.deadlineAt) : null,
+  );
+  const notifyPayload = `start:${input.definitionName}:${id}`;
+
+  // Common path in one statement: claim the key, insert the live row and
+  // notify the engine when created; otherwise read the already-committed key
+  // and whether its workflow is still kept.
+  const attempt = await run(
+    exec,
+    db
+      .with("inserted_key", (qb) =>
+        qb
+          .insertInto("keys")
+          .values({ idempotency_key: input.idempotencyKey, id })
+          .onConflict((oc) => oc.column("idempotency_key").doNothing())
+          .returning("id"),
+      )
+      .with("inserted_live", (qb) =>
+        qb
+          .insertInto("live")
+          .columns([
+            "created_at",
+            "id",
+            "idempotency_key",
+            "status",
+            "wake_at",
+            "seed",
+            "args",
+            "metadata",
+            "scheduled_at",
+            "deadline_at",
+          ])
+          .expression((eb) =>
+            eb
+              .selectFrom("inserted_key")
+              .select([
+                now.as("created_at"),
+                "inserted_key.id",
+                eb.cast<string>(eb.val(input.idempotencyKey), "text").as("idempotency_key"),
+                eb.cast<string>(eb.val("pending"), "text").as("status"),
+                wakeAt.as("wake_at"),
+                eb.cast<string | null>(eb.val(input.seed), "text").as("seed"),
+                jsonb(input.args).as("args"),
+                jsonb(input.metadata).as("metadata"),
+                scheduledAt.as("scheduled_at"),
+                deadlineAt.as("deadline_at"),
+              ]),
+          )
+          .returning("id"),
+      )
+      .with("outcome", (qb) =>
+        qb
+          .selectFrom("inserted_live")
+          .select([
+            "id",
+            sql<boolean>`true`.as("created"),
+            sql<SqlBool>`true`.as("kept"),
+          ])
+          .unionAll(
+            qb
+              .selectFrom("keys as k")
+              .select((eb) => [
+                "k.id",
+                sql<boolean>`false`.as("created"),
+                eb
+                  .or([
+                    eb.exists(
+                      eb
+                        .selectFrom("live as l")
+                        .select(eb.lit(1).as("one"))
+                        .whereRef("l.id", "=", "k.id"),
+                    ),
+                    eb.exists(
+                      eb
+                        .selectFrom("archive as a")
+                        .select(eb.lit(1).as("one"))
+                        .whereRef("a.id", "=", "k.id"),
+                    ),
+                  ])
+                  .as("kept"),
+              ])
+              .where("k.idempotency_key", "=", input.idempotencyKey)
+              .where((eb) =>
+                eb.not(
+                  eb.exists(eb.selectFrom("inserted_live").select(eb.lit(1).as("one"))),
+                ),
+              ),
+          ),
+      )
+      .selectFrom("outcome")
+      .select([
+        "id",
+        "created",
+        "kept",
+        sql<void>`case when created then pg_notify(${ctx.channels.engine}::text, ${notifyPayload}::text) end`.as(
+          "notified",
+        ),
+      ]),
+  );
+
+  const row = attempt.rows[0];
+  if (row?.created) {
+    return { id, idempotencyKey: input.idempotencyKey, created: true };
+  }
+  if (row && Boolean(row.kept)) {
+    return {
+      id: row.id as WorkflowId,
+      idempotencyKey: input.idempotencyKey,
+      created: false,
+    };
+  }
+
+  // Fallback when a concurrent start committed while ON CONFLICT waited
+  // (invisible in the statement's snapshot) or when a stale key's workflow
+  // was removed outside the sweep.
   const key = await takeIdempotencyKey(
     exec,
     workflowKeyTables(ctx, input.definitionName),
@@ -406,25 +526,30 @@ export async function startWorkflowRecord<TRaw>(
   await run(
     exec,
     db
-      .insertInto("live")
-      .values({
-        created_at: now,
-        id,
-        idempotency_key: input.idempotencyKey,
-        status: "pending",
-        wake_at: input.scheduledAt ? startTime(input.scheduledAt) : now,
-        seed: input.seed,
-        args: jsonb(input.args),
-        metadata: jsonb(input.metadata),
-        scheduled_at: input.scheduledAt ? startTime(input.scheduledAt) : null,
-        deadline_at: input.deadlineAt ? startTime(input.deadlineAt) : null,
-      }),
-  );
-
-  await notify(
-    exec,
-    ctx.channels.engine,
-    `start:${input.definitionName}:${id}`,
+      .with("inserted_live", (qb) =>
+        qb
+          .insertInto("live")
+          .values({
+            created_at: now,
+            id,
+            idempotency_key: input.idempotencyKey,
+            status: "pending",
+            wake_at: wakeAt,
+            seed: input.seed,
+            args: jsonb(input.args),
+            metadata: jsonb(input.metadata),
+            scheduled_at: input.scheduledAt ? startTime(input.scheduledAt) : null,
+            deadline_at: input.deadlineAt ? startTime(input.deadlineAt) : null,
+          })
+          .returning("id"),
+      )
+      .selectFrom("inserted_live")
+      .select([
+        "id",
+        sql<void>`pg_notify(${ctx.channels.engine}::text, ${notifyPayload}::text)`.as(
+          "notified",
+        ),
+      ]),
   );
 
   return { id, idempotencyKey: input.idempotencyKey, created: true };
