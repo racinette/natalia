@@ -163,8 +163,11 @@ export function startTopicConsumerWorker<TRaw>(params: {
 }): RunningTopicWorker {
   const { backend, topicMeta, consumerName, mode, handler, options } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
-  const maxRecords =
+  const deliverMax =
     mode === "batch" ? Math.max(1, options.batch?.maxRecords ?? 100) : 1;
+  // Single-record consumers still prefetch a small chunk in memory and deliver
+  // records one by one, upholding the buffer-safe cursor invariant.
+  const fetchTarget = mode === "batch" ? deliverMax : 32;
   const batchIntervalMs =
     mode === "batch"
       ? Math.max(0, (options.batch?.intervalSeconds ?? 5) * 1000)
@@ -200,6 +203,9 @@ export function startTopicConsumerWorker<TRaw>(params: {
   let tickBusy = false;
   let tickQueued = false;
   let activeTickPromise: Promise<void> = Promise.resolve();
+  let inboxDirty = true;
+  let subscribed = false;
+  let consumerStatus: "active" | "halted" | "offset_expired" = "active";
 
   const clearBatchTimer = () => {
     if (batchFlushTimer) {
@@ -329,6 +335,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         return false;
       }
       if (disposition === "halt") {
+        consumerStatus = "halted";
         buffer = [];
         bufferFirstAddedAtMs = null;
         clearBatchTimer();
@@ -584,103 +591,111 @@ export function startTopicConsumerWorker<TRaw>(params: {
         await rel();
         return;
       }
+      consumerStatus = fresh.status;
+      inboxDirty = !subscribed;
       resetCursors(fresh.lastXid, fresh.lastId);
     }
 
     // 2. Apply an operator's `skip()` or `delete()` left in the consumer's
-    // inbox, between batches, and refresh its status.
-    const state = await backend.applyTopicConsumerInbox(
-      topicMeta.name,
-      consumerName,
-    );
-    if (!state) {
-      deleted = true;
-      buffer = [];
-      clearBatchTimer();
-      const rel = releaseLock;
-      releaseLock = null;
-      if (rel) await rel();
-      return;
-    }
-
-    if (state.status === "halted" || state.status === "offset_expired") {
-      buffer = [];
-      bufferFirstAddedAtMs = null;
-      clearBatchTimer();
-      return;
-    }
-
-    // If an operator called `skip()` and advanced DB cursor ahead of memory, re-sync!
-    if (
-      compareCursor(state.lastXid, state.lastId, committedXid, committedId) > 0
-    ) {
-      resetCursors(state.lastXid, state.lastId);
-    }
-
-    // 3. Check retention offset expiry
-    const expCheck = await backend.checkAndHandleTopicOffsetExpiry(
-      topicMeta.name,
-      consumerName,
-      onOffsetExpired,
-    );
-    if (!expCheck) {
-      deleted = true;
-      return;
-    }
-    if (expCheck.status === "offset_expired") {
-      buffer = [];
-      bufferFirstAddedAtMs = null;
-      clearBatchTimer();
-      return;
-    }
-    if (expCheck.expired && expCheck.status === "active") {
-      resetCursors(expCheck.lastXid, expCheck.lastId);
-    }
-
-    // 4. Fetch visible matching rows up to `maxRecords`
-    let heldBack = false;
-    while (!stopped && !deleted && buffer.length < maxRecords) {
-      const need = maxRecords - buffer.length;
-      const fetched = await backend.fetchNextTopicRecords({
-        topicName: topicMeta.name,
-        afterXid: ghostXid,
-        afterId: ghostId,
-        filter: filterPredicate,
-        limit: need,
-      });
-
-      heldBack = fetched.heldBack;
-      if (fetched.records.length > 0) {
-        if (buffer.length === 0) {
-          bufferFirstAddedAtMs = clock.now();
-        }
-        buffer.push(...fetched.records);
+    // inbox whenever signalled, before subscription settles, or on fallback.
+    if (inboxDirty || !subscribed) {
+      inboxDirty = !subscribed;
+      const state = await backend.applyTopicConsumerInbox(
+        topicMeta.name,
+        consumerName,
+      );
+      if (!state) {
+        deleted = true;
+        buffer = [];
+        clearBatchTimer();
+        const rel = releaseLock;
+        releaseLock = null;
+        if (rel) await rel();
+        return;
       }
-
+      consumerStatus = state.status;
+      // If an operator called `skip()` and advanced DB cursor ahead of memory, re-sync!
       if (
-        fetched.reachedCeiling &&
-        fetched.ceilingXid !== null &&
-        fetched.ceilingId !== null
+        compareCursor(state.lastXid, state.lastId, committedXid, committedId) > 0
       ) {
-        ghostXid = fetched.ceilingXid;
-        ghostId = fetched.ceilingId;
-      } else if (fetched.records.length > 0) {
-        const lastFetched = fetched.records[fetched.records.length - 1]!;
-        ghostXid = lastFetched.xid;
-        ghostId = lastFetched.id;
+        resetCursors(state.lastXid, state.lastId);
+      }
+    }
+
+    if (consumerStatus === "halted" || consumerStatus === "offset_expired") {
+      buffer = [];
+      bufferFirstAddedAtMs = null;
+      clearBatchTimer();
+      return;
+    }
+
+    // 3. Only check offset expiry and fetch from storage when our buffer needs
+    // more records to form the next delivery.
+    let heldBack = false;
+    if (buffer.length < deliverMax) {
+      const expCheck = await backend.checkAndHandleTopicOffsetExpiry(
+        topicMeta.name,
+        consumerName,
+        onOffsetExpired,
+      );
+      if (!expCheck) {
+        deleted = true;
+        return;
+      }
+      consumerStatus = expCheck.status;
+      if (expCheck.status === "offset_expired") {
+        buffer = [];
+        bufferFirstAddedAtMs = null;
+        clearBatchTimer();
+        return;
+      }
+      if (expCheck.expired && expCheck.status === "active") {
+        resetCursors(expCheck.lastXid, expCheck.lastId);
       }
 
-      // Leapfrog non-matching stretches while upholding buffer-safe invariant.
-      await persistSafeCursor();
+      while (!stopped && !deleted && buffer.length < fetchTarget) {
+        const need = fetchTarget - buffer.length;
+        const fetched = await backend.fetchNextTopicRecords({
+          topicName: topicMeta.name,
+          afterXid: ghostXid,
+          afterId: ghostId,
+          filter: filterPredicate,
+          limit: need,
+        });
 
-      if (fetched.reachedCeiling || fetched.records.length === 0) {
-        break;
+        heldBack = fetched.heldBack;
+        if (fetched.records.length > 0) {
+          if (buffer.length === 0) {
+            bufferFirstAddedAtMs = clock.now();
+          }
+          buffer.push(...fetched.records);
+        }
+
+        if (
+          fetched.reachedCeiling &&
+          fetched.ceilingXid !== null &&
+          fetched.ceilingId !== null
+        ) {
+          ghostXid = fetched.ceilingXid;
+          ghostId = fetched.ceilingId;
+        } else if (fetched.records.length > 0) {
+          const lastFetched = fetched.records[fetched.records.length - 1]!;
+          ghostXid = lastFetched.xid;
+          ghostId = lastFetched.id;
+        }
+
+        if (fetched.reachedCeiling || fetched.records.length === 0) {
+          break;
+        }
       }
     }
 
     retryHeldBack(heldBack);
 
     if (stopped || deleted || buffer.length === 0) {
+      if (!stopped && !deleted) {
+        await persistSafeCursor();
+      }
       return;
     }
 
@@ -689,10 +704,12 @@ export function startTopicConsumerWorker<TRaw>(params: {
       bufferFirstAddedAtMs !== null ? clock.now() - bufferFirstAddedAtMs : 0;
     const shouldFlush =
       mode === "single" ||
-      buffer.length >= maxRecords ||
+      buffer.length >= deliverMax ||
       elapsedMs >= batchIntervalMs;
 
     if (!shouldFlush) {
+      // Persist leapfrog cursor while holding partial batch in memory.
+      await persistSafeCursor();
       if (!batchFlushTimer) {
         const remainingMs = Math.max(5, batchIntervalMs - elapsedMs);
         batchFlushTimer = clock.setTimeout(() => {
@@ -705,7 +722,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
     }
 
     clearBatchTimer();
-    const batchToDeliver = buffer.splice(0, maxRecords);
+    const batchToDeliver = buffer.splice(0, deliverMax);
     bufferFirstAddedAtMs = buffer.length > 0 ? clock.now() : null;
 
     await deliverBatch(batchToDeliver);
@@ -747,9 +764,18 @@ export function startTopicConsumerWorker<TRaw>(params: {
             void stop();
             return;
           }
+          if (
+            payload === "" ||
+            payload === `inbox:${consumerName}` ||
+            payload === `skipped:${consumerName}`
+          ) {
+            inboxDirty = true;
+          }
           scheduleTick();
         }),
       );
+      subscribed = true;
+      inboxDirty = true;
     } catch {
       // The fallback wake looks for records instead.
     }
@@ -760,7 +786,10 @@ export function startTopicConsumerWorker<TRaw>(params: {
   const fallback = startDueTimer({
     clock,
     fallbackIntervalMs: params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
-    onWake: () => scheduleTick(),
+    onWake: () => {
+      inboxDirty = true;
+      scheduleTick();
+    },
   });
 
   scheduleTick();

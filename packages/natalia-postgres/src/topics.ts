@@ -1,8 +1,6 @@
 import {
   sql,
   type ExpressionBuilder,
-  type Kysely,
-  type RawBuilder,
 } from "kysely";
 import type {
   AttemptInterruption,
@@ -25,7 +23,20 @@ import {
   type TableColumnMap,
 } from "./predicate-compiler";
 import { topicDb, type TopicTables } from "./schema";
-import type { SqlExecutor } from "./sql-transport";
+import {
+  applyConsumerSignals,
+  consumerHeld,
+  haltConsumer,
+  lockConsumer,
+  oldestRecord,
+  position,
+  queueConsumerSignal,
+  resumeAt,
+  takeConsumerSignals,
+  xid8,
+  type ConsumerSignal,
+  type TopicDb,
+} from "./topic-inbox";
 import { topicQueryMethods } from "./topic-queries";
 
 const TOPIC_RECORD_COLUMNS: TableColumnMap = {
@@ -53,20 +64,6 @@ function topicAttemptEndingColumns(ending: TopicAttemptEnding) {
       : {}),
     interruption: ending.status === "interrupted" ? ending.interruption : null,
   };
-}
-
-type TopicDb = Kysely<TopicTables>;
-
-function xid8(value: string): RawBuilder<string> {
-  return sql<string>`${value}::xid8`;
-}
-
-/** A place in a topic's record order, which is by `(xid, id)`. */
-function position(
-  xid: string,
-  id: number,
-): RawBuilder<[string, string | number | bigint]> {
-  return sql`(${xid}::xid8, ${id}::bigint)`;
 }
 
 /** End a consumer's latest attempt, if it is still running. */
@@ -123,65 +120,6 @@ function toConsumerState(row: {
   };
 }
 
-/**
- * The oldest record of a topic, and whether the position just before it lies
- * after `(xid, id)` — that is, whether a cursor there has a gap ahead of it.
- * The text form of `xid` is selected under another name so that ORDER BY
- * sorts by the column, numerically, and not by its text.
- */
-function oldestRecord(db: TopicDb, xid: string, id: number) {
-  return db
-    .selectFrom("records")
-    .select((eb) => [
-      eb.cast<string>("xid", "text").as("xid_text"),
-      "id",
-      eb(
-        eb.tuple(
-          eb.ref("xid"),
-          sql<string | number | bigint>`greatest(0, ${eb.ref("id")} - 1)`,
-        ),
-        ">",
-        position(xid, id),
-      ).as("starts_after"),
-    ])
-    .orderBy("xid", "asc")
-    .orderBy("id", "asc")
-    .limit(1);
-}
-
-/** Column changes that move a consumer's cursor to `(xid, id)` and clear its halt. */
-function resumeAt(xid: string, id: number) {
-  return {
-    last_xid: xid8(xid),
-    last_id: id,
-    last_error: null,
-    halted_to_xid: null,
-    halted_to_id: null,
-    updated_at: now,
-  };
-}
-
-/** Stop a consumer with `error`; an operator skip later resumes it at `(toXid, toId)`. */
-function haltConsumer(
-  db: TopicDb,
-  consumerName: string,
-  status: "halted" | "offset_expired",
-  error: WorkflowErrorEnvelope,
-  toXid: string,
-  toId: number,
-) {
-  return db
-    .updateTable("consumers")
-    .set({
-      status,
-      last_error: jsonb(error),
-      halted_to_xid: xid8(toXid),
-      halted_to_id: toId,
-      updated_at: now,
-    })
-    .where("name", "=", consumerName);
-}
-
 type TopicMethods<TRaw> = Pick<
   StorageBackend<TRaw>,
   | "fetchTopicConsumerRow"
@@ -206,219 +144,6 @@ type TopicMethods<TRaw> = Pick<
 >;
 
 /** Record delivery to topic consumers, and the operator's view of them. */
-// -----------------------------------------------------------------------------
-// Consumer inbox
-//
-// The worker holding a consumer's advisory lock is the only one that changes
-// it. An outsider's skip or delete of a held consumer waits in the inbox until
-// the holder applies it, between batches; one nobody holds is applied by the
-// outsider, after anything a lost holder left behind.
-// -----------------------------------------------------------------------------
-
-/** What an outsider left for the worker holding a consumer. */
-type ConsumerSignal = "skip" | "delete";
-
-/** Lock consumer `consumerName`'s row, waiting for any transaction that has it. */
-async function lockConsumer(
-  exec: SqlExecutor,
-  db: Kysely<TopicTables>,
-  consumerName: string,
-) {
-  const res = await run(
-    exec,
-    db.selectFrom("consumers").select("lock_id").where("name", "=", consumerName).forUpdate(),
-  );
-  return res.rows[0];
-}
-
-/**
- * Whether a worker holds the consumer lock `lockId`. When none does, the
- * lock is taken for the rest of the transaction, so none can start holding
- * it before the caller's changes commit. The lock table is read first: on a
- * single shared connection (PGlite) taking a lock the session already holds
- * succeeds.
- */
-async function consumerHeld(exec: SqlExecutor, lockId: number): Promise<boolean> {
-  const res = await exec.query<{ held: boolean }>(
-    `SELECT CASE
-       WHEN EXISTS (
-         SELECT 1 FROM pg_locks
-         WHERE locktype = 'advisory' AND granted
-           AND classid = 2 AND objid = $1::int4::oid AND objsubid = 2
-       ) THEN TRUE
-       ELSE NOT pg_try_advisory_xact_lock(2, $1::int4)
-     END AS held`,
-    [lockId],
-  );
-  return res.rows[0]?.held === true;
-}
-
-/**
- * Leave `signal` for the worker holding `consumerName`, unless one of its
- * kind already waits, and tell it.
- */
-async function queueConsumerSignal<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  topicName: string,
-  consumerName: string,
-  signal: ConsumerSignal,
-): Promise<void> {
-  const db = topicDb(ctx, topicName);
-  await run(
-    exec,
-    db
-      .insertInto("inbox")
-      .columns(["consumer_name", "kind"])
-      .expression(
-        db
-          .selectNoFrom((eb) => [eb.val(consumerName).as("consumer_name"), eb.val(signal).as("kind")])
-          .where(({ not, exists, selectFrom }) =>
-            not(
-              exists(
-                selectFrom("inbox")
-                  .select("seq")
-                  .where("consumer_name", "=", consumerName)
-                  .where("kind", "=", signal),
-              ),
-            ),
-          ),
-      ),
-  );
-  await notify(exec, ctx.channels.topic(topicName), `inbox:${consumerName}`);
-}
-
-/** Empty the inbox of `consumerName`, returning its signals in arrival order. */
-async function takeConsumerSignals(
-  exec: SqlExecutor,
-  db: Kysely<TopicTables>,
-  consumerName: string,
-): Promise<ConsumerSignal[]> {
-  const taken = await run(
-    exec,
-    db.deleteFrom("inbox").where("consumer_name", "=", consumerName).returning(["seq", "kind"]),
-  );
-  return [...taken.rows]
-    .sort((a, b) => Number(a.seq) - Number(b.seq))
-    .map((row) => row.kind as ConsumerSignal);
-}
-
-/**
- * Apply `signals` to consumer `consumerName`, locked by the caller, in order.
- * Returns whether the consumer still exists.
- */
-async function applyConsumerSignals<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  topicName: string,
-  consumerName: string,
-  signals: readonly ConsumerSignal[],
-): Promise<boolean> {
-  const db = topicDb(ctx, topicName);
-  for (const signal of signals) {
-    if (signal === "delete") {
-      const deleted = await run(
-        exec,
-        db.deleteFrom("consumers").where("name", "=", consumerName).returning("name"),
-      );
-      if (deleted.rowCount === 0) return false;
-      await run(exec, db.deleteFrom("attempts").where("consumer_name", "=", consumerName));
-      await notify(exec, ctx.channels.topic(topicName), `deleted:${consumerName}`);
-      return false;
-    }
-    if (!(await skipConsumer(ctx, exec, topicName, consumerName))) return false;
-  }
-  return true;
-}
-
-/**
- * Reactivate a consumer past whatever stopped it: the batch it halted on,
- * the purged gap of an expired offset, or otherwise its next record. Returns
- * whether the consumer exists.
- */
-async function skipConsumer<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  topicName: string,
-  consumerName: string,
-): Promise<boolean> {
-  const db = topicDb(ctx, topicName);
-  const consumers = await run(
-    exec,
-    db
-      .selectFrom("consumers")
-      .select((eb) => [
-        "status",
-        eb.cast<string>("last_xid", "text").as("last_xid"),
-        "last_id",
-        eb.cast<string | null>("halted_to_xid", "text").as("halted_to_xid"),
-        "halted_to_id",
-      ])
-      .where("name", "=", consumerName),
-  );
-  const consumer = consumers.rows[0];
-  if (!consumer) return false;
-
-  let nextXid = consumer.last_xid;
-  let nextId = Number(consumer.last_id);
-
-  if (consumer.halted_to_xid !== null && consumer.halted_to_id !== null) {
-    nextXid = consumer.halted_to_xid;
-    nextId = Number(consumer.halted_to_id);
-  } else if (consumer.status === "offset_expired") {
-    const meta = await run(
-      exec,
-      db
-        .selectFrom("meta")
-        .select((eb) => [
-          eb.cast<string>("purged_xid", "text").as("purged_xid"),
-          "purged_id",
-        ])
-        .where("singleton", "=", true),
-    );
-    if (meta.rows[0]) {
-      nextXid = meta.rows[0].purged_xid;
-      nextId = Number(meta.rows[0].purged_id);
-    }
-    const oldest = await run(exec, oldestRecord(db, nextXid, nextId));
-    if (oldest.rows[0]?.starts_after) {
-      nextXid = oldest.rows[0].xid_text;
-      nextId = Math.max(0, Number(oldest.rows[0].id) - 1);
-    }
-  } else {
-    const next = await run(
-      exec,
-      db
-        .selectFrom("records")
-        .select((eb) => [
-          eb.cast<string>("xid", "text").as("xid_text"),
-          "id",
-        ])
-        .where((eb) =>
-          eb(eb.refTuple("xid", "id"), ">", position(nextXid, nextId)),
-        )
-        .orderBy("xid", "asc")
-        .orderBy("id", "asc")
-        .limit(1),
-    );
-    if (next.rows[0]) {
-      nextXid = next.rows[0].xid_text;
-      nextId = Number(next.rows[0].id);
-    }
-  }
-
-  await run(
-    exec,
-    db
-      .updateTable("consumers")
-      .set({ status: "active", ...resumeAt(nextXid, nextId) })
-      .where("name", "=", consumerName),
-  );
-  await notify(exec, ctx.channels.topic(topicName), `skipped:${consumerName}`);
-
-  return true;
-}
-
 export function topicMethods<TRaw>(
   ctx: BackendContext<TRaw>,
 ): TopicMethods<TRaw> {
@@ -485,58 +210,41 @@ export function topicMethods<TRaw>(
     ) {
       const db = topicDb(ctx, topicName);
       return ctx.transport.transaction(async (_raw, tx) => {
-        const consumers = await run(
+        const checked = await run(
           tx,
           db
-            .selectFrom("consumers")
+            .selectFrom("consumers as c")
+            .leftJoin("meta as m", (join) => join.on("m.singleton", "=", true))
             .select((eb) => [
-              "status",
-              eb.cast<string>("last_xid", "text").as("last_xid"),
-              "last_id",
-              "updated_at",
-            ])
-            .where("name", "=", consumerName)
-            .forUpdate(),
-        );
-        const consumer = consumers.rows[0];
-        if (!consumer) return null;
-
-        const status = consumer.status as TopicConsumerStatus;
-        const lastXid = consumer.last_xid;
-        const lastId = Number(consumer.last_id);
-
-        if (status !== "active" || lastId <= 0) {
-          return { expired: false, status, lastXid, lastId };
-        }
-
-        const meta = await run(
-          tx,
-          db
-            .selectFrom("meta")
-            .select((eb) => [
-              eb.cast<string>("purged_xid", "text").as("purged_xid"),
-              "purged_id",
+              "c.status",
+              eb.cast<string>("c.last_xid", "text").as("last_xid"),
+              "c.last_id",
+              eb.cast<string | null>("m.purged_xid", "text").as("purged_xid"),
+              "m.purged_id",
               eb
                 .and([
-                  eb("purged_id", ">", 0),
-                  eb(
-                    position(lastXid, lastId),
-                    "<",
-                    eb.refTuple("purged_xid", "purged_id"),
-                  ),
+                  eb("c.status", "=", "active"),
+                  eb("c.last_id", ">", 0),
+                  eb("m.purged_id", ">", 0),
+                  sql<boolean>`("c"."last_xid", "c"."last_id") < ("m"."purged_xid", "m"."purged_id")`,
                 ])
                 .as("is_behind_purged"),
             ])
-            .where("singleton", "=", true),
+            .where("c.name", "=", consumerName)
+            .forUpdate("c"),
         );
+        const row = checked.rows[0];
+        if (!row) return null;
 
-        const expired = Boolean(meta.rows[0]?.is_behind_purged);
-        let targetXid = meta.rows[0]?.purged_xid ?? "0";
-        let targetId = Number(meta.rows[0]?.purged_id ?? 0);
-
-        if (!expired) {
+        const status = row.status as TopicConsumerStatus;
+        const lastXid = row.last_xid;
+        const lastId = Number(row.last_id);
+        if (!row.is_behind_purged) {
           return { expired: false, status, lastXid, lastId };
         }
+
+        let targetXid = row.purged_xid ?? "0";
+        let targetId = Number(row.purged_id ?? 0);
 
         // Resume just before the oldest surviving record, or at the purge
         // watermark when that is further along.
@@ -629,9 +337,24 @@ export function topicMethods<TRaw>(
             .orderBy("r.id", "asc")
             .limit(limitPlusOne),
         )
-        .selectFrom("ceiling as c")
+        .with("held", (qb) =>
+          qb.selectNoFrom((eb) =>
+            eb
+              .exists(
+                eb
+                  .selectFrom(["records", "snap"])
+                  .select(eb.lit(1).as("one"))
+                  .whereRef("xid", ">=", "snap.xmin")
+                  .where((wb) => wb(wb.refTuple("xid", "id"), ">", after)),
+              )
+              .as("held_back"),
+          ),
+        )
+        .selectFrom("held as h")
+        .leftJoin("ceiling as c", (join) => join.onTrue())
         .leftJoin("matched as m", (join) => join.onTrue())
         .select([
+          "h.held_back",
           "c.max_xid as ceiling_xid",
           "c.max_id as ceiling_id",
           "m.xid",
@@ -645,25 +368,14 @@ export function topicMethods<TRaw>(
         .orderBy("m.id", (ob) => ob.asc().nullsLast());
 
       const res = await run(ctx.transport, query);
-
-      // Records this snapshot sees committed at or past its xmin wait on an
-      // older, still-open transaction.
-      const heldBackQuery = topicDb(ctx, input.topicName)
-        .selectFrom("records")
-        .select(sql<number>`1`.as("held"))
-        .where(sql<boolean>`xid >= pg_snapshot_xmin(pg_current_snapshot())`)
-        .where((eb) => eb(eb.refTuple("xid", "id"), ">", after))
-        .limit(1);
-      const heldBack = async () =>
-        (await run(ctx.transport, heldBackQuery)).rows.length > 0;
-
-      if (res.rows.length === 0) {
+      const first = res.rows[0];
+      if (!first || first.ceiling_xid === null) {
         return {
           records: [],
           ceilingXid: null,
           ceilingId: null,
           reachedCeiling: true,
-          heldBack: await heldBack(),
+          heldBack: Boolean(first?.held_back),
         };
       }
 
@@ -684,33 +396,61 @@ export function topicMethods<TRaw>(
       const hasMore = matched.length > input.limit;
       return {
         records: hasMore ? matched.slice(0, input.limit) : matched,
-        ceilingXid: res.rows[0]!.ceiling_xid,
-        ceilingId: Number(res.rows[0]!.ceiling_id),
+        ceilingXid: first.ceiling_xid,
+        ceilingId: Number(first.ceiling_id),
         reachedCeiling: !hasMore,
-        heldBack: hasMore ? false : await heldBack(),
+        heldBack: hasMore ? false : Boolean(first.held_back),
       };
     },
 
     /** Advance an active consumer's cursor; it never moves backwards. */
     async commitTopicConsumerCursor(topicName, consumerName, xid, id, succeededAttempt) {
       const db = topicDb(ctx, topicName);
-      if (succeededAttempt !== null) {
-        await run(
+      if (succeededAttempt === null) {
+        const res = await run(
           ctx.transport,
-          endLatestAttempt(db, consumerName, { status: "succeeded" }, succeededAttempt),
+          db
+            .updateTable("consumers")
+            .set({ last_xid: xid8(xid), last_id: id, updated_at: now })
+            .where("name", "=", consumerName)
+            .where("status", "=", "active")
+            .where((eb) =>
+              eb(position(xid, id), ">=", eb.refTuple("last_xid", "last_id")),
+            )
+            .returning("name"),
         );
+        return res.rowCount > 0;
       }
+
       const res = await run(
         ctx.transport,
         db
-          .updateTable("consumers")
-          .set({ last_xid: xid8(xid), last_id: id, updated_at: now })
-          .where("name", "=", consumerName)
-          .where("status", "=", "active")
-          .where((eb) =>
-            eb(position(xid, id), ">=", eb.refTuple("last_xid", "last_id")),
+          .with("advanced", (qb) =>
+            qb
+              .updateTable("consumers")
+              .set({ last_xid: xid8(xid), last_id: id, updated_at: now })
+              .where("name", "=", consumerName)
+              .where("status", "=", "active")
+              .where((eb) =>
+                eb(position(xid, id), ">=", eb.refTuple("last_xid", "last_id")),
+              )
+              .returning(["name", "attempt_id", "attempt_number"]),
           )
-          .returning("name"),
+          .with("ended_attempt", (qb) =>
+            qb
+              .updateTable("attempts")
+              .set(topicAttemptEndingColumns({ status: "succeeded" }))
+              .where("id", "in", (eb) =>
+                eb
+                  .selectFrom("advanced")
+                  .select("attempt_id")
+                  .where("attempt_id", "is not", null)
+                  .where("attempt_number", "=", succeededAttempt),
+              )
+              .where("status", "=", "running"),
+          )
+          .selectFrom("advanced")
+          .select("name"),
       );
       return res.rowCount > 0;
     },
@@ -723,49 +463,132 @@ export function topicMethods<TRaw>(
      */
     async startTopicConsumerAttempt(input) {
       const db = topicDb(ctx, input.topicName);
+      const maxAttempts = input.limits.maxAttempts;
+      const totalTimeoutMs =
+        input.limits.totalTimeoutSeconds === null
+          ? null
+          : input.limits.totalTimeoutSeconds * 1000;
+
       return ctx.transport.transaction(async (_raw, tx) => {
-        const found = await run(
+        const res = await run(
           tx,
           db
-            .selectFrom("consumers")
-            .select((eb) => [
-              eb
-                .and([
-                  eb("attempt_from_xid", "=", xid8(input.fromXid)),
-                  eb("attempt_from_id", "=", input.fromId),
+            .with("cur", (qb) =>
+              qb
+                .selectFrom("consumers")
+                .select((eb) => [
+                  "name",
+                  "attempt_id",
+                  eb
+                    .and([
+                      eb("attempt_from_xid", "=", xid8(input.fromXid)),
+                      eb("attempt_from_id", "=", input.fromId),
+                    ])
+                    .as("same_position"),
+                  "attempt_number",
+                  now.as("db_now"),
+                  sql<number>`coalesce(extract(epoch from now() - first_attempt_at) * 1000, 0)`.as(
+                    "raw_elapsed_ms",
+                  ),
                 ])
-                .as("same_position"),
-              "attempt_number",
-              now.as("now"),
-              sql<number>`extract(epoch from now() - first_attempt_at) * 1000`.as(
-                "elapsed_ms",
-              ),
-            ])
-            .where("name", "=", input.consumerName)
-            .forUpdate(),
+                .where("name", "=", input.consumerName)
+                .forUpdate(),
+            )
+            .with("decision", (qb) =>
+              qb.selectFrom("cur").select([
+                "name",
+                "attempt_id",
+                "same_position",
+                "db_now",
+                sql<number>`case when same_position then attempt_number else 0 end`.as(
+                  "attempts_so_far",
+                ),
+                sql<number>`case when same_position then raw_elapsed_ms else 0 end`.as(
+                  "elapsed_ms",
+                ),
+                sql<boolean>`(
+                  same_position and attempt_number >= 1 and (
+                    (${maxAttempts}::int is not null and attempt_number >= ${maxAttempts}::int)
+                    or (${totalTimeoutMs}::double precision is not null and raw_elapsed_ms >= ${totalTimeoutMs}::double precision)
+                  )
+                )`.as("exhausted"),
+              ]),
+            )
+            .with("abandoned", (qb) =>
+              qb
+                .updateTable("attempts")
+                .set(
+                  topicAttemptEndingColumns({
+                    status: "interrupted",
+                    interruption: "worker_lost",
+                  }),
+                )
+                .where("id", "in", (eb) =>
+                  eb
+                    .selectFrom("decision")
+                    .select("attempt_id")
+                    .where("attempt_id", "is not", null),
+                )
+                .where("status", "=", "running"),
+            )
+            .with("inserted", (qb) =>
+              qb
+                .insertInto("attempts")
+                .columns([
+                  "consumer_name",
+                  "from_xid",
+                  "from_id",
+                  "to_xid",
+                  "to_id",
+                  "attempt_number",
+                  "status",
+                  "started_at",
+                ])
+                .expression((eb) =>
+                  eb
+                    .selectFrom("decision")
+                    .select([
+                      "name as consumer_name",
+                      xid8(input.fromXid).as("from_xid"),
+                      eb.val(input.fromId).as("from_id"),
+                      xid8(input.toXid).as("to_xid"),
+                      eb.val(input.toId).as("to_id"),
+                      sql<number>`attempts_so_far + 1`.as("attempt_number"),
+                      eb.val("running").as("status"),
+                      now.as("started_at"),
+                    ])
+                    .where("exhausted", "=", false),
+                )
+                .returning(["id", "attempt_number"]),
+            )
+            .with("updated", (qb) =>
+              qb
+                .updateTable("consumers as c")
+                .from(["decision as d", "inserted as i"])
+                .set((eb) => ({
+                  attempt_from_xid: xid8(input.fromXid),
+                  attempt_from_id: input.fromId,
+                  attempt_to_xid: xid8(input.toXid),
+                  attempt_to_id: input.toId,
+                  attempt_number: eb.ref("i.attempt_number"),
+                  first_attempt_at: sql<Date>`case when d.same_position then coalesce(c.first_attempt_at, now()) else now() end`,
+                  attempt_id: eb.ref("i.id"),
+                }))
+                .whereRef("c.name", "=", "d.name"),
+            )
+            .selectFrom("decision as d")
+            .leftJoin("inserted as i", (join) => join.onTrue())
+            .select([
+              "d.exhausted",
+              "d.db_now",
+              "d.elapsed_ms",
+              "i.attempt_number",
+            ]),
         );
-        const consumer = found.rows[0];
-        if (!consumer) return null;
 
-        // An attempt still running was abandoned by a worker that stopped
-        // without recording an outcome.
-        await run(
-          tx,
-          endLatestAttempt(db, input.consumerName, {
-            status: "interrupted",
-            interruption: "worker_lost",
-          }),
-        );
-
-        const samePosition = consumer.same_position === true;
-        const attemptsSoFar = samePosition ? Number(consumer.attempt_number) : 0;
-        const elapsedMs = samePosition ? Number(consumer.elapsed_ms ?? 0) : 0;
-        const { maxAttempts, totalTimeoutSeconds } = input.limits;
-        const exhausted =
-          attemptsSoFar >= 1 &&
-          ((maxAttempts !== null && attemptsSoFar >= maxAttempts) ||
-            (totalTimeoutSeconds !== null && elapsedMs >= totalTimeoutSeconds * 1000));
-        if (exhausted) {
+        const row = res.rows[0];
+        if (!row) return null;
+        if (row.exhausted) {
           await run(
             tx,
             input.onRetriesExhausted === "skip"
@@ -784,46 +607,11 @@ export function topicMethods<TRaw>(
           );
           return { kind: "exhausted", disposition: input.onRetriesExhausted };
         }
-
-        const attemptNumber = attemptsSoFar + 1;
-        const inserted = await run(
-          tx,
-          db
-            .insertInto("attempts")
-            .values({
-              consumer_name: input.consumerName,
-              from_xid: xid8(input.fromXid),
-              from_id: input.fromId,
-              to_xid: xid8(input.toXid),
-              to_id: input.toId,
-              attempt_number: attemptNumber,
-              status: "running",
-              started_at: now,
-            })
-            .returning("id"),
-        );
-        await run(
-          tx,
-          db
-            .updateTable("consumers")
-            .set((eb) => ({
-              attempt_from_xid: xid8(input.fromXid),
-              attempt_from_id: input.fromId,
-              attempt_to_xid: xid8(input.toXid),
-              attempt_to_id: input.toId,
-              attempt_number: attemptNumber,
-              first_attempt_at: samePosition
-                ? eb.fn.coalesce("first_attempt_at", now)
-                : now,
-              attempt_id: inserted.rows[0]!.id,
-            }))
-            .where("name", "=", input.consumerName),
-        );
         return {
           kind: "started",
-          attemptNumber,
-          startedAt: toDate(consumer.now),
-          elapsedMs,
+          attemptNumber: Number(row.attempt_number),
+          startedAt: toDate(row.db_now),
+          elapsedMs: Number(row.elapsed_ms),
         };
       });
     },
@@ -930,19 +718,55 @@ export function topicMethods<TRaw>(
     async applyTopicConsumerInbox(topicName, consumerName) {
       const db = topicDb(ctx, topicName);
       return ctx.transport.transaction(async (_raw, tx) => {
-        if (!(await lockConsumer(tx, db, consumerName))) return null;
-        const signals = await takeConsumerSignals(tx, db, consumerName);
+        const res = await run(
+          tx,
+          db
+            .with("locked", (qb) =>
+              qb
+                .selectFrom("consumers")
+                .select(consumerStateColumns)
+                .where("name", "=", consumerName)
+                .forUpdate(),
+            )
+            .with("taken", (qb) =>
+              qb
+                .deleteFrom("inbox")
+                .where("consumer_name", "in", (eb) =>
+                  eb.selectFrom("locked").select("name"),
+                )
+                .returning(["seq", "kind"]),
+            )
+            .with("sig_list", (qb) =>
+              qb
+                .selectFrom("taken")
+                .select(
+                  sql<
+                    readonly ConsumerSignal[] | null
+                  >`jsonb_agg(kind ORDER BY seq ASC)`.as("signals"),
+                ),
+            )
+            .selectFrom("locked as l")
+            .leftJoin("sig_list as s", (join) => join.onTrue())
+            .selectAll("l")
+            .select("s.signals"),
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        const signals = row.signals ?? [];
+        if (signals.length === 0) {
+          return toConsumerState(row);
+        }
         if (!(await applyConsumerSignals(ctx, tx, topicName, consumerName, signals))) {
           return null;
         }
-        const res = await run(
+        const refreshed = await run(
           tx,
           db
             .selectFrom("consumers")
             .select(consumerStateColumns)
             .where("name", "=", consumerName),
         );
-        return res.rows[0] ? toConsumerState(res.rows[0]) : null;
+        return refreshed.rows[0] ? toConsumerState(refreshed.rows[0]) : null;
       });
     },
 
