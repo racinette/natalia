@@ -56,6 +56,64 @@ const MAX_CONNECTION_RETRIES = 3;
 /** How long to wait for a lost connection's last transaction to end. */
 const XACT_STATUS_WAIT_MS = 10_000;
 
+/** Maximum distinct SQL strings promoted to named prepared statements per scope. */
+const MAX_PREPARED_STATEMENTS = 256;
+
+/** Maximum distinct SQL strings tracked for two-hit promotion. */
+const MAX_SEEN_STATEMENTS = 1024;
+
+/** Single query/DML statements eligible for server-side prepared statements. */
+const PREPARABLE_SQL = /^\s*(?:select|with|insert|update|delete)\b/i;
+
+const XID_QUERY = {
+  name: "nt_xid",
+  text: "SELECT pg_current_xact_id_if_assigned()::text AS xid",
+} as const;
+
+interface QueryConfig {
+  readonly name?: string;
+  readonly text: string;
+  readonly values?: unknown[];
+}
+
+interface Queryable {
+  query(
+    text: string | QueryConfig,
+    values?: unknown[],
+  ): Promise<{ rows: unknown[]; rowCount: number | null }>;
+}
+
+/**
+ * Bounded two-hit prepared-statement registry. A SQL string is assigned a
+ * stable server-side name on its second execution (up to
+ * `MAX_PREPARED_STATEMENTS`), so one-off queries (ad-hoc filters, DDL,
+ * virtual-clock literals) never consume session statement slots while hot
+ * queries skip parse and generic-plan overhead.
+ */
+class PreparedStatementCache {
+  private readonly prepared = new Map<string, string>();
+  private readonly seen = new Set<string>();
+  private nextId = 0;
+
+  constructor(private readonly prefix: string) {}
+
+  nameFor(sql: string): string | undefined {
+    const existing = this.prepared.get(sql);
+    if (existing !== undefined) return existing;
+    if (this.prepared.size >= MAX_PREPARED_STATEMENTS) return undefined;
+    if (sql.includes(";") || !PREPARABLE_SQL.test(sql)) return undefined;
+    if (!this.seen.has(sql)) {
+      if (this.seen.size >= MAX_SEEN_STATEMENTS) this.seen.clear();
+      this.seen.add(sql);
+      return undefined;
+    }
+    this.seen.delete(sql);
+    const name = `${this.prefix}_${++this.nextId}`;
+    this.prepared.set(sql, name);
+    return name;
+  }
+}
+
 /**
  * Whether `err` means the connection was lost: a connection exception, the
  * server ending the session (shutdown, termination, a session timeout), or
@@ -108,16 +166,23 @@ function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
 }
 
-function pgExecutor(client: {
-  query(text: string, values?: unknown[]): Promise<{ rows: unknown[]; rowCount: number | null }>;
-}): SqlExecutor {
+function pgExecutor(
+  client: Queryable,
+  prepared?: PreparedStatementCache,
+): SqlExecutor {
   return {
     async query<TRow = Record<string, unknown>>(
       sql: string,
       params?: readonly unknown[],
     ): Promise<SqlQueryResult<TRow>> {
+      const name = prepared?.nameFor(sql);
+      const values = params && params.length > 0 ? [...params] : undefined;
       const res = await reportingMissingSchema(() =>
-        params && params.length > 0 ? client.query(sql, [...params]) : client.query(sql),
+        name
+          ? client.query({ name, text: sql, values })
+          : values
+            ? client.query(sql, values)
+            : client.query(sql),
       );
       return { rows: res.rows as TRow[], rowCount: res.rowCount ?? res.rows.length };
     },
@@ -165,9 +230,11 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
       ? { connectionString: options.connection }
       : options.connection;
   let operatorPool: Pool | null = null;
+  let operatorPrepared = new PreparedStatementCache("nt_r");
   const operator = (): Pool => {
     if (closed) throw new Error("The transport is closed");
     if (!operatorPool) {
+      operatorPrepared = new PreparedStatementCache("nt_r");
       const { options: serverOptions, ...rest } = options.operator ?? {};
       operatorPool = new Pool({
         ...connectionConfig,
@@ -199,8 +266,15 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
   let draining = false;
   let closed = false;
 
-  let connection: { client: ClientBase; end(err?: Error): Promise<void> } | null = null;
-  let connecting: Promise<ClientBase> | null = null;
+  let connection: {
+    client: ClientBase;
+    prepared: PreparedStatementCache;
+    end(err?: Error): Promise<void>;
+  } | null = null;
+  let connecting: Promise<{
+    client: ClientBase;
+    prepared: PreparedStatementCache;
+  }> | null = null;
   /** The connection was lost with listeners on it: notifications may be gone. */
   let lostWhileListening = false;
   let reconnectTimer: NodeJS.Timeout | null = null;
@@ -220,10 +294,19 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
     reconnectTimer.unref();
   };
 
-  const connect = (): Promise<ClientBase> => {
-    if (connection) return Promise.resolve(connection.client);
+  const connect = (): Promise<{
+    client: ClientBase;
+    prepared: PreparedStatementCache;
+  }> => {
+    if (connection) {
+      return Promise.resolve({
+        client: connection.client,
+        prepared: connection.prepared,
+      });
+    }
     connecting ??= (async () => {
       const client = new Client(connectionConfig);
+      const prepared = new PreparedStatementCache("nt_d");
       // An unhandled "error" would crash the process.
       client.on("error", () => undefined);
       await client.connect().catch(async (err: unknown) => {
@@ -277,10 +360,13 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         fence.unref();
       };
       const originalQuery = client.query.bind(client) as (
-        text: string,
+        text: string | QueryConfig,
         values?: unknown[],
       ) => Promise<{ rows: unknown[]; rowCount: number | null }>;
-      const timedQuery = async (text: string, values?: unknown[]) => {
+      const timedQuery = async (
+        text: string | QueryConfig,
+        values?: unknown[],
+      ) => {
         const sentAt = Date.now();
         lastActivityAt = sentAt;
         const res = await originalQuery(text, values);
@@ -303,7 +389,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         throw new Error("The connection ended while it was being set up");
       }
 
-      connection = { client, end };
+      connection = { client, prepared, end };
       reconnectDelayMs = RECONNECT_MIN_MS;
       // Only a quiet connection needs a heartbeat: any statement is one.
       heartbeat = setInterval(() => {
@@ -318,7 +404,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
           for (const callback of [...subs]) callback("");
         }
       }
-      return client;
+      return { client, prepared };
     })().finally(() => {
       connecting = null;
     });
@@ -358,8 +444,12 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
    * Run `batch` on `client`: transactional operations together in one
    * transaction, anything else alone.
    */
-  const runBatch = async (client: ClientBase, batch: Operation[]): Promise<void> => {
-    const exec = pgExecutor(client);
+  const runBatch = async (
+    client: ClientBase,
+    prepared: PreparedStatementCache,
+    batch: Operation[],
+  ): Promise<void> => {
+    const exec = pgExecutor(client, prepared);
     if (!batch[0]!.transactional) {
       const op = batch[0]!;
       try {
@@ -392,9 +482,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
       }
       // A batch that wrote has a transaction id: if the connection is lost
       // while committing, the id tells whether the commit happened.
-      const res = await client.query<{ xid: string | null }>(
-        "SELECT pg_current_xact_id_if_assigned()::text AS xid",
-      );
+      const res = await client.query<{ xid: string | null }>(XID_QUERY);
       xid = res.rows[0]?.xid ?? null;
       commitSent = true;
       await client.query("COMMIT");
@@ -466,8 +554,11 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
       let losses = 0;
       while (queue.length > 0 || inDoubt.length > 0) {
         let client: ClientBase | null = null;
+        let prepared: PreparedStatementCache;
         try {
-          client = await connect();
+          const active = await connect();
+          client = active.client;
+          prepared = active.prepared;
           await resolveInDoubt(client);
         } catch (err) {
           if (client !== null && isConnectionLoss(err)) {
@@ -489,7 +580,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
           head.transactional && !head.alone
             ? takeWhile(queue, (op) => op.transactional && !op.alone, MAX_BATCH)
             : queue.splice(0, 1);
-        await runBatch(client, batch);
+        await runBatch(client, prepared, batch);
       }
     } finally {
       draining = false;
@@ -550,7 +641,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
 
     reader: {
       async query<TRow = Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
-        return pgExecutor(operator()).query<TRow>(sql, params);
+        return pgExecutor(operator(), operatorPrepared).query<TRow>(sql, params);
       },
       async execMulti(sql: string) {
         await operator().query(sql);

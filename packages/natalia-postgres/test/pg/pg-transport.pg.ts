@@ -232,4 +232,50 @@ describe("pg transport: one connection, committed in batches", () => {
       await admin.end();
     }
   });
+
+  it("prepares repeated hot queries on the second execution without preparing one-off queries", async () => {
+    const admin = new Pool({ connectionString: CONNECTION_STRING });
+    const transport = createPgTransport({
+      connection: CONNECTION_STRING,
+      operator: { max: 1 },
+    });
+    try {
+      const hotDriverSql = "SELECT $1::int + 10 AS v";
+      const oneOffDriverSql = "SELECT $1::int + 99 AS v";
+      assert.deepEqual((await transport.query<{ v: number }>(oneOffDriverSql, [1])).rows, [{ v: 100 }]);
+      assert.deepEqual((await transport.query<{ v: number }>(hotDriverSql, [1])).rows, [{ v: 11 }]);
+      assert.deepEqual((await transport.query<{ v: number }>(hotDriverSql, [2])).rows, [{ v: 12 }]);
+      const driverPrepared = await transport.query<{ name: string; statement: string }>(
+        "SELECT name, statement FROM pg_prepared_statements WHERE name LIKE 'nt_%'",
+      );
+      assert.ok(
+        driverPrepared.rows.some((r) => r.statement === hotDriverSql),
+        "expected hot driver query to be prepared after second execution",
+      );
+      assert.ok(
+        !driverPrepared.rows.some((r) => r.statement === oneOffDriverSql),
+        "expected one-off driver query not to be prepared",
+      );
+
+      const hotReadSql = "SELECT $1::int * 2 AS v";
+      const oneOffReadSql = "SELECT $1::int * 3 AS v";
+      assert.deepEqual((await transport.reader.query<{ v: number }>(oneOffReadSql, [2])).rows, [{ v: 6 }]);
+      assert.deepEqual((await transport.reader.query<{ v: number }>(hotReadSql, [2])).rows, [{ v: 4 }]);
+      assert.deepEqual((await transport.reader.query<{ v: number }>(hotReadSql, [3])).rows, [{ v: 6 }]);
+      const readPrepared = await transport.reader.query<{ name: string; statement: string }>(
+        "SELECT name, statement FROM pg_prepared_statements WHERE name LIKE 'nt_r_%'",
+      );
+      assert.ok(
+        readPrepared.rows.some((r) => r.statement === hotReadSql),
+        "expected hot reader query to be prepared after second execution",
+      );
+      assert.ok(
+        !readPrepared.rows.some((r) => r.statement === oneOffReadSql),
+        "expected one-off reader query not to be prepared",
+      );
+    } finally {
+      await transport.close();
+      await admin.end();
+    }
+  });
 });
