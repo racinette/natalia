@@ -34,7 +34,7 @@ import {
   type CompSignal,
   type RequestCompRecord,
   type RequestTables,
-} from "./requests";
+} from "./request-tables";
 import {
   MEMORY_CHANNELS,
   countRows,
