@@ -55,15 +55,6 @@ function createRequestError(
   return new RequestHandlerDeclaredError(code, message, details, manual);
 }
 
-export function buildRequestErrorFactories(
-  contextLabel: string,
-  errorDefs: Readonly<Record<string, unknown>> | undefined,
-): Record<string, (...args: unknown[]) => RequestHandlerDeclaredError> {
-  return compileDeclaredErrors(contextLabel, errorDefs).buildFactories(
-    createRequestError,
-  );
-}
-
 function resolveRequestFailure(params: {
   readonly err: unknown;
   readonly registry: DeclaredErrorRegistry;

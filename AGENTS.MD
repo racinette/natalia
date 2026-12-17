@@ -60,6 +60,9 @@ Natalia is a type-safe durable workflow engine implemented as a pnpm TypeScript 
     ├─ scripts/                       Repository developer and test-runner
     │                                 scripts
     │  │
+    │  ├─ mutate.ts                   AST-based in-memory mutation testing
+    │  │                              runner for core state machines
+    │  │
     │  ├─ smoke-pack.mjs              packs workspace tarballs and smoke-tests
     │  │                              ESM, CJS, and strict TypeScript consumers
     │  │
@@ -131,6 +134,10 @@ Document a single Natalia primitive standalone (for example steps, requests, que
 Reference implementation: docs/primitives/steps.md
 
 ## `scripts/` — Repository developer and test-runner scripts
+
+### `mutate.ts` — AST-based in-memory mutation testing runner for core state machines
+
+Invoked via `pnpm mutate <source-file.ts> --test <test-file.ts> ...`. Mutates TypeScript AST operators, boolean literals, and branch conditions in memory via a Node preload hook (never touching workspace files on disk) and reports surviving mutants.
 
 ### `smoke-pack.mjs` — packs workspace tarballs and smoke-tests ESM, CJS, and strict TypeScript consumers
 

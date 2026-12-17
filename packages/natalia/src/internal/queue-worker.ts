@@ -25,22 +25,6 @@ const DEFAULT_MAX_CONCURRENT = 10;
 const DEFAULT_BACKOFF_RATE = 2;
 const DEFAULT_MAX_RETRY_INTERVAL_SECONDS = 300;
 
-export function buildQueueErrorFactories(
-  queueName: string,
-  errorDefs: Readonly<Record<string, unknown>> | undefined,
-): Record<string, (...args: unknown[]) => QueueHandlerDeclaredError> {
-  return compileDeclaredErrors(queueName, errorDefs).buildFactories(
-    (code, message, details, opts) => {
-      const deadLetter = Boolean(
-        opts &&
-          typeof opts === "object" &&
-          (opts as { deadLetter?: boolean }).deadLetter,
-      );
-      return new QueueHandlerDeclaredError(code, message, details, deadLetter);
-    },
-  );
-}
-
 export interface RunningQueueWorker {
   readonly unsubscribe: () => void;
   readonly stop: () => Promise<void>;

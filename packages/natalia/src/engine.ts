@@ -120,6 +120,7 @@ interface ActiveRun {
   readonly abort: AbortController;
   readonly sigtermAbort: AbortController;
   readonly compSkipAborts: Map<string, AbortController>;
+  readonly inboxWake: WakeSignal;
 }
 
 function raceWithAbortSignal(
@@ -224,35 +225,58 @@ export class WorkflowEngine<
       // tracking them: applied once the run registers.
       const inboxBeforeRun = new Map<string, number>();
       const inFlightInboxes = new Set<Promise<void>>();
+      const inboxWorkers = new Set<string>();
 
       const spawnApplyInbox = (workflowId: string): void => {
         const run = activeRuns.get(workflowId);
         if (!run) return;
-        const p = backend
-          .applyWorkflowInbox(run.definitionName, workflowId, run.leaseEpoch)
-          .then((signals) => {
+        run.inboxWake.notify();
+        if (inboxWorkers.has(workflowId)) return;
+        inboxWorkers.add(workflowId);
+        const p = (async () => {
+          let errorDelayMs = 0;
+          while (!this.isShutdown && !run.inboxWake.closed) {
             const current = activeRuns.get(workflowId);
-            if (!current) return;
-            for (const signal of signals) {
-              if (signal.kind === "sigterm") current.sigtermAbort.abort();
-              else if (signal.kind === "sigkill") current.abort.abort();
-              else current.compSkipAborts.get(signal.compId)?.abort();
-            }
-          })
-          .catch((err) => {
-            if (!this.isShutdown) {
-              this.config.logger?.error("Applying a workflow inbox failed", {
+            if (current !== run) break;
+            const beforeAttempt = run.inboxWake.version;
+            try {
+              const signals = await backend.applyWorkflowInbox(
+                run.definitionName,
                 workflowId,
-                error: err,
+                run.leaseEpoch,
+              );
+              if (activeRuns.get(workflowId) === run) {
+                for (const signal of signals) {
+                  if (signal.kind === "sigterm") run.sigtermAbort.abort();
+                  else if (signal.kind === "sigkill") run.abort.abort();
+                  else run.compSkipAborts.get(signal.compId)?.abort();
+                }
+              }
+              errorDelayMs = 0;
+              if (run.inboxWake.version === beforeAttempt) break;
+            } catch (err) {
+              if (!this.isShutdown) {
+                this.config.logger?.error("Applying a workflow inbox failed", {
+                  workflowId,
+                  error: err,
+                });
+              }
+              errorDelayMs = nextTransientErrorDelayMs(errorDelayMs);
+              const waited = await run.inboxWake.waitSince(beforeAttempt, {
+                delayMs: errorDelayMs,
+                clock: backend.clock,
+                signal: run.abort.signal,
               });
+              if (waited === "aborted" || waited === "closed") break;
             }
-          })
-          .finally(() => {
-            inFlightInboxes.delete(p);
-            // Its row lock can cause a concurrent claim to skip a newly freed
-            // workflow; wake the loop to look again.
-            wake.notify();
-          });
+          }
+        })().finally(() => {
+          inboxWorkers.delete(workflowId);
+          inFlightInboxes.delete(p);
+          // Its row lock can cause a concurrent claim to skip a newly freed
+          // workflow; wake the loop to look again.
+          wake.notify();
+        });
         inFlightInboxes.add(p);
       };
 
@@ -458,6 +482,7 @@ export class WorkflowEngine<
               const runAbort = new AbortController();
               const runSigtermAbort = new AbortController();
               const compSkipAborts = new Map<string, AbortController>();
+              const runInboxWake = createWakeSignal();
               const onEngineStop = () =>
                 runAbort.abort(new EngineShutdownError());
               this.stopAbort.signal.addEventListener("abort", onEngineStop, {
@@ -496,6 +521,7 @@ export class WorkflowEngine<
                     "abort",
                     onEngineStop,
                   );
+                  runInboxWake.close();
                   activeRuns.delete(snapshot.id);
                   wake.notify();
                 });
@@ -507,6 +533,7 @@ export class WorkflowEngine<
                 abort: runAbort,
                 sigtermAbort: runSigtermAbort,
                 compSkipAborts,
+                inboxWake: runInboxWake,
               });
               if (inboxBeforeRun.delete(snapshot.id)) {
                 spawnApplyInbox(snapshot.id);

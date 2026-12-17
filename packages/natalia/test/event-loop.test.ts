@@ -1,15 +1,25 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { z } from "zod";
-import { WorkflowEngine, defineWorkflow } from "../src";
+import { WorkflowEngine, defineStep, defineWorkflow } from "../src";
 import { VirtualClock } from "../src/internal/clock";
 import { compileDeclaredErrors } from "../src/internal/declared-errors";
+import { EngineShutdownError } from "../src/internal/errors";
 import {
   createWakeSignal,
   dueTargetMonotonicMs,
   earliestDate,
+  earliestNumber,
+  nextTransientErrorDelayMs,
   remainingDelayMs,
+  TRANSIENT_ERROR_MAX_DELAY_MS,
+  TRANSIENT_ERROR_MIN_DELAY_MS,
 } from "../src/internal/event-loop";
+import {
+  STORAGE_BACKEND_SYMBOL,
+  getStorageBackend,
+  type EngineWakeupEvent,
+} from "../src/internal/storage-backend";
 import { createMemoryDriver } from "../src/testing";
 import { QueueHandlerDeclaredError } from "../src/types/results";
 
@@ -60,6 +70,32 @@ describe("WakeSignal", () => {
     assert.equal(targetMs, 3_500);
     assert.equal(remainingDelayMs(targetMs, clock), 2_500);
 
+    // Earlier due time comes first, later comes second: must pick the earliest.
+    const earlierTarget = dueTargetMonotonicMs(
+      [
+        { dueAt: new Date(62_000), now: new Date(61_000) },
+        { dueAt: new Date(69_000), now: new Date(61_000) },
+      ],
+      clock.monotonicNow(),
+    );
+    assert.equal(earlierTarget, 2_000);
+    assert.equal(remainingDelayMs(null, clock), null);
+
+    // Real (non-virtual) clock clamps non-positive remaining delay to 1ms and rounds up.
+    const fakeRealClock = {
+      isVirtual: false,
+      now: () => 1_000,
+      date: () => new Date(1_000),
+      monotonicNow: () => 5_000,
+      ready: async () => undefined,
+      setTimeout: () => ({ cancel() {}, unref() {} }),
+    };
+    assert.equal(remainingDelayMs(5_000, fakeRealClock), 1);
+    assert.equal(remainingDelayMs(4_500, fakeRealClock), 1);
+    assert.equal(remainingDelayMs(5_000.2, fakeRealClock), 1);
+    assert.equal(remainingDelayMs(5_120.4, fakeRealClock), 121);
+    assert.equal(remainingDelayMs(900, clock), 0);
+
     const wake = createWakeSignal();
     const waiting = wake.waitSince(wake.version, {
       delayMs: remainingDelayMs(targetMs, clock),
@@ -71,11 +107,66 @@ describe("WakeSignal", () => {
     wake.close();
   });
 
-  it("earliestDate returns the earliest non-null Date", () => {
+  it("earliestDate, earliestNumber, and nextTransientErrorDelayMs handle boundaries and backoff", () => {
     const a = new Date(2000);
     const b = new Date(1000);
     assert.equal(earliestDate([null, a, b, null]), b);
+    assert.equal(earliestDate([b, a]), b);
     assert.equal(earliestDate([null, null]), null);
+
+    assert.equal(earliestNumber([null, 500, 100, 300, null]), 100);
+    assert.equal(earliestNumber([100, 500]), 100);
+    assert.equal(earliestNumber([null, null]), null);
+
+    assert.equal(nextTransientErrorDelayMs(0), TRANSIENT_ERROR_MIN_DELAY_MS);
+    assert.equal(nextTransientErrorDelayMs(-5), TRANSIENT_ERROR_MIN_DELAY_MS);
+    assert.equal(
+      nextTransientErrorDelayMs(TRANSIENT_ERROR_MIN_DELAY_MS),
+      TRANSIENT_ERROR_MIN_DELAY_MS * 2,
+    );
+    assert.equal(
+      nextTransientErrorDelayMs(TRANSIENT_ERROR_MAX_DELAY_MS),
+      TRANSIENT_ERROR_MAX_DELAY_MS,
+    );
+  });
+
+  it("clamps far-future delays to MAX_TIMER_DELAY_MS and respects unref option", async () => {
+    let lastDelay = -1;
+    let unrefCalls = 0;
+    const spyClock = {
+      isVirtual: false,
+      now: () => 0,
+      date: () => new Date(0),
+      monotonicNow: () => 0,
+      ready: async () => undefined,
+      setTimeout(_cb: () => void, delayMs: number) {
+        lastDelay = delayMs;
+        return {
+          cancel() {},
+          unref() {
+            unrefCalls += 1;
+          },
+        };
+      },
+    };
+    const wake = createWakeSignal();
+    const p1 = wake.waitSince(wake.version, {
+      delayMs: 10_000_000_000,
+      clock: spyClock,
+    });
+    assert.equal(lastDelay, 2 ** 31 - 1);
+    assert.equal(unrefCalls, 1);
+    wake.notify();
+    assert.equal(await p1, "notified");
+
+    const p2 = wake.waitSince(wake.version, {
+      delayMs: 1_000,
+      clock: spyClock,
+      unref: false,
+    });
+    assert.equal(unrefCalls, 1);
+    wake.close();
+    assert.equal(await p2, "closed");
   });
 
   it("wakes on AbortSignal, timer due, and close", async () => {
@@ -212,5 +303,224 @@ describe("compileDeclaredErrors", () => {
     assert.equal(c3.declared, null);
     assert.equal(c3.code, null);
     assert.deepEqual(c3.details, { status: "unspecified" });
+  });
+});
+
+describe("WorkflowEngine lifecycle, concurrency cap & inbox ordering", () => {
+  it("enforces maxConcurrentExecutions, idempotent start/shutdown, shutdown({ signal }), and idle quietness", async () => {
+    const clock = new VirtualClock(10_000);
+    const baseDriver = createMemoryDriver({ clock });
+    const baseBackend = getStorageBackend(baseDriver);
+    let claimCalls = 0;
+
+    const spyBackend = new Proxy(baseBackend, {
+      get(target, prop, receiver) {
+        const val: unknown = Reflect.get(target, prop, receiver);
+        if (prop === "claimEligibleWorkflows" && typeof val === "function") {
+          return async (...args: unknown[]) => {
+            claimCalls += 1;
+            return (val as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+          };
+        }
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    }) as typeof baseBackend;
+    const driver = new Proxy(baseDriver, {
+      get(target, prop, receiver) {
+        if (prop === STORAGE_BACKEND_SYMBOL) return spyBackend;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    let activeNow = 0;
+    let maxObservedActive = 0;
+    const gates: (() => void)[] = [];
+
+    const gateStep = defineStep({
+      name: "eng-cap-step",
+      args: z.object({ id: z.string() }),
+      result: z.string(),
+      async execute({ args, signal }) {
+        activeNow += 1;
+        maxObservedActive = Math.max(maxObservedActive, activeNow);
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => reject(new Error("aborted"));
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+            gates.push(() => {
+              signal.removeEventListener("abort", onAbort);
+              resolve();
+            });
+          });
+          return args.id;
+        } finally {
+          activeNow -= 1;
+        }
+      },
+    });
+
+    const wf = defineWorkflow({
+      name: "eng-cap-wf",
+      args: z.object({ id: z.string() }),
+      metadata: z.undefined(),
+      result: z.string(),
+      identity: {
+        schema: z.object({ id: z.string() }),
+        deriveIdentity: ({ args }) => ({ id: args.id }),
+        deriveIdempotencyKey: ({ id }) => `cap:${id}`,
+      },
+      steps: { gateStep },
+      async execute(ctx) {
+        return ctx.steps.gateStep({ id: ctx.args.id });
+      },
+    });
+
+    const engine = new WorkflowEngine({
+      driver,
+      workflows: { wf },
+      maxConcurrentExecutions: 2,
+      gcIntervalSeconds: null,
+    });
+    await engine.start();
+    // Second start() is a no-op.
+    await engine.start();
+
+    // Idle engine should not spin-poll when advancing virtual time after its startup pass.
+    await clock.flushMicrotasks(20);
+    const claimsBeforeIdle = claimCalls;
+    await clock.advance(60);
+    assert.equal(claimCalls, claimsBeforeIdle);
+
+    // Start 4 concurrent workflows with maxConcurrentExecutions = 2.
+    const handles = [];
+    for (let i = 1; i <= 4; i++) {
+      const { handle } = await engine.workflows.wf.start(
+        { id: `w${i}` },
+        { metadata: undefined },
+      );
+      handles.push(handle);
+    }
+    await clock.flushMicrotasks(30);
+    assert.equal(maxObservedActive, 2);
+    assert.equal(gates.length, 2);
+
+    // Release in waves and confirm concurrency never exceeds 2.
+    while (gates.length > 0) {
+      gates.shift()!();
+      await clock.flushMicrotasks(30);
+      assert.ok(maxObservedActive <= 2);
+    }
+    for (const h of handles) {
+      const row = await h.fetchRow();
+      assert.equal(row?.status, "completed");
+    }
+
+    // shutdown() is idempotent and start() afterwards throws EngineShutdownError.
+    await engine.shutdown();
+    await engine.shutdown();
+    await assert.rejects(() => engine.start(), EngineShutdownError);
+    await driver.close();
+  });
+
+  it("shutdown({ signal }) returns early when aborted and handles pre-run inbox events", async () => {
+    const clock = new VirtualClock(10_000);
+    const baseDriver = createMemoryDriver({ clock });
+    const baseBackend = getStorageBackend(baseDriver);
+    const wakeupCbs: ((ev: EngineWakeupEvent) => void)[] = [];
+    const applyInboxIds: string[] = [];
+
+    const hookBackend = new Proxy(baseBackend, {
+      get(target, prop, receiver) {
+        const val: unknown = Reflect.get(target, prop, receiver);
+        if (prop === "subscribeEngineWakeup" && typeof val === "function") {
+          return async (cb: (ev: EngineWakeupEvent) => void) => {
+            wakeupCbs.push(cb);
+            return (val as typeof baseBackend.subscribeEngineWakeup).call(target, cb);
+          };
+        }
+        if (prop === "applyWorkflowInbox" && typeof val === "function") {
+          return async (defName: string, wfId: string, epoch: number) => {
+            applyInboxIds.push(wfId);
+            return (val as typeof baseBackend.applyWorkflowInbox).call(
+              target,
+              defName,
+              wfId,
+              epoch,
+            );
+          };
+        }
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    }) as typeof baseBackend;
+
+    const driver = new Proxy(baseDriver, {
+      get(target, prop, receiver) {
+        if (prop === STORAGE_BACKEND_SYMBOL) return hookBackend;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    let releaseUnabortable!: () => void;
+    const unabortable = defineStep({
+      name: "eng-stuck-step",
+      args: z.undefined(),
+      result: z.void(),
+      async execute() {
+        await new Promise<void>((resolve) => {
+          releaseUnabortable = resolve;
+        });
+      },
+    });
+    const wf = defineWorkflow({
+      name: "eng-inbox-wf",
+      args: z.object({ id: z.string() }),
+      metadata: z.undefined(),
+      result: z.void(),
+      identity: {
+        schema: z.object({ id: z.string() }),
+        deriveIdentity: ({ args }) => ({ id: args.id }),
+        deriveIdempotencyKey: ({ id }) => `inbox:${id}`,
+      },
+      steps: { unabortable },
+      async execute(ctx) {
+        await ctx.steps.unabortable(undefined);
+      },
+    });
+
+    const engine = new WorkflowEngine({
+      driver,
+      workflows: { wf },
+      gcIntervalSeconds: null,
+    });
+    await engine.start();
+    const emitWakeup = wakeupCbs[0];
+    assert.ok(emitWakeup);
+
+    // Emit an inbox event for a workflow BEFORE it is claimed (`inboxBeforeRun`), plus a stale one.
+    emitWakeup({ kind: "inbox", workflowId: "stale-never-claimed" });
+    await clock.advance(35); // past INBOX_BEFORE_RUN_TTL_MS (30s)
+
+    const { handle } = await engine.workflows.wf.start(
+      { id: "pre-inbox" },
+      { metadata: undefined },
+    );
+    const row = await handle.fetchRow({ fields: { id: true } });
+    assert.ok(row?.id);
+    emitWakeup({ kind: "inbox", workflowId: row.id });
+    await clock.flushMicrotasks(30);
+    assert.ok(applyInboxIds.includes(row.id));
+
+    // shutdown({ signal }) returns promptly when signal aborts even if a step ignores abort.
+    const ac = new AbortController();
+    const shutdownPromise = engine.shutdown({ signal: ac.signal });
+    ac.abort();
+    await shutdownPromise;
+    releaseUnabortable();
+    await clock.flushMicrotasks(20);
+    await driver.close();
   });
 });

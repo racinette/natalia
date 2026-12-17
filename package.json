@@ -12,6 +12,7 @@
     "espalier:check": "espalier build --check",
     "espalier:lint": "espalier lint",
     "espalier:test": "node --test \"espalier/tests/**/*.test.mjs\"",
+    "mutate": "tsx scripts/mutate.ts",
     "smoke:pack": "node scripts/smoke-pack.mjs"
   },
   "packageManager": "pnpm@10.12.4",

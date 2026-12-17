@@ -46,15 +46,6 @@ function createTopicError(
   return new TopicHandlerDeclaredError(code, message, details, action);
 }
 
-export function buildTopicErrorFactories(
-  contextLabel: string,
-  errorDefs: Readonly<Record<string, unknown>> | undefined,
-): Record<string, (...args: unknown[]) => TopicHandlerDeclaredError> {
-  return compileDeclaredErrors(contextLabel, errorDefs).buildFactories(
-    createTopicError,
-  );
-}
-
 function sleepAbortable(
   clock: RuntimeClock,
   ms: number,
