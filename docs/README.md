@@ -35,6 +35,8 @@ const driver = createPostgresDriver({
   liveness: { timeoutMs: 30_000 },
   // How long a statement waits for a row lock.
   lockTimeoutMs: 5_000,
+  // Background peer-reaping and missed-notification reconciliation cadence.
+  reconcileIntervalMs: 10_000,
 });
 ```
 
@@ -47,7 +49,7 @@ The driver sends a heartbeat when its connection has been quiet for a third of `
 - [Workflow contract authoring](./header-interface-implementation.md) — header → interface → implementation layering
 - [Error model](./error-model.md) — declared failures, execution halts, and handler vocabularies
 - [Retries and limits](./retries.md) — time limits first, optional attempt caps, and how interrupted attempts count
-- [How engines find work](./finding-work.md) — notifications and due timers instead of polling, and the fallback wake
+- [How engines find work](./finding-work.md) — backend events, due timers, and driver-level reconciliation
 - [Operator sessions](./operator-sessions.md) — one-shot `client.*` calls, transactional `client.session(fn)` / `adoptSession(raw)`, and watch IO
 - [Search and introspection](./search-and-introspection.md) — `QueryableNamespace` (`get`, `find`, `count`), `fetchRow` / `fields` projection, and `natalia/search` predicates
 - [Testing workflows](./testing.md) — `natalia/testing`: mocked unit harness with a virtual clock, compensation and schedule tests, and the in-memory driver

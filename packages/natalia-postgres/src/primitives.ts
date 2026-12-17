@@ -8,7 +8,7 @@ import type {
 } from "natalia/driver";
 import type { ChannelSendResult } from "natalia";
 import { decodeJsonbValue, toDate } from "./codec";
-import type { BackendContext } from "./context";
+import { decodeTargetEvent, type BackendContext } from "./context";
 import { jsonb, notify, now, run, timestamptz } from "./kysely";
 import { eventColumns, eventRows } from "./outbound-commands";
 import { workflowDb, type WorkflowTables } from "./schema";
@@ -696,14 +696,14 @@ export function primitiveMethods<TRaw>(
     async subscribePrimitiveWatch(rootDefinitionName, callback) {
       return ctx.transport.listen(
         ctx.channels.workflowWatch(rootDefinitionName),
-        callback,
+        (payload) => callback(decodeTargetEvent(payload)),
       );
     },
 
     async subscribeWorkflowChannel(rootDefinitionName, callback) {
       return ctx.transport.listen(
         ctx.channels.workflowChannelMessage(rootDefinitionName),
-        callback,
+        (payload) => callback(decodeTargetEvent(payload)),
       );
     },
 

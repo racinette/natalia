@@ -8,7 +8,7 @@ import {
   type WorkflowWhereTemplate,
 } from "../../src";
 import type { WhereFn } from "../../src/search";
-import { NO_POLLING, eventually, type ConformanceDriver } from "./harness";
+import { eventually, type ConformanceDriver } from "./harness";
 
 const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
   decode: (iso) => new Date(iso),
@@ -111,7 +111,6 @@ export function createSearchEngine(driver: ConformanceDriver) {
     driver,
     workflows: { catalog: catalogWorkflow, other: otherWorkflow },
     gcIntervalSeconds: null,
-    polling: NO_POLLING,
   });
 }
 export type Engine = ReturnType<typeof createSearchEngine>;

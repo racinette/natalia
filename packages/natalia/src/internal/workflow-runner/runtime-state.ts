@@ -15,8 +15,6 @@ import type {
 } from "../storage-backend";
 import { indexHistory, type IndexedOpHistory } from "./history-index";
 import {
-  MIN_HEARTBEAT_POLL_MS,
-  MIN_WAIT_FALLBACK_MS,
   sleepAbortable,
   WorkflowSigtermSignal,
   WorkflowYieldSignal,
@@ -126,7 +124,6 @@ export function createInstanceRuntime<TRaw>(
     wfDef,
     adapter,
     channelHub,
-    fallbackIntervalMs,
     defaultEvictAfterSeconds,
     abortSignal: externalAbortSignal,
     sigtermSignal,
@@ -395,8 +392,8 @@ export function createInstanceRuntime<TRaw>(
       const wake = createWakeSignal();
       const unsub = await backend.subscribeRequestSettlement(
         requestName,
-        (settledId) => {
-          if (!settledId || settledId === requestId) wake.notify();
+        (event) => {
+          if (event.kind === "resync" || event.id === requestId) wake.notify();
         },
       );
       try {
@@ -412,7 +409,6 @@ export function createInstanceRuntime<TRaw>(
           );
           if (outcome.status !== "signalled") return outcome;
           const wait = await wake.waitSince(beforeCheck, {
-            fallbackMs: Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs),
             clock,
             signal: abortSignal,
           });
@@ -525,14 +521,7 @@ export function createInstanceRuntime<TRaw>(
         const deadlineRemaining = adapter.deadlineAt
           ? Math.max(0, adapter.deadlineAt.getTime() - now)
           : Number.POSITIVE_INFINITY;
-        const heartbeatMs = clock.isVirtual
-          ? Number.POSITIVE_INFINITY
-          : Math.max(MIN_HEARTBEAT_POLL_MS, fallbackIntervalMs);
-        const chunkMs = Math.min(
-          targetWakeMs - now,
-          deadlineRemaining,
-          heartbeatMs,
-        );
+        const chunkMs = Math.min(targetWakeMs - now, deadlineRemaining);
         if (chunkMs <= 0) {
           await runtime.checkDeadlineOrAbort(localAbort);
           break;
@@ -541,9 +530,6 @@ export function createInstanceRuntime<TRaw>(
           ? AbortSignal.any([abortSignal, localAbort])
           : abortSignal;
         await sleepAbortable(chunkMs, clock, combined, sigtermSignal);
-        if (clock.now() < targetWakeMs) {
-          await runtime.flushBatch({ wakeAt: null });
-        }
       }
       await runtime.checkDeadlineOrAbort(localAbort);
     },
@@ -584,7 +570,6 @@ export function createInstanceRuntime<TRaw>(
         if (channelHub.seq(adapter.instanceId) !== seenNotifications) return;
         await wake.waitSince(0, {
           until: Number.isFinite(stopMs) ? new Date(stopMs) : null,
-          fallbackMs: Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs),
           clock,
           signal: stopSignal,
         });

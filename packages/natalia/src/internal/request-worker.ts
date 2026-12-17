@@ -22,8 +22,9 @@ import {
 } from "./declared-errors";
 import {
   createWakeSignal,
-  DEFAULT_FALLBACK_INTERVAL_MS,
   dueTargetMonotonicMs,
+  earliestNumber,
+  nextTransientErrorDelayMs,
   remainingDelayMs,
   type WakeSignal,
 } from "./event-loop";
@@ -271,7 +272,6 @@ export function startRequestHandlerWorker<TRaw>(params: {
   readonly requestMeta: RegisteredRequestMeta;
   readonly forwardHandler: (ctx: unknown) => Promise<unknown>;
   readonly options?: RequestWorkerOptions;
-  readonly fallbackIntervalMs?: number;
   readonly session: WorkerSession;
 }): RunningRequestWorker {
   const { backend, requestMeta, forwardHandler, options, session } = params;
@@ -280,8 +280,6 @@ export function startRequestHandlerWorker<TRaw>(params: {
   const compHandler = options?.compensation?.handler;
   const compMaxConcurrent =
     options?.compensation?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
-  const fallbackIntervalMs =
-    params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
 
   const forwardErrorRegistry = compileDeclaredErrors(
     requestMeta.name,
@@ -303,8 +301,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
    * Something other than this worker stopped an attempt: an outsider's
    * cancel, resolve, skip or escalation in the claim's inbox, or the request's
    * deadline after which its workflow cancels it. Keep holding the claim until
-   * `apply` clears it through its inbox, waking on each abort notification or
-   * at `fallbackIntervalMs`; hand it back if the worker stops first.
+   * `apply` clears it through its inbox, waking on each abort/resync event;
+   * hand it back if the worker stops first.
    */
   const settleThroughInbox = async (
     claim: ActiveClaim,
@@ -313,13 +311,19 @@ export function startRequestHandlerWorker<TRaw>(params: {
     release: () => Promise<void>,
   ): Promise<void> => {
     const stopSignal = AbortSignal.any([stopAbort.signal, worker.lost]);
+    let errorDelayMs = 0;
     while (!stopSignal.aborted) {
       const beforeCheck = claim.abortWake.version;
-      const stillHeld = await apply().catch(() => true);
+      let stillHeld = true;
+      try {
+        stillHeld = await apply();
+        errorDelayMs = 0;
+      } catch {
+        errorDelayMs = nextTransientErrorDelayMs(errorDelayMs);
+      }
       if (!stillHeld) return;
       const wait = await claim.abortWake.waitSince(beforeCheck, {
-        delayMs: clock.isVirtual ? fallbackIntervalMs : null,
-        fallbackMs: fallbackIntervalMs,
+        delayMs: errorDelayMs > 0 ? errorDelayMs : null,
         clock,
         signal: stopSignal,
       });
@@ -651,7 +655,11 @@ export function startRequestHandlerWorker<TRaw>(params: {
   const runLoop = async (): Promise<void> => {
     const activeForward = new Map<string, ActiveClaim>();
     const activeComp = new Map<string, ActiveClaim>();
-    const unlisteners: (() => Promise<void>)[] = [];
+    let unlistenNotify: (() => Promise<void>) | null = null;
+    let unlistenAbort: (() => Promise<void>) | null = null;
+    let unlistenCompNotify: (() => Promise<void>) | null = null;
+    let unlistenCompAbort: (() => Promise<void>) | null = null;
+    let errorDelayMs = 0;
 
     const abortClaim = (claims: Map<string, ActiveClaim>, id: string): void => {
       const claim = claims.get(id);
@@ -661,38 +669,50 @@ export function startRequestHandlerWorker<TRaw>(params: {
     };
 
     try {
-      const sub = async (fn: () => Promise<() => Promise<void>>) => {
-        const unlisten = await fn().catch(() => null);
-        if (unlisten) unlisteners.push(unlisten);
-      };
-      await sub(() =>
-        backend.subscribeRequestNotify(requestMeta.name, () => wake.notify()),
-      );
-      await sub(() =>
-        backend.subscribeRequestAbort(requestMeta.name, (reqId) =>
-          abortClaim(activeForward, reqId),
-        ),
-      );
-      if (compHandler) {
-        await sub(() =>
-          backend.subscribeRequestCompNotify(requestMeta.name, () =>
-            wake.notify(),
-          ),
-        );
-        await sub(() =>
-          backend.subscribeRequestCompAbort(requestMeta.name, (compId) =>
-            abortClaim(activeComp, compId),
-          ),
-        );
-      }
-
       while (!wake.closed) {
         const beforePass = wake.version;
         let nextDueTargetMs: number | null = null;
         try {
+          unlistenNotify ??= await backend.subscribeRequestNotify(
+            requestMeta.name,
+            () => wake.notify(),
+          );
+          unlistenAbort ??= await backend.subscribeRequestAbort(
+            requestMeta.name,
+            (event) => {
+              if (event.kind === "resync") {
+                for (const claim of activeForward.values()) {
+                  claim.abortWake.notify();
+                }
+                wake.notify();
+              } else {
+                abortClaim(activeForward, event.id);
+              }
+            },
+          );
+          if (compHandler) {
+            unlistenCompNotify ??= await backend.subscribeRequestCompNotify(
+              requestMeta.name,
+              () => wake.notify(),
+            );
+            unlistenCompAbort ??= await backend.subscribeRequestCompAbort(
+              requestMeta.name,
+              (event) => {
+                if (event.kind === "resync") {
+                  for (const claim of activeComp.values()) {
+                    claim.abortWake.notify();
+                  }
+                  wake.notify();
+                } else {
+                  abortClaim(activeComp, event.id);
+                }
+              },
+            );
+          }
+
           await clock.ready();
           const worker = await session.acquire();
-          await session.reapLostPeers(clock.monotonicNow());
+          await session.reapLostPeers();
 
           const forwardSlots = maxConcurrent - activeForward.size;
           const compSlots = compHandler
@@ -774,20 +794,28 @@ export function startRequestHandlerWorker<TRaw>(params: {
                 });
             }
           }
+          errorDelayMs = 0;
         } catch {
-          // The fallback wake retries.
+          errorDelayMs = nextTransientErrorDelayMs(errorDelayMs);
         }
 
         if (wake.closed) break;
+        const retryTargetMs =
+          errorDelayMs > 0 ? clock.monotonicNow() + errorDelayMs : null;
+        const nextTargetMs = earliestNumber([nextDueTargetMs, retryTargetMs]);
         await wake.waitSince(beforePass, {
-          delayMs: remainingDelayMs(nextDueTargetMs, clock),
-          fallbackMs: fallbackIntervalMs,
+          delayMs: remainingDelayMs(nextTargetMs, clock),
           clock,
         });
       }
     } finally {
-      for (const unlisten of unlisteners) {
-        await unlisten().catch(() => undefined);
+      for (const unlisten of [
+        unlistenNotify,
+        unlistenAbort,
+        unlistenCompNotify,
+        unlistenCompAbort,
+      ]) {
+        if (unlisten) await unlisten().catch(() => undefined);
       }
       for (const claim of [...activeForward.values(), ...activeComp.values()]) {
         claim.abortWake.close();

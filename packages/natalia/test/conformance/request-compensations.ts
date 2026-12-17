@@ -8,7 +8,6 @@ import {
 } from "../../src";
 import { eq } from "../../src/search";
 import {
-  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceDriver,
@@ -141,7 +140,6 @@ function createEngine(driver: ConformanceDriver, log: string[]) {
     driver,
     workflows: defineBooking(log),
     gcIntervalSeconds: null,
-    polling: NO_POLLING,
   });
 }
 

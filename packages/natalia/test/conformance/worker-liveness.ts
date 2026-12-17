@@ -13,7 +13,6 @@ import {
   type StorageBackend,
 } from "../../src/internal/storage-backend";
 import {
-  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceDriver,
@@ -22,8 +21,83 @@ import {
 
 /** Long enough for a polling peer to look for free work many times over. */
 const LONG_RUN_MS = 800;
-/** A peer that polls and reaps lost workers this often. */
-const EAGER_PEER = { fallbackIntervalMs: 50 } as const;
+/** How often the peer driver reconciles (reaps lost workers and wakes subscribers). */
+const EAGER_PEER_RECONCILE_MS = 50;
+
+/**
+ * Wrap `driver` with a periodic reconciliation loop (reaping lost workers and
+ * emitting resync events to its active subscribers) to stand in for a polling
+ * peer driver.
+ */
+function reconcilingPeerDriver(
+  driver: ConformanceDriver,
+  intervalMs: number,
+): ConformanceDriver {
+  const backend = getStorageBackend(driver);
+  const resyncCallbacks = new Set<() => void>();
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const ensureTimer = () => {
+    if (timer !== null || resyncCallbacks.size === 0) return;
+    timer = setInterval(() => {
+      void backend.reapLostWorkers().catch(() => undefined);
+      for (const resync of [...resyncCallbacks]) resync();
+    }, intervalMs);
+    timer.unref();
+  };
+
+  const maybeStopTimer = () => {
+    if (resyncCallbacks.size > 0 || timer === null) return;
+    clearInterval(timer);
+    timer = null;
+  };
+
+  const pollingBackend = new Proxy(backend, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") return value;
+      const name = String(property);
+      if (!name.startsWith("subscribe")) return value;
+
+      return async (...args: unknown[]) => {
+        const unlisten = (await (
+          value as (...a: unknown[]) => Promise<() => Promise<void>>
+        ).apply(target, args)) as () => Promise<void>;
+        const cb = args.find((a) => typeof a === "function") as
+          | ((event?: unknown) => void)
+          | undefined;
+        if (!cb) return unlisten;
+        const isVoidWake =
+          name === "subscribeQueueNotify" ||
+          name === "subscribeRequestNotify" ||
+          name === "subscribeRequestCompNotify" ||
+          name === "subscribeScheduleNotify";
+        const resync = () =>
+          isVoidWake ? cb() : cb({ kind: "resync" });
+        resyncCallbacks.add(resync);
+        ensureTimer();
+        return async () => {
+          resyncCallbacks.delete(resync);
+          maybeStopTimer();
+          await unlisten();
+        };
+      };
+    },
+  }) as StorageBackend<unknown>;
+
+  return new Proxy(driver, {
+    get(target, property, receiver) {
+      if (property === STORAGE_BACKEND_SYMBOL) return pollingBackend;
+      if (property === "close") {
+        return async () => {
+          resyncCallbacks.clear();
+          maybeStopTimer();
+        };
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  });
+}
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -165,13 +239,11 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { workflow },
         gcIntervalSeconds: null,
-        polling: NO_POLLING,
       });
       const peer = new WorkflowEngine({
-        driver,
+        driver: reconcilingPeerDriver(driver, EAGER_PEER_RECONCILE_MS),
         workflows: { workflow },
         gcIntervalSeconds: null,
-        polling: EAGER_PEER,
       });
       await engine.start();
       await peer.start();
@@ -204,7 +276,6 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
           driver: on,
           workflows: { workflow },
           gcIntervalSeconds: null,
-          polling: NO_POLLING,
         });
       const claims = heldClaims(driver);
       const first = engineOn(claims.driver);
@@ -236,13 +307,11 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { enqueueSlow },
         gcIntervalSeconds: null,
-        polling: NO_POLLING,
       });
       const peer = new WorkflowEngine({
-        driver,
+        driver: reconcilingPeerDriver(driver, EAGER_PEER_RECONCILE_MS),
         workflows: { enqueueSlow },
         gcIntervalSeconds: null,
-        polling: EAGER_PEER,
       });
       await engine.start();
       await peer.start();
@@ -275,13 +344,11 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { booking },
         gcIntervalSeconds: null,
-        polling: NO_POLLING,
       });
       const peer = new WorkflowEngine({
-        driver,
+        driver: reconcilingPeerDriver(driver, EAGER_PEER_RECONCILE_MS),
         workflows: { booking },
         gcIntervalSeconds: null,
-        polling: EAGER_PEER,
       });
       await engine.start();
       await peer.start();
@@ -314,13 +381,11 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { booking },
         gcIntervalSeconds: null,
-        polling: NO_POLLING,
       });
       const peer = new WorkflowEngine({
-        driver,
+        driver: reconcilingPeerDriver(driver, EAGER_PEER_RECONCILE_MS),
         workflows: { booking },
         gcIntervalSeconds: null,
-        polling: EAGER_PEER,
       });
       await engine.start();
       await peer.start();

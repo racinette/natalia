@@ -383,11 +383,7 @@ export function wakeOwningWorkflow(
   workflowId: string | null,
 ): void {
   if (!workflowDefinition || !workflowId) return;
-  store.link("wakeWorkflow")(
-    workflowDefinition,
-    workflowId,
-    `req:${workflowDefinition}:${workflowId}`,
-  );
+  store.link("wakeWorkflow")(workflowDefinition, workflowId);
 }
 
 // =============================================================================

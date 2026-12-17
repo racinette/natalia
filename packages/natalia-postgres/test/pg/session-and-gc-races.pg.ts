@@ -137,7 +137,11 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
     });
 
     const drivers = Array.from({ length: 3 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: null,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -145,7 +149,6 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
           driver,
           workflows: { wf },
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 60_000 },
         }),
     );
 
@@ -528,19 +531,25 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
       },
     });
 
-    const driverA = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
-    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driverA = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: 100,
+    });
+    const driverB = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: 100,
+    });
     const engA = new WorkflowEngine({
       driver: driverA,
       workflows: { gcWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 100 },
     });
     const engB = new WorkflowEngine({
       driver: driverB,
       workflows: { gcWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 100 },
     });
 
     const unregs: (() => void)[] = [];

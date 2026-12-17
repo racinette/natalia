@@ -2,25 +2,28 @@ import type { ClockTimerHandle, RuntimeClock } from "./clock";
 import type { NextDueResult } from "./storage-workflow-types";
 
 /**
- * How often an idle worker re-reads storage in case a notification was lost
- * (for example across a dropped connection). Nothing else polls.
- */
-export const DEFAULT_FALLBACK_INTERVAL_MS = 10_000;
-
-/**
- * Longest delay a timer accepts. A due time further off arms nothing: the
- * fallback re-reads storage long before then (and work parked until an
- * external event arrives has no real due time at all).
+ * Longest delay a Node timer accepts (~24.8 days). A due time further off
+ * wakes at this ceiling and re-arms on the next pass.
  */
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
+/** Exponential retry backoff when a worker pass hits a transient storage error. */
+export const TRANSIENT_ERROR_MIN_DELAY_MS = 200;
+export const TRANSIENT_ERROR_MAX_DELAY_MS = 5_000;
+export const TRANSIENT_ERROR_BACKOFF_MULTIPLIER = 2;
+
+/** Compute the next transient-error backoff delay in milliseconds. */
+export function nextTransientErrorDelayMs(currentMs: number): number {
+  return currentMs <= 0
+    ? TRANSIENT_ERROR_MIN_DELAY_MS
+    : Math.min(
+        currentMs * TRANSIENT_ERROR_BACKOFF_MULTIPLIER,
+        TRANSIENT_ERROR_MAX_DELAY_MS,
+      );
+}
+
 /** Outcome returned by `WakeSignal.waitSince()`. */
-export type WakeWaitResult =
-  | "notified"
-  | "due"
-  | "fallback"
-  | "aborted"
-  | "closed";
+export type WakeWaitResult = "notified" | "due" | "aborted" | "closed";
 
 export interface WakeWaitOptions {
   /** Wake when `clock` reaches this storage timestamp. */
@@ -30,12 +33,7 @@ export interface WakeWaitOptions {
    * If both `until` and `delayMs` are provided, the earlier one wins.
    */
   readonly delayMs?: number | null;
-  /**
-   * Wake after this many real-time milliseconds if idle and no event arrives.
-   * Ignored under a virtual clock or when `<= 0`.
-   */
-  readonly fallbackMs?: number;
-  /** Clock driving timers and virtual-time detection. */
+  /** Clock driving timers. */
   readonly clock: RuntimeClock;
   /** Let the Node process exit while waiting (defaults to `true`). */
   readonly unref?: boolean;
@@ -44,8 +42,8 @@ export interface WakeWaitOptions {
 }
 
 /**
- * Versioned coalescing wakeup signal for "check storage, then wait for a
- * notification or timer" loops.
+ * Versioned coalescing wakeup signal for "check storage, then wait for an
+ * event or domain timer" loops.
  *
  * Capture `const beforeCheck = wake.version` before querying storage and pass
  * it to `await wake.waitSince(beforeCheck, ...)`. Any `notify()` arriving
@@ -60,7 +58,7 @@ export interface WakeSignal {
   notify(): void;
   /**
    * Wait until `version > sinceVersion`, `signal` aborts, the signal closes,
-   * `until`/`delayMs` elapses on `clock`, or `fallbackMs` elapses.
+   * or `until`/`delayMs` elapses on `clock`.
    */
   waitSince(
     sinceVersion: number,
@@ -126,15 +124,12 @@ export function createWakeSignal(): WakeSignal {
       if (currentVersion > sinceVersion) return Promise.resolve("notified");
 
       const { clock, signal } = options;
-      const fallbackMs = options.fallbackMs ?? 0;
       const unref = options.unref ?? true;
       const effectiveDelayMs = computeEffectiveDelayMs(options);
 
       return new Promise<WakeWaitResult>((resolve) => {
         let settled = false;
         let dueTimer: ClockTimerHandle | null = null;
-        let fallbackTimer: ReturnType<typeof globalThis.setTimeout> | null =
-          null;
 
         const finish = (result: WakeWaitResult) => {
           if (settled) return;
@@ -143,10 +138,6 @@ export function createWakeSignal(): WakeSignal {
           signal?.removeEventListener("abort", onAbort);
           dueTimer?.cancel();
           dueTimer = null;
-          if (fallbackTimer !== null) {
-            globalThis.clearTimeout(fallbackTimer);
-            fallbackTimer = null;
-          }
           resolve(result);
         };
 
@@ -156,23 +147,12 @@ export function createWakeSignal(): WakeSignal {
         waiters.add(onWake);
         signal?.addEventListener("abort", onAbort, { once: true });
 
-        if (
-          effectiveDelayMs !== null &&
-          effectiveDelayMs <= MAX_TIMER_DELAY_MS
-        ) {
+        if (effectiveDelayMs !== null) {
           dueTimer = clock.setTimeout(
             () => finish("due"),
-            effectiveDelayMs,
+            Math.min(effectiveDelayMs, MAX_TIMER_DELAY_MS),
           );
           if (unref) dueTimer.unref();
-        }
-
-        if (!clock.isVirtual && fallbackMs > 0) {
-          fallbackTimer = globalThis.setTimeout(
-            () => finish("fallback"),
-            fallbackMs,
-          );
-          if (unref) fallbackTimer.unref();
         }
       });
     },
@@ -209,7 +189,7 @@ export function earliestNumber(
  * Convert `nextDueAt` results into a target on `clock.monotonicNow()`.
  * Measuring `dueAt - now` on storage's own clock avoids host/DB clock skew,
  * and anchoring to `readAtMonotonic` accounts for work done between reading
- * `nextDueAt` and entering `mailbox.wait()`.
+ * `nextDueAt` and entering `waitSince()`.
  */
 export function dueTargetMonotonicMs(
   results: Iterable<NextDueResult>,

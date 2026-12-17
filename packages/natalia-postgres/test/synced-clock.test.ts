@@ -273,7 +273,6 @@ describe("End-to-end execution under ±60s database clock skew", () => {
         workflows: { sleepWf },
         schedules: { tickSchedule },
         gcIntervalSeconds: null,
-        polling: { fallbackIntervalMs: 60_000 },
       });
 
       await engine.start();

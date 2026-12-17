@@ -7,6 +7,7 @@ import type {
   WorkflowTerminationReason,
 } from "../../types";
 import type {
+  EngineWakeupEvent,
   PrimitivePlaneTarget,
   WorkflowInboxSignal,
   WorkflowNewEventInput,
@@ -18,6 +19,7 @@ import type {
 } from "../../internal/storage-backend";
 import {
   MEMORY_CHANNELS,
+  MEMORY_EVENTS,
   jsonClone,
   projectRow,
   type MemoryStore,
@@ -305,23 +307,18 @@ export function createWorkflowContext(store: MemoryStore) {
   const tables = (definitionName: string): WorkflowTables =>
     workflowTables(store, definitionName);
 
-  const notifyEngine = (payload: string): void => {
-    store.notify(MEMORY_CHANNELS.engine, payload);
+  const notifyEngine = (event: EngineWakeupEvent = MEMORY_EVENTS.engineWake): void => {
+    store.notify(MEMORY_CHANNELS.engine, event);
   };
   const notifyWatch = (rootDefinitionName: string, instanceId: string): void => {
-    store.notify(MEMORY_CHANNELS.workflowWatch(rootDefinitionName), instanceId);
+    store.notify(
+      MEMORY_CHANNELS.workflowWatch(rootDefinitionName),
+      MEMORY_EVENTS.target(instanceId),
+    );
   };
   /** Wake the engine once a parked root's `wake_at` is reached (virtual clocks only). */
-  const scheduleWake = (
-    definitionName: string,
-    workflowId: string,
-    wakeAt: Date | null,
-  ): void => {
-    store.notifyAt(
-      wakeAt,
-      MEMORY_CHANNELS.engine,
-      `wake:${definitionName}:${workflowId}`,
-    );
+  const scheduleWake = (wakeAt: Date | null): void => {
+    store.notifyAt(wakeAt, MEMORY_CHANNELS.engine, MEMORY_EVENTS.engineWake);
   };
 
   function resolveWorkflowId(
@@ -381,31 +378,26 @@ export function createWorkflowContext(store: MemoryStore) {
     });
     t.idByKey.set(input.idempotencyKey, id);
 
-    const startPayload = `start:${input.definitionName}:${id}`;
-    notifyEngine(startPayload);
+    notifyEngine();
     if (scheduledAt && scheduledAt.getTime() > now.getTime()) {
-      store.notifyAt(scheduledAt, MEMORY_CHANNELS.engine, startPayload);
+      store.notifyAt(
+        scheduledAt,
+        MEMORY_CHANNELS.engine,
+        MEMORY_EVENTS.engineWake,
+      );
     }
-    store.notifyAt(
-      deadlineAt,
-      MEMORY_CHANNELS.engine,
-      `deadline:${input.definitionName}:${id}`,
-    );
+    store.notifyAt(deadlineAt, MEMORY_CHANNELS.engine, MEMORY_EVENTS.engineWake);
 
     return { id: id as WorkflowId, idempotencyKey: input.idempotencyKey, created: true };
   }
 
-  function wakeWorkflow(
-    definitionName: string,
-    workflowId: string,
-    payload: string,
-  ): void {
+  function wakeWorkflow(definitionName: string, workflowId: string): void {
     const row = tables(definitionName).live.get(workflowId);
     if (row && row.status === "running") {
       if (row.leaseOwner === null) row.wakeAt = store.now();
       row.wakeRequested = row.leaseOwner !== null;
     }
-    notifyEngine(payload);
+    notifyEngine();
   }
 
   function insertEvents(
@@ -682,15 +674,11 @@ export function createWorkflowContext(store: MemoryStore) {
       payload,
     );
     if (resolved.rootWorkflowId) {
-      wakeWorkflow(
-        resolved.rootDefinitionName,
-        resolved.rootWorkflowId,
-        `ch:${resolved.rootDefinitionName}:${resolved.rootWorkflowId}`,
-      );
+      wakeWorkflow(resolved.rootDefinitionName, resolved.rootWorkflowId);
     }
     store.notify(
       MEMORY_CHANNELS.workflowChannel(resolved.rootDefinitionName),
-      resolved.instanceId,
+      MEMORY_EVENTS.target(resolved.instanceId),
     );
     return { ok: true, status: "sent" };
   }
@@ -750,7 +738,7 @@ export function createWorkflowContext(store: MemoryStore) {
             );
             store.notify(
               MEMORY_CHANNELS.workflowChannel(cmd.rootDefinitionName),
-              cmd.childId,
+              MEMORY_EVENTS.target(cmd.childId),
             );
           }
           break;
@@ -807,7 +795,7 @@ export function createWorkflowContext(store: MemoryStore) {
       t.inbox.set(row.id, list);
     }
     list.push(entry);
-    notifyEngine(`inbox:${definitionName}:${row.id}`);
+    notifyEngine({ kind: "inbox", workflowId: row.id });
   }
 
   /** Ask the engine to unwind a root workflow; its pending halt will not be resolved by a patch. */
@@ -837,9 +825,9 @@ export function createWorkflowContext(store: MemoryStore) {
     archiveWorkflowSubtree(definitionName, row.id, finishedAt, true);
     store.notify(
       MEMORY_CHANNELS.workflowSettlement(definitionName),
-      row.idempotencyKey,
+      MEMORY_EVENTS.target(row.idempotencyKey),
     );
-    notifyEngine(`abort:${definitionName}:${row.id}`);
+    notifyEngine({ kind: "abort", workflowId: row.id });
   }
 
   /**
@@ -875,7 +863,7 @@ export function createWorkflowContext(store: MemoryStore) {
     if (root && (root.status === "halted" || root.leaseOwner === null)) {
       root.status = "running";
       root.wakeAt = new Date(now);
-      notifyEngine(`wake:${definitionName}:${root.id}`);
+      notifyEngine();
     }
 
     notifyWatch(definitionName, skip.compId);

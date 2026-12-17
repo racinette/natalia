@@ -14,7 +14,6 @@ import {
   worker,
 } from "./child-workflows-support";
 import {
-  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceTarget,
@@ -739,7 +738,6 @@ export function childWorkflowLifecycleScenarios(target: ConformanceTarget): void
           driver,
           workflows: { signallerParent },
           gcIntervalSeconds: null,
-          polling: NO_POLLING,
         }),
         async (engine) => {
           const { handle } = await engine.workflows.signallerParent.start(
@@ -763,7 +761,6 @@ export function childWorkflowLifecycleScenarios(target: ConformanceTarget): void
           driver,
           workflows: { signallerParent },
           gcIntervalSeconds: null,
-          polling: NO_POLLING,
         }),
         async (engine) => {
           const { handle } = await engine.workflows.signallerParent.start(

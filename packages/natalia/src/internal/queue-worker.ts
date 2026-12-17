@@ -8,8 +8,9 @@ import { MS_PER_SECOND, type ClockTimerHandle } from "./clock";
 import { compileDeclaredErrors } from "./declared-errors";
 import {
   createWakeSignal,
-  DEFAULT_FALLBACK_INTERVAL_MS,
   dueTargetMonotonicMs,
+  earliestNumber,
+  nextTransientErrorDelayMs,
   remainingDelayMs,
 } from "./event-loop";
 import { decodeSchema } from "./zod-schema";
@@ -53,13 +54,11 @@ export function startQueueHandlerWorker<TRaw>(params: {
   readonly queueMeta: RegisteredQueueMeta;
   readonly handler: (ctx: unknown) => Promise<void>;
   readonly options: QueueHandlerRegistrationOptions;
-  readonly fallbackIntervalMs?: number;
   readonly session: WorkerSession;
 }): RunningQueueWorker {
   const { backend, queueMeta, handler, options, session } = params;
   const { clock } = backend;
   const maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
-  const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
   const errorRegistry = compileDeclaredErrors(queueMeta.name, queueMeta.errors);
   const errorFactories = errorRegistry.buildFactories(
     (code, message, details, opts) => {
@@ -275,19 +274,21 @@ export function startQueueHandlerWorker<TRaw>(params: {
   const runLoop = async (): Promise<void> => {
     const active = new Map<string, Promise<void>>();
     let unlisten: (() => Promise<void>) | null = null;
+    let errorDelayMs = 0;
 
     try {
-      unlisten = await backend
-        .subscribeQueueNotify(queueMeta.name, () => wake.notify())
-        .catch(() => null);
-
       while (!wake.closed) {
         const beforePass = wake.version;
         let nextDueTargetMs: number | null = null;
         try {
+          if (!unlisten) {
+            unlisten = await backend.subscribeQueueNotify(queueMeta.name, () =>
+              wake.notify(),
+            );
+          }
           await clock.ready();
           const worker = await session.acquire();
-          await session.reapLostPeers(clock.monotonicNow());
+          await session.reapLostPeers();
           // Read before claiming so work coming due during the claim is not missed.
           const dueReadAt = clock.monotonicNow();
           const due = await backend.nextDueAt({
@@ -322,14 +323,17 @@ export function startQueueHandlerWorker<TRaw>(params: {
               active.set(task.id, promise);
             }
           }
+          errorDelayMs = 0;
         } catch {
-          // The fallback wake retries.
+          errorDelayMs = nextTransientErrorDelayMs(errorDelayMs);
         }
 
         if (wake.closed) break;
+        const retryTargetMs =
+          errorDelayMs > 0 ? clock.monotonicNow() + errorDelayMs : null;
+        const nextTargetMs = earliestNumber([nextDueTargetMs, retryTargetMs]);
         await wake.waitSince(beforePass, {
-          delayMs: remainingDelayMs(nextDueTargetMs, clock),
-          fallbackMs,
+          delayMs: remainingDelayMs(nextTargetMs, clock),
           clock,
         });
       }

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { defineStep, defineWorkflow } from "../../src";
-import { NO_POLLING, type ConformanceDriver } from "./harness";
+import { type ConformanceDriver } from "./harness";
 
 /** Args of every top-level workflow in the compensation scenarios. */
 export const idArgs = z.object({ id: z.string() });
@@ -16,7 +16,7 @@ export function identityById(prefix: string) {
 
 /** Engine options shared by the scenarios; add `workflows`. */
 export function engineOptions(driver: ConformanceDriver) {
-  return { driver, gcIntervalSeconds: null, polling: NO_POLLING } as const;
+  return { driver, gcIntervalSeconds: null } as const;
 }
 
 /** What a recording step saw, shared between a scenario and its steps. */

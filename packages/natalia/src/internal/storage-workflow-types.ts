@@ -411,6 +411,36 @@ export interface NextDueResult {
   readonly now: Date;
 }
 
+/**
+ * Event delivered to an engine watching for workflow work or signals.
+ *
+ * - `wake`: new or updated work may be claimable.
+ * - `resync`: events may have been missed (e.g. after a transport reconnect,
+ *   lost-worker reap, or driver reconciliation pass); re-check active inboxes
+ *   and eligible work.
+ * - `inbox`: a signal was left in `workflowId`'s inbox for its owner to apply.
+ * - `abort`: `workflowId` was forcibly terminated (`sigkill`).
+ * - `sigterm`: `workflowId` was marked for graceful termination (`sigterm`).
+ */
+export type EngineWakeupEvent =
+  | { readonly kind: "wake" }
+  | { readonly kind: "resync" }
+  | { readonly kind: "inbox"; readonly workflowId: string }
+  | { readonly kind: "abort"; readonly workflowId: string }
+  | { readonly kind: "sigterm"; readonly workflowId: string };
+
+/**
+ * Event delivered to subscribers watching a specific entity (workflow
+ * settlement, primitive watch, workflow channel, request settlement/abort).
+ *
+ * - `target`: change targeting `id`.
+ * - `resync`: individual events may have been missed (or the backend polls);
+ *   waiters should re-check state.
+ */
+export type TargetEvent =
+  | { readonly kind: "target"; readonly id: string }
+  | { readonly kind: "resync" };
+
 export interface WorkflowHaltInput {
   readonly definitionName: string;
   readonly workflowId: WorkflowId;

@@ -167,8 +167,8 @@ function createSchedule(
   });
 
   const channel = MEMORY_CHANNELS.schedule(input.scheduleName);
-  store.notify(channel, id);
-  store.notifyAt(nextTick, channel, id);
+  store.notify(channel, undefined);
+  store.notifyAt(nextTick, channel, undefined);
   return { id, idempotencyKey, created: true };
 }
 
@@ -209,8 +209,8 @@ function resumeSchedule(
   row.nextTickAt = resolvedNext;
 
   const channel = MEMORY_CHANNELS.schedule(scheduleName);
-  store.notify(channel, row.id);
-  store.notifyAt(dateOrNull(resolvedNext), channel, row.id);
+  store.notify(channel, undefined);
+  store.notifyAt(dateOrNull(resolvedNext), channel, undefined);
   return { status: "active" };
 }
 
@@ -382,7 +382,7 @@ export function createScheduleOps(store: MemoryStore): ScheduleOps {
       store.notifyAt(
         input.nextScheduledAt,
         MEMORY_CHANNELS.schedule(input.scheduleName),
-        row.id,
+        undefined,
       );
       return true;
     },
@@ -397,7 +397,11 @@ export function createScheduleOps(store: MemoryStore): ScheduleOps {
 
     async subscribeScheduleNotify(scheduleName, callback) {
       await store.enter();
-      return store.subscribe(MEMORY_CHANNELS.schedule(scheduleName), callback);
+      return store.subscribe(
+        MEMORY_CHANNELS.schedule(scheduleName),
+        callback,
+        undefined,
+      );
     },
   };
 }

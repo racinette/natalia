@@ -18,13 +18,6 @@ export interface ConformanceTarget {
   createDriver(options?: { readonly clock?: RuntimeClock }): Promise<ConformanceDriver>;
 }
 
-/**
- * The fallback wake pushed past the end of any scenario: every scenario must
- * finish on notifications and due timers alone, so one that waits on polling
- * times out instead of passing slowly.
- */
-export const NO_POLLING = { fallbackIntervalMs: 60_000 } as const;
-
 export interface ScenarioOptions {
   /**
    * Targets on which the scenario is known to fail, by target name, with the

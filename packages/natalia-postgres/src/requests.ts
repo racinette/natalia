@@ -10,7 +10,7 @@ import {
   toDate,
   toDateOrNull,
 } from "./codec";
-import type { BackendContext } from "./context";
+import { decodeTargetEvent, type BackendContext } from "./context";
 import {
   faultJsonb,
   jsonb,
@@ -846,21 +846,21 @@ export function requestMethods<TRaw>(
     subscribeRequestNotify(requestName, callback) {
       return ctx.transport.listen(
         ctx.channels.request("ntr", requestName),
-        callback,
+        () => callback(),
       );
     },
 
     subscribeRequestSettlement(requestName, callback) {
       return ctx.transport.listen(
         ctx.channels.request("ntrs", requestName),
-        callback,
+        (payload) => callback(decodeTargetEvent(payload)),
       );
     },
 
     subscribeRequestAbort(requestName, callback) {
       return ctx.transport.listen(
         ctx.channels.request("ntra", requestName),
-        callback,
+        (payload) => callback(decodeTargetEvent(payload)),
       );
     },
   };

@@ -1,9 +1,20 @@
 import { createHash } from "node:crypto";
+import type {
+  EngineWakeupEvent,
+  RuntimeClock,
+  TargetEvent,
+  TopicEvent,
+} from "natalia/driver";
 import type { SqlExecutor, SqlTransport } from "./sql-transport";
 import { TableNaming, type TableNameOverrides } from "./table-names";
 
 const ENGINE_CHANNEL_HASH_LENGTH = 8;
 const SCHEMA_TAG_HASH_LENGTH = 6;
+const ABORT_PREFIX = "abort:";
+const SIGTERM_PREFIX = "sigterm:";
+const INBOX_PREFIX = "inbox:";
+const DELETED_PREFIX = "deleted:";
+const SKIPPED_PREFIX = "skipped:";
 
 export type RequestChannelPrefix =
   | "ntr"
@@ -12,6 +23,45 @@ export type RequestChannelPrefix =
   | "ntrc"
   | "ntrcs"
   | "ntrca";
+
+/** Decode a PostgreSQL engine-channel `NOTIFY` payload into a typed backend event. */
+export function decodeEngineWakeup(payload: string): EngineWakeupEvent {
+  if (payload === "") return { kind: "resync" };
+  if (payload.startsWith(ABORT_PREFIX)) {
+    const workflowId = payload.slice(payload.lastIndexOf(":") + 1);
+    if (workflowId) return { kind: "abort", workflowId };
+  } else if (payload.startsWith(SIGTERM_PREFIX)) {
+    const workflowId = payload.slice(payload.lastIndexOf(":") + 1);
+    if (workflowId) return { kind: "sigterm", workflowId };
+  } else if (payload.startsWith(INBOX_PREFIX)) {
+    const workflowId = payload.slice(payload.lastIndexOf(":") + 1);
+    if (workflowId) return { kind: "inbox", workflowId };
+  }
+  return { kind: "wake" };
+}
+
+/** Decode a PostgreSQL entity-targeted `NOTIFY` payload into a typed `TargetEvent`. */
+export function decodeTargetEvent(payload: string): TargetEvent {
+  return payload === ""
+    ? { kind: "resync" }
+    : { kind: "target", id: payload };
+}
+
+/** Decode a PostgreSQL topic-channel `NOTIFY` payload into a typed `TopicEvent`. */
+export function decodeTopicEvent(payload: string): TopicEvent {
+  if (payload === "") return { kind: "resync" };
+  if (payload.startsWith(DELETED_PREFIX)) {
+    const consumerName = payload.slice(DELETED_PREFIX.length);
+    if (consumerName) return { kind: "deleted", consumerName };
+  } else if (payload.startsWith(INBOX_PREFIX)) {
+    const consumerName = payload.slice(INBOX_PREFIX.length);
+    if (consumerName) return { kind: "inbox", consumerName };
+  } else if (payload.startsWith(SKIPPED_PREFIX)) {
+    const consumerName = payload.slice(SKIPPED_PREFIX.length);
+    if (consumerName) return { kind: "skipped", consumerName };
+  }
+  return { kind: "wake" };
+}
 
 /** LISTEN/NOTIFY channel names, unique to one schema. */
 export class ChannelNames {
@@ -78,11 +128,14 @@ export class ChannelNames {
 /** What every part of the backend needs to reach the database. */
 export interface BackendContext<TRaw> {
   readonly transport: SqlTransport<TRaw>;
+  readonly clock: RuntimeClock;
   readonly schemaName: string;
   readonly naming: TableNaming;
   readonly channels: ChannelNames;
   /** Request definitions registered by the clients and engines of this backend. */
   readonly requestNames: Set<string>;
+  /** Cleanup callbacks invoked when the driver closes. */
+  readonly onCloseCallbacks: Set<() => void>;
   /** The executor of an operator session, or the transport when `raw` is absent. */
   execFor(raw?: TRaw): SqlExecutor;
   /**
@@ -97,20 +150,37 @@ export interface BackendContext<TRaw> {
   atomic<R>(raw: TRaw | undefined, fn: (exec: SqlExecutor) => Promise<R>): Promise<R>;
 }
 
+export interface ReconcileController {
+  setOnReap(fn: () => Promise<number>): void;
+}
+
 export function createBackendContext<TRaw>(
-  transport: SqlTransport<TRaw>,
+  baseTransport: SqlTransport<TRaw>,
+  clock: RuntimeClock,
   schemaName: string,
   tableNames: TableNameOverrides = {},
-): BackendContext<TRaw> {
+  reconcileIntervalMs: number | null = null,
+): { readonly ctx: BackendContext<TRaw>; readonly reconcile: ReconcileController } {
   const naming = new TableNaming(tableNames);
   const channels = new ChannelNames(schemaName, naming);
-  transport = lookingAgainOnReap(transport, channels.workers);
-  return {
+  const effectiveReconcileMs =
+    clock.isVirtual || reconcileIntervalMs === null || reconcileIntervalMs <= 0
+      ? null
+      : reconcileIntervalMs;
+  const { transport, reconcile } = withReapAndReconciliation(
+    baseTransport,
+    channels,
+    effectiveReconcileMs,
+  );
+  const onCloseCallbacks = new Set<() => void>();
+  const ctx: BackendContext<TRaw> = {
     transport,
+    clock,
     schemaName,
     naming,
     channels,
     requestNames: new Set(),
+    onCloseCallbacks,
     execFor: (raw) =>
       raw !== undefined ? transport.executorFromRaw(raw) : transport,
     readFor: (raw) =>
@@ -120,26 +190,73 @@ export function createBackendContext<TRaw>(
         ? fn(transport.executorFromRaw(raw))
         : transport.transaction((_raw, tx) => fn(tx)),
   };
+  return { ctx, reconcile };
 }
 
 /**
- * `transport`, whose subscribers are all called with an empty payload (look
- * again) when lost workers are reaped, by any driver on the store: what the
- * lost workers held may now be theirs to claim.
+ * Wrap `transport` so every subscriber receives an empty-payload resync when:
+ * 1. Lost workers are reaped by any driver on the store (`channels.workers`).
+ * 2. The driver's own background reconciliation cadence fires (when enabled
+ *    and at least one subscriber is active), reaping crashed peer workers
+ *    before waking subscribers.
  */
-function lookingAgainOnReap<TRaw>(
+function withReapAndReconciliation<TRaw>(
   transport: SqlTransport<TRaw>,
-  workersChannel: string,
-): SqlTransport<TRaw> {
-  const subscribers = new Set<(payload: string) => void>();
+  channels: ChannelNames,
+  reconcileIntervalMs: number | null,
+): { readonly transport: SqlTransport<TRaw>; readonly reconcile: ReconcileController } {
+  const subscribers = new Map<(payload: string) => void, boolean>();
   let listening: Promise<unknown> | null = null;
+  let closed = false;
+  let reconcileAbort: AbortController | null = null;
+  let onReap: (() => Promise<number>) | null = null;
+
+  const hasWorkSubscriber = (): boolean => {
+    for (const isWork of subscribers.values()) {
+      if (isWork) return true;
+    }
+    return false;
+  };
+
+  const stopReconcileLoop = (): void => {
+    if (!reconcileAbort) return;
+    reconcileAbort.abort();
+    reconcileAbort = null;
+  };
+
+  const startReconcileLoop = (): void => {
+    if (
+      closed ||
+      reconcileAbort !== null ||
+      reconcileIntervalMs === null ||
+      subscribers.size === 0
+    ) {
+      return;
+    }
+    const loopAbort = new AbortController();
+    reconcileAbort = loopAbort;
+    void (async () => {
+      while (!loopAbort.signal.aborted && !closed && subscribers.size > 0) {
+        if (!(await sleepUnref(reconcileIntervalMs, loopAbort.signal))) return;
+        if (loopAbort.signal.aborted || closed || subscribers.size === 0) return;
+        if (onReap && hasWorkSubscriber()) {
+          await onReap().catch(() => undefined);
+        }
+        if (loopAbort.signal.aborted || closed || subscribers.size === 0) return;
+        for (const callback of [...subscribers.keys()]) callback("");
+      }
+    })().finally(() => {
+      if (reconcileAbort === loopAbort) reconcileAbort = null;
+    });
+  };
+
   const listenForReaps = () => {
     listening ??= transport
-      .listen(workersChannel, (payload) => {
+      .listen(channels.workers, (payload) => {
         // An empty payload is the transport's own resync, which reaches
         // every subscriber already.
         if (payload === "") return;
-        for (const callback of [...subscribers]) callback("");
+        for (const callback of [...subscribers.keys()]) callback("");
       })
       .catch((err: unknown) => {
         listening = null;
@@ -147,7 +264,8 @@ function lookingAgainOnReap<TRaw>(
       });
     return listening;
   };
-  return {
+
+  const wrapped: SqlTransport<TRaw> = {
     query: (sql, params) => transport.query(sql, params),
     execMulti: (sql) => transport.execMulti(sql),
     transaction: (fn) => transport.transaction(fn),
@@ -156,15 +274,48 @@ function lookingAgainOnReap<TRaw>(
     executorFromRaw: (raw) => transport.executorFromRaw(raw),
     acquireAdvisoryLock: (namespace, key, onLost) =>
       transport.acquireAdvisoryLock(namespace, key, onLost),
-    close: () => transport.close(),
+    async close() {
+      closed = true;
+      stopReconcileLoop();
+      subscribers.clear();
+      await transport.close();
+    },
     async listen(channel, callback) {
       await listenForReaps();
       const unlisten = await transport.listen(channel, callback);
-      subscribers.add(callback);
+      subscribers.set(callback, channels.isWorkChannel(channel));
+      startReconcileLoop();
       return async () => {
         subscribers.delete(callback);
+        if (subscribers.size === 0) stopReconcileLoop();
         await unlisten();
       };
     },
   };
+
+  return {
+    transport: wrapped,
+    reconcile: {
+      setOnReap: (fn) => {
+        onReap = fn;
+      },
+    },
+  };
+}
+
+/** Sleep `ms` unless `signal` aborts first; returns whether the timer elapsed. */
+function sleepUnref(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, Math.max(0, ms));
+    timer.unref();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }

@@ -1,6 +1,5 @@
 import type { TopLevelWorkflowDefinition, WorkflowLogger } from "../types";
 import type { RuntimeClock } from "./clock";
-import { DEFAULT_FALLBACK_INTERVAL_MS } from "./event-loop";
 import {
   buildWorkflowDefinitionLookup,
   type RawRuntimeWorkflowDef,
@@ -20,7 +19,6 @@ export interface RunClaimedWorkflowOptions<TRaw> {
   readonly definition: TopLevelWorkflowDefinition;
   readonly snapshot: ClaimedWorkflowSnapshot;
   readonly executorId: string;
-  readonly fallbackIntervalMs?: number;
   readonly defaultEvictAfterSeconds?: number | null;
   readonly logger?: WorkflowLogger;
   readonly abortSignal: AbortSignal;
@@ -178,8 +176,6 @@ export async function runClaimedWorkflow<TRaw>(
       adapter: rootAdapter,
       channelHub,
       executorId: opts.executorId,
-      fallbackIntervalMs:
-        opts.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
       defaultEvictAfterSeconds: opts.defaultEvictAfterSeconds,
       logger: opts.logger,
       abortSignal: opts.abortSignal,

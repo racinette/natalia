@@ -244,7 +244,11 @@ describe("Multi-engine PostgreSQL nested-scope and ctx.ticks chaos recovery", ()
     });
 
     const drivers = Array.from({ length: 3 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: 120,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -253,7 +257,6 @@ describe("Multi-engine PostgreSQL nested-scope and ctx.ticks chaos recovery", ()
           workflows: { parentWf },
           maxConcurrentExecutions: 6,
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 120 },
         }),
     );
 
@@ -390,7 +393,11 @@ describe("Multi-engine PostgreSQL nested-scope and ctx.ticks chaos recovery", ()
     });
 
     const drivers = Array.from({ length: 3 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: 120,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -399,7 +406,6 @@ describe("Multi-engine PostgreSQL nested-scope and ctx.ticks chaos recovery", ()
           workflows: { tickerWf },
           maxConcurrentExecutions: 8,
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 120 },
         }),
     );
 

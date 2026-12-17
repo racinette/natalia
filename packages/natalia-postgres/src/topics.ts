@@ -12,12 +12,13 @@ import {
   RETRY_LIMIT_ERROR,
   deriveStableInt32,
   type AttemptEnding,
+  type ClockTimerHandle,
   type StorageBackend,
   type TopicConsumerState,
   type TopicFetchedRecord,
 } from "natalia/driver";
 import { decodeJsonbValue, toDate } from "./codec";
-import type { BackendContext } from "./context";
+import { decodeTopicEvent, type BackendContext } from "./context";
 import { faultJsonb, notify, now, run } from "./kysely";
 import { sanitizePgTextOrNull } from "./pg-storable";
 import {
@@ -42,6 +43,10 @@ import {
 import { topicQueryMethods } from "./topic-queries";
 
 const TOPIC_CONSUMER_LOCK_NAMESPACE = 2;
+/** Backoff for waking topic subscribers when records are held behind an older open tx. */
+const HELD_BACK_FIRST_RETRY_MS = 25;
+const HELD_BACK_MAX_RETRY_MS = 1_000;
+const HELD_BACK_BACKOFF_MULTIPLIER = 2;
 
 const TOPIC_RECORD_COLUMNS: TableColumnMap = {
   record: { kind: "jsonb", column: "r.record" },
@@ -180,6 +185,64 @@ function holdsConsumerLock(lockColumn: string) {
 export function topicMethods<TRaw>(
   ctx: BackendContext<TRaw>,
 ): TopicMethods<TRaw> {
+  const localWakeSubscribers = new Map<string, Set<() => void>>();
+  const heldBackStates = new Map<
+    string,
+    { delayMs: number; timer: ClockTimerHandle | null }
+  >();
+  let closed = false;
+
+  const clearHeldBack = (topicName: string, resetDelay: boolean): void => {
+    const state = heldBackStates.get(topicName);
+    if (!state) return;
+    state.timer?.cancel();
+    state.timer = null;
+    if (resetDelay) state.delayMs = HELD_BACK_FIRST_RETRY_MS;
+  };
+
+  /**
+   * Committed records past the cursor are hidden while an older transaction
+   * remains open; because its commit emits no topic NOTIFY, schedule a local
+   * backoff wake for subscribed consumers on this topic.
+   */
+  const recordHeldBack = (topicName: string, heldBack: boolean): void => {
+    if (!heldBack) {
+      clearHeldBack(topicName, true);
+      return;
+    }
+    if (closed) return;
+    const subs = localWakeSubscribers.get(topicName);
+    if (!subs || subs.size === 0) return;
+    let state = heldBackStates.get(topicName);
+    if (!state) {
+      state = { delayMs: HELD_BACK_FIRST_RETRY_MS, timer: null };
+      heldBackStates.set(topicName, state);
+    }
+    if (state.timer !== null) return;
+    const waitMs = state.delayMs;
+    state.delayMs = Math.min(
+      state.delayMs * HELD_BACK_BACKOFF_MULTIPLIER,
+      HELD_BACK_MAX_RETRY_MS,
+    );
+    state.timer = ctx.clock.setTimeout(() => {
+      state.timer = null;
+      if (closed) return;
+      const currentSubs = localWakeSubscribers.get(topicName);
+      if (!currentSubs) return;
+      for (const wake of [...currentSubs]) wake();
+    }, waitMs);
+    state.timer.unref();
+  };
+
+  ctx.onCloseCallbacks.add(() => {
+    closed = true;
+    for (const topicName of [...heldBackStates.keys()]) {
+      clearHeldBack(topicName, true);
+    }
+    heldBackStates.clear();
+    localWakeSubscribers.clear();
+  });
+
   return {
     ...topicQueryMethods(ctx),
 
@@ -417,11 +480,11 @@ export function topicMethods<TRaw>(
       const res = await run(ctx.transport, query);
       const first = res.rows[0];
       if (!first || first.ceiling_xid === null) {
+        recordHeldBack(input.topicName, Boolean(first?.held_back));
         return {
           records: [],
           ceilingCursor: null,
           reachedCeiling: true,
-          heldBack: Boolean(first?.held_back),
         };
       }
 
@@ -442,6 +505,7 @@ export function topicMethods<TRaw>(
       }
 
       const hasMore = matched.length > input.limit;
+      recordHeldBack(input.topicName, hasMore ? false : Boolean(first.held_back));
       return {
         records: hasMore ? matched.slice(0, input.limit) : matched,
         ceilingCursor: {
@@ -449,7 +513,6 @@ export function topicMethods<TRaw>(
           id: Number(first.ceiling_id),
         },
         reachedCeiling: !hasMore,
-        heldBack: hasMore ? false : Boolean(first.held_back),
       };
     },
 
@@ -847,8 +910,35 @@ export function topicMethods<TRaw>(
       });
     },
 
-    subscribeTopicNotify(topicName, callback) {
-      return ctx.transport.listen(ctx.channels.topic(topicName), callback);
+    async subscribeTopicNotify(topicName, callback) {
+      const localWake = () => callback({ kind: "wake" });
+      let subs = localWakeSubscribers.get(topicName);
+      if (!subs) {
+        subs = new Set();
+        localWakeSubscribers.set(topicName, subs);
+      }
+      subs.add(localWake);
+      try {
+        const unlisten = await ctx.transport.listen(
+          ctx.channels.topic(topicName),
+          (payload) => callback(decodeTopicEvent(payload)),
+        );
+        return async () => {
+          subs.delete(localWake);
+          if (subs.size === 0) {
+            localWakeSubscribers.delete(topicName);
+            clearHeldBack(topicName, true);
+          }
+          await unlisten();
+        };
+      } catch (err) {
+        subs.delete(localWake);
+        if (subs.size === 0) {
+          localWakeSubscribers.delete(topicName);
+          clearHeldBack(topicName, true);
+        }
+        throw err;
+      }
     },
   };
 }

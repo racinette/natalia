@@ -8,7 +8,6 @@ import {
 } from "../../src";
 import { eq } from "../../src/search";
 import {
-  NO_POLLING,
   scenarios,
   type ConformanceDriver,
   type ConformanceTarget,
@@ -204,7 +203,6 @@ function createEngine(driver: ConformanceDriver, ticker = tickerWorkflow) {
     workflows: { run: runWorkflow, manage: manageWorkflow, ticker },
     schedules: { digest },
     gcIntervalSeconds: null,
-    polling: NO_POLLING,
   });
 }
 type Engine = ReturnType<typeof createEngine>;

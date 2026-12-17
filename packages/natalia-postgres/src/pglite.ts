@@ -32,6 +32,12 @@ export interface PgliteDriverConfig<
   /** Table names for definitions whose own name cannot be used as one. */
   readonly tableNames?: TableNameOverrides;
   /**
+   * Optional background reconciliation interval in milliseconds. PGlite runs
+   * in-process with lossless notifications, so background reconciliation is
+   * disabled by default (`null`).
+   */
+  readonly reconcileIntervalMs?: number | null;
+  /**
    * For tests: a `VirtualClock` (from `natalia/testing`) to run storage on
    * instead of the database clock, so moving the clock moves every stored and
    * compared time (sleeps, retries, leases, deadlines, schedule ticks,
@@ -58,5 +64,6 @@ export function createPgliteDriver<
     config.schemaName ?? "workflows",
     config.tableNames,
     config.clock,
+    config.reconcileIntervalMs ?? null,
   );
 }

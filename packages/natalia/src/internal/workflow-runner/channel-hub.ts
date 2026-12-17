@@ -18,17 +18,17 @@ export class ChannelNotificationHub<TRaw> {
 
   private ensureSubscribed(): Promise<void> {
     this.subscribePromise ??= this.backend
-      .subscribeWorkflowChannel(this.rootDefinitionName, (targetId) => {
-        // An empty payload means notifications may have been lost: wake all.
-        const targets = targetId === "" ? [...this.counts.keys()] : [targetId];
+      .subscribeWorkflowChannel(this.rootDefinitionName, (event) => {
+        const targets =
+          event.kind === "resync" ? [...this.counts.keys()] : [event.id];
         for (const id of targets) {
           const count = this.counts.get(id);
           if (count !== undefined) this.counts.set(id, count + 1);
         }
         const sets =
-          targetId === ""
+          event.kind === "resync"
             ? [...this.listeners.values()]
-            : [this.listeners.get(targetId)];
+            : [this.listeners.get(event.id)];
         for (const set of sets) {
           if (set) for (const fn of [...set]) fn();
         }

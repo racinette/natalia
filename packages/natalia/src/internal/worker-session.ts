@@ -10,22 +10,20 @@ export interface ActiveWorker {
 /**
  * The worker registration of one client or engine, shared by all of its
  * workers. It is taken on first use and taken again, under a new id, after it
- * is lost. Peers that are gone are reaped at most once per fallback interval,
- * and on the first pass after this session's own registration is lost.
+ * is lost. Lost peer registrations are reaped on startup and immediately after
+ * this session's own registration is lost; ongoing peer-crash detection is
+ * owned by the storage driver.
  */
 export class WorkerSession {
   private current: Promise<{
     readonly registration: WorkerRegistration;
     readonly worker: ActiveWorker;
   }> | null = null;
-  private lastReapMs = Number.NEGATIVE_INFINITY;
+  private needsReap = true;
   private reaping: Promise<void> | null = null;
   private closed = false;
 
-  constructor(
-    private readonly backend: StorageBackend<unknown>,
-    private readonly reapIntervalMs: number,
-  ) {}
+  constructor(private readonly backend: StorageBackend<unknown>) {}
 
   /** The current registration, registering if there is none. */
   async acquire(): Promise<ActiveWorker> {
@@ -36,8 +34,8 @@ export class WorkerSession {
         registration.onLost(() => {
           if (this.current === pending) this.current = null;
           // The lost registration holds work until it is reaped: reap on
-          // the next pass instead of waiting out the interval.
-          this.lastReapMs = Number.NEGATIVE_INFINITY;
+          // the next pass.
+          this.needsReap = true;
           lost.abort();
         });
         return {
@@ -54,16 +52,21 @@ export class WorkerSession {
   }
 
   /**
-   * Remove the registrations of peers that are gone, unless that was done
-   * less than a reap interval ago. Failures are left for the next call.
+   * Remove the registrations of peers that are gone when startup or recovery
+   * requires it. Failures leave reaping pending for the next pass.
    */
-  async reapLostPeers(nowMonotonicMs: number): Promise<void> {
+  async reapLostPeers(): Promise<void> {
     if (this.reaping) return this.reaping;
-    if (nowMonotonicMs - this.lastReapMs < this.reapIntervalMs) return;
-    this.lastReapMs = nowMonotonicMs;
+    if (!this.needsReap) return;
+    this.needsReap = false;
     this.reaping = this.backend
       .reapLostWorkers()
-      .then(() => undefined, () => undefined)
+      .then(
+        () => undefined,
+        () => {
+          this.needsReap = true;
+        },
+      )
       .finally(() => {
         this.reaping = null;
       });

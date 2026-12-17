@@ -34,12 +34,11 @@ describe("WakeSignal", () => {
     assert.equal(clock.pendingTimerCount(), 0);
   });
 
-  it("wakes at exact virtual-clock due timestamps and ignores fallbackMs under VirtualClock", async () => {
+  it("wakes at exact virtual-clock due timestamps", async () => {
     const clock = new VirtualClock(1_000);
     const wake = createWakeSignal();
     const waiting = wake.waitSince(wake.version, {
       until: new Date(6_000),
-      fallbackMs: 50,
       clock,
     });
     assert.equal(clock.nextTimerAtMs(), 6_000);
@@ -64,7 +63,6 @@ describe("WakeSignal", () => {
     const wake = createWakeSignal();
     const waiting = wake.waitSince(wake.version, {
       delayMs: remainingDelayMs(targetMs, clock),
-      fallbackMs: 50,
       clock,
     });
     assert.equal(clock.nextTimerAtMs(), 3_500);

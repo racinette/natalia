@@ -37,8 +37,6 @@ export const CHANNEL_RECEIVE_CALL_SYMBOL: unique symbol = Symbol.for(
 );
 
 export const FAR_FUTURE_WAKE_AT = new Date("9999-12-31T23:59:59.000Z");
-export const MIN_WAIT_FALLBACK_MS = 20;
-export const MIN_HEARTBEAT_POLL_MS = 250;
 
 export class WorkflowYieldSignal extends Error {
   readonly reason: "passivated" | "fenced_or_aborted";
@@ -485,7 +483,6 @@ export interface ExecuteInstanceParams<TRaw> {
   readonly adapter: ExecutionInstanceAdapter;
   readonly channelHub: ChannelNotificationHub<TRaw>;
   readonly executorId: string;
-  readonly fallbackIntervalMs: number;
   readonly defaultEvictAfterSeconds?: number | null;
   readonly logger?: WorkflowLogger;
   readonly abortSignal: AbortSignal;

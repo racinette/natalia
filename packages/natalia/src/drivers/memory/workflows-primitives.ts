@@ -299,7 +299,7 @@ export function createWorkflowPrimitiveOps(
         };
       }
       if (park) {
-        scheduleWake(rootDefinitionName, rootWorkflowId, park.wakeAt);
+        scheduleWake(park.wakeAt);
       }
       return {
         fenced: false,

@@ -81,7 +81,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
       driver,
       workflows: { invoice: invoiceWorkflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
 
@@ -214,7 +213,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
       driver,
       workflows: { retry: retryWorkflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
 
@@ -329,7 +327,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
       workflows: { passivating: passivatingWorkflow },
       logger: customLogger,
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
 
@@ -426,7 +423,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
       driver,
       workflows: { checkout: makeCheckoutWorkflow(false) },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engineV1.start();
 
@@ -491,7 +487,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
       driver,
       workflows: { checkout: makeCheckoutWorkflow(true) },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engineV2.start();
 
@@ -569,7 +564,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
       driver,
       workflows: { long: longWorkflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
 

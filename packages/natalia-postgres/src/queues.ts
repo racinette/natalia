@@ -597,7 +597,7 @@ export function queueMethods<TRaw>(
     },
 
     subscribeQueueNotify(queueName, callback) {
-      return ctx.transport.listen(ctx.channels.queue(queueName), callback);
+      return ctx.transport.listen(ctx.channels.queue(queueName), () => callback());
     },
 
     async fetchDeadLetterRow(raw, queueName, deadLetterId, fields) {

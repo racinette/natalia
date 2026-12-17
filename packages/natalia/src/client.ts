@@ -11,7 +11,6 @@ import type {
   WorkflowClientOptions,
   WorkflowClientSurface,
 } from "./types";
-import { DEFAULT_FALLBACK_INTERVAL_MS } from "./internal/event-loop";
 import { SessionClosedError } from "./internal/errors";
 import { buildStorageSchemaCatalog } from "./internal/schema-catalog";
 import {
@@ -155,7 +154,6 @@ export abstract class AbstractWorkflowClient<
         getStorageBackend(this.driver) as StorageBackend<
           InferSessionRaw<TDriver>
         >,
-      getFallbackIntervalMs: () => this.getFallbackIntervalMs(),
       workerSession: () => this.workerSession(),
     };
 
@@ -302,22 +300,12 @@ export abstract class AbstractWorkflowClient<
 
   protected abstract assertClientAvailable(): void;
 
-  /**
-   * How long a waiting call relies on notifications before it re-reads
-   * storage in case one was lost; also the fallback wake of the handlers it
-   * registers.
-   */
-  protected getFallbackIntervalMs(): number {
-    return DEFAULT_FALLBACK_INTERVAL_MS;
-  }
-
   private ownWorkerSession: WorkerSession | null = null;
 
   /** The registration this client's workers claim work under. */
   protected workerSession(): WorkerSession {
     this.ownWorkerSession ??= new WorkerSession(
       getStorageBackend(this.driver) as StorageBackend<unknown>,
-      this.getFallbackIntervalMs(),
     );
     return this.ownWorkerSession;
   }

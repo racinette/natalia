@@ -119,12 +119,15 @@ describe("Worker liveness on PostgreSQL", () => {
     const schemaName = uniqueSchema("lost");
     const adminPool = new Pool({ connectionString: CONNECTION_STRING });
     const { workflow, log } = holdingWorkflow("pg-live-lost");
-    const driver = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driver = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: 200,
+    });
     const engine = new WorkflowEngine({
       driver,
       workflows: { workflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 200 },
     });
     await engine.start();
     try {
@@ -178,20 +181,23 @@ describe("Worker liveness on PostgreSQL", () => {
       connection: proxy.connectionString,
       schemaName,
       liveness: { timeoutMs: 3000 },
+      reconcileIntervalMs: 200,
     });
-    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driverB = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: 200,
+    });
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { workflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 200 },
     });
     await engineA.start();
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { workflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 200 },
     });
     try {
       await engineA.workflows.workflow.start({ id: "a" }, { metadata: undefined });

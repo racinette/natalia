@@ -154,7 +154,11 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
     });
 
     const drivers = Array.from({ length: 3 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: 120,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -163,7 +167,6 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
           workflows: { mixWf },
           maxConcurrentExecutions: 6,
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 120 },
         }),
     );
     const unregs: (() => void)[] = [];
@@ -335,7 +338,11 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
     });
 
     const drivers = Array.from({ length: 3 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: 120,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -343,7 +350,6 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
           driver,
           workflows: { pubWf },
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 120 },
         }),
     );
     const unregs: (() => void)[] = [];
@@ -477,19 +483,25 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
       },
     });
 
-    const driverA = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
-    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driverA = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: 120,
+    });
+    const driverB = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: 120,
+    });
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { pubWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 120 },
     });
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { pubWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 120 },
     });
 
     const seen: string[] = [];
@@ -594,19 +606,25 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
       },
     });
 
-    const driverA = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
-    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driverA = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: 120,
+    });
+    const driverB = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: 30,
+    });
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { pubWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 120 },
     });
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { pubWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 30 },
     });
 
     let unsubA: (() => void) | undefined;

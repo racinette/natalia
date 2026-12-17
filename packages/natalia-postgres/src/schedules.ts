@@ -697,7 +697,9 @@ export function scheduleMethods<TRaw>(
     },
 
     subscribeScheduleNotify(scheduleName, callback) {
-      return ctx.transport.listen(ctx.channels.schedule(scheduleName), callback);
+      return ctx.transport.listen(ctx.channels.schedule(scheduleName), () =>
+        callback(),
+      );
     },
   };
 }

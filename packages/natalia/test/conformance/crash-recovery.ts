@@ -20,7 +20,6 @@ import {
   until,
 } from "./topic-fixtures";
 import {
-  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceDriver,
@@ -225,7 +224,6 @@ function engineOn(driver: ConformanceDriver, log: StepLog) {
     driver,
     workflows: defineWorkflows(log),
     gcIntervalSeconds: null,
-    polling: NO_POLLING,
   });
 }
 type Engine = ReturnType<typeof engineOn>;
@@ -688,7 +686,6 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           driver: on,
           workflows: { publish: publishWorkflow },
           gcIntervalSeconds: null,
-          polling: NO_POLLING,
         });
       const view = crashable(driver);
       const a = topicEngine(view.driver);
@@ -753,7 +750,6 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           driver: on,
           workflows: { publish: publishWorkflow },
           gcIntervalSeconds: null,
-          polling: NO_POLLING,
         });
       const view = crashable(driver);
       const operator = reportingSignalled(driver, "skipTopicConsumer");
@@ -808,7 +804,6 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
           driver: on,
           workflows: { publish: publishWorkflow },
           gcIntervalSeconds: null,
-          polling: NO_POLLING,
         });
       const view = crashable(driver);
       const a = topicEngine(view.driver);

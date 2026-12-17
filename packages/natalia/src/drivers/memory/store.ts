@@ -10,9 +10,12 @@ import {
 } from "../../internal/predicate-eval";
 import type {
   BackendQuerySpec,
+  EngineWakeupEvent,
   ScheduleCreateRecordInput,
   ScheduleCreateRecordResult,
   StorageSchemaCatalog,
+  TargetEvent,
+  TopicEvent,
   WorkflowOutboundCommand,
   WorkflowStartRecordInput,
   WorkflowStartRecordResult,
@@ -32,10 +35,19 @@ export interface MemoryTransaction {
   readonly id: number;
 }
 
+type PendingNotification =
+  | { readonly channel: string; readonly resync: false; readonly event: unknown }
+  | { readonly channel: string; readonly resync: true };
+
+interface SubscriptionEntry {
+  readonly deliver: (event: unknown) => void;
+  readonly resync: () => void;
+}
+
 interface OpenTransaction {
   readonly handle: MemoryTransaction;
   readonly snapshot: Map<string, unknown>;
-  readonly pendingNotifications: { channel: string; payload: string }[];
+  readonly pendingNotifications: PendingNotification[];
   readonly done: Promise<void>;
   readonly release: () => void;
 }
@@ -59,10 +71,9 @@ export interface MemoryLinks {
   startWorkflowRecord(input: WorkflowStartRecordInput): WorkflowStartRecordResult;
   /**
    * Make a parked root workflow claimable now (`wake_at = now` when it is
-   * `running` with no lease owner) and notify the engine wakeup channel with
-   * `payload`.
+   * `running` with no lease owner) and announce a wake event to engines.
    */
-  wakeWorkflow(definitionName: string, workflowId: string, payload: string): void;
+  wakeWorkflow(definitionName: string, workflowId: string): void;
   /** Resolve a root workflow id (live or archived) from an id or idempotency key. */
   resolveWorkflowId(
     definitionName: string,
@@ -113,7 +124,7 @@ export class MemoryStore {
   readonly links: Partial<MemoryLinks> = {};
 
   private data = new Map<string, unknown>();
-  private readonly subscribers = new Map<string, Set<(payload: string) => void>>();
+  private readonly subscribers = new Map<string, Set<SubscriptionEntry>>();
   private openTx: OpenTransaction | null = null;
   private nextTxId = 1;
   private closed = false;
@@ -214,7 +225,8 @@ export class MemoryStore {
       const result = await fn(tx.handle);
       this.openTx = null;
       for (const n of tx.pendingNotifications) {
-        this.deliver(n.channel, n.payload);
+        if (n.resync) this.deliverResync(n.channel);
+        else this.deliver(n.channel, n.event);
       }
       return result;
     } catch (err) {
@@ -284,64 +296,92 @@ export class MemoryStore {
     return reaped;
   }
 
-  /** Tell every subscriber to look again, as a reconnected listener does. */
+  /** Tell every subscriber to look again after a worker release or reap. */
   private resyncAll(): void {
-    for (const channel of [...this.subscribers.keys()]) this.notify(channel, "");
+    for (const channel of [...this.subscribers.keys()]) {
+      if (this.openTx) {
+        this.openTx.pendingNotifications.push({ channel, resync: true });
+      } else {
+        this.deliverResync(channel);
+      }
+    }
   }
 
   // --- notifications ---------------------------------------------------------
 
-  async subscribe(
+  async subscribe<TEvent>(
     channel: string,
-    callback: (payload: string) => void,
+    callback: (event: TEvent) => void,
+    resyncEvent: TEvent,
   ): Promise<() => Promise<void>> {
     let subs = this.subscribers.get(channel);
     if (!subs) {
       subs = new Set();
       this.subscribers.set(channel, subs);
     }
-    subs.add(callback);
+    const entry: SubscriptionEntry = {
+      deliver: (event) => callback(event as TEvent),
+      resync: () => callback(resyncEvent),
+    };
+    subs.add(entry);
     return async () => {
-      subs.delete(callback);
+      subs.delete(entry);
     };
   }
 
-  notify(channel: string, payload: string): void {
+  notify(channel: string, event: unknown): void {
     if (this.openTx) {
-      this.openTx.pendingNotifications.push({ channel, payload });
+      this.openTx.pendingNotifications.push({ channel, resync: false, event });
       return;
     }
-    this.deliver(channel, payload);
+    this.deliver(channel, event);
   }
 
   /**
    * Notify `channel` once the clock reaches `when` (a row becoming eligible in
    * the future: workflow `wake_at`, retry backoff, queue delay, schedule tick).
    *
-   * Only virtual clocks get a timer; under the system clock the engine and
-   * workers poll, exactly as they do against PostgreSQL.
+   * Only virtual clocks get a timer here; under the system clock workers
+   * schedule their own due timers from `nextDueAt`.
    */
-  notifyAt(when: Date | null | undefined, channel: string, payload: string): void {
+  notifyAt(
+    when: Date | null | undefined,
+    channel: string,
+    event: unknown,
+  ): void {
     if (!when || !this.clock.isVirtual) return;
     const atMs = when.getTime();
     if (atMs >= FAR_FUTURE_THRESHOLD_MS) return;
     this.clock.setTimeout(
       () => {
-        if (!this.closed) this.deliver(channel, payload);
+        if (!this.closed) this.deliver(channel, event);
       },
       Math.max(0, atMs - this.clock.now()),
     );
   }
 
-  private deliver(channel: string, payload: string): void {
+  private deliver(channel: string, event: unknown): void {
     this.activity += 1;
     queueMicrotask(() => {
       if (this.closed) return;
       this.activity += 1;
       const subs = this.subscribers.get(channel);
       if (!subs) return;
-      for (const cb of [...subs]) {
-        cb(payload);
+      for (const entry of [...subs]) {
+        entry.deliver(event);
+      }
+    });
+  }
+
+  private deliverResync(channel: string): void {
+    this.activity += 1;
+    queueMicrotask(() => {
+      if (this.closed) return;
+      this.activity += 1;
+      const subs = this.subscribers.get(channel);
+      if (!subs) return;
+      for (const entry of [...subs]) {
+        entry.resync();
       }
     });
   }
@@ -355,6 +395,15 @@ export class MemoryStore {
 // =============================================================================
 // SHARED HELPERS FOR DOMAIN MODULES
 // =============================================================================
+
+export const MEMORY_EVENTS = {
+  engineWake: { kind: "wake" } as EngineWakeupEvent,
+  engineResync: { kind: "resync" } as EngineWakeupEvent,
+  topicWake: { kind: "wake" } as TopicEvent,
+  topicResync: { kind: "resync" } as TopicEvent,
+  targetResync: { kind: "resync" } as TargetEvent,
+  target: (id: string): TargetEvent => ({ kind: "target", id }),
+} as const;
 
 /** Notification channel names shared across domain modules. */
 export const MEMORY_CHANNELS = {

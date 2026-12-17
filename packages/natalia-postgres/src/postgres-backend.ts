@@ -119,7 +119,11 @@ function createBackend<TRaw>(
       );
     },
 
-    close: () => ctx.transport.close(),
+    async close() {
+      for (const cleanup of [...ctx.onCloseCallbacks]) cleanup();
+      ctx.onCloseCallbacks.clear();
+      await ctx.transport.close();
+    },
 
     ...dueTimeMethods(ctx),
 
@@ -167,6 +171,7 @@ export function createSqlStorageDriver<TRaw>(
   schemaName = "workflows",
   tableNames: TableNameOverrides = {},
   clock: RuntimeClock = SYSTEM_CLOCK,
+  reconcileIntervalMs: number | null = null,
 ): BackendStorageDriver<TRaw, PgTopicCursor> {
   const channels = new ChannelNames(schemaName, new TableNaming(tableNames));
   const transport = clock.isVirtual
@@ -174,8 +179,15 @@ export function createSqlStorageDriver<TRaw>(
         channels.isWorkChannel(channel),
       )
     : baseTransport;
-  const ctx = createBackendContext(transport, schemaName, tableNames);
+  const { ctx, reconcile } = createBackendContext(
+    transport,
+    clock,
+    schemaName,
+    tableNames,
+    reconcileIntervalMs,
+  );
   const backend = createBackend(ctx, clock);
+  reconcile.setOnReap(() => backend.reapLostWorkers());
 
   return {
     [STORAGE_BACKEND_SYMBOL]: backend,
@@ -214,7 +226,7 @@ export function createSqlStorageDriver<TRaw>(
     },
 
     async close(): Promise<void> {
-      await transport.close();
+      await backend.close?.();
     },
   };
 }

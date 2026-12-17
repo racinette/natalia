@@ -204,7 +204,6 @@ export function buildWorkflowHandle<TRaw, TMode extends ClientMode>(
     mode,
     runTx,
     getBackend: () => ctx.getBackend(),
-    getPollMs: () => ctx.getFallbackIntervalMs(),
     assertAvailable,
   });
 
@@ -368,8 +367,8 @@ export function buildWorkflowHandle<TRaw, TMode extends ClientMode>(
       const backend = ctx.getBackend();
       return runWatchLoop({
         subscribe: (triggerWake) =>
-          backend.subscribeWorkflowSettlement(wfMeta.name, (notifiedKey) => {
-            if (!notifiedKey || notifiedKey === grounding.idempotencyKey) {
+          backend.subscribeWorkflowSettlement(wfMeta.name, (event) => {
+            if (event.kind === "resync" || event.id === grounding.idempotencyKey) {
               triggerWake();
             }
           }),
@@ -380,7 +379,6 @@ export function buildWorkflowHandle<TRaw, TMode extends ClientMode>(
           return decodeWaitSnapshot(wfMeta, rawWf, snap);
         },
         clock: backend.clock,
-        pollMs: ctx.getFallbackIntervalMs(),
         signal: options?.signal,
         assertAvailable,
       });
@@ -564,8 +562,8 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
       // before startWorkflow resolves.
       return runWatchLoop({
         subscribe: (triggerWake) =>
-          backend.subscribeWorkflowSettlement(wfMeta.name, (notifiedKey) => {
-            if (!notifiedKey || notifiedKey === startInput.idempotencyKey) {
+          backend.subscribeWorkflowSettlement(wfMeta.name, (event) => {
+            if (event.kind === "resync" || event.id === startInput.idempotencyKey) {
               triggerWake();
             }
           }),
@@ -586,7 +584,6 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
           return decodeWaitSnapshot(wfMeta, rawWf, snap);
         },
         clock: backend.clock,
-        pollMs: ctx.getFallbackIntervalMs(),
         signal,
         assertAvailable,
       });

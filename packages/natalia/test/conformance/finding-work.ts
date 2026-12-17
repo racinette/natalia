@@ -7,7 +7,6 @@ import {
   type StorageBackend,
 } from "../../src/internal/storage-backend";
 import {
-  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceDriver,
@@ -82,7 +81,6 @@ export function findingWorkScenarios(target: ConformanceTarget): void {
         driver: counted.driver,
         workflows: { napper },
         gcIntervalSeconds: null,
-        polling: NO_POLLING,
       });
       await engine.start();
       try {

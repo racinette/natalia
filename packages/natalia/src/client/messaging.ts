@@ -208,7 +208,6 @@ export function buildQueueNamespace<TRaw>(
         queueMeta,
         handler,
         options,
-        fallbackIntervalMs: ctx.getFallbackIntervalMs(),
         session: ctx.workerSession(),
       });
       ctx.registeredWorkers.add(worker);
@@ -355,7 +354,6 @@ export function buildTopicNamespace<TRaw>(
         mode: "single",
         handler,
         options,
-        fallbackIntervalMs: ctx.getFallbackIntervalMs(),
       });
       ctx.registeredWorkers.add(worker);
       return () => {
@@ -380,7 +378,6 @@ export function buildTopicNamespace<TRaw>(
         mode: "batch",
         handler,
         options,
-        fallbackIntervalMs: ctx.getFallbackIntervalMs(),
       });
       ctx.registeredWorkers.add(worker);
       return () => {

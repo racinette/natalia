@@ -15,7 +15,6 @@ import { decodeSchema } from "../zod-schema";
 import type { InstanceRuntime } from "./runtime-state";
 import {
   FAR_FUTURE_WAKE_AT,
-  MIN_WAIT_FALLBACK_MS,
   StepCompensationHaltedError,
   WorkflowYieldSignal,
   type ExecuteNestedInstanceFn,
@@ -56,7 +55,6 @@ export function createCompensationRunners<TRaw>(
     adapter,
     channelHub,
     executorId,
-    fallbackIntervalMs,
     defaultEvictAfterSeconds,
     registerCompSkipAbort,
   } = params;
@@ -272,7 +270,6 @@ export function createCompensationRunners<TRaw>(
         adapter: compAdapter,
         channelHub,
         executorId,
-        fallbackIntervalMs,
         defaultEvictAfterSeconds,
         logger: params.logger,
         abortSignal: AbortSignal.any([abortSignal, compSkipAbort.signal]),
@@ -372,8 +369,8 @@ export function createCompensationRunners<TRaw>(
     const wake = createWakeSignal();
     const unsub = await backend.subscribeRequestCompSettlement(
       entry.reqDef.name,
-      (settledCompId) => {
-        if (!settledCompId || settledCompId === initial.id) {
+      (event) => {
+        if (event.kind === "resync" || event.id === initial.id) {
           wake.notify();
         }
       },
@@ -426,8 +423,17 @@ export function createCompensationRunners<TRaw>(
           });
         }
 
+        const evictDelayMs =
+          effectiveEvictAfter !== undefined && effectiveEvictAfter !== null
+            ? Math.max(
+                0,
+                waitStartedAtMs +
+                  effectiveEvictAfter * MS_PER_SECOND -
+                  clock.monotonicNow(),
+              )
+            : null;
         const wait = await wake.waitSince(beforeCheck, {
-          fallbackMs: Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs),
+          delayMs: evictDelayMs,
           clock,
           signal: abortSignal,
           unref: false,

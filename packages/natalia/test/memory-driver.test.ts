@@ -67,7 +67,6 @@ describe("In-memory driver", () => {
       driver,
       workflows: { wf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {
@@ -208,7 +207,6 @@ describe("In-memory driver", () => {
       driver,
       workflows: { seqWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {
@@ -287,7 +285,6 @@ describe("In-memory driver", () => {
       driver,
       workflows: { parallelWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {
@@ -355,7 +352,6 @@ describe("In-memory driver", () => {
       driver,
       workflows: { simpleWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {
@@ -409,7 +405,6 @@ describe("In-memory driver", () => {
       driver,
       workflows: { wf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {

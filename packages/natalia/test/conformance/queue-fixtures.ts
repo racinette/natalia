@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { z } from "zod";
 import { WorkflowEngine, defineQueue, defineWorkflow } from "../../src";
-import { NO_POLLING, eventually, type ConformanceDriver } from "./harness";
+import { eventually, type ConformanceDriver } from "./harness";
 
 export const JOBS = "conf-queues-jobs";
 export const SLOW_JOBS = "conf-queues-slow-jobs";
@@ -118,7 +118,6 @@ function createEngine(driver: ConformanceDriver, enqueue = enqueueWorkflow) {
     driver,
     workflows: { enqueue, enqueueSlow: enqueueSlowWorkflow },
     gcIntervalSeconds: null,
-    polling: NO_POLLING,
   });
 }
 export type Engine = ReturnType<typeof createEngine>;

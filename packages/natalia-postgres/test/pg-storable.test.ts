@@ -67,7 +67,6 @@ describe("PostgreSQL U+0000 (NUL) handling", () => {
       driver,
       workflows: { wf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {
@@ -129,7 +128,6 @@ describe("PostgreSQL U+0000 (NUL) handling", () => {
       driver,
       workflows: { wf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {
@@ -191,7 +189,6 @@ describe("PostgreSQL U+0000 (NUL) handling", () => {
       driver,
       workflows: { wf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {

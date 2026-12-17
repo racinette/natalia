@@ -78,7 +78,6 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
       mode,
       runTx,
       getBackend: () => ctx.getBackend(),
-      getPollMs: () => ctx.getFallbackIntervalMs(),
       assertAvailable,
     });
 

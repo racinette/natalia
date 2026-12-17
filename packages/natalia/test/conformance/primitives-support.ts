@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { WorkflowEngine, defineStep, type TopLevelWorkflowDefinition } from "../../src";
-import { NO_POLLING, type ConformanceDriver } from "./harness";
+import { type ConformanceDriver } from "./harness";
 
 export const idArgs = z.object({ id: z.string() });
 
@@ -22,7 +22,6 @@ export async function startEngine<W extends Record<string, TopLevelWorkflowDefin
     driver,
     workflows,
     gcIntervalSeconds: null,
-    polling: NO_POLLING,
   });
   await engine.start();
   return engine;

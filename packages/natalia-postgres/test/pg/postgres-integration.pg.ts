@@ -123,16 +123,23 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       },
     });
 
-    const driverA = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
-    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driverA = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: null,
+    });
+    const driverB = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: null,
+    });
 
-    // Intentionally slow polling (10s) to prove cross-connection LISTEN/NOTIFY drives wakeups!
+    // Background reconciliation disabled to prove cross-connection LISTEN/NOTIFY drives wakeups.
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { workerWf, signalWf },
       maxConcurrentExecutions: 10,
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     const engineB = new WorkflowEngine({
@@ -140,7 +147,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       workflows: { workerWf, signalWf },
       maxConcurrentExecutions: 10,
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engineA.start();
@@ -380,19 +386,25 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       },
     });
 
-    const driverA = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
-    const driverB = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driverA = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: null,
+    });
+    const driverB = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: null,
+    });
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { pubWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { pubWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engineA.start();
@@ -645,16 +657,16 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         return { text: msg.text };
       },
     });
-    // Nothing polls within the test: only notifications can finish it.
+    // Background reconciliation disabled: only reconnect catch-up and notifications can finish it.
     const driver = createPostgresDriver({
       connection: { connectionString: CONNECTION_STRING, application_name: appName },
       schemaName,
+      reconcileIntervalMs: null,
     });
     const engine = new WorkflowEngine({
       driver,
       workflows: { inboxWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {
@@ -770,12 +782,15 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         throw new Error("halt\u0000msg");
       },
     });
-    const driver = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driver = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      reconcileIntervalMs: null,
+    });
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {
@@ -827,7 +842,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       driver,
       workflows: {},
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
     await engine.start();
     try {

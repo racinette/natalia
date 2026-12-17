@@ -24,6 +24,7 @@ import {
   countRows,
   jsonClone,
   MEMORY_CHANNELS,
+  MEMORY_EVENTS,
   projectRow,
   queryRows,
   type MemoryStore,
@@ -233,7 +234,7 @@ function publishTopicRecord(store: MemoryStore, cmd: TopicPublishCommand): void 
     metadata: jsonClone(cmd.metadata),
     createdAt: store.nowMs(),
   });
-  store.notify(MEMORY_CHANNELS.topic(cmd.topicName), "published");
+  store.notify(MEMORY_CHANNELS.topic(cmd.topicName), MEMORY_EVENTS.topicWake);
 }
 
 /** Cursor positioned just before `record` (so that `record` is the next one read). */
@@ -383,7 +384,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         released = true;
         heldLocks.delete(lockId);
         // A standby instance of the consumer can take over now.
-        store.notify(MEMORY_CHANNELS.topic(topicName), "released");
+        store.notify(MEMORY_CHANNELS.topic(topicName), MEMORY_EVENTS.topicWake);
       };
     },
 
@@ -459,12 +460,10 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       );
       const ceiling = pending.at(-1);
       if (!ceiling) {
-        // Every stored record is committed: none is ever held back.
         return {
           records: [],
           ceilingCursor: null,
           reachedCeiling: true,
-          heldBack: false,
         };
       }
 
@@ -494,7 +493,6 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         records: hasMore ? matched.slice(0, input.limit) : matched,
         ceilingCursor: ceiling.id,
         reachedCeiling: !hasMore,
-        heldBack: false,
       };
     },
 
@@ -672,7 +670,11 @@ export function createTopicOps(store: MemoryStore): TopicOps {
 
     async subscribeTopicNotify(topicName, callback) {
       await store.enter();
-      return store.subscribe(MEMORY_CHANNELS.topic(topicName), callback);
+      return store.subscribe(
+        MEMORY_CHANNELS.topic(topicName),
+        callback,
+        MEMORY_EVENTS.topicResync,
+      );
     },
   };
 }
@@ -697,7 +699,10 @@ function queueConsumerSignal(
   const waiting = t.inbox.get(consumerName) ?? [];
   if (!waiting.includes(signal)) waiting.push(signal);
   t.inbox.set(consumerName, waiting);
-  store.notify(MEMORY_CHANNELS.topic(topicName), `inbox:${consumerName}`);
+  store.notify(MEMORY_CHANNELS.topic(topicName), {
+    kind: "inbox",
+    consumerName,
+  });
 }
 
 /**
@@ -721,7 +726,10 @@ function applyConsumerSignals(
     } else {
       t.consumers.delete(consumerName);
       t.attempts = t.attempts.filter((row) => row.consumerName !== consumerName);
-      store.notify(MEMORY_CHANNELS.topic(topicName), `deleted:${consumerName}`);
+      store.notify(MEMORY_CHANNELS.topic(topicName), {
+        kind: "deleted",
+        consumerName,
+      });
     }
   }
   return t.consumers.has(consumerName);
@@ -758,7 +766,10 @@ function skipConsumer(
 
   consumer.status = "active";
   resetConsumerCursor(consumer, next, store.nowMs());
-  store.notify(MEMORY_CHANNELS.topic(topicName), `skipped:${consumer.name}`);
+  store.notify(MEMORY_CHANNELS.topic(topicName), {
+    kind: "skipped",
+    consumerName: consumer.name,
+  });
 }
 
 // =============================================================================

@@ -15,6 +15,8 @@ export {
   type TableNameOverrides,
 } from "./table-names";
 
+const DEFAULT_RECONCILE_INTERVAL_MS = 10_000;
+
 export interface PostgresDriverConfig {
   /**
    * The database, as a connection string or `pg` client settings. The driver
@@ -46,6 +48,18 @@ export interface PostgresDriverConfig {
   /** How long the driver's statements wait for a row lock (default 5 s). */
   readonly lockTimeoutMs?: number;
   /**
+   * How often the driver reconciles with PostgreSQL in the background:
+   * reaps crashed peer worker registrations and emits a resync event to active
+   * subscribers (catching missed notifications, peer crashes, or out-of-band
+   * writes to Natalia's tables).
+   *
+   * Set to `null` to disable background reconciliation (also disabled
+   * automatically under a virtual clock).
+   *
+   * @default 10000
+   */
+  readonly reconcileIntervalMs?: number | null;
+  /**
    * For tests: a `VirtualClock` (from `natalia/testing`) to run storage on
    * instead of the database clock, so moving the clock moves every stored and
    * compared time (sleeps, retries, deadlines, schedule ticks,
@@ -65,6 +79,11 @@ export type PostgresStorageDriver = BackendStorageDriver<ClientBase, PgTopicCurs
 export function createPostgresDriver(
   config: PostgresDriverConfig,
 ): PostgresStorageDriver {
+  const reconcileIntervalMs =
+    config.reconcileIntervalMs === undefined
+      ? DEFAULT_RECONCILE_INTERVAL_MS
+      : config.reconcileIntervalMs;
+
   if (config.clock !== undefined) {
     const transport = createPgTransport({
       connection: config.connection,
@@ -77,6 +96,7 @@ export function createPostgresDriver(
       config.schemaName ?? "workflows",
       config.tableNames,
       config.clock,
+      reconcileIntervalMs,
     );
   }
 
@@ -97,5 +117,6 @@ export function createPostgresDriver(
     config.schemaName ?? "workflows",
     config.tableNames,
     clock,
+    reconcileIntervalMs,
   );
 }

@@ -37,6 +37,7 @@ import {
 } from "./request-tables";
 import {
   MEMORY_CHANNELS,
+  MEMORY_EVENTS,
   countRows,
   jsonClone,
   projectRow,
@@ -186,8 +187,14 @@ function skipComp(
     cancelReason: "skipped",
   });
   wakeOwningWorkflow(store, c.workflowDefinition, c.workflowId);
-  store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), c.id);
-  store.notify(MEMORY_CHANNELS.requestCompSettlement(requestName), c.id);
+  store.notify(
+    MEMORY_CHANNELS.requestCompAbort(requestName),
+    MEMORY_EVENTS.target(c.id),
+  );
+  store.notify(
+    MEMORY_CHANNELS.requestCompSettlement(requestName),
+    MEMORY_EVENTS.target(c.id),
+  );
 }
 
 /** Hand a live compensation to manual handling; an already-manual one keeps its escalation. */
@@ -211,8 +218,14 @@ function escalateComp(
     { status: "cancelled", cancelReason: "escalated" },
     now,
   );
-  store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), c.id);
-  store.notify(MEMORY_CHANNELS.requestCompSettlement(requestName), c.id);
+  store.notify(
+    MEMORY_CHANNELS.requestCompAbort(requestName),
+    MEMORY_EVENTS.target(c.id),
+  );
+  store.notify(
+    MEMORY_CHANNELS.requestCompSettlement(requestName),
+    MEMORY_EVENTS.target(c.id),
+  );
 }
 
 /** Apply `signals` to a live compensation in order; returns whether one settled it. */
@@ -334,7 +347,7 @@ export function createRequestCompOps(
         };
         t.compLive.set(c.id, c);
         t.compIdByRequest.set(c.requestId, c.id);
-        store.notify(MEMORY_CHANNELS.requestComp(input.requestName), c.id);
+        store.notify(MEMORY_CHANNELS.requestComp(input.requestName), undefined);
       }
       return toCompSnapshot(c);
     },
@@ -425,7 +438,10 @@ export function createRequestCompOps(
         status: "succeeded",
       });
       wakeOwningWorkflow(store, c.workflowDefinition, c.workflowId);
-      store.notify(MEMORY_CHANNELS.requestCompSettlement(requestName), compId);
+      store.notify(
+        MEMORY_CHANNELS.requestCompSettlement(requestName),
+        MEMORY_EVENTS.target(compId),
+      );
       return true;
     },
 
@@ -465,7 +481,7 @@ export function createRequestCompOps(
         store.notifyAt(
           new Date(c.eligibleAt),
           MEMORY_CHANNELS.requestComp(input.requestName),
-          c.id,
+          undefined,
         );
       }
       return true;
@@ -493,7 +509,10 @@ export function createRequestCompOps(
       if (c) {
         if (compHeld(store, c)) {
           queueSignal(t.compInbox, compId, { kind: "skip", result, resultDefined });
-          store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), compId);
+          store.notify(
+            MEMORY_CHANNELS.requestCompAbort(requestName),
+            MEMORY_EVENTS.target(compId),
+          );
           return { status: "signalled" };
         }
         if (
@@ -523,7 +542,10 @@ export function createRequestCompOps(
             kind: "escalate",
             escalation: operatorEscalation(escalation),
           });
-          store.notify(MEMORY_CHANNELS.requestCompAbort(requestName), compId);
+          store.notify(
+            MEMORY_CHANNELS.requestCompAbort(requestName),
+            MEMORY_EVENTS.target(compId),
+          );
           return { status: "signalled" };
         }
         if (
@@ -542,18 +564,27 @@ export function createRequestCompOps(
     },
 
     subscribeRequestCompNotify(requestName, callback) {
-      return store.subscribe(MEMORY_CHANNELS.requestComp(requestName), callback);
+      return store.subscribe(
+        MEMORY_CHANNELS.requestComp(requestName),
+        callback,
+        undefined,
+      );
     },
 
     subscribeRequestCompSettlement(requestName, callback) {
       return store.subscribe(
         MEMORY_CHANNELS.requestCompSettlement(requestName),
         callback,
+        MEMORY_EVENTS.targetResync,
       );
     },
 
     subscribeRequestCompAbort(requestName, callback) {
-      return store.subscribe(MEMORY_CHANNELS.requestCompAbort(requestName), callback);
+      return store.subscribe(
+        MEMORY_CHANNELS.requestCompAbort(requestName),
+        callback,
+        MEMORY_EVENTS.targetResync,
+      );
     },
   };
 }

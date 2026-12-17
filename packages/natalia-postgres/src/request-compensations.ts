@@ -6,7 +6,7 @@ import {
 } from "natalia/driver";
 import { attemptEndingColumns } from "./attempts";
 import { decodeJsonbValue, toDate } from "./codec";
-import type { BackendContext } from "./context";
+import { decodeTargetEvent, type BackendContext } from "./context";
 import {
   faultJsonb,
   jsonb,
@@ -762,21 +762,21 @@ export function requestCompensationMethods<TRaw>(
     subscribeRequestCompNotify(requestName, callback) {
       return ctx.transport.listen(
         ctx.channels.request("ntrc", requestName),
-        callback,
+        () => callback(),
       );
     },
 
     subscribeRequestCompSettlement(requestName, callback) {
       return ctx.transport.listen(
         ctx.channels.request("ntrcs", requestName),
-        callback,
+        (payload) => callback(decodeTargetEvent(payload)),
       );
     },
 
     subscribeRequestCompAbort(requestName, callback) {
       return ctx.transport.listen(
         ctx.channels.request("ntrca", requestName),
-        callback,
+        (payload) => callback(decodeTargetEvent(payload)),
       );
     },
   };

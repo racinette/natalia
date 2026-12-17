@@ -319,11 +319,13 @@ A cancel, resolve or skip settles the row, so later entries have nothing to act 
 
 A topic consumer is written only by the worker holding its session advisory lock (namespace 2, the consumer's `lock_id`). An operator's `skip` or `delete` locks the consumer's row and then reads `pg_locks` for that lock; if nobody holds it, it takes the lock for its own transaction with `pg_try_advisory_xact_lock`, so no worker can start holding it before the change commits. (The lock table is read first because on a single shared connection, as with PGlite, taking a lock the session already holds succeeds.) A consumer nobody holds is changed at once, after anything left in its inbox. A held one gets an entry in `topic_<topic>_inbox` (`seq`, `consumer_name`, `kind`; nothing is added while one of the same kind waits) and `inbox:<consumer>` on the topic channel; the call returns `signalled`.
 
-The holder applies its inbox when acquiring leadership, whenever notified (`inbox:<consumer>`, `skipped:<consumer>`, or reconnect), before subscription settles, and on fallback wakes (`applyTopicConsumerInbox`), announcing `skipped:<consumer>` or `deleted:<consumer>`. An unbound client waits with `settleTopicConsumerInbox`, which reports whether anything still waits and applies it itself once nobody holds the lock any more, so a skip left for a worker that died is applied when its connection lets go of the lock.
+The holder applies its inbox when acquiring leadership, whenever notified (`inbox:<consumer>`, `skipped:<consumer>`, or a `resync` from reconnect or driver reconciliation), announcing `skipped:<consumer>` or `deleted:<consumer>`. An unbound client waits with `settleTopicConsumerInbox`, which reports whether anything still waits and applies it itself once nobody holds the lock any more, so a skip left for a worker that died is applied when its connection lets go of the lock.
 
-## Notifications and Due Times
+## Notifications, Reconciliation, and Due Times
 
-A driver listens on its connection. A write that makes work available sends `pg_notify` in its transaction, so the notification is delivered when the write commits. If the connection is lost (a network fault, a server restart, `pg_terminate_backend`) while channels are listened on, the driver reconnects with a backoff from 100 ms to 5 s, issues `LISTEN` for every channel again, and then calls every subscriber with an empty payload: notifications sent while it was disconnected are gone, and subscribers look again at what they wait on.
+A driver listens on its connection and decodes PostgreSQL `LISTEN`/`NOTIFY` string payloads into typed backend events (`EngineWakeupEvent`, `TopicEvent`, `TargetEvent`) at the driver boundary. A write that makes work available sends `pg_notify` in its transaction, so the notification is delivered when the write commits. If the connection is lost (a network fault, a server restart, `pg_terminate_backend`) while channels are listened on, the driver reconnects with a backoff from 100 ms to 5 s, issues `LISTEN` for every channel again, and then delivers a `resync` event to every active subscriber so nothing waits for the next write.
+
+While at least one subscriber is active (and `reconcileIntervalMs` is enabled, default `10_000` ms), the driver runs one background reconciliation loop that reaps crashed peer worker registrations and delivers a `resync` event to active subscribers. This bounds recovery time for missed notifications, silent session-lock drops from crashed peers or standby topic consumers, and out-of-band SQL writes.
 
 Work that becomes due by time alone is found with `nextDueAt`: the earliest future time, over a definition's live rows, at which a row becomes claimable or expires, using the claim's own conditions, paired with the same statement's `now()` so workers sleep for an exact relative duration independent of host clock skew. Rows a registered worker holds are left out; when a worker is reaped, the worker channel announces what it held:
 
@@ -334,14 +336,14 @@ Work that becomes due by time alone is found with `nextDueAt`: the earliest futu
 | Request | `eligible_at` of `pending` rows, in `req_<req>_live` and `req_<req>_comp_live` |
 | Schedule | `next_tick_at` of `active` rows |
 
-The session advisory lock that keeps a topic consumer single-instance ends with its connection. A clean release sends `pg_notify` on the topic's channel so a standby takes over at once; a holder that dies releases it unannounced, and standbys find out on their fallback wake.
+The session advisory lock that keeps a topic consumer single-instance ends with its connection. A clean release sends `pg_notify` on the topic's channel so a standby takes over at once; a holder that dies releases it unannounced, and standbys find out on the driver's next reconciliation tick.
 
 ## Clock Synchronization
 
 When `createPostgresDriver` is constructed without an explicit `clock` override, the backend provides a monotonic-anchored remote clock (`SyncedClock`) synchronized to PostgreSQL:
 
 - **Initialization.** `clock.ready()` samples `SELECT clock_timestamp() AS now` over the transport connection and anchors an offset against `performance.now()` using Cristian's midpoint estimator (`remoteTime - (t0 + t1) / 2`), selecting the lowest-RTT calibration probe. Reading `clock.now()` or `clock.date()` before initialization completes throws instead of falling back to the host wall clock; engines and worker loops await `clock.ready()` on startup.
-- **Ongoing calibration.** The transport refreshes the offset on reconnect, on its idle liveness heartbeat, and periodically under sustained load, filtering isolated high-RTT spikes while snapping to confirmed large clock steps. Local elapsed durations (handler timeouts, eviction windows, batch intervals, heartbeats, peer-reap throttling) use `clock.monotonicNow()` so clock re-syncs never distort them.
+- **Ongoing calibration.** The transport refreshes the offset on reconnect, on its idle liveness heartbeat, and periodically under sustained load, filtering isolated high-RTT spikes while snapping to confirmed large clock steps. Local elapsed durations (handler timeouts, eviction windows, batch intervals, heartbeats) use `clock.monotonicNow()` so clock re-syncs never distort them.
 - **SQL-anchored boundaries.** Relative start delays/deadlines, retry backoffs, schedule creation/resumption, and `nextDueAt` evaluate against PostgreSQL `now()` directly in SQL, so even stateless operator sessions (`adoptSession`) need no driver-side clock sync.
 
 ## Virtual Time (tests)
@@ -349,7 +351,7 @@ When `createPostgresDriver` is constructed without an explicit `clock` override,
 A driver created with a virtual `clock` wraps its SQL transport so that storage keeps the clock's time:
 
 - **`now()` substitution.** Every time the driver writes or compares is `now()` in its SQL, never `current_timestamp` or `clock_timestamp()`, and every insert sets its timestamp columns rather than leaving them to their `DEFAULT now()`. The wrapper replaces `now()` in each statement with the clock's time as a `timestamptz` literal, fixed for the length of a transaction as PostgreSQL's `now()` is, and rejects a statement that reads another database clock.
-- **Wakes.** Under a virtual clock nothing polls, not even the fallback wake. After a statement that writes, or a transaction, the wrapper reads the earliest future value among the columns that hold a due time (`wake_at`, `scheduled_at`, `deadline_at`, `eligible_at`, `expires_at`, `next_tick_at`) across the schema's live tables, and sets a clock timer for it before returning the result. When the timer fires it sends `pg_notify` on each engine, queue, request, compensation, schedule and topic channel that is being listened on, then looks for the next due time.
+- **Wakes.** Under a virtual clock background reconciliation is disabled. After a statement that writes, or a transaction, the wrapper reads the earliest future value among the columns that hold a due time (`wake_at`, `scheduled_at`, `deadline_at`, `eligible_at`, `expires_at`, `next_tick_at`) across the schema's live tables, and sets a clock timer for it before returning the result. When the timer fires it sends `pg_notify` on each engine, queue, request, compensation, schedule and topic channel that is being listened on, then looks for the next due time.
 
 ## 10. U+0000 (NUL) Character Handling
 

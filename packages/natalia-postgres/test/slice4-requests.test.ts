@@ -151,7 +151,6 @@ describe("Slice 4 — Requests and request compensations", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      polling: { fallbackIntervalMs: 60_000 },
       gcIntervalSeconds: null,
     });
     await engine.start();
@@ -483,7 +482,6 @@ describe("Slice 4 — Requests and request compensations", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      polling: { fallbackIntervalMs: 60_000 },
       gcIntervalSeconds: null,
     });
     await engine.start();

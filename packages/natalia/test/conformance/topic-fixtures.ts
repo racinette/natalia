@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { z } from "zod";
 import { WorkflowEngine, defineTopic, defineWorkflow } from "../../src";
-import { NO_POLLING, eventually, type ConformanceDriver } from "./harness";
+import { eventually, type ConformanceDriver } from "./harness";
 
 export const EVENTS = "conf-topics-events";
 export const PLAIN = "conf-topics-plain";
@@ -85,7 +85,6 @@ function createEngine(driver: ConformanceDriver, publish = publishWorkflow) {
     driver,
     workflows: { publish },
     gcIntervalSeconds: null,
-    polling: NO_POLLING,
   });
 }
 type Engine = ReturnType<typeof createEngine>;

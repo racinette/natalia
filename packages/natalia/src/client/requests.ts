@@ -189,7 +189,15 @@ export function buildRequestCompHandle<TRaw>(
         act: (backend, raw) =>
           backend.skipRequestComp(raw, requestName, lookup, encodedResult, true),
         subscribe: (backend, triggerWake) =>
-          backend.subscribeRequestCompSettlement(requestName, triggerWake),
+          backend.subscribeRequestCompSettlement(requestName, (event) => {
+            if (
+              event.kind === "resync" ||
+              !lookup.compId ||
+              event.id === lookup.compId
+            ) {
+              triggerWake();
+            }
+          }),
         whenSignalled: { status: "skipped" },
         // Skips are applied in turn, so a skip seen settled once this
         // one was left is this one or one before it.
@@ -213,7 +221,15 @@ export function buildRequestCompHandle<TRaw>(
         act: (backend, raw) =>
           backend.escalateRequestCompToManual(raw, requestName, lookup, record),
         subscribe: (backend, triggerWake) =>
-          backend.subscribeRequestCompSettlement(requestName, triggerWake),
+          backend.subscribeRequestCompSettlement(requestName, (event) => {
+            if (
+              event.kind === "resync" ||
+              !lookup.compId ||
+              event.id === lookup.compId
+            ) {
+              triggerWake();
+            }
+          }),
         whenSignalled: { status: "manual" },
         reported: (outcome) => outcome,
         assertAvailable,
@@ -383,8 +399,10 @@ export function buildRequestNamespace<TRaw>(
           act: (backend, raw) =>
             backend.resolveRequest(raw, requestName, requestId, encodedResponse, true),
           subscribe: (backend, triggerWake) =>
-            backend.subscribeRequestSettlement(requestName, (settledId) => {
-              if (!settledId || settledId === requestId) triggerWake();
+            backend.subscribeRequestSettlement(requestName, (event) => {
+              if (event.kind === "resync" || event.id === requestId) {
+                triggerWake();
+              }
             }),
           whenSignalled: { status: "resolved" },
           // Resolves are applied in turn, so a request seen resolved once
@@ -409,8 +427,10 @@ export function buildRequestNamespace<TRaw>(
           act: (backend, raw) =>
             backend.escalateRequestToManual(raw, requestName, requestId, record),
           subscribe: (backend, triggerWake) =>
-            backend.subscribeRequestSettlement(requestName, (settledId) => {
-              if (!settledId || settledId === requestId) triggerWake();
+            backend.subscribeRequestSettlement(requestName, (event) => {
+              if (event.kind === "resync" || event.id === requestId) {
+                triggerWake();
+              }
             }),
           whenSignalled: { status: "manual" },
           reported: (outcome) => outcome,
@@ -471,7 +491,6 @@ export function buildRequestNamespace<TRaw>(
         requestMeta: reqMeta,
         forwardHandler: handler,
         options,
-        fallbackIntervalMs: ctx.getFallbackIntervalMs(),
         session: ctx.workerSession(),
       });
       ctx.registeredWorkers.add(worker);

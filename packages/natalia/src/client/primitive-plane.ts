@@ -66,7 +66,6 @@ export function buildPrimitivePlane<TRaw>(params: {
   readonly mode: ClientMode;
   readonly runTx: TxRunner<TRaw>;
   readonly getBackend: () => StorageBackend<TRaw>;
-  readonly getPollMs: () => number;
   readonly assertAvailable: () => void;
 }): {
   readonly channels: Record<string, unknown>;
@@ -74,8 +73,7 @@ export function buildPrimitivePlane<TRaw>(params: {
   readonly events: Record<string, unknown>;
   readonly attributes: Record<string, unknown>;
 } {
-  const { decl, target, mode, runTx, getBackend, getPollMs, assertAvailable } =
-    params;
+  const { decl, target, mode, runTx, getBackend, assertAvailable } = params;
   const channels: Record<string, unknown> = {};
   const streams: Record<string, unknown> = {};
   const events: Record<string, unknown> = {};
@@ -86,11 +84,11 @@ export function buildPrimitivePlane<TRaw>(params: {
   let cachedInstanceId = initialTargetInstanceId(target);
 
   const subscribeTargetedWatch = (wake: () => void) =>
-    getBackend().subscribePrimitiveWatch(rootDefName, (notifiedId) => {
+    getBackend().subscribePrimitiveWatch(rootDefName, (event) => {
       if (
-        !notifiedId ||
+        event.kind === "resync" ||
         !cachedInstanceId ||
-        notifiedId === cachedInstanceId
+        event.id === cachedInstanceId
       ) {
         wake();
       }
@@ -156,7 +154,6 @@ export function buildPrimitivePlane<TRaw>(params: {
               return snap.status === "not_set" ? null : snap;
             },
             clock: getBackend().clock,
-            pollMs: getPollMs(),
             signal: opts?.signal,
             assertAvailable,
           });
@@ -188,7 +185,6 @@ export function buildPrimitivePlane<TRaw>(params: {
               return snap.status === "not_set" ? null : snap;
             },
             clock: getBackend().clock,
-            pollMs: getPollMs(),
             signal: opts?.signal,
             assertAvailable,
           });
@@ -239,7 +235,6 @@ export function buildPrimitivePlane<TRaw>(params: {
               return snap.status === "not_set" ? null : snap;
             },
             clock: getBackend().clock,
-            pollMs: getPollMs(),
             signal: opts?.signal,
             assertAvailable,
           });
@@ -345,7 +340,6 @@ export function buildAttachedChildHandle<TRaw, TMode extends ClientMode>(
     mode,
     runTx,
     getBackend: () => ctx.getBackend(),
-    getPollMs: () => ctx.getFallbackIntervalMs(),
     assertAvailable,
   });
   const handle: Record<string, unknown> = {

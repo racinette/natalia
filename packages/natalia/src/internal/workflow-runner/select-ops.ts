@@ -7,8 +7,6 @@ import {
   getChannelHandleDesc,
   getChannelReceiveCallDesc,
   getEntryControl,
-  MIN_HEARTBEAT_POLL_MS,
-  MIN_WAIT_FALLBACK_MS,
   resolveTimeBoundaryMs,
   WorkflowSigtermSignal,
   WorkflowYieldSignal,
@@ -158,7 +156,6 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
     wfDef,
     adapter,
     channelHub,
-    fallbackIntervalMs,
     sigtermSignal,
   } = runtime.params;
 
@@ -661,17 +658,24 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
           );
           const wfDeadlineMs =
             adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY;
-          const pollWaitMs = clock.isVirtual
-            ? Number.POSITIVE_INFINITY
-            : activeChannels.length > 0
-              ? Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs)
-              : Math.max(MIN_HEARTBEAT_POLL_MS, fallbackIntervalMs);
+          const evictWaitMs =
+            activeEntries.length === 0 &&
+            activeChannels.length > 0 &&
+            effectiveEvictAfter !== undefined &&
+            effectiveEvictAfter !== null
+              ? Math.max(
+                  0,
+                  waitStartedAtMs +
+                    effectiveEvictAfter * MS_PER_SECOND -
+                    clock.monotonicNow(),
+                )
+              : Number.POSITIVE_INFINITY;
           const targetStopMs = Math.min(earliestDeadline, wfDeadlineMs);
           const deadlineWaitMs =
             targetStopMs === Number.POSITIVE_INFINITY
               ? Number.POSITIVE_INFINITY
               : Math.max(0, targetStopMs - clock.now());
-          const waitMs = Math.min(deadlineWaitMs, pollWaitMs);
+          const waitMs = Math.min(deadlineWaitMs, evictWaitMs);
 
           await new Promise<void>((resolve, reject) => {
             let done = false;

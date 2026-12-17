@@ -112,7 +112,6 @@ describe("Slice 3 — Instance I/O and structured concurrency", () => {
       driver,
       workflows: { channelWorkflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -239,7 +238,6 @@ describe("Slice 3 — Instance I/O and structured concurrency", () => {
       driver,
       workflows: { ioWorkflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -547,7 +545,6 @@ describe("Slice 3 — Instance I/O and structured concurrency", () => {
       driver,
       workflows: { scopeWorkflow, collidingScopeWorkflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -745,7 +742,6 @@ describe("Slice 3 — Instance I/O and structured concurrency", () => {
       driver,
       workflows: { combinatorWorkflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();

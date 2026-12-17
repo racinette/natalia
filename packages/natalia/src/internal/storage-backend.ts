@@ -26,6 +26,7 @@ import type {
   ClaimedStepCompensationSnapshot,
   ClaimedWorkflowSnapshot,
   DueTarget,
+  EngineWakeupEvent,
   NextDueResult,
   PrimitivePlaneTarget,
   StepCompensationBatchCommitInput,
@@ -33,6 +34,7 @@ import type {
   StepCompensationHaltInput,
   StepCompensationUpsertInput,
   StorageSchemaCatalog,
+  TargetEvent,
   TryPopChannelAndCommitInput,
   TryPopChannelAndCommitResult,
   WorkerRegistration,
@@ -234,17 +236,16 @@ export interface StorageBackend<
 
   // --- Workflow runtime execution, signals & watch notifications ---
   /**
-   * Every `subscribe…` callback may also receive an empty payload: storage
-   * lost notifications (a dropped connection) and the subscriber should look
-   * again at whatever it waits on.
+   * Subscribe to workflow work and signal events. The driver owns event
+   * delivery (push notifications, reconnect resync, or driver-level polling).
    */
   subscribeEngineWakeup(
-    callback: (payload: string) => void,
+    callback: (event: EngineWakeupEvent) => void,
   ): Promise<() => Promise<void>>;
 
   subscribeWorkflowSettlement(
     definitionName: string,
-    callback: (idempotencyKey: string) => void,
+    callback: (event: TargetEvent) => void,
   ): Promise<() => Promise<void>>;
 
   requeueHaltedWorkflows(definitionName: string): Promise<number>;
@@ -302,8 +303,8 @@ export interface StorageBackend<
    *
    * A signal for a workflow nobody holds is applied by its sender, and a
    * claim applies what is waiting before it returns the workflow, so only a
-   * workflow's owner sees its inbox. Each signal is announced on the engine
-   * wakeup channel as `inbox:<definition>:<workflowId>`.
+   * workflow's owner sees its inbox. Each signal is announced to
+   * `subscribeEngineWakeup` as `{ kind: "inbox", workflowId }`.
    */
   applyWorkflowInbox(
     definitionName: string,
@@ -368,12 +369,12 @@ export interface StorageBackend<
 
   subscribePrimitiveWatch(
     rootDefinitionName: string,
-    callback: (targetId: string) => void,
+    callback: (event: TargetEvent) => void,
   ): Promise<() => Promise<void>>;
 
   subscribeWorkflowChannel(
     rootDefinitionName: string,
-    callback: (targetId: string) => void,
+    callback: (event: TargetEvent) => void,
   ): Promise<() => Promise<void>>;
 
   tryPopChannelAndCommitBatch(

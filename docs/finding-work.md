@@ -1,28 +1,27 @@
 # How engines find work
 
-An engine and the handlers registered on it do not poll storage for work. They act on two signals:
+The engine and its workers never poll storage on their own. They act on two signals:
 
-- **Notifications.** Every write that makes work available announces it: starting a workflow, sending it a message, resolving a request, enqueuing a message, publishing a record, creating a schedule. On PostgreSQL these are `LISTEN`/`NOTIFY` notifications; the in-memory driver delivers them in process.
-- **Due timers.** Work that becomes due by time alone has no write to announce it: a sleep ending, a retry or a delayed message coming due, a deadline or a message's TTL passing, a schedule's next tick. After each pass over its work, an engine (and each queue, request and schedule worker) asks storage for the earliest such time (`nextDueAt` on the driver) and sets one timer for it.
+- **Backend events.** Workers and clients subscribe to typed domain events from the storage driver (workflow wakeups/inboxes, settlements, primitive watches, channel messages, queue/request/schedule/topic events). How those events are delivered is entirely owned by the driver: `createPostgresDriver` uses `LISTEN`/`NOTIFY` with automatic reconnect catch-up and background reconciliation, while in-process drivers (`createMemoryDriver`, `createPgliteDriver`) deliver events directly in process. A polling-only driver implements the same subscription interface by emitting resync/wake events on its own schedule.
+- **Due timers.** Work that becomes due by time alone has no write to announce it: a sleep ending, a retry or a delayed message coming due, a deadline or a message's TTL passing, a schedule's next tick. After each pass over its work, an engine (and each queue, request and schedule worker) asks storage for the earliest such time (`nextDueAt` on the driver) and sets one timer on the backend clock for it.
 
-Waits inside a running workflow (a sleep, a channel `receive`, a request, a child workflow, `ctx.select`) are in-process promises: timers for time, notifications for messages and settlements. So are waiting calls on the client, such as `handle.wait()`.
+Waits inside a running workflow (a sleep, a channel `receive`, a request, a child workflow, `ctx.select`) are in-process promises driven by timers and backend events. So are waiting calls on the client, such as `handle.wait()`.
 
-## The fallback wake
+## Driver reconciliation on PostgreSQL
 
-A notification can still be lost, for example while a dropped connection reconnects. On PostgreSQL the driver reconnects a lost connection by itself and then tells every subscriber to look again, so nothing waits on the next notification to find what was missed.
+A `LISTEN`/`NOTIFY` message can still be missed, a peer engine can crash (releasing its PostgreSQL session advisory lock without a `NOTIFY`), or an external process can write to Natalia's tables directly.
 
-Beyond that, the engine and its workers re-read storage every `polling.fallbackIntervalMs` (default 10 seconds). This bounds how late work runs when a notification is lost some other way. It is also how engines notice that another engine died, which nothing announces: each engine registers as a worker while it runs, and at most once per fallback interval it removes the registrations of workers that are gone (on PostgreSQL, those whose session lock nobody holds) and announces what they held to every engine. A standby topic consumer notices that the instance holding the consumer died the same way.
+`createPostgresDriver` handles this inside the driver with a single background reconciliation loop (`reconcileIntervalMs`, default `10_000` ms) that runs only while at least one subscription is active:
 
 ```typescript
-const engine = new WorkflowEngine({
-  driver,
-  workflows,
-  polling: { fallbackIntervalMs: 10_000 },
+const driver = createPostgresDriver({
+  connection: process.env.DATABASE_URL!,
+  reconcileIntervalMs: 10_000,
 });
 ```
 
-Writing to Natalia's tables directly, outside the engine and client, announces nothing: such a change is found by the fallback wake.
+On each reconciliation tick, the driver reaps registrations of crashed peers (whose session advisory locks are no longer held) and emits a `resync` event to active subscribers so engines, workers, standby topic consumers, and waiters re-check storage. Set `reconcileIntervalMs: null` to disable background reconciliation; it is also automatically disabled under a `VirtualClock`.
 
 ## Topic records held back by an open transaction
 
-A topic record is delivered only once every transaction older than it has ended, so records reach consumers in commit order (see [Topics on PostgreSQL](./implementation-details/topics-postgresql.md)). The transaction holding a record back may have nothing to do with the topic, and its end sends no notification. While records are held back, a consumer looks again after 25 ms, backing off to once a second until they can be delivered.
+On PostgreSQL, a topic record is delivered only once every transaction older than it has ended so records reach consumers in commit order (see [Topics on PostgreSQL](./implementation-details/topics-postgresql.md)). Because the end of an unrelated transaction sends no notification, the PostgreSQL driver schedules a local backoff wake (starting at 25 ms, doubling up to 1 s) whenever a fetch sees records held behind `xmin`, without exposing MVCC watermarks to core.

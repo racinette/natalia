@@ -14,8 +14,8 @@ import { MS_PER_SECOND, type ClockTimerHandle, type RuntimeClock } from "./clock
 import { compileDeclaredErrors } from "./declared-errors";
 import {
   createWakeSignal,
-  DEFAULT_FALLBACK_INTERVAL_MS,
   earliestNumber,
+  nextTransientErrorDelayMs,
   remainingDelayMs,
 } from "./event-loop";
 import { decodeSchema } from "./zod-schema";
@@ -25,10 +25,6 @@ import type {
   TopicFetchedRecord,
 } from "./storage-backend";
 
-/** First and longest wait before looking again at records held back. */
-const HELD_BACK_FIRST_RETRY_MS = 25;
-const HELD_BACK_MAX_RETRY_MS = 1_000;
-const HELD_BACK_BACKOFF_MULTIPLIER = 2;
 const DEFAULT_BATCH_MAX_RECORDS = 100;
 const SINGLE_MODE_PREFETCH_LIMIT = 32;
 const DEFAULT_BATCH_INTERVAL_SECONDS = 5;
@@ -105,16 +101,9 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
   readonly mode: "single" | "batch";
   readonly handler: (ctx: unknown) => Promise<void>;
   readonly options: TopicWorkerRegistrationOptions;
-  /**
-   * How often to look for records whose notification was lost, and, for a
-   * standby instance, to try the consumer's lock in case its holder died
-   * (which nothing announces).
-   */
-  readonly fallbackIntervalMs?: number;
 }): RunningTopicWorker {
   const { backend, topicMeta, consumerName, mode, handler, options } = params;
   const { clock } = backend;
-  const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
   const deliverMax =
     mode === "batch"
       ? Math.max(1, options.batch?.maxRecords ?? DEFAULT_BATCH_MAX_RECORDS)
@@ -162,7 +151,7 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
     let bufferFirstAddedAtMs: number | null = null;
     let inboxDirty = true;
     let consumerStatus: "active" | "halted" | "offset_expired" = "active";
-    let heldBackDelayMs = HELD_BACK_FIRST_RETRY_MS;
+    let errorDelayMs = 0;
 
     const resetCursors = (cursor: TCursor) => {
       committedCursor = cursor;
@@ -494,29 +483,6 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
     };
 
     try {
-      const deletedPayload = `deleted:${consumerName}`;
-      const inboxPayload = `inbox:${consumerName}`;
-      const skippedPayload = `skipped:${consumerName}`;
-      unlisten = await backend
-        .subscribeTopicNotify(topicMeta.name, (payload) => {
-          if (payload === deletedPayload) {
-            deletedAbort.abort();
-            wake.close();
-            return;
-          }
-          if (
-            payload === "" ||
-            payload === inboxPayload ||
-            payload === skippedPayload
-          ) {
-            inboxDirty = true;
-          }
-          wake.notify();
-        })
-        .catch(() => null);
-
-      const subscribed = unlisten !== null;
-
       while (!wake.closed && !deleted) {
         const beforePass = wake.version;
         clearLostLease();
@@ -525,6 +491,32 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
         let continueImmediately = false;
 
         try {
+          unlisten ??= await backend.subscribeTopicNotify(
+            topicMeta.name,
+            (event) => {
+              switch (event.kind) {
+                case "deleted":
+                  if (event.consumerName === consumerName) {
+                    deletedAbort.abort();
+                    wake.close();
+                    return;
+                  }
+                  break;
+                case "inbox":
+                case "skipped":
+                  if (event.consumerName === consumerName) {
+                    inboxDirty = true;
+                  }
+                  break;
+                case "resync":
+                  inboxDirty = true;
+                  break;
+                case "wake":
+                  break;
+              }
+              wake.notify();
+            },
+          );
           await clock.ready();
           // 1. Ensure durable consumer row & singleton advisory lock.
           if (lockId === null) {
@@ -582,8 +574,8 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
             !deleted
           ) {
             // 2. Apply operator `skip()` / `delete()` inbox commands when signalled.
-            if (inboxDirty || !subscribed) {
-              inboxDirty = !subscribed;
+            if (inboxDirty) {
+              inboxDirty = false;
               const state = await backend.applyTopicConsumerInbox(
                 topicMeta.name,
                 consumerName,
@@ -612,10 +604,8 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
             ) {
               buffer = [];
               bufferFirstAddedAtMs = null;
-              heldBackDelayMs = HELD_BACK_FIRST_RETRY_MS;
             } else {
               // 3. Check offset expiry and fetch into buffer when needed.
-              let heldBack = false;
               if (buffer.length < deliverMax) {
                 const expCheck = await backend.checkAndHandleTopicOffsetExpiry(
                   topicMeta.name,
@@ -652,7 +642,6 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
                         limit: need,
                       });
 
-                      heldBack = fetched.heldBack;
                       if (fetched.records.length > 0) {
                         if (buffer.length === 0) {
                           bufferFirstAddedAtMs = clock.monotonicNow();
@@ -682,19 +671,6 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
                 }
               }
 
-              // Records held back by an older open transaction become
-              // deliverable when it ends (which nothing announces): back off.
-              let heldBackTargetMs: number | null = null;
-              if (heldBack) {
-                heldBackTargetMs = clock.monotonicNow() + heldBackDelayMs;
-                heldBackDelayMs = Math.min(
-                  heldBackDelayMs * HELD_BACK_BACKOFF_MULTIPLIER,
-                  HELD_BACK_MAX_RETRY_MS,
-                );
-              } else {
-                heldBackDelayMs = HELD_BACK_FIRST_RETRY_MS;
-              }
-
               if (
                 !wake.closed &&
                 !deleted &&
@@ -703,7 +679,6 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
               ) {
                 if (buffer.length === 0) {
                   await persistSafeCursor();
-                  nextWakeTargetMs = heldBackTargetMs;
                 } else {
                   const elapsedMs =
                     bufferFirstAddedAtMs !== null
@@ -720,12 +695,7 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
                       MIN_BATCH_FLUSH_REMAINING_MS,
                       batchIntervalMs - elapsedMs,
                     );
-                    const batchFlushTargetMs =
-                      clock.monotonicNow() + remainingMs;
-                    nextWakeTargetMs = earliestNumber([
-                      heldBackTargetMs,
-                      batchFlushTargetMs,
-                    ]);
+                    nextWakeTargetMs = clock.monotonicNow() + remainingMs;
                   } else {
                     const batchToDeliver = buffer.splice(0, deliverMax);
                     bufferFirstAddedAtMs =
@@ -743,20 +713,23 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
               }
             }
           }
+          errorDelayMs = 0;
         } catch {
-          // The fallback wake retries.
+          inboxDirty = true;
+          errorDelayMs = nextTransientErrorDelayMs(errorDelayMs);
         }
 
         if (wake.closed || deleted) break;
         if (continueImmediately) continue;
 
+        const retryTargetMs =
+          errorDelayMs > 0 ? clock.monotonicNow() + errorDelayMs : null;
+        const nextTargetMs = earliestNumber([nextWakeTargetMs, retryTargetMs]);
         const wait = await wake.waitSince(beforePass, {
-          delayMs: remainingDelayMs(nextWakeTargetMs, clock),
-          fallbackMs,
+          delayMs: remainingDelayMs(nextTargetMs, clock),
           clock,
         });
         if (wait === "closed") break;
-        if (wait === "fallback") inboxDirty = true;
       }
     } finally {
       if (unlisten) await unlisten().catch(() => undefined);

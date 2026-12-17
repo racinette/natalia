@@ -10,9 +10,9 @@ import { MS_PER_SECOND } from "./internal/clock";
 import { EngineShutdownError } from "./internal/errors";
 import {
   createWakeSignal,
-  DEFAULT_FALLBACK_INTERVAL_MS,
   dueTargetMonotonicMs,
   earliestNumber,
+  nextTransientErrorDelayMs,
   remainingDelayMs,
   type WakeSignal,
 } from "./internal/event-loop";
@@ -31,6 +31,7 @@ import { runClaimedWorkflow } from "./internal/workflow-runner";
 const DEFAULT_GC_INTERVAL_SECONDS = 3_600;
 const DEFAULT_GC_BATCH_SIZE = 1_000;
 const DEFAULT_MAX_CONCURRENT_EXECUTIONS = 10;
+const INBOX_BEFORE_RUN_TTL_MS = 30_000;
 
 // =============================================================================
 // ENGINE CONFIGURATION
@@ -110,18 +111,6 @@ export interface WorkflowEngineConfig<
    * @default undefined (no eviction)
    */
   defaultEvictAfterSeconds?: number | null;
-
-  /**
-   * Storage announces every change with a notification, and the engine sets
-   * a timer for work that becomes due by time alone; it does not poll. A
-   * notification can still be lost (a dropped connection), so the engine and
-   * its workers re-read storage every `fallbackIntervalMs`, which bounds how
-   * late work is when that happens.
-   */
-  polling?: {
-    /** @default 10000 */
-    fallbackIntervalMs?: number;
-  };
 }
 
 interface ActiveRun {
@@ -267,20 +256,28 @@ export class WorkflowEngine<
         inFlightInboxes.add(p);
       };
 
-      const unlistenWakeup = await backend.subscribeEngineWakeup((payload) => {
-        if (payload.startsWith("abort:")) {
-          const wfId = payload.slice(payload.lastIndexOf(":") + 1);
-          if (wfId) activeRuns.get(wfId)?.abort.abort();
-        } else if (payload.startsWith("sigterm:")) {
-          const wfId = payload.slice(payload.lastIndexOf(":") + 1);
-          if (wfId) activeRuns.get(wfId)?.sigtermAbort.abort();
-        } else if (payload.startsWith("inbox:")) {
-          const wfId = payload.slice(payload.lastIndexOf(":") + 1);
-          if (wfId && activeRuns.has(wfId)) {
-            spawnApplyInbox(wfId);
-          } else if (wfId) {
-            inboxBeforeRun.set(wfId, backend.clock.monotonicNow());
-          }
+      const unlistenWakeup = await backend.subscribeEngineWakeup((event) => {
+        switch (event.kind) {
+          case "abort":
+            activeRuns.get(event.workflowId)?.abort.abort();
+            break;
+          case "sigterm":
+            activeRuns.get(event.workflowId)?.sigtermAbort.abort();
+            break;
+          case "inbox":
+            if (activeRuns.has(event.workflowId)) {
+              spawnApplyInbox(event.workflowId);
+            } else {
+              inboxBeforeRun.set(event.workflowId, backend.clock.monotonicNow());
+            }
+            break;
+          case "resync":
+            for (const wfId of activeRuns.keys()) {
+              spawnApplyInbox(wfId);
+            }
+            break;
+          case "wake":
+            break;
         }
         wake.notify();
       });
@@ -290,7 +287,6 @@ export class WorkflowEngine<
         backend,
         schemaCatalog: this.schemaCatalog,
         session: this.workerSession(),
-        fallbackIntervalMs: this.fallbackIntervalMs(),
         logger: this.config.logger,
       });
 
@@ -358,16 +354,6 @@ export class WorkflowEngine<
     return this.currentWorkerId ?? "not-started";
   }
 
-  protected override getFallbackIntervalMs(): number {
-    return this.fallbackIntervalMs();
-  }
-
-  private fallbackIntervalMs(): number {
-    return (
-      this.config.polling?.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS
-    );
-  }
-
   private async runEngineLoop(
     backend: StorageBackend<unknown>,
     wake: WakeSignal,
@@ -380,7 +366,6 @@ export class WorkflowEngine<
   ): Promise<void> {
     const maxConcurrent =
       this.config.maxConcurrentExecutions ?? DEFAULT_MAX_CONCURRENT_EXECUTIONS;
-    const fallbackMs = this.fallbackIntervalMs();
     const { clock } = backend;
 
     const gcIntervalMs =
@@ -388,12 +373,13 @@ export class WorkflowEngine<
     let nextGcAtMs: number | null =
       gcIntervalMs !== null ? clock.monotonicNow() + gcIntervalMs : null;
     let gcInFlight: Promise<void> | null = null;
+    let errorDelayMs = 0;
 
     try {
       while (!wake.closed) {
         const beforePass = wake.version;
 
-        const staleBefore = clock.monotonicNow() - fallbackMs;
+        const staleBefore = clock.monotonicNow() - INBOX_BEFORE_RUN_TTL_MS;
         for (const [wfId, at] of inboxBeforeRun) {
           if (at < staleBefore) inboxBeforeRun.delete(wfId);
         }
@@ -428,7 +414,7 @@ export class WorkflowEngine<
           const session = this.workerSession();
           const worker = await session.acquire();
           this.currentWorkerId = worker.workerId;
-          await session.reapLostPeers(clock.monotonicNow());
+          await session.reapLostPeers();
 
           // Read before claiming so work coming due during claiming is not missed.
           const dueReadAt = clock.monotonicNow();
@@ -490,7 +476,6 @@ export class WorkflowEngine<
                 definition: wfDef,
                 snapshot,
                 executorId: worker.workerId,
-                fallbackIntervalMs: fallbackMs,
                 defaultEvictAfterSeconds: this.config.defaultEvictAfterSeconds,
                 logger: this.config.logger,
                 abortSignal: runAbort.signal,
@@ -533,7 +518,9 @@ export class WorkflowEngine<
               }
             }
           }
+          errorDelayMs = 0;
         } catch (err) {
+          errorDelayMs = nextTransientErrorDelayMs(errorDelayMs);
           if (!wake.closed) {
             this.config.logger?.error("WorkflowEngine pump failed", {
               error: err,
@@ -543,13 +530,15 @@ export class WorkflowEngine<
 
         if (wake.closed) break;
 
+        const retryTargetMs =
+          errorDelayMs > 0 ? clock.monotonicNow() + errorDelayMs : null;
         const nextTargetMs = earliestNumber([
           nextDueTargetMs,
           gcInFlight ? null : nextGcAtMs,
+          retryTargetMs,
         ]);
         await wake.waitSince(beforePass, {
           delayMs: remainingDelayMs(nextTargetMs, clock),
-          fallbackMs,
           clock,
         });
       }

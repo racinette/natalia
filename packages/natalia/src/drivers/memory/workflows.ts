@@ -8,6 +8,7 @@ import type {
 import { earliestAfter } from "./messaging-shared";
 import {
   MEMORY_CHANNELS,
+  MEMORY_EVENTS,
   jsonClone,
   type MemoryStore,
   type MemoryTransaction,
@@ -91,13 +92,18 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
     // that subscribes from inside it.
 
     subscribeEngineWakeup(callback) {
-      return store.subscribe(MEMORY_CHANNELS.engine, callback);
+      return store.subscribe(
+        MEMORY_CHANNELS.engine,
+        callback,
+        MEMORY_EVENTS.engineResync,
+      );
     },
 
     subscribeWorkflowSettlement(definitionName, callback) {
       return store.subscribe(
         MEMORY_CHANNELS.workflowSettlement(definitionName),
         callback,
+        MEMORY_EVENTS.targetResync,
       );
     },
 
@@ -105,6 +111,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       return store.subscribe(
         MEMORY_CHANNELS.workflowWatch(rootDefinitionName),
         callback,
+        MEMORY_EVENTS.targetResync,
       );
     },
 
@@ -112,6 +119,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       return store.subscribe(
         MEMORY_CHANNELS.workflowChannel(rootDefinitionName),
         callback,
+        MEMORY_EVENTS.targetResync,
       );
     },
 
@@ -184,7 +192,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         archiveWorkflowSubtree(definitionName, row.id, finishedAt, true);
         store.notify(
           MEMORY_CHANNELS.workflowSettlement(definitionName),
-          row.idempotencyKey,
+          MEMORY_EVENTS.target(row.idempotencyKey),
         );
       }
       return overdue.map((row) => row.id);
@@ -252,7 +260,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       row.leaseOwner = null;
       row.wakeAt = store.now();
       row.wakeRequested = false;
-      notifyEngine(`release:${definitionName}:${workflowId}`);
+      notifyEngine();
     },
 
     async commitWorkflowBatch(input) {
@@ -282,7 +290,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       if (hasWatchRelevantEvents(input.newEvents)) {
         notifyWatch(input.definitionName, input.workflowId);
       }
-      scheduleWake(input.definitionName, input.workflowId, input.wakeAt);
+      scheduleWake(input.wakeAt);
       return true;
     },
 
@@ -316,7 +324,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       insertEvents(t, input.workflowId, input.newEvents);
       executeOutboundCommands(input.outboundCommands);
       if (unblocked) {
-        notifyEngine(`wake:${input.definitionName}:${input.workflowId}`);
+        notifyEngine();
         return true;
       }
       insertHalt(t, { workflowId: input.workflowId, compId: null }, input.lastSeq, input);
@@ -353,7 +361,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       );
       store.notify(
         MEMORY_CHANNELS.workflowSettlement(input.definitionName),
-        input.idempotencyKey,
+        MEMORY_EVENTS.target(input.idempotencyKey),
       );
       return true;
     },
@@ -383,7 +391,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         const untouched = live.status === "pending" && live.lastSeq === 0;
         if (signalKind === "sigterm" && !untouched) {
           applySigterm(t, live);
-          notifyEngine(`sigterm:${definitionName}:${live.id}`);
+          notifyEngine({ kind: "sigterm", workflowId: live.id });
         } else {
           applySigkill(definitionName, live);
         }

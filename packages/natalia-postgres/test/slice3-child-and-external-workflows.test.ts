@@ -145,7 +145,6 @@ describe("Slice 3 — Child workflows and external workflows", () => {
       driver,
       workflows: { parentWorkflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
@@ -286,7 +285,6 @@ describe("Slice 3 — Child workflows and external workflows", () => {
       driver,
       workflows: { workerWorkflow, coordinatorWorkflow },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();

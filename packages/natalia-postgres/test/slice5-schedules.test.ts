@@ -30,7 +30,12 @@ async function waitForCondition(
 describe("Slice 5: Schedules and ctx.ticks", () => {
   it("4. Schedules (`defineSchedule` + `ctx.schedules`) & in-body `ctx.ticks` with passivation/replay", async () => {
     const db = new PGlite();
-    const driver = createPgliteDriver({ db, schemaName: "s5_schedules" });
+    // This test writes directly to storage outside the client: enable driver reconciliation.
+    const driver = createPgliteDriver({
+      db,
+      schemaName: "s5_schedules",
+      reconcileIntervalMs: 100,
+    });
 
     const billingRun = defineWorkflow({
       name: "billing-run",
@@ -169,9 +174,6 @@ describe("Slice 5: Schedules and ctx.ticks", () => {
       workflows: { billingRun, onboardAccount, tickPollerWf },
       schedules: { accountBilling: accountBillingSchedule },
       gcIntervalSeconds: null,
-      // It writes to storage directly, unannounced, as an outside process
-      // might: only the fallback wake finds those writes.
-      polling: { fallbackIntervalMs: 100 },
     });
 
     await engine.start();

@@ -252,14 +252,24 @@ export interface FetchTopicRecordsResult<TCursor = OpaqueTopicCursor> {
   readonly records: readonly TopicFetchedRecord<TCursor>[];
   readonly ceilingCursor: TCursor | null;
   readonly reachedCeiling: boolean;
-  /**
-   * Committed records past the cursor are held back: a transaction older
-   * than them is still open, so they cannot be delivered in order yet. That
-   * transaction may have nothing to do with the topic, and its end announces
-   * nothing, so the consumer must look again.
-   */
-  readonly heldBack: boolean;
 }
+
+/**
+ * Event delivered to a topic consumer or operator waiting on a topic.
+ *
+ * - `wake`: new records may be readable or a consumer lock became available.
+ * - `resync`: events may have been missed (or the backend polls); re-check
+ *   consumer inbox and readable records.
+ * - `inbox`: an operator left a skip or delete command for `consumerName`.
+ * - `skipped`: `consumerName` was skipped.
+ * - `deleted`: `consumerName` was deleted.
+ */
+export type TopicEvent =
+  | { readonly kind: "wake" }
+  | { readonly kind: "resync" }
+  | { readonly kind: "inbox"; readonly consumerName: string }
+  | { readonly kind: "skipped"; readonly consumerName: string }
+  | { readonly kind: "deleted"; readonly consumerName: string };
 
 export interface TopicAttemptEndInput {
   readonly topicName: string;

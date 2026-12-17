@@ -209,20 +209,19 @@ function enqueueQueueMessage(store: MemoryStore, cmd: QueueEnqueueCommand): void
   });
 
   const channel = MEMORY_CHANNELS.queue(cmd.queueName);
-  store.notify(channel, id);
-  wakeAt(store, channel, id, eligibleAt);
-  wakeAt(store, channel, id, expiresAt);
+  store.notify(channel, undefined);
+  wakeAt(store, channel, eligibleAt);
+  wakeAt(store, channel, expiresAt);
 }
 
 /** Wake the queue worker when a message becomes eligible / reclaimable / expired later. */
 function wakeAt(
   store: MemoryStore,
   channel: string,
-  messageId: string,
   atMs: number | null,
 ): void {
   if (atMs !== null && atMs > store.nowMs()) {
-    store.notifyAt(new Date(atMs), channel, messageId);
+    store.notifyAt(new Date(atMs), channel, undefined);
   }
 }
 
@@ -458,7 +457,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
           ? now + input.retryAfterSeconds * MS_PER_SECOND
           : now;
-      wakeAt(store, MEMORY_CHANNELS.queue(input.queueName), msg.id, msg.eligibleAt);
+      wakeAt(store, MEMORY_CHANNELS.queue(input.queueName), msg.eligibleAt);
       return true;
     },
 
@@ -503,8 +502,8 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       });
 
       const channel = MEMORY_CHANNELS.queue(queueName);
-      store.notify(channel, deadLetterId);
-      wakeAt(store, channel, deadLetterId, expiresAt);
+      store.notify(channel, undefined);
+      wakeAt(store, channel, expiresAt);
       return { status: "retried" };
     },
 
@@ -518,7 +517,11 @@ export function createQueueOps(store: MemoryStore): QueueOps {
 
     async subscribeQueueNotify(queueName, callback) {
       await store.enter();
-      return store.subscribe(MEMORY_CHANNELS.queue(queueName), callback);
+      return store.subscribe(
+        MEMORY_CHANNELS.queue(queueName),
+        callback,
+        undefined,
+      );
     },
   };
 }

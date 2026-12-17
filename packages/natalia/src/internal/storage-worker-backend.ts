@@ -26,6 +26,7 @@ import type {
   ScheduleCreateRecordInput,
   ScheduleCreateRecordResult,
   SignalledOutcome,
+  TargetEvent,
 } from "./storage-workflow-types";
 import type {
   AttemptLimits,
@@ -51,6 +52,7 @@ import type {
   TopicAttemptStart,
   TopicAttemptStartInput,
   TopicConsumerState,
+  TopicEvent,
 } from "./storage-worker-types";
 
 /**
@@ -336,17 +338,17 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
 
   subscribeRequestNotify(
     requestName: string,
-    callback: (payload: string) => void,
+    callback: () => void,
   ): Promise<() => Promise<void>>;
 
   subscribeRequestSettlement(
     requestName: string,
-    callback: (requestId: string) => void,
+    callback: (event: TargetEvent) => void,
   ): Promise<() => Promise<void>>;
 
   subscribeRequestAbort(
     requestName: string,
-    callback: (requestId: string) => void,
+    callback: (event: TargetEvent) => void,
   ): Promise<() => Promise<void>>;
 
   // --- Request compensation runtime & operator actions ---
@@ -407,17 +409,17 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
 
   subscribeRequestCompNotify(
     requestName: string,
-    callback: (payload: string) => void,
+    callback: () => void,
   ): Promise<() => Promise<void>>;
 
   subscribeRequestCompSettlement(
     requestName: string,
-    callback: (compId: string) => void,
+    callback: (event: TargetEvent) => void,
   ): Promise<() => Promise<void>>;
 
   subscribeRequestCompAbort(
     requestName: string,
-    callback: (compId: string) => void,
+    callback: (event: TargetEvent) => void,
   ): Promise<() => Promise<void>>;
 
   // --- Queues runtime & dead-letter operator actions ---
@@ -455,7 +457,7 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
 
   subscribeQueueNotify(
     queueName: string,
-    callback: (payload: string) => void,
+    callback: () => void,
   ): Promise<() => Promise<void>>;
 
   // --- Topics runtime & consumer operator actions ---
@@ -524,7 +526,7 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
    * `tryAcquireTopicConsumerLock`) is moved at once, after anything a lost
    * holder left behind; otherwise the skip goes to the consumer's inbox for
    * its holder to apply (see `applyTopicConsumerInbox`), the holder is told
-   * with `inbox:<consumer>` on the topic channel, and the outcome is
+   * with `{ kind: "inbox", consumerName }`, and the outcome is
    * `signalled`. Nothing more is left while a skip already waits there.
    */
   skipTopicConsumer(
@@ -544,7 +546,8 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
    * Apply, as the worker holding a consumer's lock, the skips and deletes
    * outsiders left in its inbox, in arrival order, and resolve the
    * consumer's state afterwards: `null` once it is deleted. Applying a skip
-   * announces `skipped:<consumer>`, a delete `deleted:<consumer>`.
+   * announces `{ kind: "skipped", consumerName }`, a delete
+   * `{ kind: "deleted", consumerName }`.
    */
   applyTopicConsumerInbox(
     topicName: string,
@@ -559,7 +562,7 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
 
   subscribeTopicNotify(
     topicName: string,
-    callback: (payload: string) => void,
+    callback: (event: TopicEvent) => void,
   ): Promise<() => Promise<void>>;
 
   // --- Schedules runtime worker actions ---
@@ -579,6 +582,6 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
 
   subscribeScheduleNotify(
     scheduleName: string,
-    callback: (payload: string) => void,
+    callback: () => void,
   ): Promise<() => Promise<void>>;
 }

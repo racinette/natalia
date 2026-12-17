@@ -10,7 +10,6 @@ import { decodeSchema, encodeSchema } from "../zod-schema";
 import type { ScopeContextEnv } from "./runtime-state";
 import {
   FAR_FUTURE_WAKE_AT,
-  MIN_WAIT_FALLBACK_MS,
   resolveTimeBoundaryMs,
   WorkflowSigtermSignal,
   WorkflowYieldSignal,
@@ -37,8 +36,7 @@ export function buildRequestsAccessors<TRaw>(
     compensatedKeys,
     liveRequestsToCancel,
   } = runtime;
-  const { backend, clock, wfDef, adapter, fallbackIntervalMs, sigtermSignal } =
-    runtime.params;
+  const { backend, clock, wfDef, adapter, sigtermSignal } = runtime.params;
 
   const requestsAccessors: Record<
     string,
@@ -261,8 +259,8 @@ export function buildRequestsAccessors<TRaw>(
               : combined;
 
             const subscribeSettlement = () =>
-              backend.subscribeRequestSettlement(reqDef.name, (settledId) => {
-                if (!settledId || settledId === requestId) {
+              backend.subscribeRequestSettlement(reqDef.name, (event) => {
+                if (event.kind === "resync" || event.id === requestId) {
                   settledWake.notify();
                 }
               });
@@ -412,9 +410,20 @@ export function buildRequestsAccessors<TRaw>(
                   deadlineMs !== null ? new Date(deadlineMs) : null,
                   adapter.deadlineAt ?? null,
                 ]);
+                const evictDelayMs =
+                  runtime.activeScopeDepth === 0 &&
+                  effectiveEvictAfter !== undefined &&
+                  effectiveEvictAfter !== null
+                    ? Math.max(
+                        0,
+                        waitStartedAtMs +
+                          effectiveEvictAfter * MS_PER_SECOND -
+                          clock.monotonicNow(),
+                      )
+                    : null;
                 await settledWake.waitSince(beforeCheck, {
                   until: waitUntil,
-                  fallbackMs: Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs),
+                  delayMs: evictDelayMs,
                   clock,
                   signal: stopSignal,
                   unref: false,

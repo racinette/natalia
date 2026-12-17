@@ -76,7 +76,11 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
     });
 
     const drivers = Array.from({ length: 4 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: null,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -84,7 +88,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
           driver,
           workflows: { wf },
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 60_000 },
         }),
     );
 
@@ -175,7 +178,11 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
     });
 
     const drivers = Array.from({ length: 3 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: null,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -183,7 +190,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
           driver,
           workflows: { wf },
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 60_000 },
         }),
     );
 
@@ -352,7 +358,11 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
     });
 
     const drivers = Array.from({ length: 3 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: 1000,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -360,7 +370,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
           driver,
           workflows: { parentWf },
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 1000 },
         }),
     );
 
@@ -458,7 +467,11 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
     });
 
     const drivers = Array.from({ length: 4 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: 1000,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -466,7 +479,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
           driver,
           workflows: { wf },
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 1000 },
         }),
     );
 
@@ -671,7 +683,11 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
     });
 
     const drivers = Array.from({ length: 4 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: 500,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -680,7 +696,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
           workflows: { tickWf },
           schedules: { fastSched },
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 500 },
         }),
     );
 
@@ -816,7 +831,11 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
     });
 
     const drivers = Array.from({ length: 3 }, () =>
-      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+      createPostgresDriver({
+        connection: CONNECTION_STRING,
+        schemaName,
+        reconcileIntervalMs: 80,
+      }),
     );
     const engines = drivers.map(
       (driver) =>
@@ -825,7 +844,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
           workflows: { aggregatorWf, callerWf, deadlineWf },
           maxConcurrentExecutions: 8,
           gcIntervalSeconds: null,
-          polling: { fallbackIntervalMs: 80 },
         }),
     );
 

@@ -3,9 +3,9 @@ import { MS_PER_SECOND } from "./clock";
 import { getNextCronTick } from "./cron";
 import {
   createWakeSignal,
-  DEFAULT_FALLBACK_INTERVAL_MS,
   dueTargetMonotonicMs,
   earliestNumber,
+  nextTransientErrorDelayMs,
   remainingDelayMs,
 } from "./event-loop";
 import { decodeSchema, encodeAndDecodeSchema } from "./zod-schema";
@@ -97,14 +97,12 @@ export function startScheduleDispatcher<TRaw>(params: {
   readonly backend: StorageBackend<TRaw>;
   readonly schemaCatalog: StorageSchemaCatalog;
   readonly session: WorkerSession;
-  readonly fallbackIntervalMs?: number;
   readonly logger?: {
     readonly error: (message: string, meta?: Record<string, unknown>) => void;
   };
 }): RunningScheduleDispatcher {
   const { backend, schemaCatalog, session, logger } = params;
   const { clock } = backend;
-  const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
 
   const runnableSchedules: RegisteredScheduleMeta[] = [];
   for (const s of schemaCatalog.schedulesByName.values()) {
@@ -123,17 +121,10 @@ export function startScheduleDispatcher<TRaw>(params: {
   const wake = createWakeSignal();
 
   const runLoop = async (): Promise<void> => {
-    const unlisteners: (() => Promise<void>)[] = [];
+    const unlisteners = new Map<string, () => Promise<void>>();
+    let errorDelayMs = 0;
 
     try {
-      for (const schedMeta of runnableSchedules) {
-        if (wake.closed) return;
-        const unlisten = await backend
-          .subscribeScheduleNotify(schedMeta.name, () => wake.notify())
-          .catch(() => null);
-        if (unlisten) unlisteners.push(unlisten);
-      }
-
       while (!wake.closed) {
         const beforePass = wake.version;
 
@@ -141,6 +132,16 @@ export function startScheduleDispatcher<TRaw>(params: {
         let catchupRemaining = false;
 
         try {
+          for (const schedMeta of runnableSchedules) {
+            if (wake.closed) return;
+            if (!unlisteners.has(schedMeta.name)) {
+              const unlisten = await backend.subscribeScheduleNotify(
+                schedMeta.name,
+                () => wake.notify(),
+              );
+              unlisteners.set(schedMeta.name, unlisten);
+            }
+          }
           await clock.ready();
           const executorId = (await session.acquire()).workerId;
           let anyTickCompleted = false;
@@ -281,7 +282,9 @@ export function startScheduleDispatcher<TRaw>(params: {
           } else {
             nextDueTargetMs = beforeClaimDueMs;
           }
+          errorDelayMs = 0;
         } catch (err) {
+          errorDelayMs = nextTransientErrorDelayMs(errorDelayMs);
           if (!wake.closed) {
             logger?.error("Schedule dispatcher pump failed", { error: err });
           }
@@ -289,15 +292,17 @@ export function startScheduleDispatcher<TRaw>(params: {
 
         if (wake.closed) break;
 
+        const retryTargetMs =
+          errorDelayMs > 0 ? clock.monotonicNow() + errorDelayMs : null;
+        const nextTargetMs = earliestNumber([nextDueTargetMs, retryTargetMs]);
         const wait = await wake.waitSince(beforePass, {
-          delayMs: remainingDelayMs(nextDueTargetMs, clock),
-          fallbackMs,
+          delayMs: remainingDelayMs(nextTargetMs, clock),
           clock,
         });
         if (wait === "closed") break;
       }
     } finally {
-      for (const unlisten of unlisteners) {
+      for (const unlisten of unlisteners.values()) {
         await unlisten().catch(() => undefined);
       }
     }

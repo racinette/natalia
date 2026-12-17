@@ -4,7 +4,7 @@ import {
   type TopLevelWorkflowDefinition,
   type WorkflowEngineConfig,
 } from "../../src";
-import { NO_POLLING, eventually, type ConformanceDriver } from "./harness";
+import { eventually, type ConformanceDriver } from "./harness";
 
 /** Upper bound for any single wait, so a stuck scenario fails instead of hanging. */
 export const SETTLE_TIMEOUT_MS = 5000;
@@ -29,7 +29,6 @@ export function engineOn<W extends Record<string, TopLevelWorkflowDefinition>>(
     driver,
     workflows,
     gcIntervalSeconds: null,
-    polling: NO_POLLING,
     logger: quietLogger,
     ...overrides,
   });

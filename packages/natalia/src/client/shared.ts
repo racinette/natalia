@@ -65,7 +65,6 @@ export interface ClientRuntimeContext<TRaw> {
   readonly rawStepsByName: ReadonlyMap<string, RawStepDefLike>;
   readonly registeredWorkers: Set<{ readonly stop: () => Promise<void> }>;
   getBackend(): StorageBackend<TRaw>;
-  getFallbackIntervalMs(): number;
   workerSession(): WorkerSession;
 }
 
@@ -345,7 +344,6 @@ export async function runWatchLoop<TResult>(params: {
   >;
   readonly checkOnce: () => Promise<TResult | null>;
   readonly clock: RuntimeClock;
-  readonly pollMs: number;
   readonly signal?: AbortSignal;
   readonly assertAvailable: () => void;
 }): Promise<TResult> {
@@ -354,7 +352,6 @@ export async function runWatchLoop<TResult>(params: {
     onSubscribed,
     checkOnce,
     clock,
-    pollMs,
     signal,
     assertAvailable,
   } = params;
@@ -386,7 +383,6 @@ export async function runWatchLoop<TResult>(params: {
       }
 
       const wait = await wake.waitSince(beforeCheck, {
-        fallbackMs: pollMs,
         clock,
         signal,
         unref: false,
@@ -414,8 +410,10 @@ export async function awaitWorkflowSettled<TRaw>(
   const backend = ctx.getBackend();
   return runWatchLoop({
     subscribe: (triggerWake) =>
-      backend.subscribeWorkflowSettlement(definitionName, (key) => {
-        if (!key || key === target.idempotencyKey) triggerWake();
+      backend.subscribeWorkflowSettlement(definitionName, (event) => {
+        if (event.kind === "resync" || event.id === target.idempotencyKey) {
+          triggerWake();
+        }
       }),
     checkOnce: async () => {
       const snap = await backend.fetchWorkflowWaitSnapshot(
@@ -431,7 +429,6 @@ export async function awaitWorkflowSettled<TRaw>(
         : ({ status: "already_terminal", current: snap.status } as const);
     },
     clock: backend.clock,
-    pollMs: ctx.getFallbackIntervalMs(),
     assertAvailable,
   });
 }
@@ -440,9 +437,8 @@ export async function awaitWorkflowSettled<TRaw>(
  * Take an operator action on a request or request compensation. One a
  * worker holds is only `signalled` to that worker, which applies it. Outside
  * a session, act again until the action is no longer just signalled,
- * waking on each settlement notification and at the fallback interval,
- * and report what `reported` makes of that outcome. Inside one nothing can
- * be waited for, so report `whenSignalled`.
+ * waking on each settlement event, and report what `reported` makes of that
+ * outcome. Inside one nothing can be waited for, so report `whenSignalled`.
  */
 export async function untilApplied<
   TRaw,
@@ -476,7 +472,6 @@ export async function untilApplied<
       return isSignalled(outcome) ? null : params.reported(outcome);
     },
     clock: backend.clock,
-    pollMs: ctx.getFallbackIntervalMs(),
     assertAvailable: params.assertAvailable,
   });
 }
@@ -494,13 +489,20 @@ export async function awaitTopicConsumerInbox<TRaw>(
   const backend = ctx.getBackend();
   await runWatchLoop({
     subscribe: (triggerWake) =>
-      backend.subscribeTopicNotify(topicName, triggerWake),
+      backend.subscribeTopicNotify(topicName, (event) => {
+        if (
+          event.kind === "resync" ||
+          event.kind === "wake" ||
+          event.consumerName === consumerName
+        ) {
+          triggerWake();
+        }
+      }),
     checkOnce: async () =>
       (await backend.settleTopicConsumerInbox(topicName, consumerName))
         ? true
         : null,
     clock: backend.clock,
-    pollMs: ctx.getFallbackIntervalMs(),
     assertAvailable,
   });
 }

@@ -11,7 +11,11 @@ import {
   toDate,
   toDateOrNull,
 } from "./codec";
-import type { BackendContext } from "./context";
+import {
+  decodeEngineWakeup,
+  decodeTargetEvent,
+  type BackendContext,
+} from "./context";
 import { recordPendingHalt } from "./halts";
 import {
   anyOf,
@@ -84,13 +88,15 @@ export function workflowRuntimeMethods<TRaw>(
 ): WorkflowRuntimeMethods<TRaw> {
   return {
     subscribeEngineWakeup(callback) {
-      return ctx.transport.listen(ctx.channels.engine, callback);
+      return ctx.transport.listen(ctx.channels.engine, (payload) =>
+        callback(decodeEngineWakeup(payload)),
+      );
     },
 
     subscribeWorkflowSettlement(definitionName, callback) {
       return ctx.transport.listen(
         ctx.channels.workflowSettlement(definitionName),
-        callback,
+        (payload) => callback(decodeTargetEvent(payload)),
       );
     },
 

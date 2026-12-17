@@ -3,7 +3,6 @@ import { z } from "zod";
 import { WorkflowEngine, defineStep, defineWorkflow } from "../../src";
 import { eq } from "../../src/search";
 import {
-  NO_POLLING,
   eventually,
   scenarios,
   type ConformanceTarget,
@@ -55,7 +54,6 @@ export function workflowScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { sumWorkflow },
         gcIntervalSeconds: null,
-        polling: NO_POLLING,
       });
       await engine.start();
       try {
@@ -78,7 +76,6 @@ export function workflowScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { sumWorkflow },
         gcIntervalSeconds: null,
-        polling: NO_POLLING,
       });
       await engine.start();
       try {
@@ -106,7 +103,6 @@ export function workflowScenarios(target: ConformanceTarget): void {
         driver,
         workflows: { sumWorkflow },
         gcIntervalSeconds: null,
-        polling: NO_POLLING,
       });
       await engine.start();
       try {

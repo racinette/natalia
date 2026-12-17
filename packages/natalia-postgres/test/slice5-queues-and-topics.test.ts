@@ -121,7 +121,12 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
 
   it("2. Queues: priority, delay, TTL expiry, declared errors, dead-letter retry/purge, invalid_payload & replay dedup", async () => {
     const db = new PGlite();
-    const driver = createPgliteDriver({ db, schemaName: "s5_queues" });
+    // This test writes directly to storage outside the client: enable driver reconciliation.
+    const driver = createPgliteDriver({
+      db,
+      schemaName: "s5_queues",
+      reconcileIntervalMs: 100,
+    });
 
     const notifications = defineQueue({
       name: "notifications",
@@ -190,9 +195,6 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
       driver,
       workflows: { enqueueWf },
       gcIntervalSeconds: null,
-      // It writes to storage directly, unannounced, as an outside process
-      // might: only the fallback wake finds those writes.
-      polling: { fallbackIntervalMs: 100 },
     });
 
     await engine.start();
@@ -451,7 +453,6 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
       driver,
       workflows: { publishWf },
       gcIntervalSeconds: null,
-      polling: { fallbackIntervalMs: 60_000 },
     });
 
     await engine.start();
