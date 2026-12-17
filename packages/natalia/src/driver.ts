@@ -23,4 +23,3 @@ export {
 } from "./internal/clock";
 export * from "./internal/predicate-eval";
 export { SchemaNotProvisionedError, SessionClosedError } from "./internal/errors";
-export { UnstorableValueError, assertStorableJson } from "./internal/storable";

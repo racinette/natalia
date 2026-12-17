@@ -11,7 +11,7 @@ import type {
   WorkflowClientOptions,
   WorkflowClientSurface,
 } from "./types";
-import { DEFAULT_FALLBACK_INTERVAL_MS } from "./internal/due-timer";
+import { DEFAULT_FALLBACK_INTERVAL_MS } from "./internal/event-loop";
 import { SessionClosedError } from "./internal/errors";
 import { buildStorageSchemaCatalog } from "./internal/schema-catalog";
 import {

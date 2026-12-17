@@ -342,3 +342,10 @@ A driver created with a virtual `clock` wraps its SQL transport so that storage 
 
 - **`now()` substitution.** Every time the driver writes or compares is `now()` in its SQL, never `current_timestamp` or `clock_timestamp()`, and every insert sets its timestamp columns rather than leaving them to their `DEFAULT now()`. The wrapper replaces `now()` in each statement with the clock's time as a `timestamptz` literal, fixed for the length of a transaction as PostgreSQL's `now()` is, and rejects a statement that reads another database clock.
 - **Wakes.** Under a virtual clock nothing polls, not even the fallback wake. After a statement that writes, or a transaction, the wrapper reads the earliest future value among the columns that hold a due time (`wake_at`, `scheduled_at`, `deadline_at`, `eligible_at`, `expires_at`, `next_tick_at`) across the schema's live tables, and sets a clock timer for it before returning the result. When the timer fires it sends `pg_notify` on each engine, queue, request, compensation, schedule and topic channel that is being listened on, then looks for the next due time.
+
+## 10. U+0000 (NUL) Character Handling
+
+PostgreSQL cannot store `U+0000` (NUL) in either `TEXT` or `JSONB` columns. `natalia-postgres` enforces this at its SQL encoding boundary:
+
+- User-supplied `JSONB` payloads and `TEXT` parameters containing `U+0000` are rejected with `UnstorableValueError` (exported from `natalia-postgres`).
+- Fault and failure records (halt errors, step/queue/request/topic attempt errors, escalations, and workflow error envelopes) replace `U+0000` with `U+FFFD` before persistence so recording an arbitrary thrown error never fails.

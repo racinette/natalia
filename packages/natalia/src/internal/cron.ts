@@ -82,7 +82,7 @@ function parseFieldValue(
   allowSevenAsZero = false,
 ): number {
   const upper = raw.toUpperCase();
-  if (names && Object.prototype.hasOwnProperty.call(names, upper)) {
+  if (names && Object.hasOwn(names, upper)) {
     return names[upper]!;
   }
   if (!/^\d+$/.test(raw)) {

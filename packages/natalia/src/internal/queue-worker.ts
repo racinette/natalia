@@ -3,83 +3,48 @@ import type {
   QueueHandlerRegistrationOptions,
 } from "../types";
 import { QueueHandlerDeclaredError } from "../types/results";
-import type { StandardSchemaV1 } from "../types/standard-schema";
+import { raceWithAttemptAbort } from "./attempt-abort";
 import { SYSTEM_CLOCK, type ClockTimerHandle } from "./clock";
-import { DEFAULT_FALLBACK_INTERVAL_MS, startDueTimer } from "./due-timer";
-import { storableDetails, storableText } from "./storable";
+import { compileDeclaredErrors } from "./declared-errors";
 import {
-  validateStandardSchema,
-  validateStandardSchemaSync,
-} from "./standard-schema";
+  createEventMailbox,
+  DEFAULT_FALLBACK_INTERVAL_MS,
+} from "./event-loop";
+import { validateStandardSchema } from "./standard-schema";
 import type {
   ClaimedQueueTask,
   RegisteredQueueMeta,
   StorageBackend,
 } from "./storage-backend";
-import { raceWithAttemptAbort } from "./attempt-abort";
-import { whenLost, type WorkerSession } from "./worker-session";
-
-function isStandardSchema(val: unknown): val is StandardSchemaV1 {
-  return Boolean(val && typeof val === "object" && "~standard" in val);
-}
+import type { ActiveWorker, WorkerSession } from "./worker-session";
 
 export function buildQueueErrorFactories(
   queueName: string,
   errorDefs: Readonly<Record<string, unknown>> | undefined,
 ): Record<string, (...args: unknown[]) => QueueHandlerDeclaredError> {
-  const factories: Record<
-    string,
-    (...args: unknown[]) => QueueHandlerDeclaredError
-  > = {};
-  if (!errorDefs) return factories;
-
-  for (const [code, errDef] of Object.entries(errorDefs)) {
-    if (errDef === true) {
-      factories[code] = (message: unknown, opts: unknown) => {
-        const deadLetter = Boolean(
-          opts &&
-            typeof opts === "object" &&
-            (opts as { deadLetter?: boolean }).deadLetter,
-        );
-        return new QueueHandlerDeclaredError(
-          code,
-          String(message ?? ""),
-          undefined,
-          deadLetter,
-        );
-      };
-    } else if (isStandardSchema(errDef)) {
-      factories[code] = (message: unknown, details: unknown, opts: unknown) => {
-        const validated = validateStandardSchemaSync(
-          errDef,
-          details,
-          `${queueName}.errors.${code}`,
-        );
-        const deadLetter = Boolean(
-          opts &&
-            typeof opts === "object" &&
-            (opts as { deadLetter?: boolean }).deadLetter,
-        );
-        return new QueueHandlerDeclaredError(
-          code,
-          String(message ?? ""),
-          validated,
-          deadLetter,
-        );
-      };
-    }
-  }
-  return factories;
+  return compileDeclaredErrors(queueName, errorDefs).buildFactories(
+    (code, message, details, opts) => {
+      const deadLetter = Boolean(
+        opts &&
+          typeof opts === "object" &&
+          (opts as { deadLetter?: boolean }).deadLetter,
+      );
+      return new QueueHandlerDeclaredError(code, message, details, deadLetter);
+    },
+  );
 }
-
 
 export interface RunningQueueWorker {
   readonly unsubscribe: () => void;
   readonly stop: () => Promise<void>;
 }
 
+type QueueWorkerEvent =
+  | { readonly kind: "wake" }
+  | { readonly kind: "task_done"; readonly id: string };
+
 /**
- * Start a competing background worker pump for a registered queue handler.
+ * Start a competing background worker loop for a registered queue handler.
  */
 export function startQueueHandlerWorker<TRaw>(params: {
   readonly backend: StorageBackend<TRaw>;
@@ -89,38 +54,27 @@ export function startQueueHandlerWorker<TRaw>(params: {
   readonly fallbackIntervalMs?: number;
   readonly session: WorkerSession;
 }): RunningQueueWorker {
-  const { backend, queueMeta, handler, options } = params;
-  const { session } = params;
+  const { backend, queueMeta, handler, options, session } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
   const maxConcurrent = options.maxConcurrent ?? 10;
-
-  let stopped = false;
-  const active = new Map<
-    string,
-    { readonly abort: AbortController; readonly promise: Promise<void> }
-  >();
-  const retryTimers = new Set<ClockTimerHandle>();
-
-  let pumpBusy = false;
-  let pumpQueued = false;
-
-  const errorFactories = buildQueueErrorFactories(
-    queueMeta.name,
-    queueMeta.errors,
+  const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
+  const errorRegistry = compileDeclaredErrors(queueMeta.name, queueMeta.errors);
+  const errorFactories = errorRegistry.buildFactories(
+    (code, message, details, opts) => {
+      const deadLetter = Boolean(
+        opts &&
+          typeof opts === "object" &&
+          (opts as { deadLetter?: boolean }).deadLetter,
+      );
+      return new QueueHandlerDeclaredError(code, message, details, deadLetter);
+    },
   );
 
-  const scheduleDelayedPump = (delayMs: number) => {
-    if (stopped) return;
-    const timer = clock.setTimeout(() => {
-      retryTimers.delete(timer);
-      schedulePump();
-    }, Math.max(5, delayMs));
-    timer.unref();
-    retryTimers.add(timer);
-  };
+  const mailbox = createEventMailbox<QueueWorkerEvent>();
+  const stopAbort = new AbortController();
 
-  // A claim this worker abandons at shutdown goes back to the queue at once,
-  // with its attempt recorded as interrupted by the shutdown.
+  // A claim abandoned at shutdown goes back to the queue at once, with its
+  // attempt recorded as interrupted by the shutdown.
   const releaseClaim = (task: ClaimedQueueTask): Promise<void> =>
     backend
       .endQueueAttempt({
@@ -138,7 +92,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
 
   const executeTask = async (
     task: ClaimedQueueTask,
-    abortCtrl: AbortController,
+    worker: ActiveWorker,
   ): Promise<void> => {
     const policy = options.retryPolicy ?? {};
     const intervalSeconds = policy.intervalSeconds ?? 1;
@@ -146,6 +100,13 @@ export function startQueueHandlerWorker<TRaw>(params: {
     const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
     const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
+
+    const attemptAbort = new AbortController();
+    const signal = AbortSignal.any([
+      stopAbort.signal,
+      worker.lost,
+      attemptAbort.signal,
+    ]);
 
     let timedOutPerAttempt = false;
     let ttlExpired = false;
@@ -155,7 +116,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
       timers.push(
         clock.setTimeout(() => {
           timedOutPerAttempt = true;
-          abortCtrl.abort();
+          attemptAbort.abort();
         }, timeoutSeconds * 1000),
       );
     }
@@ -165,57 +126,56 @@ export function startQueueHandlerWorker<TRaw>(params: {
       timers.push(
         clock.setTimeout(() => {
           ttlExpired = true;
-          abortCtrl.abort();
+          attemptAbort.abort();
         }, rem),
       );
     }
 
-    // 1. Validate stored payload before handler invocation (`invalid_payload` dead-letter reason).
-    let decodedMessage: unknown;
     try {
-      decodedMessage = queueMeta.messageSchema
-        ? await validateStandardSchema(
-            queueMeta.messageSchema,
-            task.payload,
-            `${queueMeta.name}.message`,
-          )
-        : task.payload;
-    } catch (validationErr) {
-      for (const t of timers) t.cancel();
-      const errMsg = storableText(
-        validationErr instanceof Error
-          ? validationErr.message
-          : String(validationErr),
-      );
-      const errType = storableText(
-        validationErr instanceof Error ? validationErr.name : "ValidationError",
-      );
-      await backend.endQueueAttempt({
-        queueName: queueMeta.name,
-        messageId: task.id,
-        attemptNumber: task.attemptNumber,
-        ending: {
-          status: "failed",
-          code: null,
-          message: errMsg,
-          errorType: errType,
-          details: { status: "unspecified" as const },
-        },
-        deadLetterReason: "invalid_payload",
-        nextEligibleAt: null,
-      });
-      return;
-    }
+      // 1. Validate stored payload before invoking the handler.
+      let decodedMessage: unknown;
+      try {
+        decodedMessage = queueMeta.messageSchema
+          ? await validateStandardSchema(
+              queueMeta.messageSchema,
+              task.payload,
+              `${queueMeta.name}.message`,
+            )
+          : task.payload;
+      } catch (validationErr) {
+        const errMsg =
+          validationErr instanceof Error
+            ? validationErr.message
+            : String(validationErr);
+        const errType =
+          validationErr instanceof Error
+            ? validationErr.name
+            : "ValidationError";
+        await backend.endQueueAttempt({
+          queueName: queueMeta.name,
+          messageId: task.id,
+          attemptNumber: task.attemptNumber,
+          ending: {
+            status: "failed",
+            code: null,
+            message: errMsg,
+            errorType: errType,
+            details: { status: "unspecified" as const },
+          },
+          deadLetterReason: "invalid_payload",
+          nextEligibleAt: null,
+        });
+        return;
+      }
 
-    // 2. Invoke user queue handler
-    try {
+      // 2. Invoke user queue handler.
       await raceWithAttemptAbort(
         handler({
           message: decodedMessage,
-          signal: abortCtrl.signal,
+          signal,
           errors: errorFactories,
         }),
-        abortCtrl.signal,
+        signal,
         () =>
           new Error(
             ttlExpired
@@ -226,10 +186,11 @@ export function startQueueHandlerWorker<TRaw>(params: {
           ),
       );
 
-      if (abortCtrl.signal.aborted && !timedOutPerAttempt && !ttlExpired) {
-        if (stopped) await releaseClaim(task);
+      if (stopAbort.signal.aborted) {
+        await releaseClaim(task);
         return;
       }
+      if (worker.lost.aborted) return;
 
       if (ttlExpired || (task.expiresAt && clock.now() >= task.expiresAt.getTime())) {
         await backend.endQueueAttempt({
@@ -255,35 +216,17 @@ export function startQueueHandlerWorker<TRaw>(params: {
         task.attemptNumber,
       );
     } catch (err) {
-      // Shutdown / unsubscribe abort: hand the message back to the queue.
-      if (abortCtrl.signal.aborted && !timedOutPerAttempt && !ttlExpired) {
-        if (stopped) await releaseClaim(task);
+      if (stopAbort.signal.aborted) {
+        await releaseClaim(task);
         return;
       }
+      if (worker.lost.aborted) return;
 
-      const isDeclared =
-        err instanceof QueueHandlerDeclaredError &&
-        Boolean(
-          queueMeta.errors &&
-            Object.prototype.hasOwnProperty.call(queueMeta.errors, err.code),
-        );
-
-      const errDef = isDeclared ? queueMeta.errors?.[err.code] : undefined;
-      const attemptCode = isDeclared ? err.code : null;
-      const attemptMessage =
-        storableText(err instanceof Error ? err.message : String(err));
-      const attemptType = isDeclared
-        ? null
-        : storableText(err instanceof Error ? err.name : "Error");
-      const attemptDetails = isDeclared
-        ? errDef === true
-          ? undefined
-          : {
-              ok: true as const,
-              status: "serialized" as const,
-              result: storableDetails(err.details),
-            }
-        : { status: "unspecified" as const };
+      const classified = errorRegistry.classifyAttemptFailure(
+        err,
+        (e): e is QueueHandlerDeclaredError =>
+          e instanceof QueueHandlerDeclaredError,
+      );
 
       const exhaustedAttempts =
         maxAttempts !== null && task.cycleAttemptNumber >= maxAttempts;
@@ -292,7 +235,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
         (task.expiresAt !== null && clock.now() >= task.expiresAt.getTime());
 
       let deadLetterReason: DeadLetterReason | null = null;
-      if (isDeclared && err.deadLetter) {
+      if (classified.declared?.deadLetter) {
         deadLetterReason = "handler_reject";
       } else if (pastTtl) {
         deadLetterReason = "ttl_expired";
@@ -315,133 +258,107 @@ export function startQueueHandlerWorker<TRaw>(params: {
         attemptNumber: task.attemptNumber,
         ending: {
           status: "failed",
-          code: attemptCode,
-          message: attemptMessage,
-          errorType: attemptType,
-          details: attemptDetails,
+          code: classified.code,
+          message: classified.message,
+          errorType: classified.errorType,
+          details: classified.details,
         },
         deadLetterReason,
         nextEligibleAt,
       });
-
-      if (!deadLetter && nextEligibleAt) {
-        const wakeAtMs = task.expiresAt
-          ? Math.min(nextEligibleAt.getTime(), task.expiresAt.getTime())
-          : nextEligibleAt.getTime();
-        scheduleDelayedPump(Math.max(10, wakeAtMs - clock.now()));
-      }
     } finally {
       for (const t of timers) t.cancel();
     }
   };
 
-  let pumpRun: Promise<void> = Promise.resolve();
-  const schedulePump = () => {
-    if (stopped) return;
-    if (pumpBusy) {
-      pumpQueued = true;
-      return;
-    }
-    pumpBusy = true;
-    pumpRun = (async () => {
-      try {
-        if (stopped) return;
-        const worker = await session.acquire();
-        await session.reapLostPeers(clock.now());
-        // Retries, delayed messages and TTLs become due by time alone. Read
-        // before claiming, so work coming due during the claim is in the
-        // reading rather than missed by both.
-        const nextDue = await backend.nextDueAt({
-          kind: "queue",
-          name: queueMeta.name,
-        });
-        await backend.expireOverdueQueueMessages(queueMeta.name);
+  const runLoop = async (): Promise<void> => {
+    const active = new Map<string, Promise<void>>();
+    let unlisten: (() => Promise<void>) | null = null;
 
-        const available = maxConcurrent - active.size;
-        const claimed =
-          available <= 0 || stopped
-            ? []
-            : await backend.claimEligibleQueueMessages(
-                queueMeta.name,
-                worker.workerId,
-                available,
-                {
-                  maxAttempts: options.retryPolicy?.maxAttempts ?? null,
-                  totalTimeoutSeconds: null,
-                },
-              );
-        for (const [index, task] of claimed.entries()) {
-          if (stopped) {
-            await Promise.all(claimed.slice(index).map(releaseClaim));
-            return;
-          }
-          const abortCtrl = new AbortController();
-          // A worker that lost its registration no longer holds the message.
-          const stopWatching = whenLost(worker, () => abortCtrl.abort());
-          const promise = executeTask(task, abortCtrl)
-            .catch(() => undefined)
-            .finally(() => {
-              stopWatching();
-              active.delete(task.id);
-              schedulePump();
-            });
-          active.set(task.id, { abort: abortCtrl, promise });
-        }
-
-        if (stopped) return;
-        dueTimer.arm(nextDue);
-      } catch {
-        // The fallback wake retries.
-      } finally {
-        pumpBusy = false;
-        if (pumpQueued && !stopped) {
-          pumpQueued = false;
-          schedulePump();
+    const applyEvents = (events: readonly QueueWorkerEvent[]) => {
+      for (const ev of events) {
+        if (ev.kind === "task_done") {
+          active.delete(ev.id);
         }
       }
-    })();
+    };
+
+    try {
+      unlisten = await backend
+        .subscribeQueueNotify(queueMeta.name, () => mailbox.push({ kind: "wake" }))
+        .catch(() => null);
+
+      while (!mailbox.closed) {
+        applyEvents(mailbox.drainNow());
+        let recheck = false;
+
+        let nextDue: Date | null = null;
+        try {
+          const worker = await session.acquire();
+          await session.reapLostPeers(clock.now());
+          // Read before claiming so work coming due during the claim is not missed.
+          nextDue = await backend.nextDueAt({
+            kind: "queue",
+            name: queueMeta.name,
+          });
+          await backend.expireOverdueQueueMessages(queueMeta.name);
+
+          const midEvents = mailbox.drainNow();
+          if (midEvents.length > 0) {
+            applyEvents(midEvents);
+            recheck = true;
+          }
+          const available = maxConcurrent - active.size;
+          if (available > 0 && !mailbox.closed) {
+            const claimed = await backend.claimEligibleQueueMessages(
+              queueMeta.name,
+              worker.workerId,
+              available,
+              {
+                maxAttempts: options.retryPolicy?.maxAttempts ?? null,
+                totalTimeoutSeconds: null,
+              },
+            );
+            for (const [index, task] of claimed.entries()) {
+              if (mailbox.closed) {
+                await Promise.all(claimed.slice(index).map(releaseClaim));
+                break;
+              }
+              const promise = executeTask(task, worker)
+                .catch(() => undefined)
+                .finally(() => {
+                  mailbox.push({ kind: "task_done", id: task.id });
+                });
+              active.set(task.id, promise);
+            }
+          }
+        } catch {
+          // The fallback wake retries.
+        }
+
+        if (mailbox.closed) break;
+        if (recheck) continue;
+
+        const wait = await mailbox.wait({
+          until: nextDue,
+          fallbackMs,
+          clock,
+        });
+        if (wait.kind === "closed") break;
+        if (wait.kind === "events") applyEvents(wait.events);
+      }
+    } finally {
+      if (unlisten) await unlisten().catch(() => undefined);
+      await Promise.allSettled([...active.values()]);
+    }
   };
 
-  const unlisteners: (() => Promise<void>)[] = [];
-  const initPromise = (async () => {
-    if (stopped) return;
-    try {
-      unlisteners.push(
-        await backend.subscribeQueueNotify(queueMeta.name, () => {
-          schedulePump();
-        }),
-      );
-    } catch {
-      // The fallback wake looks for work instead.
-    }
-  })();
+  const loopPromise = runLoop();
 
-  const dueTimer = startDueTimer({
-    clock,
-    fallbackIntervalMs: params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
-    onWake: () => schedulePump(),
-  });
-
-  schedulePump();
-
-  let stopPromise: Promise<void> | null = null;
   const stop = (): Promise<void> => {
-    if (stopPromise) return stopPromise;
-    stopped = true;
-    dueTimer.stop();
-    for (const t of retryTimers) t.cancel();
-    retryTimers.clear();
-    for (const a of active.values()) a.abort.abort();
-
-    stopPromise = (async () => {
-      await initPromise;
-      for (const u of unlisteners.splice(0, unlisteners.length)) {
-        await u().catch(() => undefined);
-      }
-      await pumpRun;
-      await Promise.allSettled([...active.values()].map((a) => a.promise));
-    })();
-    return stopPromise;
+    stopAbort.abort();
+    mailbox.close();
+    return loopPromise;
   };
 
   return {

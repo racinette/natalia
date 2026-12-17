@@ -1,5 +1,5 @@
 import type { RequestCancellationReason } from "../../types";
-import type { ClockTimerHandle } from "../clock";
+import { createEventMailbox } from "../event-loop";
 import {
   endStepAttemptRecord,
   type MutableStepAttempt,
@@ -69,6 +69,7 @@ export interface InstanceRuntime<TRaw> {
   };
   trackWait<T>(fn: () => Promise<T>): Promise<T>;
   getActiveWaits(): number;
+  getFatalCommitError(): unknown;
   endOpenStepAttempt(
     opKey: string,
     ending: StepAttemptEnding,
@@ -265,6 +266,10 @@ export function createInstanceRuntime<TRaw>(
       return activeWaits;
     },
 
+    getFatalCommitError(): unknown {
+      return fatalCommitError;
+    },
+
     endOpenStepAttempt(
       opKey: string,
       ending: StepAttemptEnding,
@@ -384,55 +389,38 @@ export function createInstanceRuntime<TRaw>(
       const first = await backend.cancelRequest(requestName, requestId, reason);
       if (first.status !== "signalled") return first;
 
-      let wakeSeq = 0;
-      let wakeResolve: (() => void) | null = null;
+      const settled = createEventMailbox<void>();
+      const onAbort = () => settled.close();
+      abortSignal.addEventListener("abort", onAbort, { once: true });
       const unsub = await backend.subscribeRequestSettlement(
         requestName,
         (settledId) => {
-          if (settledId && settledId !== requestId) return;
-          wakeSeq += 1;
-          const resolve = wakeResolve;
-          wakeResolve = null;
-          resolve?.();
+          if (!settledId || settledId === requestId) settled.push(undefined);
         },
       );
       try {
         for (;;) {
-          const seenWakeSeq = wakeSeq;
+          if (abortSignal.aborted) {
+            throw new WorkflowYieldSignal("fenced_or_aborted");
+          }
+          settled.drainNow();
           const outcome = await backend.cancelRequest(
             requestName,
             requestId,
             reason,
           );
           if (outcome.status !== "signalled") return outcome;
-          if (wakeSeq !== seenWakeSeq) continue;
-          await new Promise<void>((resolve, reject) => {
-            const timer: ClockTimerHandle | null = clock.isVirtual
-              ? null
-              : clock.setTimeout(() => {
-                  cleanup();
-                  resolve();
-                }, Math.max(20, fallbackIntervalMs));
-            const onAbort = () => {
-              cleanup();
-              reject(new WorkflowYieldSignal("fenced_or_aborted"));
-            };
-            const cleanup = () => {
-              timer?.cancel();
-              abortSignal.removeEventListener("abort", onAbort);
-              if (wakeResolve === onNotify) wakeResolve = null;
-            };
-            const onNotify = () => {
-              cleanup();
-              resolve();
-            };
-            wakeResolve = onNotify;
-            abortSignal.addEventListener("abort", onAbort, { once: true });
-            // An abort that came before the listeners were added fires no event.
-            if (abortSignal.aborted) onAbort();
+          const wait = await settled.wait({
+            fallbackMs: Math.max(20, fallbackIntervalMs),
+            clock,
           });
+          if (wait.kind === "closed" || abortSignal.aborted) {
+            throw new WorkflowYieldSignal("fenced_or_aborted");
+          }
         }
       } finally {
+        abortSignal.removeEventListener("abort", onAbort);
+        settled.close();
         await unsub();
       }
     },
@@ -578,53 +566,47 @@ export function createInstanceRuntime<TRaw>(
       const now = clock.now();
       const deadlineMs =
         adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY;
-      const pollStopMs = clock.isVirtual
-        ? Number.POSITIVE_INFINITY
-        : now + Math.max(20, fallbackIntervalMs);
       const stopMs = Math.min(
         waitUntilMs ?? Number.POSITIVE_INFINITY,
         deadlineMs,
-        pollStopMs,
       );
-      const delayMs =
-        stopMs === Number.POSITIVE_INFINITY
-          ? Number.POSITIVE_INFINITY
-          : Math.max(0, stopMs - now);
-      if (delayMs === 0) return;
+      if (stopMs <= now) return;
       if (channelHub.seq(adapter.instanceId) !== seenNotifications) return;
 
-      await new Promise<void>((resolve, reject) => {
-        let unsubHub: (() => void) | null = null;
-        let done = false;
-
-        const finish = (err?: unknown) => {
-          if (done) return;
-          done = true;
-          timer?.cancel();
-          combinedSignal.removeEventListener("abort", onAbort);
-          sigtermSignal?.removeEventListener("abort", onSigterm);
-          if (unsubHub) {
-            unsubHub();
-            unsubHub = null;
+      const wake = createEventMailbox<"channel" | "abort" | "sigterm">();
+      const onAbort = () => wake.push("abort");
+      const onSigterm = () => wake.push("sigterm");
+      combinedSignal.addEventListener("abort", onAbort, { once: true });
+      sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
+      const unsubHub = channelHub.listen(adapter.instanceId, () =>
+        wake.push("channel"),
+      );
+      try {
+        if (combinedSignal.aborted) {
+          throw new WorkflowYieldSignal("fenced_or_aborted");
+        }
+        if (sigtermSignal?.aborted) {
+          throw new WorkflowSigtermSignal();
+        }
+        const wait = await wake.wait({
+          until: Number.isFinite(stopMs) ? new Date(stopMs) : null,
+          fallbackMs: Math.max(20, fallbackIntervalMs),
+          clock,
+        });
+        if (wait.kind === "events") {
+          if (wait.events.includes("abort")) {
+            throw new WorkflowYieldSignal("fenced_or_aborted");
           }
-          if (err !== undefined) reject(err);
-          else resolve();
-        };
-
-        const onAbort = () =>
-          finish(new WorkflowYieldSignal("fenced_or_aborted"));
-        const onSigterm = () => finish(new WorkflowSigtermSignal());
-        const timer: ClockTimerHandle | null =
-          delayMs === Number.POSITIVE_INFINITY
-            ? null
-            : clock.setTimeout(() => finish(), delayMs);
-        combinedSignal.addEventListener("abort", onAbort, { once: true });
-        sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
-        unsubHub = channelHub.listen(adapter.instanceId, () => finish());
-        // An abort that came before the listeners were added fires no event.
-        if (combinedSignal.aborted) onAbort();
-        else if (sigtermSignal?.aborted) onSigterm();
-      });
+          if (wait.events.includes("sigterm")) {
+            throw new WorkflowSigtermSignal();
+          }
+        }
+      } finally {
+        combinedSignal.removeEventListener("abort", onAbort);
+        sigtermSignal?.removeEventListener("abort", onSigterm);
+        unsubHub();
+        wake.close();
+      }
     },
   };
 

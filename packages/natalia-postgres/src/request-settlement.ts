@@ -12,7 +12,8 @@ import type {
 import { ATTEMPT_ROW_COLUMNS, attemptEndingColumns } from "./attempts";
 import { decodeSettledResult, toDate } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, timestampOrNull } from "./kysely";
+import { faultJsonb, jsonb, notify, now, run, timestampOrNull } from "./kysely";
+import { sanitizePgText, sanitizePgTextOrNull } from "./pg-storable";
 import {
   lockLiveRequest,
   queueSignal,
@@ -313,7 +314,7 @@ async function escalateRequest<TRaw>(
         status: "manual",
         lease_owner: null,
         manual_at: eb.fn.coalesce("manual_at", now),
-        escalation: jsonb(escalation),
+        escalation: faultJsonb(escalation),
       }))
       .where("id", "=", requestId)
       .where("status", "!=", "manual")
@@ -538,8 +539,8 @@ export function operatorEscalation(
   return {
     source: "operator",
     code: escalation.code,
-    type: escalation.errorType,
-    message: escalation.message,
+    type: sanitizePgTextOrNull(escalation.errorType),
+    message: sanitizePgText(escalation.message),
     details: escalation.details,
   };
 }

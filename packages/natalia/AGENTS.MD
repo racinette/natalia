@@ -169,7 +169,7 @@ Implements `createWorkflowClient`, `ensureClientSchema`, transactional `client.s
 
 ### `driver.ts` — public `natalia/driver` entry point for storage driver authors
 
-Re-export `StorageBackend`, `BackendStorageDriver`, and the shared utilities drivers rely on (cron parsing, runtime clocks, predicate evaluation, schema catalog, stable hashing, storable validation, and storage errors).
+Re-export `StorageBackend`, `BackendStorageDriver`, and the shared utilities drivers rely on (cron parsing, runtime clocks, predicate evaluation, schema catalog, stable hashing, and storage errors).
 
 ### `engine.ts` — `WorkflowEngine` lifecycle, worker orchestration, and dispatch loop
 
@@ -237,7 +237,7 @@ Reference implementation: packages/natalia/src/internal/queue-worker.ts
 
 ### `[module@kebab].ts` — an internal runtime utility module
 
-Focused internal helper (clocks, cron parsing, deterministic RNG, due timers, errors, field paths, predicate evaluation, saga helpers, schema catalog, storable checks, or Standard Schema validation).
+Focused internal helper (clocks, cron parsing, declared errors, deterministic RNG, event loop mailbox, errors, field paths, predicate evaluation, saga helpers, schema catalog, or Standard Schema validation).
 
 Reference implementation: packages/natalia/src/internal/clock.ts
 

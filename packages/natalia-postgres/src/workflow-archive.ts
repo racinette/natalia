@@ -14,7 +14,7 @@ import type {
 } from "natalia";
 import type { WorkflowFinalizeInput, WorkflowNewEventInput } from "natalia/driver";
 import type { BackendContext } from "./context";
-import { jsonb, now, run, timestampOrNull } from "./kysely";
+import { faultJsonb, jsonb, now, run, timestampOrNull } from "./kysely";
 import { eventRows } from "./outbound-commands";
 import { cancelRequestsOwnedBy } from "./requests";
 import { workflowDb, type WorkflowTables } from "./schema";
@@ -684,7 +684,7 @@ export async function finalizeAndArchiveWorkflow<TRaw>(
             eb.cast<boolean>(eb.val(Boolean(input.resultDefined)), "boolean").as(
               "result_defined",
             ),
-            jsonb(input.error ? input.error : undefined).as("error"),
+            faultJsonb(input.error ? input.error : undefined).as("error"),
             eb
               .cast<string | null>(eb.val(input.terminationReason ?? null), "text")
               .as("termination_reason"),

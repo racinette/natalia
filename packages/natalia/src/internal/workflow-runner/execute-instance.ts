@@ -3,7 +3,6 @@ import { ExplicitError } from "../../types/results";
 import { EngineShutdownError } from "../errors";
 import { deserializeSagaRefs, flattenSagaEntries } from "../saga-helpers";
 import { validateStandardSchema } from "../standard-schema";
-import { storableDetails, storableFault, storableText } from "../storable";
 import { createCompensationRunners } from "./compensations";
 import {
   buildChannelsAccessors,
@@ -42,6 +41,10 @@ import {
 // =============================================================================
 // UNIFIED WORKFLOW / ATTACHED CHILD / STEP COMPENSATION INSTANCE EXECUTOR
 // =============================================================================
+
+function toFaultError(thrown: unknown): Error {
+  return thrown instanceof Error ? thrown : new Error(String(thrown));
+}
 
 export async function executeWorkflowInstance<TRaw>(
   params: ExecuteInstanceParams<TRaw>,
@@ -135,7 +138,7 @@ export async function executeWorkflowInstance<TRaw>(
           wakeAt: unwindErr.wakeAt,
         };
       }
-      const fault = storableFault(unwindErr);
+      const fault = toFaultError(unwindErr);
       const blockedOnCompId = blockingCompId(unwindErr);
       await runtime.withCommitLock(async () => {
         const { events, commands } = runtime.drainBufferedToSequenced();
@@ -209,7 +212,7 @@ export async function executeWorkflowInstance<TRaw>(
       `${wfDef.name}.args`,
     );
   } catch (err) {
-    const e = storableFault(err);
+    const e = toFaultError(err);
     await runtime.withCommitLock(async () => {
       await adapter.halt({
         lastSeq: runtime.currentSeq,
@@ -452,7 +455,7 @@ export async function executeWorkflowInstance<TRaw>(
     if (
       !isComp &&
       caughtErr instanceof ExplicitError &&
-      Object.prototype.hasOwnProperty.call(declaredErrorDefs, caughtErr.code)
+      Object.hasOwn(declaredErrorDefs, caughtErr.code)
     ) {
       const explicitErr = caughtErr;
       const errDef = declaredErrorDefs[explicitErr.code];
@@ -477,7 +480,7 @@ export async function executeWorkflowInstance<TRaw>(
             error: {
               type: explicitErr.code,
               code: explicitErr.code,
-              message: storableText(explicitErr.message),
+              message: explicitErr.message,
               details: validatedDetails,
             },
             attributes: attributesState,
@@ -491,7 +494,7 @@ export async function executeWorkflowInstance<TRaw>(
         return {
           kind: "failed",
           code: explicitErr.code,
-          message: storableText(explicitErr.message),
+          message: explicitErr.message,
           details: validatedDetails,
         };
       } catch (unwindOrValidationFault) {
@@ -520,7 +523,7 @@ export async function executeWorkflowInstance<TRaw>(
     }
 
     // 4. Any other throw -> Execution Halt (`status = 'halted'`)
-    const fault = storableFault(caughtErr);
+    const fault = toFaultError(caughtErr);
     const blockedOnCompId = blockingCompId(caughtErr);
 
     await runtime.withCommitLock(async () => {
@@ -538,10 +541,10 @@ export async function executeWorkflowInstance<TRaw>(
         errorStacktrace: fault.stack ?? null,
         errorDetails:
           caughtErr instanceof ExplicitError
-            ? storableDetails({
+            ? {
                 undeclaredCode: caughtErr.code,
                 details: caughtErr.details,
-              })
+              }
             : undefined,
       });
     });

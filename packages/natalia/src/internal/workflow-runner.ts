@@ -1,6 +1,6 @@
 import type { TopLevelWorkflowDefinition, WorkflowLogger } from "../types";
 import { SYSTEM_CLOCK, type RuntimeClock } from "./clock";
-import { DEFAULT_FALLBACK_INTERVAL_MS } from "./due-timer";
+import { DEFAULT_FALLBACK_INTERVAL_MS } from "./event-loop";
 import {
   buildWorkflowDefinitionLookup,
   type RawRuntimeWorkflowDef,

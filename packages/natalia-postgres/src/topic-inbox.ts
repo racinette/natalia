@@ -1,7 +1,7 @@
 import { sql, type Kysely, type RawBuilder } from "kysely";
 import type { WorkflowErrorEnvelope } from "natalia";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run } from "./kysely";
+import { faultJsonb, notify, now, run } from "./kysely";
 import { topicDb, type TopicTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 
@@ -70,7 +70,7 @@ export function haltConsumer(
     .updateTable("consumers")
     .set({
       status,
-      last_error: jsonb(error),
+      last_error: faultJsonb(error),
       halted_to_xid: xid8(toXid),
       halted_to_id: toId,
       updated_at: now,

@@ -1,5 +1,5 @@
 import type { StepCancellationReason } from "../../types";
-import type { ClockTimerHandle } from "../clock";
+import { createEventMailbox } from "../event-loop";
 import { createStepAttemptsReadNamespace } from "../predicate-eval";
 import {
   deriveDeterministicCompId,
@@ -367,24 +367,15 @@ export function createCompensationRunners<TRaw>(
     }
 
     const waitStartedAtMs = clock.now();
-    let wakeResolve: (() => void) | null = null;
-    // Counts settlement notifications, so one arriving between a read and
-    // the wait that follows it is not lost.
-    let wakeSeq = 0;
-    const triggerWake = () => {
-      wakeSeq += 1;
-      if (wakeResolve) {
-        const r = wakeResolve;
-        wakeResolve = null;
-        r();
-      }
-    };
+    const wake = createEventMailbox<void>();
+    const onAbort = () => wake.close();
+    abortSignal.addEventListener("abort", onAbort, { once: true });
 
     const unsub = await backend.subscribeRequestCompSettlement(
       entry.reqDef.name,
       (settledCompId) => {
         if (!settledCompId || settledCompId === initial.id) {
-          triggerWake();
+          wake.push(undefined);
         }
       },
     );
@@ -394,7 +385,7 @@ export function createCompensationRunners<TRaw>(
         if (abortSignal.aborted) {
           throw new WorkflowYieldSignal("fenced_or_aborted");
         }
-        const seenWakeSeq = wakeSeq;
+        wake.drainNow();
         const state = await backend.fetchRequestCompState(
           entry.reqDef.name,
           initial.id,
@@ -435,34 +426,18 @@ export function createCompensationRunners<TRaw>(
           });
         }
 
-        if (wakeSeq !== seenWakeSeq) continue;
-        await new Promise<void>((resolve, reject) => {
-          const timer: ClockTimerHandle | null = clock.isVirtual
-            ? null
-            : clock.setTimeout(() => {
-                cleanup();
-                resolve();
-              }, Math.max(20, fallbackIntervalMs));
-          const onAbort = () => {
-            cleanup();
-            reject(new WorkflowYieldSignal("fenced_or_aborted"));
-          };
-          const cleanup = () => {
-            timer?.cancel();
-            abortSignal.removeEventListener("abort", onAbort);
-            if (wakeResolve === onNotify) wakeResolve = null;
-          };
-          const onNotify = () => {
-            cleanup();
-            resolve();
-          };
-          wakeResolve = onNotify;
-          abortSignal.addEventListener("abort", onAbort, { once: true });
-          // An abort that came before the listeners were added fires no event.
-          if (abortSignal.aborted) onAbort();
+        const wait = await wake.wait({
+          fallbackMs: Math.max(20, fallbackIntervalMs),
+          clock,
+          unref: false,
         });
+        if (wait.kind === "closed" || abortSignal.aborted) {
+          throw new WorkflowYieldSignal("fenced_or_aborted");
+        }
       }
     } finally {
+      abortSignal.removeEventListener("abort", onAbort);
+      wake.close();
       await unsub();
     }
   };

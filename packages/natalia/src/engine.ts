@@ -5,22 +5,27 @@ import type {
   TopicDefinitions,
   TopLevelWorkflowDefinition,
 } from "./types";
+import { AbstractWorkflowClient } from "./client";
 import { SYSTEM_CLOCK } from "./internal/clock";
+import { EngineShutdownError } from "./internal/errors";
 import {
+  createEventMailbox,
   DEFAULT_FALLBACK_INTERVAL_MS,
   earliestDate,
-  startDueTimer,
-} from "./internal/due-timer";
-import { EngineShutdownError } from "./internal/errors";
+  type EventMailbox,
+} from "./internal/event-loop";
 import {
   startScheduleDispatcher,
   type RunningScheduleDispatcher,
 } from "./internal/schedule-worker";
 import { ScopeRuntimeRegistry } from "./internal/scope-runtime-registry";
-import { tryGetStorageBackend } from "./internal/storage-backend";
-import { runClaimedWorkflow } from "./internal/workflow-runner";
+import {
+  tryGetStorageBackend,
+  type StorageBackend,
+  type WorkflowInboxSignal,
+} from "./internal/storage-backend";
 import { whenLost } from "./internal/worker-session";
-import { AbstractWorkflowClient } from "./client";
+import { runClaimedWorkflow } from "./internal/workflow-runner";
 
 // =============================================================================
 // ENGINE CONFIGURATION
@@ -114,6 +119,41 @@ export interface WorkflowEngineConfig<
   };
 }
 
+type EngineEvent =
+  | { readonly kind: "notify"; readonly payload: string }
+  | { readonly kind: "run_done"; readonly workflowId: string }
+  | {
+      readonly kind: "inbox_signals";
+      readonly workflowId: string;
+      readonly signals: readonly WorkflowInboxSignal[];
+    }
+  | { readonly kind: "wake" }
+  | { readonly kind: "gc" };
+
+interface ActiveRun {
+  readonly definitionName: string;
+  readonly leaseEpoch: number;
+  readonly promise: Promise<void>;
+  readonly abort: AbortController;
+  readonly sigtermAbort: AbortController;
+  readonly compSkipAborts: Map<string, AbortController>;
+}
+
+function raceWithAbortSignal(
+  promise: Promise<unknown>,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => resolve();
+    signal.addEventListener("abort", onAbort, { once: true });
+    void promise.finally(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
 // =============================================================================
 // WORKFLOW ENGINE
 // =============================================================================
@@ -140,33 +180,11 @@ export class WorkflowEngine<
     string,
     TopLevelWorkflowDefinition
   >();
-  private readonly activeRuns = new Map<
-    string,
-    {
-      readonly definitionName: string;
-      readonly leaseEpoch: number;
-      readonly promise: Promise<void>;
-      readonly abort: AbortController;
-      readonly sigtermAbort: AbortController;
-      readonly compSkipAborts: Map<string, AbortController>;
-    }
-  >();
-  /**
-   * Workflows whose inbox was announced while this engine was not running
-   * them, by when: one claimed just as a signal arrived applies it once its
-   * run is registered. Entries older than the fallback interval are dropped.
-   */
-  private readonly inboxBeforeRun = new Map<string, number>();
-  private gcInterval: NodeJS.Timeout | null = null;
-  private dueTimer: ReturnType<typeof startDueTimer> | null = null;
-  private unlistenWakeup: (() => Promise<void>) | null = null;
+  private readonly stopAbort = new AbortController();
+  private mailbox: EventMailbox<EngineEvent> | null = null;
+  private loopPromise: Promise<void> = Promise.resolve();
   private scheduleDispatcher: RunningScheduleDispatcher | null = null;
-  private pumpInProgress = false;
   private currentWorkerId: string | null = null;
-  /** The pump pass in progress, which shutdown waits for. */
-  private pumpPass: Promise<void> = Promise.resolve();
-  private pumpSlotRequested = false;
-  private pumpExternalRequested = false;
   private isStarted = false;
   private isShutdown = false;
 
@@ -203,6 +221,11 @@ export class WorkflowEngine<
       return;
     }
 
+    const gcSecs =
+      this.config.gcIntervalSeconds === undefined
+        ? 3600
+        : this.config.gcIntervalSeconds;
+
     const backend = tryGetStorageBackend(this.driver);
     if (backend) {
       await backend.ensureSchema(this.schemaCatalog);
@@ -211,37 +234,12 @@ export class WorkflowEngine<
         await backend.requeueHaltedWorkflows(wfName);
       }
 
-      this.unlistenWakeup = await backend.subscribeEngineWakeup((payload) => {
-        if (payload.startsWith("abort:")) {
-          const parts = payload.split(":");
-          const wfId = parts[parts.length - 1];
-          if (wfId) {
-            this.activeRuns.get(wfId)?.abort.abort();
-          }
-        } else if (payload.startsWith("sigterm:")) {
-          const parts = payload.split(":");
-          const wfId = parts[parts.length - 1];
-          if (wfId) {
-            this.activeRuns.get(wfId)?.sigtermAbort.abort();
-          }
-        } else if (payload.startsWith("inbox:")) {
-          const parts = payload.split(":");
-          const wfId = parts[parts.length - 1];
-          if (wfId && this.activeRuns.has(wfId)) {
-            this.applyInbox(wfId);
-          } else if (wfId) {
-            this.inboxBeforeRun.set(wfId, Date.now());
-          }
-        }
-        this.schedulePump();
+      const mailbox = createEventMailbox<EngineEvent>();
+      const unlistenWakeup = await backend.subscribeEngineWakeup((payload) => {
+        mailbox.push({ kind: "notify", payload });
       });
 
-      this.dueTimer = startDueTimer({
-        clock: backend.clock ?? SYSTEM_CLOCK,
-        fallbackIntervalMs: this.fallbackIntervalMs(),
-        onWake: () => this.schedulePump(),
-      });
-
+      this.mailbox = mailbox;
       this.scheduleDispatcher = startScheduleDispatcher({
         backend,
         schemaCatalog: this.schemaCatalog,
@@ -249,18 +247,16 @@ export class WorkflowEngine<
         fallbackIntervalMs: this.fallbackIntervalMs(),
         logger: this.config.logger,
       });
-    }
 
-    const gcSecs =
-      this.config.gcIntervalSeconds === undefined
-        ? 3600
-        : this.config.gcIntervalSeconds;
-    if (gcSecs && gcSecs > 0) {
-      this.startGarbageCollection(gcSecs);
+      this.loopPromise = this.runEngineLoop(
+        backend,
+        mailbox,
+        unlistenWakeup,
+        gcSecs && gcSecs > 0 ? gcSecs : null,
+      );
     }
 
     this.isStarted = true;
-    this.schedulePump();
   }
 
   /**
@@ -284,57 +280,22 @@ export class WorkflowEngine<
     }
     this.isShutdown = true;
 
-    if (this.gcInterval) {
-      clearInterval(this.gcInterval);
-      this.gcInterval = null;
-    }
+    this.stopAbort.abort(new EngineShutdownError());
+    this.mailbox?.close();
 
-    this.dueTimer?.stop();
-    this.dueTimer = null;
-
-    if (this.unlistenWakeup) {
-      const unlisten = this.unlistenWakeup;
-      this.unlistenWakeup = null;
-      await unlisten();
-    }
-
-    // A pump pass still claiming registers its runs or hands back what it
-    // claimed; either way its claims are accounted for below.
-    await this.pumpPass;
-
-    // The reason tells a run it is stopping with its engine, so it records
-    // the step attempts it interrupts before handing its lease back.
-    for (const active of this.activeRuns.values()) {
-      active.abort.abort(new EngineShutdownError());
-    }
-
-    const activePromises = [
+    const drain = Promise.allSettled([
+      this.loopPromise,
       this.scheduleDispatcher
         ? this.scheduleDispatcher.stop()
         : Promise.resolve(),
       this.stopAllRegisteredWorkers(),
-      ...[...this.activeRuns.values()].map((r) => r.promise),
-    ];
+    ]);
     this.scheduleDispatcher = null;
-    if (activePromises.length > 0) {
-      const drain = Promise.allSettled(activePromises);
-      if (options?.signal) {
-        const sig = options.signal;
-        await new Promise<void>((resolve) => {
-          if (sig.aborted) {
-            resolve();
-            return;
-          }
-          const onAbort = () => resolve();
-          sig.addEventListener("abort", onAbort, { once: true });
-          void drain.finally(() => {
-            sig.removeEventListener("abort", onAbort);
-            resolve();
-          });
-        });
-      } else {
-        await drain;
-      }
+
+    if (options?.signal) {
+      await raceWithAbortSignal(drain, options.signal);
+    } else {
+      await drain;
     }
     await this.releaseWorkerSession();
   }
@@ -352,186 +313,270 @@ export class WorkflowEngine<
   }
 
   private fallbackIntervalMs(): number {
-    return this.config.polling?.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
+    return (
+      this.config.polling?.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS
+    );
   }
 
-  private schedulePump(reason: "slot" | "external" = "external"): void {
-    if (this.isShutdown || !this.isStarted) {
-      return;
-    }
-    if (this.pumpInProgress) {
-      if (reason === "external") {
-        this.pumpExternalRequested = true;
-      } else {
-        this.pumpSlotRequested = true;
-      }
-      return;
-    }
-    this.pumpInProgress = true;
-    this.pumpPass = this.pumpLoop().finally(() => {
-      this.pumpInProgress = false;
-      const runExternal = this.pumpExternalRequested;
-      const runSlot = this.pumpSlotRequested;
-      this.pumpExternalRequested = false;
-      this.pumpSlotRequested = false;
-      if (this.isShutdown) return;
-      const maxConcurrent = this.config.maxConcurrentExecutions ?? 10;
-      if (runExternal) {
-        this.schedulePump("external");
-      } else if (runSlot && this.activeRuns.size < maxConcurrent) {
-        this.schedulePump("slot");
-      }
-    });
-  }
-
-  private async pumpLoop(): Promise<void> {
-    const backend = tryGetStorageBackend(this.driver);
-    if (!backend || this.isShutdown) {
-      return;
-    }
-
+  private async runEngineLoop(
+    backend: StorageBackend<unknown>,
+    mailbox: EventMailbox<EngineEvent>,
+    unlistenWakeup: () => Promise<void>,
+    gcIntervalSeconds: number | null,
+  ): Promise<void> {
     const maxConcurrent = this.config.maxConcurrentExecutions ?? 10;
+    const fallbackMs = this.fallbackIntervalMs();
     const clock = backend.clock ?? SYSTEM_CLOCK;
 
-    const staleBefore = Date.now() - this.fallbackIntervalMs();
-    for (const [wfId, at] of this.inboxBeforeRun) {
-      if (at < staleBefore) this.inboxBeforeRun.delete(wfId);
-    }
+    const activeRuns = new Map<string, ActiveRun>();
+    // Workflows whose inbox was announced while this engine was not yet
+    // tracking them: applied once the run registers.
+    const inboxBeforeRun = new Map<string, number>();
+    const inFlightInboxes = new Set<Promise<void>>();
+    let gcInFlight: Promise<void> | null = null;
+
+    const gcTimer =
+      gcIntervalSeconds !== null
+        ? setInterval(() => mailbox.push({ kind: "gc" }), gcIntervalSeconds * 1000)
+        : null;
+    gcTimer?.unref();
+
+    const spawnApplyInbox = (workflowId: string): void => {
+      const run = activeRuns.get(workflowId);
+      if (!run) return;
+      const p = backend
+        .applyWorkflowInbox(run.definitionName, workflowId, run.leaseEpoch)
+        .then((signals) => {
+          if (signals.length > 0) {
+            mailbox.push({ kind: "inbox_signals", workflowId, signals });
+          }
+        })
+        .catch((err) => {
+          if (!this.isShutdown) {
+            this.config.logger?.error("Applying a workflow inbox failed", {
+              workflowId,
+              error: err,
+            });
+          }
+        })
+        .finally(() => {
+          inFlightInboxes.delete(p);
+          // Its row lock can cause a concurrent claim to skip a newly freed
+          // workflow; wake the loop to look again.
+          mailbox.push({ kind: "wake" });
+        });
+      inFlightInboxes.add(p);
+    };
+
+    const applyEvents = (events: readonly EngineEvent[]): void => {
+      for (const ev of events) {
+        switch (ev.kind) {
+          case "run_done":
+            activeRuns.delete(ev.workflowId);
+            break;
+          case "notify": {
+            const payload = ev.payload;
+            if (payload.startsWith("abort:")) {
+              const wfId = payload.slice(payload.lastIndexOf(":") + 1);
+              if (wfId) activeRuns.get(wfId)?.abort.abort();
+            } else if (payload.startsWith("sigterm:")) {
+              const wfId = payload.slice(payload.lastIndexOf(":") + 1);
+              if (wfId) activeRuns.get(wfId)?.sigtermAbort.abort();
+            } else if (payload.startsWith("inbox:")) {
+              const wfId = payload.slice(payload.lastIndexOf(":") + 1);
+              if (wfId && activeRuns.has(wfId)) {
+                spawnApplyInbox(wfId);
+              } else if (wfId) {
+                inboxBeforeRun.set(wfId, Date.now());
+              }
+            }
+            break;
+          }
+          case "inbox_signals": {
+            const run = activeRuns.get(ev.workflowId);
+            if (!run) break;
+            for (const signal of ev.signals) {
+              if (signal.kind === "sigterm") run.sigtermAbort.abort();
+              else if (signal.kind === "sigkill") run.abort.abort();
+              else run.compSkipAborts.get(signal.compId)?.abort();
+            }
+            break;
+          }
+          case "gc":
+            if (!gcInFlight && !this.isShutdown) {
+              gcInFlight = backend
+                .runGarbageCollection(this.schemaCatalog, 1000)
+                .then(() => undefined)
+                .catch((err) => {
+                  this.config.logger?.error("Garbage collection failed", {
+                    error: err,
+                  });
+                })
+                .finally(() => {
+                  gcInFlight = null;
+                });
+            }
+            break;
+          case "wake":
+            break;
+        }
+      }
+    };
 
     try {
-      const session = this.workerSession();
-      const worker = await session.acquire();
-      this.currentWorkerId = worker.workerId;
-      await session.reapLostPeers(clock.now());
-      // Work that becomes due by time alone is announced by no notification:
-      // wake when the earliest of it does. Read before claiming, so work
-      // coming due during the claim is in the reading, not missed by both.
-      const dues = await Promise.all(
-        [...this.definitionsByName.keys()].map((name) =>
-          backend.nextDueAt({ kind: "workflow", name }),
-        ),
-      );
+      while (!mailbox.closed) {
+        applyEvents(mailbox.drainNow());
+        let recheck = false;
 
-      for (const [wfName, wfDef] of this.definitionsByName.entries()) {
-        if (this.isShutdown) return;
-
-        const expiredIds = await backend.expireOverdueWorkflows(wfName);
-        for (const expId of expiredIds) {
-          this.activeRuns.get(expId)?.abort.abort();
+        const staleBefore = Date.now() - fallbackMs;
+        for (const [wfId, at] of inboxBeforeRun) {
+          if (at < staleBefore) inboxBeforeRun.delete(wfId);
         }
 
-        const availableSlots = maxConcurrent - this.activeRuns.size;
-        if (availableSlots <= 0) {
-          break;
-        }
+        let nextDue: Date | null = null;
+        try {
+          const session = this.workerSession();
+          const worker = await session.acquire();
+          this.currentWorkerId = worker.workerId;
+          await session.reapLostPeers(clock.now());
 
-        const claimed = await backend.claimEligibleWorkflows(
-          wfName,
-          worker.workerId,
-          availableSlots,
-        );
-
-        if (this.isShutdown) {
-          // Claimed as the engine began shutting down: hand them back so
-          // another engine can take them at once.
-          await Promise.all(
-            claimed.map((snapshot) =>
-              backend
-                .releaseWorkflowLease(wfName, snapshot.id, snapshot.leaseEpoch)
-                .catch(() => undefined),
+          // Read before claiming so work coming due during claiming is not missed.
+          const dues = await Promise.all(
+            [...this.definitionsByName.keys()].map((name) =>
+              backend.nextDueAt({ kind: "workflow", name }),
             ),
           );
-          return;
-        }
-        for (const snapshot of claimed) {
-          const runAbort = new AbortController();
-          const runSigtermAbort = new AbortController();
-          const compSkipAborts = new Map<string, AbortController>();
-          // An engine that lost its registration no longer holds the run.
-          const stopWatching = whenLost(worker, () => runAbort.abort());
-          const runPromise = runClaimedWorkflow({
-            backend,
-            clock: backend.clock,
-            definition: wfDef,
-            snapshot,
-            executorId: worker.workerId,
-            fallbackIntervalMs: this.fallbackIntervalMs(),
-            defaultEvictAfterSeconds: this.config.defaultEvictAfterSeconds,
-            logger: this.config.logger,
-            abortSignal: runAbort.signal,
-            sigtermSignal: runSigtermAbort.signal,
-            registerCompSkipAbort: (compId, ctrl) => {
-              compSkipAborts.set(compId, ctrl);
-              return () => {
-                if (compSkipAborts.get(compId) === ctrl) {
-                  compSkipAborts.delete(compId);
-                }
-              };
-            },
-          })
-            .catch((err) => {
-              this.config.logger?.error("Unhandled worker runner error", {
-                workflowId: snapshot.id,
-                error: err,
-              });
-            })
-            .finally(() => {
-              stopWatching();
-              this.activeRuns.delete(snapshot.id);
-              this.schedulePump("slot");
-            });
+          nextDue = earliestDate(dues);
 
-          this.activeRuns.set(snapshot.id, {
-            definitionName: wfName,
-            leaseEpoch: snapshot.leaseEpoch,
-            promise: runPromise,
-            abort: runAbort,
-            sigtermAbort: runSigtermAbort,
-            compSkipAborts,
-          });
-          if (this.inboxBeforeRun.delete(snapshot.id)) {
-            this.applyInbox(snapshot.id);
+          for (const [wfName, wfDef] of this.definitionsByName.entries()) {
+            if (mailbox.closed) break;
+            const midEvents = mailbox.drainNow();
+            if (midEvents.length > 0) {
+              applyEvents(midEvents);
+              recheck = true;
+            }
+
+            const expiredIds = await backend.expireOverdueWorkflows(wfName);
+            for (const expId of expiredIds) {
+              activeRuns.get(expId)?.abort.abort();
+            }
+
+            const availableSlots = maxConcurrent - activeRuns.size;
+            if (availableSlots <= 0) continue;
+
+            const claimed = await backend.claimEligibleWorkflows(
+              wfName,
+              worker.workerId,
+              availableSlots,
+            );
+
+            if (mailbox.closed) {
+              // Claimed as the engine began shutting down: hand them back so
+              // another engine can take them at once.
+              await Promise.all(
+                claimed.map((snapshot) =>
+                  backend
+                    .releaseWorkflowLease(
+                      wfName,
+                      snapshot.id,
+                      snapshot.leaseEpoch,
+                    )
+                    .catch(() => undefined),
+                ),
+              );
+              break;
+            }
+
+            for (const snapshot of claimed) {
+              const runAbort = new AbortController();
+              const runSigtermAbort = new AbortController();
+              const compSkipAborts = new Map<string, AbortController>();
+              const onEngineStop = () =>
+                runAbort.abort(new EngineShutdownError());
+              this.stopAbort.signal.addEventListener("abort", onEngineStop, {
+                once: true,
+              });
+              // An engine that lost its registration no longer holds the run.
+              const stopWatching = whenLost(worker, () => runAbort.abort());
+              const runPromise = runClaimedWorkflow({
+                backend,
+                clock: backend.clock,
+                definition: wfDef,
+                snapshot,
+                executorId: worker.workerId,
+                fallbackIntervalMs: fallbackMs,
+                defaultEvictAfterSeconds: this.config.defaultEvictAfterSeconds,
+                logger: this.config.logger,
+                abortSignal: runAbort.signal,
+                sigtermSignal: runSigtermAbort.signal,
+                registerCompSkipAbort: (compId, ctrl) => {
+                  compSkipAborts.set(compId, ctrl);
+                  return () => {
+                    if (compSkipAborts.get(compId) === ctrl) {
+                      compSkipAborts.delete(compId);
+                    }
+                  };
+                },
+              })
+                .catch((err) => {
+                  this.config.logger?.error("Unhandled worker runner error", {
+                    workflowId: snapshot.id,
+                    error: err,
+                  });
+                })
+                .finally(() => {
+                  stopWatching();
+                  this.stopAbort.signal.removeEventListener(
+                    "abort",
+                    onEngineStop,
+                  );
+                  mailbox.push({ kind: "run_done", workflowId: snapshot.id });
+                });
+
+              activeRuns.set(snapshot.id, {
+                definitionName: wfName,
+                leaseEpoch: snapshot.leaseEpoch,
+                promise: runPromise,
+                abort: runAbort,
+                sigtermAbort: runSigtermAbort,
+                compSkipAborts,
+              });
+              if (inboxBeforeRun.delete(snapshot.id)) {
+                spawnApplyInbox(snapshot.id);
+              }
+            }
+          }
+        } catch (err) {
+          if (!mailbox.closed) {
+            this.config.logger?.error("WorkflowEngine pump failed", {
+              error: err,
+            });
           }
         }
-      }
 
-      if (this.isShutdown) return;
-      this.dueTimer?.arm(earliestDate(dues));
-    } catch (err) {
-      if (!this.isShutdown) {
-        this.config.logger?.error("WorkflowEngine pump failed", { error: err });
+        if (mailbox.closed) break;
+        if (recheck) continue;
+
+        const wait = await mailbox.wait({
+          until: nextDue,
+          fallbackMs,
+          clock,
+        });
+        if (wait.kind === "closed") break;
+        if (wait.kind === "events") applyEvents(wait.events);
       }
+    } finally {
+      if (gcTimer) clearInterval(gcTimer);
+      await unlistenWakeup().catch(() => undefined);
+      for (const active of activeRuns.values()) {
+        active.abort.abort(new EngineShutdownError());
+      }
+      await Promise.allSettled([
+        ...[...activeRuns.values()].map((r) => r.promise),
+        ...inFlightInboxes,
+        ...(gcInFlight ? [gcInFlight] : []),
+      ]);
     }
-  }
-
-  /**
-   * Apply the signals waiting in the inbox of a workflow this engine runs,
-   * and interrupt what each one affects.
-   */
-  private applyInbox(workflowId: string): void {
-    const run = this.activeRuns.get(workflowId);
-    const backend = tryGetStorageBackend(this.driver);
-    if (!run || !backend) return;
-    backend
-      .applyWorkflowInbox(run.definitionName, workflowId, run.leaseEpoch)
-      .then((signals) => {
-        for (const signal of signals) {
-          if (signal.kind === "sigterm") run.sigtermAbort.abort();
-          else if (signal.kind === "sigkill") run.abort.abort();
-          else run.compSkipAborts.get(signal.compId)?.abort();
-        }
-      })
-      .catch((err) => {
-        if (!this.isShutdown) {
-          this.config.logger?.error("Applying a workflow inbox failed", {
-            workflowId,
-            error: err,
-          });
-        }
-      })
-      // Its lock on the row can make a claim running meanwhile pass over the
-      // row, which the run may have just let go of: look for work again.
-      .finally(() => this.schedulePump());
   }
 
   private assertNotShutdown(): void {
@@ -542,19 +587,5 @@ export class WorkflowEngine<
 
   protected assertClientAvailable(): void {
     this.assertNotShutdown();
-  }
-
-  private startGarbageCollection(intervalSeconds: number): void {
-    const intervalMs = intervalSeconds * 1000;
-
-    this.gcInterval = setInterval(async () => {
-      try {
-        await this.runGarbageCollection();
-      } catch (err) {
-        this.config.logger?.error("Garbage collection failed", { error: err });
-      }
-    }, intervalMs);
-
-    this.gcInterval.unref();
   }
 }

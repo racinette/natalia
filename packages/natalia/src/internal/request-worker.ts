@@ -3,77 +3,136 @@ import type {
   HandlerAttemptsReadNamespace,
   Predicate,
   QueryPredicate,
-  RequestHandlerAttempt,
-  RequestHandlerRetryPolicy,
   RequestCompensationRetryOptions,
   RequestEscalation,
+  RequestHandlerAttempt,
+  RequestHandlerRetryPolicy,
 } from "../types";
 import { RequestHandlerDeclaredError } from "../types/results";
-import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
-import type { StandardSchemaV1 } from "../types/standard-schema";
-import { SYSTEM_CLOCK, type ClockTimerHandle } from "./clock";
-import { DEFAULT_FALLBACK_INTERVAL_MS, startDueTimer } from "./due-timer";
-import { whenLost, type WorkerSession } from "./worker-session";
-import { storableDetails, storableText } from "./storable";
 import {
-  validateStandardSchema,
-  validateStandardSchemaSync,
-} from "./standard-schema";
+  createWhereScopeProxy,
+  resolveSortOption,
+} from "../types/search-query";
+import { raceWithAttemptAbort } from "./attempt-abort";
+import { SYSTEM_CLOCK, type ClockTimerHandle } from "./clock";
+import {
+  compileDeclaredErrors,
+  type DeclaredErrorRegistry,
+} from "./declared-errors";
+import {
+  createEventMailbox,
+  DEFAULT_FALLBACK_INTERVAL_MS,
+  type EventMailbox,
+} from "./event-loop";
+import { validateStandardSchema } from "./standard-schema";
 import type {
   ClaimedRequestCompTask,
   ClaimedRequestTask,
   RegisteredRequestMeta,
   StorageBackend,
 } from "./storage-backend";
-import { raceWithAttemptAbort } from "./attempt-abort";
+import type { ActiveWorker, WorkerSession } from "./worker-session";
 
-function isStandardSchema(val: unknown): val is StandardSchemaV1 {
-  return Boolean(val && typeof val === "object" && "~standard" in val);
+function createRequestError(
+  code: string,
+  message: string,
+  details: unknown,
+  opts: unknown,
+): RequestHandlerDeclaredError {
+  const manual = Boolean(
+    opts &&
+      typeof opts === "object" &&
+      (opts as { manual?: boolean }).manual,
+  );
+  return new RequestHandlerDeclaredError(code, message, details, manual);
 }
 
 export function buildRequestErrorFactories(
   contextLabel: string,
   errorDefs: Readonly<Record<string, unknown>> | undefined,
 ): Record<string, (...args: unknown[]) => RequestHandlerDeclaredError> {
-  const factories: Record<
-    string,
-    (...args: unknown[]) => RequestHandlerDeclaredError
-  > = {};
-  if (!errorDefs) return factories;
+  return compileDeclaredErrors(contextLabel, errorDefs).buildFactories(
+    createRequestError,
+  );
+}
 
-  for (const [code, errDef] of Object.entries(errorDefs)) {
-    if (errDef === true) {
-      factories[code] = (message: unknown, opts: unknown) => {
-        const manual = Boolean(
-          opts && typeof opts === "object" && (opts as { manual?: boolean }).manual,
-        );
-        return new RequestHandlerDeclaredError(
-          code,
-          String(message ?? ""),
-          undefined,
-          manual,
-        );
-      };
-    } else if (isStandardSchema(errDef)) {
-      factories[code] = (message: unknown, details: unknown, opts: unknown) => {
-        const validated = validateStandardSchemaSync(
-          errDef,
-          details,
-          `${contextLabel}.errors.${code}`,
-        );
-        const manual = Boolean(
-          opts && typeof opts === "object" && (opts as { manual?: boolean }).manual,
-        );
-        return new RequestHandlerDeclaredError(
-          code,
-          String(message ?? ""),
-          validated,
-          manual,
-        );
-      };
-    }
-  }
-  return factories;
+function resolveRequestFailure(params: {
+  readonly err: unknown;
+  readonly registry: DeclaredErrorRegistry;
+  readonly attemptNumber: number;
+  readonly createdAt: Date;
+  readonly nowMs: number;
+  readonly policy: {
+    readonly intervalSeconds?: number;
+    readonly backoffRate?: number;
+    readonly maxIntervalSeconds?: number;
+    readonly maxAttempts?: number | null;
+    readonly totalTimeoutSeconds?: number;
+  };
+}): {
+  readonly ending: {
+    readonly status: "failed";
+    readonly code: string | null;
+    readonly message: string;
+    readonly errorType: string | null;
+    readonly details:
+      | undefined
+      | { readonly ok: true; readonly status: "serialized"; readonly result: unknown }
+      | { readonly status: "unspecified" };
+  };
+  readonly escalation: RequestEscalation | null;
+  readonly nextEligibleAt: Date | null;
+} {
+  const { err, registry, attemptNumber, createdAt, nowMs, policy } = params;
+  const intervalSeconds = policy.intervalSeconds ?? 1;
+  const backoffRate = policy.backoffRate ?? 2;
+  const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
+  const maxAttempts = policy.maxAttempts ?? null;
+  const totalTimeoutSeconds = policy.totalTimeoutSeconds;
+
+  const classified = registry.classifyAttemptFailure(
+    err,
+    (e): e is RequestHandlerDeclaredError =>
+      e instanceof RequestHandlerDeclaredError,
+  );
+
+  const exhaustedAttempts =
+    maxAttempts !== null && attemptNumber >= maxAttempts;
+  const exceededTotalTimeout =
+    totalTimeoutSeconds !== undefined &&
+    nowMs - createdAt.getTime() >= totalTimeoutSeconds * 1000;
+  const failure = {
+    code: classified.code,
+    type: classified.errorType,
+    message: classified.message,
+    details: classified.details,
+  };
+  const escalation: RequestEscalation | null = classified.declared?.manual
+    ? { source: "handler", ...failure }
+    : exhaustedAttempts || exceededTotalTimeout
+      ? { source: "retry_limit", ...failure }
+      : null;
+
+  const backoffSecs = Math.min(
+    maxIntervalSeconds,
+    intervalSeconds * Math.pow(backoffRate, attemptNumber - 1),
+  );
+  const nextEligibleAt =
+    escalation !== null
+      ? null
+      : new Date(nowMs + Math.max(0, backoffSecs) * 1000);
+
+  return {
+    ending: {
+      status: "failed",
+      code: classified.code,
+      message: classified.message,
+      errorType: classified.errorType,
+      details: classified.details,
+    },
+    escalation,
+    nextEligibleAt,
+  };
 }
 
 function createDbRequestAttemptsReadNamespace<TRaw>(
@@ -133,7 +192,6 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
     if (opts?.fields) {
       return items.map((item) => item.row);
     }
-    // Fetch full rows when `fields` was omitted
     const fullRows = [];
     for (const item of items) {
       const full = await backend.fetchRequestAttemptRow(
@@ -156,16 +214,21 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
       typeof arg0 === "function"
         ? (arg0 as (s: unknown) => Predicate | true)(createWhereScopeProxy(""))
         : undefined;
-    return backend.countRequestAttempts(undefined, requestName, { requestId }, where);
+    return backend.countRequestAttempts(
+      undefined,
+      requestName,
+      { requestId },
+      where,
+    );
   };
 
   return {
     get: getFn as HandlerAttemptsReadNamespace<RequestHandlerAttempt>["get"],
     find: findFn as HandlerAttemptsReadNamespace<RequestHandlerAttempt>["find"],
-    count: countFn as HandlerAttemptsReadNamespace<RequestHandlerAttempt>["count"],
+    count:
+      countFn as HandlerAttemptsReadNamespace<RequestHandlerAttempt>["count"],
   };
 }
-
 
 export interface RequestWorkerOptions {
   readonly retryPolicy?: RequestHandlerRetryPolicy;
@@ -182,25 +245,23 @@ export interface RunningRequestWorker {
   readonly stop: () => Promise<void>;
 }
 
-/** A request or compensation this worker is handling. */
+/** A request or compensation currently executing on this worker. */
 interface ActiveClaim {
-  readonly abort: AbortController;
+  readonly externalAbort: AbortController;
+  readonly inbox: EventMailbox<void>;
   promise: Promise<void>;
-  /** Wakes the claim while it waits on its inbox. */
-  nudge: () => void;
 }
 
-function activeClaim(): ActiveClaim {
-  return {
-    abort: new AbortController(),
-    promise: Promise.resolve(),
-    nudge: () => undefined,
-  };
-}
+type RequestWorkerEvent =
+  | { readonly kind: "wake" }
+  | { readonly kind: "forward_abort"; readonly id: string }
+  | { readonly kind: "comp_abort"; readonly id: string }
+  | { readonly kind: "forward_done"; readonly id: string }
+  | { readonly kind: "comp_done"; readonly id: string };
 
 /**
- * Start background worker pump(s) for a registered request handler (and its
- * optional nested request compensation handler).
+ * Start a procedural background worker loop for a registered request handler
+ * (and its optional nested request compensation handler).
  */
 export function startRequestHandlerWorker<TRaw>(params: {
   readonly backend: StorageBackend<TRaw>;
@@ -210,89 +271,69 @@ export function startRequestHandlerWorker<TRaw>(params: {
   readonly fallbackIntervalMs?: number;
   readonly session: WorkerSession;
 }): RunningRequestWorker {
-  const { backend, requestMeta, forwardHandler, options } = params;
-  const { session } = params;
+  const { backend, requestMeta, forwardHandler, options, session } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
   const maxConcurrent = options?.maxConcurrent ?? 10;
+  const compHandler = options?.compensation?.handler;
+  const compMaxConcurrent = options?.compensation?.maxConcurrent ?? 10;
+  const fallbackIntervalMs =
+    params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
 
-  const fallbackIntervalMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
-
-  let stopped = false;
-  const activeForward = new Map<string, ActiveClaim>();
-  const activeComp = new Map<string, ActiveClaim>();
-  const retryTimers = new Set<ClockTimerHandle>();
-
-  let fwdPumpBusy = false;
-  let fwdPumpRun: Promise<void> = Promise.resolve();
-  let compPumpRun: Promise<void> = Promise.resolve();
-  let fwdPumpQueued = false;
-  let compPumpBusy = false;
-  let compPumpQueued = false;
-
-  const forwardErrorFactories = buildRequestErrorFactories(
+  const forwardErrorRegistry = compileDeclaredErrors(
     requestMeta.name,
     requestMeta.errors,
   );
-  const compErrorFactories = buildRequestErrorFactories(
+  const compErrorRegistry = compileDeclaredErrors(
     `${requestMeta.name}.compensation`,
     requestMeta.compensationErrors,
   );
+  const forwardErrorFactories =
+    forwardErrorRegistry.buildFactories(createRequestError);
+  const compErrorFactories =
+    compErrorRegistry.buildFactories(createRequestError);
 
-  const scheduleDelayedPump = (delayMs: number, fn: () => void) => {
-    if (stopped) return;
-    const timer = clock.setTimeout(() => {
-      retryTimers.delete(timer);
-      fn();
-    }, Math.max(5, delayMs));
-    timer.unref();
-    retryTimers.add(timer);
-  };
-
-  // Retries become due by time alone: one timer wakes both runners when the
-  // next of them does.
-  const dueTimer = startDueTimer({
-    clock,
-    fallbackIntervalMs,
-    onWake: () => {
-      scheduleForwardPump();
-      if (compHandler) scheduleCompPump();
-    },
-  });
-  // Read before claiming, so work coming due during the claim is in the
-  // reading rather than missed by both.
-  const readNextDue = (): Promise<Date | null> =>
-    backend.nextDueAt({ kind: "request", name: requestMeta.name });
+  const mailbox = createEventMailbox<RequestWorkerEvent>();
+  const stopAbort = new AbortController();
 
   /**
    * Something other than this worker stopped an attempt: an outsider's
-   * cancel, resolve, skip or escalation, now in the claim's inbox, or the
-   * request's deadline, after which its workflow cancels it. Keep the claim
-   * until `apply` finds something in its inbox, looking again on each abort
-   * notification for it and at the fallback interval; hand it back if the
-   * worker stops first.
+   * cancel, resolve, skip or escalation in the claim's inbox, or the request's
+   * deadline after which its workflow cancels it. Keep holding the claim until
+   * `apply` clears it through its inbox, waking on each abort notification or
+   * at `fallbackIntervalMs`; hand it back if the worker stops first.
    */
   const settleThroughInbox = async (
     claim: ActiveClaim,
+    worker: ActiveWorker,
     apply: () => Promise<boolean>,
     release: () => Promise<void>,
   ): Promise<void> => {
-    while (!stopped) {
-      const nudged = new Promise<void>((resolve) => {
-        claim.nudge = resolve;
-      });
-      const held = await apply().catch(() => true);
-      if (!held) return;
-      const timer = clock.setTimeout(() => claim.nudge(), fallbackIntervalMs);
-      timer.unref();
-      await nudged;
-      timer.cancel();
+    const onStopOrLost = () => claim.inbox.close();
+    stopAbort.signal.addEventListener("abort", onStopOrLost, { once: true });
+    worker.lost.addEventListener("abort", onStopOrLost, { once: true });
+    try {
+      while (!stopAbort.signal.aborted && !worker.lost.aborted) {
+        claim.inbox.drainNow();
+        const held = await apply().catch(() => true);
+        if (!held) return;
+        const wait = await claim.inbox.wait({
+          until: clock.isVirtual
+            ? new Date(clock.now() + fallbackIntervalMs)
+            : null,
+          fallbackMs: fallbackIntervalMs,
+          clock,
+        });
+        if (wait.kind === "closed") break;
+      }
+      if (stopAbort.signal.aborted && !worker.lost.aborted) {
+        await release();
+      }
+    } finally {
+      stopAbort.signal.removeEventListener("abort", onStopOrLost);
+      worker.lost.removeEventListener("abort", onStopOrLost);
     }
-    await release();
   };
 
-  // --- Forward request runner ---
-  // A claim this worker abandons at shutdown is handed back at once, with
-  // its attempt recorded as interrupted by the shutdown.
   const releaseForwardClaim = (task: ClaimedRequestTask): Promise<void> =>
     backend
       .endRequestAttempt({
@@ -308,28 +349,78 @@ export function startRequestHandlerWorker<TRaw>(params: {
         () => undefined,
       );
 
-  const yieldForwardClaim = (task: ClaimedRequestTask, claim: ActiveClaim) =>
-    stopped
+  const releaseCompClaim = (task: ClaimedRequestCompTask): Promise<void> =>
+    backend
+      .endRequestCompAttempt({
+        requestName: requestMeta.name,
+        compId: task.id,
+        attemptNumber: task.attemptNumber,
+        ending: { status: "interrupted", interruption: "worker_shutdown" },
+        escalation: null,
+        nextEligibleAt: null,
+      })
+      .then(
+        () => undefined,
+        () => undefined,
+      );
+
+  const yieldForwardClaim = (
+    task: ClaimedRequestTask,
+    claim: ActiveClaim,
+    worker: ActiveWorker,
+  ) =>
+    stopAbort.signal.aborted
       ? releaseForwardClaim(task)
-      : settleThroughInbox(
-          claim,
-          () =>
-            backend.applyRequestInbox(requestMeta.name, task.id, task.attemptNumber),
-          () => releaseForwardClaim(task),
-        );
+      : worker.lost.aborted
+        ? Promise.resolve()
+        : settleThroughInbox(
+            claim,
+            worker,
+            () =>
+              backend.applyRequestInbox(
+                requestMeta.name,
+                task.id,
+                task.attemptNumber,
+              ),
+            () => releaseForwardClaim(task),
+          );
+
+  const yieldCompClaim = (
+    task: ClaimedRequestCompTask,
+    claim: ActiveClaim,
+    worker: ActiveWorker,
+  ) =>
+    stopAbort.signal.aborted
+      ? releaseCompClaim(task)
+      : worker.lost.aborted
+        ? Promise.resolve()
+        : settleThroughInbox(
+            claim,
+            worker,
+            () =>
+              backend.applyRequestCompInbox(
+                requestMeta.name,
+                task.id,
+                task.attemptNumber,
+              ),
+            () => releaseCompClaim(task),
+          );
 
   const executeForwardTask = async (
     task: ClaimedRequestTask,
     claim: ActiveClaim,
+    worker: ActiveWorker,
   ): Promise<void> => {
-    const abortCtrl = claim.abort;
     const policy = options?.retryPolicy ?? {};
-    const intervalSeconds = policy.intervalSeconds ?? 1;
-    const backoffRate = policy.backoffRate ?? 2;
-    const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
-    const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
-    const totalTimeoutSeconds = policy.totalTimeoutSeconds;
+
+    const localAbort = new AbortController();
+    const signal = AbortSignal.any([
+      stopAbort.signal,
+      worker.lost,
+      claim.externalAbort.signal,
+      localAbort.signal,
+    ]);
 
     let timedOutPerAttempt = false;
     const timers: ClockTimerHandle[] = [];
@@ -337,7 +428,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       timers.push(
         clock.setTimeout(() => {
           timedOutPerAttempt = true;
-          abortCtrl.abort();
+          localAbort.abort();
         }, timeoutSeconds * 1000),
       );
     }
@@ -345,7 +436,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       const rem = Math.max(0, task.deadlineAt.getTime() - clock.now());
       timers.push(
         clock.setTimeout(() => {
-          abortCtrl.abort();
+          localAbort.abort();
         }, rem),
       );
     }
@@ -362,10 +453,10 @@ export function startRequestHandlerWorker<TRaw>(params: {
       const rawResponse = await raceWithAttemptAbort(
         forwardHandler({
           payload: decodedPayload,
-          signal: abortCtrl.signal,
+          signal,
           errors: forwardErrorFactories,
         }),
-        abortCtrl.signal,
+        signal,
         () =>
           new Error(
             timedOutPerAttempt
@@ -374,9 +465,11 @@ export function startRequestHandlerWorker<TRaw>(params: {
           ),
       );
 
-      if (abortCtrl.signal.aborted) {
-        if (timedOutPerAttempt) throw new Error("Request attempt timeout exceeded");
-        await yieldForwardClaim(task, claim);
+      if (signal.aborted) {
+        if (timedOutPerAttempt) {
+          throw new Error("Request attempt timeout exceeded");
+        }
+        await yieldForwardClaim(task, claim, worker);
         return;
       }
 
@@ -396,192 +489,49 @@ export function startRequestHandlerWorker<TRaw>(params: {
         true,
       );
     } catch (err) {
-      // If aborted externally (resolved / cancelled / escalated / shutdown) rather than attempt timeout, stop quietly!
-      if (abortCtrl.signal.aborted && !timedOutPerAttempt) {
-        await yieldForwardClaim(task, claim);
+      if (signal.aborted && !timedOutPerAttempt) {
+        await yieldForwardClaim(task, claim, worker);
         return;
       }
 
-      const isDeclared =
-        err instanceof RequestHandlerDeclaredError &&
-        Boolean(
-          requestMeta.errors &&
-            Object.prototype.hasOwnProperty.call(requestMeta.errors, err.code),
-        );
-
-      const errDef = isDeclared ? requestMeta.errors?.[err.code] : undefined;
-      const attemptCode = isDeclared ? err.code : null;
-      const attemptMessage =
-        storableText(err instanceof Error ? err.message : String(err));
-      const attemptType = isDeclared
-        ? null
-        : storableText(err instanceof Error ? err.name : "Error");
-      const attemptDetails = isDeclared
-        ? errDef === true
-          ? undefined
-          : {
-              ok: true as const,
-              status: "serialized" as const,
-              result: storableDetails(err.details),
-            }
-        : { status: "unspecified" as const };
-
-      const exhaustedAttempts =
-        maxAttempts !== null && task.attemptNumber >= maxAttempts;
-      const exceededTotalTimeout =
-        totalTimeoutSeconds !== undefined &&
-        clock.now() - task.createdAt.getTime() >= totalTimeoutSeconds * 1000;
-      const failure = {
-        code: attemptCode,
-        type: attemptType,
-        message: attemptMessage,
-        details: attemptDetails,
-      };
-      const escalation: RequestEscalation | null =
-        isDeclared && err.manual
-          ? { source: "handler", ...failure }
-          : exhaustedAttempts || exceededTotalTimeout
-            ? { source: "retry_limit", ...failure }
-            : null;
-      const escalateToManual = escalation !== null;
-
-      const backoffSecs = Math.min(
-        maxIntervalSeconds,
-        intervalSeconds * Math.pow(backoffRate, task.attemptNumber - 1),
-      );
-      const nextEligibleAt = escalateToManual
-        ? null
-        : new Date(clock.now() + Math.max(0, backoffSecs) * 1000);
+      const outcome = resolveRequestFailure({
+        err,
+        registry: forwardErrorRegistry,
+        attemptNumber: task.attemptNumber,
+        createdAt: task.createdAt,
+        nowMs: clock.now(),
+        policy,
+      });
 
       await backend.endRequestAttempt({
         requestName: requestMeta.name,
         requestId: task.id,
         attemptNumber: task.attemptNumber,
-        ending: {
-          status: "failed",
-          code: attemptCode,
-          message: attemptMessage,
-          errorType: attemptType,
-          details: attemptDetails,
-        },
-        escalation,
-        nextEligibleAt,
+        ending: outcome.ending,
+        escalation: outcome.escalation,
+        nextEligibleAt: outcome.nextEligibleAt,
       });
-
-      if (!escalateToManual && nextEligibleAt) {
-        scheduleDelayedPump(
-          Math.max(10, nextEligibleAt.getTime() - clock.now()),
-          scheduleForwardPump,
-        );
-      }
     } finally {
       for (const t of timers) t.cancel();
     }
   };
 
-  const scheduleForwardPump = () => {
-    if (stopped || activeForward.size >= maxConcurrent) return;
-    if (fwdPumpBusy) {
-      fwdPumpQueued = true;
-      return;
-    }
-    fwdPumpBusy = true;
-    fwdPumpRun = (async () => {
-      try {
-        const worker = await session.acquire();
-        await session.reapLostPeers(clock.now());
-        const available = maxConcurrent - activeForward.size;
-        if (available <= 0 || stopped) return;
-        const nextDue = await readNextDue();
-
-        const policy = options?.retryPolicy;
-        const claimed = await backend.claimEligibleRequests(
-          requestMeta.name,
-          worker.workerId,
-          available,
-          {
-            maxAttempts: policy?.maxAttempts ?? null,
-            totalTimeoutSeconds: policy?.totalTimeoutSeconds ?? null,
-          },
-        );
-        for (const [index, task] of claimed.entries()) {
-          if (stopped) {
-            await Promise.all(claimed.slice(index).map(releaseForwardClaim));
-            return;
-          }
-          const claim = activeClaim();
-          const abortCtrl = claim.abort;
-          // A worker that lost its registration no longer holds the request.
-          const stopWatching = whenLost(worker, () => {
-            abortCtrl.abort();
-            claim.nudge();
-          });
-          activeForward.set(task.id, claim);
-          claim.promise = executeForwardTask(task, claim)
-            .catch(() => undefined)
-            .finally(() => {
-              stopWatching();
-              activeForward.delete(task.id);
-              scheduleForwardPump();
-            });
-        }
-        if (!stopped) dueTimer.arm(nextDue);
-      } catch {
-        // The fallback wake retries.
-      } finally {
-        fwdPumpBusy = false;
-        if (fwdPumpQueued && !stopped) {
-          fwdPumpQueued = false;
-          scheduleForwardPump();
-        }
-      }
-    })();
-  };
-
-  // --- Request compensation runner ---
-  const compHandler = options?.compensation?.handler;
-  const compMaxConcurrent = options?.compensation?.maxConcurrent ?? 10;
-
-  // A claim this worker abandons at shutdown is handed back at once, with
-  // its attempt recorded as interrupted by the shutdown.
-  const releaseCompClaim = (task: ClaimedRequestCompTask): Promise<void> =>
-    backend
-      .endRequestCompAttempt({
-        requestName: requestMeta.name,
-        compId: task.id,
-        attemptNumber: task.attemptNumber,
-        ending: { status: "interrupted", interruption: "worker_shutdown" },
-        escalation: null,
-        nextEligibleAt: null,
-      })
-      .then(
-        () => undefined,
-        () => undefined,
-      );
-
-  const yieldCompClaim = (task: ClaimedRequestCompTask, claim: ActiveClaim) =>
-    stopped
-      ? releaseCompClaim(task)
-      : settleThroughInbox(
-          claim,
-          () =>
-            backend.applyRequestCompInbox(requestMeta.name, task.id, task.attemptNumber),
-          () => releaseCompClaim(task),
-        );
-
   const executeCompTask = async (
     task: ClaimedRequestCompTask,
     claim: ActiveClaim,
+    worker: ActiveWorker,
   ): Promise<void> => {
-    const abortCtrl = claim.abort;
     if (!compHandler) return;
     const policy = options?.compensation?.retryPolicy ?? {};
-    const intervalSeconds = policy.intervalSeconds ?? 1;
-    const backoffRate = policy.backoffRate ?? 2;
-    const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
-    const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
-    const totalTimeoutSeconds = policy.totalTimeoutSeconds;
+
+    const localAbort = new AbortController();
+    const signal = AbortSignal.any([
+      stopAbort.signal,
+      worker.lost,
+      claim.externalAbort.signal,
+      localAbort.signal,
+    ]);
 
     let timedOutPerAttempt = false;
     const timers: ClockTimerHandle[] = [];
@@ -589,7 +539,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
       timers.push(
         clock.setTimeout(() => {
           timedOutPerAttempt = true;
-          abortCtrl.abort();
+          localAbort.abort();
         }, timeoutSeconds * 1000),
       );
     }
@@ -636,10 +586,10 @@ export function startRequestHandlerWorker<TRaw>(params: {
         compHandler({
           payload: decodedPayload,
           forward: forwardCtx,
-          signal: abortCtrl.signal,
+          signal,
           errors: compErrorFactories,
         }),
-        abortCtrl.signal,
+        signal,
         () =>
           new Error(
             timedOutPerAttempt
@@ -648,11 +598,11 @@ export function startRequestHandlerWorker<TRaw>(params: {
           ),
       );
 
-      if (abortCtrl.signal.aborted) {
+      if (signal.aborted) {
         if (timedOutPerAttempt) {
           throw new Error("Request compensation attempt timeout exceeded");
         }
-        await yieldCompClaim(task, claim);
+        await yieldCompClaim(task, claim, worker);
         return;
       }
 
@@ -672,213 +622,220 @@ export function startRequestHandlerWorker<TRaw>(params: {
         true,
       );
     } catch (err) {
-      if (abortCtrl.signal.aborted && !timedOutPerAttempt) {
-        await yieldCompClaim(task, claim);
+      if (signal.aborted && !timedOutPerAttempt) {
+        await yieldCompClaim(task, claim, worker);
         return;
       }
 
-      const isDeclared =
-        err instanceof RequestHandlerDeclaredError &&
-        Boolean(
-          requestMeta.compensationErrors &&
-            Object.prototype.hasOwnProperty.call(
-              requestMeta.compensationErrors,
-              err.code,
-            ),
-        );
-
-      const errDef = isDeclared
-        ? requestMeta.compensationErrors?.[err.code]
-        : undefined;
-      const attemptCode = isDeclared ? err.code : null;
-      const attemptMessage =
-        storableText(err instanceof Error ? err.message : String(err));
-      const attemptType = isDeclared
-        ? null
-        : storableText(err instanceof Error ? err.name : "Error");
-      const attemptDetails = isDeclared
-        ? errDef === true
-          ? undefined
-          : {
-              ok: true as const,
-              status: "serialized" as const,
-              result: storableDetails(err.details),
-            }
-        : { status: "unspecified" as const };
-
-      const exhaustedAttempts =
-        maxAttempts !== null && task.attemptNumber >= maxAttempts;
-      const exceededTotalTimeout =
-        totalTimeoutSeconds !== undefined &&
-        clock.now() - task.createdAt.getTime() >= totalTimeoutSeconds * 1000;
-      const failure = {
-        code: attemptCode,
-        type: attemptType,
-        message: attemptMessage,
-        details: attemptDetails,
-      };
-      const escalation: RequestEscalation | null =
-        isDeclared && err.manual
-          ? { source: "handler", ...failure }
-          : exhaustedAttempts || exceededTotalTimeout
-            ? { source: "retry_limit", ...failure }
-            : null;
-      const escalateToManual = escalation !== null;
-
-      const backoffSecs = Math.min(
-        maxIntervalSeconds,
-        intervalSeconds * Math.pow(backoffRate, task.attemptNumber - 1),
-      );
-      const nextEligibleAt = escalateToManual
-        ? null
-        : new Date(clock.now() + Math.max(0, backoffSecs) * 1000);
+      const outcome = resolveRequestFailure({
+        err,
+        registry: compErrorRegistry,
+        attemptNumber: task.attemptNumber,
+        createdAt: task.createdAt,
+        nowMs: clock.now(),
+        policy,
+      });
 
       await backend.endRequestCompAttempt({
         requestName: requestMeta.name,
         compId: task.id,
         attemptNumber: task.attemptNumber,
-        ending: {
-          status: "failed",
-          code: attemptCode,
-          message: attemptMessage,
-          errorType: attemptType,
-          details: attemptDetails,
-        },
-        escalation,
-        nextEligibleAt,
+        ending: outcome.ending,
+        escalation: outcome.escalation,
+        nextEligibleAt: outcome.nextEligibleAt,
       });
-
-      if (!escalateToManual && nextEligibleAt) {
-        scheduleDelayedPump(
-          Math.max(10, nextEligibleAt.getTime() - clock.now()),
-          scheduleCompPump,
-        );
-      }
     } finally {
       for (const t of timers) t.cancel();
     }
   };
 
-  const scheduleCompPump = () => {
-    if (stopped || !compHandler || activeComp.size >= compMaxConcurrent) return;
-    if (compPumpBusy) {
-      compPumpQueued = true;
-      return;
-    }
-    compPumpBusy = true;
-    compPumpRun = (async () => {
-      try {
-        const worker = await session.acquire();
-        const available = compMaxConcurrent - activeComp.size;
-        if (available <= 0 || stopped) return;
-        const nextDue = await readNextDue();
+  const runLoop = async (): Promise<void> => {
+    const activeForward = new Map<string, ActiveClaim>();
+    const activeComp = new Map<string, ActiveClaim>();
+    const unlisteners: (() => Promise<void>)[] = [];
 
-        const policy = options?.compensation?.retryPolicy;
-        const claimed = await backend.claimEligibleRequestComps(
-          requestMeta.name,
-          worker.workerId,
-          available,
-          {
-            maxAttempts: policy?.maxAttempts ?? null,
-            totalTimeoutSeconds: policy?.totalTimeoutSeconds ?? null,
-          },
-        );
-        for (const [index, task] of claimed.entries()) {
-          if (stopped) {
-            await Promise.all(claimed.slice(index).map(releaseCompClaim));
-            return;
+    const applyEvents = (events: readonly RequestWorkerEvent[]) => {
+      for (const ev of events) {
+        switch (ev.kind) {
+          case "forward_abort": {
+            const claim = activeForward.get(ev.id);
+            claim?.externalAbort.abort();
+            claim?.inbox.push(undefined);
+            break;
           }
-          const claim = activeClaim();
-          const abortCtrl = claim.abort;
-          const stopWatching = whenLost(worker, () => {
-            abortCtrl.abort();
-            claim.nudge();
-          });
-          activeComp.set(task.id, claim);
-          claim.promise = executeCompTask(task, claim)
-            .catch(() => undefined)
-            .finally(() => {
-              stopWatching();
-              activeComp.delete(task.id);
-              scheduleCompPump();
-            });
-        }
-        if (!stopped) dueTimer.arm(nextDue);
-      } catch {
-        // The fallback wake retries.
-      } finally {
-        compPumpBusy = false;
-        if (compPumpQueued && !stopped) {
-          compPumpQueued = false;
-          scheduleCompPump();
+          case "comp_abort": {
+            const claim = activeComp.get(ev.id);
+            claim?.externalAbort.abort();
+            claim?.inbox.push(undefined);
+            break;
+          }
+          case "forward_done":
+            activeForward.delete(ev.id);
+            break;
+          case "comp_done":
+            activeComp.delete(ev.id);
+            break;
+          case "wake":
+            break;
         }
       }
-    })();
-  };
+    };
 
-  // Start subscriptions & poll timers
-  const unlisteners: (() => Promise<void>)[] = [];
-  const initPromise = (async () => {
-    if (stopped) return;
     try {
-      unlisteners.push(
-        await backend.subscribeRequestNotify(requestMeta.name, () => {
-          scheduleForwardPump();
-        }),
+      const sub = async (fn: () => Promise<() => Promise<void>>) => {
+        const unlisten = await fn().catch(() => null);
+        if (unlisten) unlisteners.push(unlisten);
+      };
+      await sub(() =>
+        backend.subscribeRequestNotify(requestMeta.name, () =>
+          mailbox.push({ kind: "wake" }),
+        ),
       );
-      unlisteners.push(
-        await backend.subscribeRequestAbort(requestMeta.name, (reqId) => {
-          const claim = activeForward.get(reqId);
-          claim?.abort.abort();
-          claim?.nudge();
-        }),
+      await sub(() =>
+        backend.subscribeRequestAbort(requestMeta.name, (reqId) =>
+          mailbox.push({ kind: "forward_abort", id: reqId }),
+        ),
       );
       if (compHandler) {
-        unlisteners.push(
-          await backend.subscribeRequestCompNotify(requestMeta.name, () => {
-            scheduleCompPump();
-          }),
+        await sub(() =>
+          backend.subscribeRequestCompNotify(requestMeta.name, () =>
+            mailbox.push({ kind: "wake" }),
+          ),
         );
-        unlisteners.push(
-          await backend.subscribeRequestCompAbort(requestMeta.name, (compId) => {
-            const claim = activeComp.get(compId);
-            claim?.abort.abort();
-            claim?.nudge();
-          }),
+        await sub(() =>
+          backend.subscribeRequestCompAbort(requestMeta.name, (compId) =>
+            mailbox.push({ kind: "comp_abort", id: compId }),
+          ),
         );
       }
-    } catch {
-      // The fallback wake looks for work instead.
-    }
-  })();
 
-  scheduleForwardPump();
-  if (compHandler) scheduleCompPump();
+      while (!mailbox.closed) {
+        applyEvents(mailbox.drainNow());
+        let recheck = false;
 
-  let stopPromise: Promise<void> | null = null;
-  const stop = (): Promise<void> => {
-    if (stopPromise) return stopPromise;
-    stopped = true;
-    dueTimer.stop();
-    for (const t of retryTimers) t.cancel();
-    retryTimers.clear();
-    for (const claim of [...activeForward.values(), ...activeComp.values()]) {
-      claim.abort.abort();
-      claim.nudge();
-    }
+        let nextDue: Date | null = null;
+        try {
+          const worker = await session.acquire();
+          await session.reapLostPeers(clock.now());
+          applyEvents(mailbox.drainNow());
 
-    stopPromise = (async () => {
-      await initPromise;
-      for (const u of unlisteners.splice(0, unlisteners.length)) {
-        await u().catch(() => undefined);
+          const forwardSlots = maxConcurrent - activeForward.size;
+          const compSlots = compHandler
+            ? compMaxConcurrent - activeComp.size
+            : 0;
+
+          if ((forwardSlots > 0 || compSlots > 0) && !mailbox.closed) {
+            // Read before claiming so retries coming due during claiming are not missed.
+            nextDue = await backend.nextDueAt({
+              kind: "request",
+              name: requestMeta.name,
+            });
+          }
+
+          if (forwardSlots > 0 && !mailbox.closed) {
+            const policy = options?.retryPolicy;
+            const claimed = await backend.claimEligibleRequests(
+              requestMeta.name,
+              worker.workerId,
+              forwardSlots,
+              {
+                maxAttempts: policy?.maxAttempts ?? null,
+                totalTimeoutSeconds: policy?.totalTimeoutSeconds ?? null,
+              },
+            );
+            for (const [index, task] of claimed.entries()) {
+              if (mailbox.closed) {
+                await Promise.all(
+                  claimed.slice(index).map(releaseForwardClaim),
+                );
+                break;
+              }
+              const claim: ActiveClaim = {
+                externalAbort: new AbortController(),
+                inbox: createEventMailbox<void>(),
+                promise: Promise.resolve(),
+              };
+              activeForward.set(task.id, claim);
+              claim.promise = executeForwardTask(task, claim, worker)
+                .catch(() => undefined)
+                .finally(() => {
+                  claim.inbox.close();
+                  mailbox.push({ kind: "forward_done", id: task.id });
+                });
+            }
+          }
+
+          const midEvents = mailbox.drainNow();
+          if (midEvents.length > 0) {
+            applyEvents(midEvents);
+            recheck = true;
+          }
+
+          if (compHandler && compSlots > 0 && !mailbox.closed) {
+            const policy = options?.compensation?.retryPolicy;
+            const claimed = await backend.claimEligibleRequestComps(
+              requestMeta.name,
+              worker.workerId,
+              compSlots,
+              {
+                maxAttempts: policy?.maxAttempts ?? null,
+                totalTimeoutSeconds: policy?.totalTimeoutSeconds ?? null,
+              },
+            );
+            for (const [index, task] of claimed.entries()) {
+              if (mailbox.closed) {
+                await Promise.all(claimed.slice(index).map(releaseCompClaim));
+                break;
+              }
+              const claim: ActiveClaim = {
+                externalAbort: new AbortController(),
+                inbox: createEventMailbox<void>(),
+                promise: Promise.resolve(),
+              };
+              activeComp.set(task.id, claim);
+              claim.promise = executeCompTask(task, claim, worker)
+                .catch(() => undefined)
+                .finally(() => {
+                  claim.inbox.close();
+                  mailbox.push({ kind: "comp_done", id: task.id });
+                });
+            }
+          }
+        } catch {
+          // The fallback wake retries.
+        }
+
+        if (mailbox.closed) break;
+        if (recheck) continue;
+
+        const wait = await mailbox.wait({
+          until: nextDue,
+          fallbackMs: fallbackIntervalMs,
+          clock,
+        });
+        if (wait.kind === "closed") break;
+        if (wait.kind === "events") applyEvents(wait.events);
       }
-      await Promise.all([fwdPumpRun, compPumpRun]);
+    } finally {
+      for (const unlisten of unlisteners) {
+        await unlisten().catch(() => undefined);
+      }
+      for (const claim of [...activeForward.values(), ...activeComp.values()]) {
+        claim.inbox.close();
+      }
       await Promise.allSettled([
-        ...[...activeForward.values()].map((a) => a.promise),
-        ...[...activeComp.values()].map((a) => a.promise),
+        ...[...activeForward.values()].map((c) => c.promise),
+        ...[...activeComp.values()].map((c) => c.promise),
       ]);
-    })();
-    return stopPromise;
+    }
+  };
+
+  const loopPromise = runLoop();
+
+  const stop = (): Promise<void> => {
+    stopAbort.abort();
+    mailbox.close();
+    return loopPromise;
   };
 
   return {

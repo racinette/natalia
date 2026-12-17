@@ -16,7 +16,8 @@ import {
   type UnknownRow,
   sql,
 } from "kysely";
-import { encodeJsonbParam } from "./codec";
+import { encodeFaultJsonbParam, encodeJsonbParam } from "./codec";
+import { assertPgStorableText } from "./pg-storable";
 import type { SqlExecutor, SqlQueryResult } from "./sql-transport";
 
 /**
@@ -91,6 +92,11 @@ export function run<TRow>(
   query: Compilable<TRow>,
 ): Promise<SqlQueryResult<TRow>> {
   const compiled = query.compile();
+  for (const param of compiled.parameters) {
+    if (typeof param === "string") {
+      assertPgStorableText(param, "A stored text value");
+    }
+  }
   return exec.query<TRow>(compiled.sql, compiled.parameters);
 }
 
@@ -119,6 +125,11 @@ export function anyOf(ids: readonly string[]): RawBuilder<string> {
 /** A JSONB value; `undefined` is stored as SQL NULL. */
 export function jsonb(value: unknown): RawBuilder<string> {
   return sql<string>`${encodeJsonbParam(value)}::jsonb`;
+}
+
+/** A fault/error JSONB value with U+0000 sanitized so failure recording never fails. */
+export function faultJsonb(value: unknown): RawBuilder<string> {
+  return sql<string>`${encodeFaultJsonbParam(value)}::jsonb`;
 }
 
 export function timestamptz<T extends Date | null>(value: T): RawBuilder<T> {

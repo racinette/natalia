@@ -13,7 +13,7 @@ import type {
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
 import { validateStandardSchema } from "../internal/standard-schema";
-import { storableText } from "../internal/storable";
+import { createEventMailbox } from "../internal/event-loop";
 import type {
   BackendQuerySpec,
   RequestManualEscalationRecord,
@@ -227,7 +227,7 @@ export async function buildManualEscalationRecord(
     readonly type?: string | null;
     readonly details?: unknown;
   };
-  const message = storableText(String(esc?.message ?? ""));
+  const message = String(esc?.message ?? "");
   if (typeof esc?.code === "string") {
     const errDef = errorDefs?.[esc.code];
     if (errDef === undefined) {
@@ -264,7 +264,7 @@ export async function buildManualEscalationRecord(
   return {
     code: null,
     message,
-    errorType: esc?.type == null ? null : storableText(esc.type),
+    errorType: esc?.type == null ? null : esc.type,
     details: { status: "unspecified" },
   };
 }
@@ -309,18 +309,11 @@ export async function runWatchLoop<TResult>(params: {
   assertAvailable();
   throwIfAborted(signal);
 
-  let wakeResolve: (() => void) | null = null;
-  let wakeSeq = 0;
-  const triggerWake = () => {
-    wakeSeq += 1;
-    if (wakeResolve) {
-      const r = wakeResolve;
-      wakeResolve = null;
-      r();
-    }
-  };
+  const wake = createEventMailbox<void>();
+  const onAbort = () => wake.close();
+  signal?.addEventListener("abort", onAbort, { once: true });
 
-  const unlisten = await subscribe(triggerWake);
+  const unlisten = await subscribe(() => wake.push(undefined));
   try {
     let skipInitialCheck = false;
     if (onSubscribed) {
@@ -330,9 +323,9 @@ export async function runWatchLoop<TResult>(params: {
     for (;;) {
       assertAvailable();
       throwIfAborted(signal);
-      const seenWakeSeq = wakeSeq;
 
-      if (skipInitialCheck && seenWakeSeq === 0) {
+      const pending = wake.drainNow();
+      if (skipInitialCheck && pending.length === 0) {
         skipInitialCheck = false;
       } else {
         skipInitialCheck = false;
@@ -342,42 +335,14 @@ export async function runWatchLoop<TResult>(params: {
         }
       }
 
-      if (wakeSeq !== seenWakeSeq) {
-        continue;
+      const wait = await wake.wait({ fallbackMs: pollMs, unref: false });
+      if (wait.kind === "closed") {
+        throwIfAborted(signal);
       }
-
-      await new Promise<void>((resolve, reject) => {
-        const pollTimer = setTimeout(() => {
-          cleanup();
-          resolve();
-        }, pollMs);
-
-        const onAbort = () => {
-          cleanup();
-          reject(
-            signal?.reason ??
-              new DOMException("The operation was aborted.", "AbortError"),
-          );
-        };
-
-        const cleanup = () => {
-          clearTimeout(pollTimer);
-          signal?.removeEventListener("abort", onAbort);
-          if (wakeResolve === onNotify) {
-            wakeResolve = null;
-          }
-        };
-
-        const onNotify = () => {
-          cleanup();
-          resolve();
-        };
-
-        wakeResolve = onNotify;
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
+    wake.close();
     await unlisten();
   }
 }

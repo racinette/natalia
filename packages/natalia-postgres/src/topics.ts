@@ -17,7 +17,8 @@ import {
 } from "natalia/driver";
 import { decodeJsonbValue, toDate } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run } from "./kysely";
+import { faultJsonb, notify, now, run } from "./kysely";
+import { sanitizePgTextOrNull } from "./pg-storable";
 import {
   compilePredicate,
   type TableColumnMap,
@@ -57,9 +58,9 @@ function topicAttemptEndingColumns(ending: TopicAttemptEnding) {
     ended_at: now,
     ...(ending.status === "failed"
       ? {
-          error_type: ending.errorType,
-          error_message: ending.message,
-          error_details: jsonb(ending.details),
+          error_type: sanitizePgTextOrNull(ending.errorType),
+          error_message: sanitizePgTextOrNull(ending.message),
+          error_details: faultJsonb(ending.details),
         }
       : {}),
     interruption: ending.status === "interrupted" ? ending.interruption : null,

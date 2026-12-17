@@ -12,6 +12,7 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import {
+  faultJsonb,
   jsonb,
   notify,
   now,
@@ -697,7 +698,7 @@ export function requestMethods<TRaw>(
             : now,
           ...(manual && {
             manual_at: eb.fn.coalesce("manual_at", now),
-            escalation: jsonb(input.escalation),
+            escalation: faultJsonb(input.escalation),
           }),
         }))
         .where("id", "=", input.requestId)

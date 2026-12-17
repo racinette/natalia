@@ -2,12 +2,11 @@ import type { ScheduleTick, TimeBoundary } from "../types";
 import { SYSTEM_CLOCK, type RuntimeClock } from "./clock";
 import { getNextCronTick } from "./cron";
 import {
+  createEventMailbox,
   DEFAULT_FALLBACK_INTERVAL_MS,
   earliestDate,
-  startDueTimer,
-} from "./due-timer";
+} from "./event-loop";
 import { validateStandardSchema } from "./standard-schema";
-import type { WorkerSession } from "./worker-session";
 import type {
   RegisteredScheduleMeta,
   RegisteredWorkflowMeta,
@@ -15,6 +14,7 @@ import type {
   StorageSchemaCatalog,
   WorkflowStartRecordInput,
 } from "./storage-backend";
+import type { WorkerSession } from "./worker-session";
 
 function resolveTimeBoundaryFromAnchor(
   boundary: TimeBoundary | undefined,
@@ -115,6 +115,7 @@ export function startScheduleDispatcher<TRaw>(params: {
 }): RunningScheduleDispatcher {
   const { backend, schemaCatalog, session, logger } = params;
   const clock = backend.clock ?? SYSTEM_CLOCK;
+  const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
 
   const runnableSchedules: RegisteredScheduleMeta[] = [];
   for (const s of schemaCatalog.schedulesByName.values()) {
@@ -123,220 +124,197 @@ export function startScheduleDispatcher<TRaw>(params: {
     }
   }
 
-  let stopped = false;
-  let pumpBusy = false;
-  let pumpQueued = false;
-  let activePumpPromise: Promise<void> = Promise.resolve();
+  if (runnableSchedules.length === 0) {
+    return {
+      triggerPump: () => undefined,
+      stop: () => Promise.resolve(),
+    };
+  }
 
-  const pumpLoop = async (): Promise<void> => {
-    if (stopped || runnableSchedules.length === 0) return;
+  const mailbox = createEventMailbox<"wake">();
 
-    const executorId = (await session.acquire()).workerId;
-    let anyCatchupRemaining = false;
-    let anyTickCompleted = false;
-    const claimLimit = 10;
-    // Ticks become due by time alone: wake when the next one does. Read
-    // before claiming, so a tick coming due during the claim is not missed.
-    const dues = await Promise.all(
-      runnableSchedules.map((schedMeta) =>
-        backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
-      ),
-    );
+  const runLoop = async (): Promise<void> => {
+    const unlisteners: (() => Promise<void>)[] = [];
 
-    for (const schedMeta of runnableSchedules) {
-      if (stopped) return;
-      const targetWfMeta = schemaCatalog.workflowsByName.get(
-        schedMeta.workflowName,
-      );
-      if (!targetWfMeta || !schedMeta.start) continue;
-
-      const claimed = await backend.claimDueSchedules(
-        schedMeta.name,
-        executorId,
-        claimLimit,
-      );
-      if (claimed.length === 0) continue;
-      if (claimed.length >= claimLimit) {
-        anyCatchupRemaining = true;
+    try {
+      for (const schedMeta of runnableSchedules) {
+        if (mailbox.closed) return;
+        const unlisten = await backend
+          .subscribeScheduleNotify(schedMeta.name, () => mailbox.push("wake"))
+          .catch(() => null);
+        if (unlisten) unlisteners.push(unlisten);
       }
 
-      if (stopped) {
-        await Promise.all(
-          claimed.map((task) =>
-            backend
-              .releaseScheduleLease(schedMeta.name, task.id, executorId)
-              .catch(() => undefined),
-          ),
-        );
-        return;
-      }
+      while (!mailbox.closed) {
+        mailbox.drainNow();
 
-      await Promise.all(
-        claimed.map(async (task) => {
-          if (stopped) {
-            await backend
-              .releaseScheduleLease(schedMeta.name, task.id, executorId)
-              .catch(() => undefined);
-            return;
-          }
+        let nextDue: Date | null = null;
+        let catchupRemaining = false;
 
-          try {
-            const decodedParams = schedMeta.paramsSchema
-              ? await validateStandardSchema(
-                  schedMeta.paramsSchema,
-                  task.params,
-                  `${schedMeta.name}.params`,
-                )
-              : task.params;
+        try {
+          const executorId = (await session.acquire()).workerId;
+          let anyTickCompleted = false;
+          const claimLimit = 10;
 
-            const decodedMetadata = schedMeta.metadataSchema
-              ? await validateStandardSchema(
-                  schedMeta.metadataSchema,
-                  task.metadata,
-                  `${schedMeta.name}.metadata`,
-                )
-              : task.metadata;
+          // Read before claiming so ticks coming due during the claim are not missed.
+          const dues = await Promise.all(
+            runnableSchedules.map((schedMeta) =>
+              backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
+            ),
+          );
 
-            const nextScheduledAt = getNextCronTick(
-              task.expression,
-              task.timezone,
-              task.scheduledAt,
+          for (const schedMeta of runnableSchedules) {
+            if (mailbox.closed) break;
+            const targetWfMeta = schemaCatalog.workflowsByName.get(
+              schedMeta.workflowName,
             );
-            const secondsUntilNext =
-              (nextScheduledAt.getTime() - task.scheduledAt.getTime()) / 1000;
+            if (!targetWfMeta || !schedMeta.start) continue;
 
-            const tick: ScheduleTick = {
-              scheduledAt: task.scheduledAt,
-              nextScheduledAt,
-              secondsUntilNext,
-              index: task.tickIndex,
-            };
-
-            const startPayload = schedMeta.start!({
-              tick,
-              params: decodedParams,
-              metadata: decodedMetadata,
-            });
-
-            const targetWorkflowStart = await buildTargetWorkflowStartInput(
-              clock,
-              targetWfMeta,
-              startPayload,
+            const claimed = await backend.claimDueSchedules(
+              schedMeta.name,
+              executorId,
+              claimLimit,
             );
-
-            await backend.completeScheduleTick({
-              scheduleName: schedMeta.name,
-              scheduleId: task.id,
-              workerId: executorId,
-              scheduledAt: task.scheduledAt,
-              nextScheduledAt,
-              targetWorkflowStart,
-            });
-            anyTickCompleted = true;
-
-            if (nextScheduledAt.getTime() <= clock.now()) {
-              anyCatchupRemaining = true;
+            if (claimed.length === 0) continue;
+            if (claimed.length >= claimLimit) {
+              catchupRemaining = true;
             }
-          } catch (err) {
-            logger?.error(`Schedule "${schedMeta.name}" tick failed`, {
-              scheduleId: task.id,
-              idempotencyKey: task.idempotencyKey,
-              error: err,
-            });
-            await backend
-              .releaseScheduleLease(schedMeta.name, task.id, executorId)
-              .catch(() => undefined);
+
+            if (mailbox.closed) {
+              await Promise.all(
+                claimed.map((task) =>
+                  backend
+                    .releaseScheduleLease(schedMeta.name, task.id, executorId)
+                    .catch(() => undefined),
+                ),
+              );
+              break;
+            }
+
+            await Promise.all(
+              claimed.map(async (task) => {
+                if (mailbox.closed) {
+                  await backend
+                    .releaseScheduleLease(schedMeta.name, task.id, executorId)
+                    .catch(() => undefined);
+                  return;
+                }
+
+                try {
+                  const decodedParams = schedMeta.paramsSchema
+                    ? await validateStandardSchema(
+                        schedMeta.paramsSchema,
+                        task.params,
+                        `${schedMeta.name}.params`,
+                      )
+                    : task.params;
+
+                  const decodedMetadata = schedMeta.metadataSchema
+                    ? await validateStandardSchema(
+                        schedMeta.metadataSchema,
+                        task.metadata,
+                        `${schedMeta.name}.metadata`,
+                      )
+                    : task.metadata;
+
+                  const nextScheduledAt = getNextCronTick(
+                    task.expression,
+                    task.timezone,
+                    task.scheduledAt,
+                  );
+                  const secondsUntilNext =
+                    (nextScheduledAt.getTime() - task.scheduledAt.getTime()) /
+                    1000;
+
+                  const tick: ScheduleTick = {
+                    scheduledAt: task.scheduledAt,
+                    nextScheduledAt,
+                    secondsUntilNext,
+                    index: task.tickIndex,
+                  };
+
+                  const startPayload = schedMeta.start!({
+                    tick,
+                    params: decodedParams,
+                    metadata: decodedMetadata,
+                  });
+
+                  const targetWorkflowStart = await buildTargetWorkflowStartInput(
+                    clock,
+                    targetWfMeta,
+                    startPayload,
+                  );
+
+                  await backend.completeScheduleTick({
+                    scheduleName: schedMeta.name,
+                    scheduleId: task.id,
+                    workerId: executorId,
+                    scheduledAt: task.scheduledAt,
+                    nextScheduledAt,
+                    targetWorkflowStart,
+                  });
+                  anyTickCompleted = true;
+
+                  if (nextScheduledAt.getTime() <= clock.now()) {
+                    catchupRemaining = true;
+                  }
+                } catch (err) {
+                  logger?.error(`Schedule "${schedMeta.name}" tick failed`, {
+                    scheduleId: task.id,
+                    idempotencyKey: task.idempotencyKey,
+                    error: err,
+                  });
+                  await backend
+                    .releaseScheduleLease(schedMeta.name, task.id, executorId)
+                    .catch(() => undefined);
+                }
+              }),
+            );
           }
-        }),
-      );
-    }
 
-    if (anyCatchupRemaining && !stopped) {
-      pumpQueued = true;
-    }
+          if (mailbox.closed) break;
+          if (catchupRemaining) continue;
 
-    if (stopped) return;
-    // Completing a tick wrote the schedule's next one: read again for it.
-    if (anyTickCompleted) {
-      const nextTicks = await Promise.all(
-        runnableSchedules.map((schedMeta) =>
-          backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
-        ),
-      );
-      dueTimer?.arm(earliestDate([...dues, ...nextTicks]));
-    } else {
-      dueTimer?.arm(earliestDate(dues));
-    }
-  };
-
-  const triggerPump = () => {
-    if (stopped || runnableSchedules.length === 0) return;
-    if (pumpBusy) {
-      pumpQueued = true;
-      return;
-    }
-    pumpBusy = true;
-    activePumpPromise = pumpLoop()
-      .catch((err) => {
-        if (!stopped) {
-          logger?.error("Schedule dispatcher pump failed", { error: err });
+          // Completing a tick wrote the schedule's next one: read again for it.
+          if (anyTickCompleted) {
+            const nextTicks = await Promise.all(
+              runnableSchedules.map((schedMeta) =>
+                backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
+              ),
+            );
+            nextDue = earliestDate([...dues, ...nextTicks]);
+          } else {
+            nextDue = earliestDate(dues);
+          }
+        } catch (err) {
+          if (!mailbox.closed) {
+            logger?.error("Schedule dispatcher pump failed", { error: err });
+          }
         }
-      })
-      .finally(() => {
-        pumpBusy = false;
-        if (pumpQueued && !stopped) {
-          pumpQueued = false;
-          triggerPump();
-        }
-      });
-  };
 
-  const unlisteners: (() => Promise<void>)[] = [];
-  const initPromise = (async () => {
-    if (stopped || runnableSchedules.length === 0) return;
-    for (const schedMeta of runnableSchedules) {
-      if (stopped) return;
-      try {
-        unlisteners.push(
-          await backend.subscribeScheduleNotify(schedMeta.name, () => {
-            triggerPump();
-          }),
-        );
-      } catch {
-        // Fallback polling remains active.
-      }
-    }
-  })();
+        if (mailbox.closed) break;
 
-  const dueTimer =
-    runnableSchedules.length > 0
-      ? startDueTimer({
+        const wait = await mailbox.wait({
+          until: nextDue,
+          fallbackMs,
           clock,
-          fallbackIntervalMs: params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS,
-          onWake: () => triggerPump(),
-        })
-      : null;
-
-  triggerPump();
-
-  let stopPromise: Promise<void> | null = null;
-  const stop = (): Promise<void> => {
-    if (stopPromise) return stopPromise;
-    stopped = true;
-    dueTimer?.stop();
-
-    stopPromise = (async () => {
-      await initPromise;
-      for (const u of unlisteners.splice(0, unlisteners.length)) {
-        await u().catch(() => undefined);
+        });
+        if (wait.kind === "closed") break;
       }
-      await activePumpPromise.catch(() => undefined);
-    })();
-    return stopPromise;
+    } finally {
+      for (const unlisten of unlisteners) {
+        await unlisten().catch(() => undefined);
+      }
+    }
   };
+
+  const loopPromise = runLoop();
 
   return {
-    triggerPump,
-    stop,
+    triggerPump: () => mailbox.push("wake"),
+    stop: () => {
+      mailbox.close();
+      return loopPromise;
+    },
   };
 }

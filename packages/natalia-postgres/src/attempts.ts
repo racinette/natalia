@@ -7,7 +7,8 @@ import type {
 } from "natalia";
 import type { AttemptEnding } from "natalia/driver";
 import { decodeJsonbValue, toDate, toDateOrNull } from "./codec";
-import { jsonb, now } from "./kysely";
+import { faultJsonb, now } from "./kysely";
+import { sanitizePgTextOrNull } from "./pg-storable";
 import type { TableColumnMap } from "./predicate-compiler";
 
 /**
@@ -34,9 +35,9 @@ export function attemptEndingColumns(ending: StoredAttemptEnding) {
     ...(ending.status === "failed"
       ? {
           code: ending.code,
-          message: ending.message,
-          error_type: ending.errorType,
-          details: jsonb(ending.details),
+          message: sanitizePgTextOrNull(ending.message),
+          error_type: sanitizePgTextOrNull(ending.errorType),
+          details: faultJsonb(ending.details),
         }
       : {}),
     interruption: ending.status === "interrupted" ? ending.interruption : null,

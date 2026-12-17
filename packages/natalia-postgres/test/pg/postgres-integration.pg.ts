@@ -13,8 +13,11 @@ import {
   defineTopic,
   defineWorkflow,
 } from "natalia";
-import { createPostgresDriver } from "../../src";
-import { TableNaming } from "../../src";
+import {
+  TableNaming,
+  UnstorableValueError,
+  createPostgresDriver,
+} from "../../src";
 import { workerLockNamespace } from "../../src/workers";
 
 const naming = new TableNaming();
@@ -730,6 +733,81 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         SchemaNotProvisionedError,
       );
     } finally {
+      await driver.close();
+      await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+      await pool.end();
+    }
+  });
+
+  it("7. Rejects U+0000 in user payloads with UnstorableValueError and sanitizes U+0000 in persisted faults", async () => {
+    const schemaName = uniqueSchema("nul");
+    const pool = new Pool({ connectionString: CONNECTION_STRING });
+    const failingStep = defineStep({
+      name: "pg-nul-step",
+      args: z.undefined(),
+      result: z.string(),
+      async execute() {
+        throw new Error("step\u0000err");
+      },
+    });
+    const wf = defineWorkflow({
+      name: "pg-nul-wf",
+      args: z.object({ id: z.string(), text: z.string() }),
+      metadata: z.undefined(),
+      result: z.string(),
+      identity: {
+        schema: z.object({ id: z.string() }),
+        deriveIdentity: ({ args }) => ({ id: args.id }),
+        deriveIdempotencyKey: ({ id }) => `pg-nul:${id}`,
+      },
+      steps: { failingStep },
+      async execute(ctx) {
+        const outcome = await ctx.steps.failingStep(undefined, {
+          timeout: { maxAttempts: 1 },
+        });
+        if (outcome.ok) return outcome.result;
+        throw new Error("halt\u0000msg");
+      },
+    });
+    const driver = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const engine = new WorkflowEngine({
+      driver,
+      workflows: { wf },
+      gcIntervalSeconds: null,
+      polling: { fallbackIntervalMs: 60_000 },
+    });
+    await engine.start();
+    try {
+      await assert.rejects(
+        engine.workflows.wf.start(
+          { id: "bad", text: "a\u0000b" },
+          { metadata: undefined },
+        ),
+        UnstorableValueError,
+      );
+
+      const { handle } = await engine.workflows.wf.start(
+        { id: "halt", text: "clean" },
+        { metadata: undefined },
+      );
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        const row = await handle.fetchRow({ fields: { status: true } });
+        if (row?.status === "halted") break;
+        if (Date.now() > deadline) {
+          assert.fail(`expected halted, got ${row?.status}`);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const halts = await handle.halts.find({
+        fields: { errorType: true, errorMessage: true },
+      });
+      assert.deepEqual(
+        halts.map((h) => h.row),
+        [{ errorType: "Error", errorMessage: "halt\uFFFDmsg" }],
+      );
+    } finally {
+      await engine.shutdown();
       await driver.close();
       await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
       await pool.end();

@@ -12,7 +12,6 @@ import {
   type SagaEntry,
 } from "../saga-helpers";
 import { validateStandardSchema } from "../standard-schema";
-import { storableDetails, storableText } from "../storable";
 import type { ScopeContextEnv } from "./runtime-state";
 import {
   parseStepBoundary,
@@ -511,6 +510,9 @@ export function buildStepsAccessors<TRaw>(
                   ? { ok: true as const, result: decodedResult }
                   : decodedResult;
               } catch (stepErr) {
+                if (runtime.getFatalCommitError() !== null) {
+                  throw stepErr;
+                }
                 if (cancelledByScope || entryAbort.signal.aborted) {
                   return { ok: false as const, status: "cancelled" as const };
                 }
@@ -534,21 +536,18 @@ export function buildStepsAccessors<TRaw>(
                   readonly name?: string;
                   readonly message?: string;
                 };
-                const errType = storableText(
+                const errType =
                   asAttemptErr.name === "AttemptError"
                     ? (asAttemptErr.type ?? "AttemptError")
-                    : (asAttemptErr.name ?? "Error"),
-                );
-                const errMsg = storableText(
+                    : (asAttemptErr.name ?? "Error");
+                const errMsg =
                   typeof asAttemptErr.message === "string"
                     ? asAttemptErr.message
-                    : String(stepErr),
-                );
-                const errDetails = storableDetails(
+                    : String(stepErr);
+                const errDetails =
                   asAttemptErr.name === "AttemptError"
                     ? asAttemptErr.details
-                    : undefined,
-                );
+                    : undefined;
 
                 runtime.endOpenStepAttempt(
                   opKey,

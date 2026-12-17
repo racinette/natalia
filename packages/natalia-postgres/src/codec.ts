@@ -1,14 +1,25 @@
 /** Encoding and decoding of values at the SQL boundary. */
 
-import { assertStorableJson } from "natalia/driver";
+import {
+  assertPgStorableJson,
+  sanitizePgJsonb,
+} from "./pg-storable";
 
 export function encodeJsonbParam(value: unknown): string | null {
   if (value === undefined) {
     return null;
   }
   const encoded = JSON.stringify(value);
-  assertStorableJson(encoded, "A stored value");
+  assertPgStorableJson(encoded, "A stored value");
   return encoded;
+}
+
+/** Encode a fault/error JSONB payload, replacing any U+0000 with U+FFFD. */
+export function encodeFaultJsonbParam(value: unknown): string | null {
+  if (value === undefined) {
+    return null;
+  }
+  return JSON.stringify(sanitizePgJsonb(value));
 }
 
 export function decodeJsonbValue(rawVal: unknown, isSqlNull: boolean): unknown {

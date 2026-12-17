@@ -237,7 +237,7 @@ type WorkflowInterfaceReturn<
 
 function assertWorkflowHeaderExtendHasNoLockedKeys(extension: object): void {
   for (const k of WORKFLOW_HEADER_LOCKED_IN_EXTEND) {
-    if (Object.prototype.hasOwnProperty.call(extension, k)) {
+    if (Object.hasOwn(extension, k)) {
       throw new Error(
         `defineWorkflowHeader(...).extend() must not receive header field "${k}" — it is fixed on the header.`,
       );

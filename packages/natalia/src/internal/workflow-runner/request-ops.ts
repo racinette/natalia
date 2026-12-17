@@ -3,7 +3,7 @@ import type {
   RequestCancellationReason,
   TimeBoundary,
 } from "../../types";
-import type { ClockTimerHandle } from "../clock";
+import { createEventMailbox, earliestDate } from "../event-loop";
 import { deriveDeterministicRequestId, type SagaEntry } from "../saga-helpers";
 import { validateStandardSchema } from "../standard-schema";
 import type { ScopeContextEnv } from "./runtime-state";
@@ -234,22 +234,24 @@ export function buildRequestsAccessors<TRaw>(
                 : decodedResp;
             };
 
-            let wakeResolve: (() => void) | null = null;
-            // Counts settlement notifications, so one arriving between a
-            // read and the wait that follows it is not lost.
-            let wakeSeq = 0;
-            const triggerWake = () => {
-              wakeSeq += 1;
-              if (wakeResolve) {
-                const r = wakeResolve;
-                wakeResolve = null;
-                r();
-              }
-            };
+            const wake = createEventMailbox<"settled" | "abort" | "sigterm">();
+            const combined = scopeAbortSignal
+              ? AbortSignal.any([
+                  abortSignal,
+                  scopeAbortSignal,
+                  entryAbort.signal,
+                ])
+              : AbortSignal.any([abortSignal, entryAbort.signal]);
+            const onAbort = () => wake.push("abort");
+            const onSigterm = () => wake.push("sigterm");
+            combined.addEventListener("abort", onAbort, { once: true });
+            sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
 
             const subscribeSettlement = () =>
               backend.subscribeRequestSettlement(reqDef.name, (settledId) => {
-                if (!settledId || settledId === requestId) triggerWake();
+                if (!settledId || settledId === requestId) {
+                  wake.push("settled");
+                }
               });
 
             // On fresh dispatch, subscribe before upserting so we can reuse
@@ -289,8 +291,8 @@ export function buildRequestsAccessors<TRaw>(
                 }
                 await runtime.checkDeadlineOrAbort(scopeAbortSignal);
 
-                const seenWakeSeq = wakeSeq;
-                if (skipInitialFetch && seenWakeSeq === 0) {
+                const pending = wake.drainNow();
+                if (skipInitialFetch && !pending.includes("settled")) {
                   skipInitialFetch = false;
                 } else {
                   skipInitialFetch = false;
@@ -382,71 +384,38 @@ export function buildRequestsAccessors<TRaw>(
                   });
                 }
 
-                const now = clock.now();
-                const pollStopMs = clock.isVirtual
-                  ? Number.POSITIVE_INFINITY
-                  : now + Math.max(20, fallbackIntervalMs);
-                const stopMs = Math.min(
-                  deadlineMs ?? Number.POSITIVE_INFINITY,
-                  adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY,
-                  pollStopMs,
-                );
-                const waitMs =
-                  stopMs === Number.POSITIVE_INFINITY
-                    ? Number.POSITIVE_INFINITY
-                    : Math.max(0, stopMs - now);
+                if (combined.aborted) {
+                  if (cancelledByScope || entryAbort.signal.aborted) continue;
+                  throw new WorkflowYieldSignal("fenced_or_aborted");
+                }
+                if (sigtermSignal?.aborted) {
+                  throw new WorkflowSigtermSignal();
+                }
 
-                if (wakeSeq !== seenWakeSeq) continue;
-                await new Promise<void>((resolve, reject) => {
-                  const combined = scopeAbortSignal
-                    ? AbortSignal.any([
-                        abortSignal,
-                        scopeAbortSignal,
-                        entryAbort.signal,
-                      ])
-                    : AbortSignal.any([abortSignal, entryAbort.signal]);
-
-                  const cleanup = () => {
-                    timer?.cancel();
-                    combined.removeEventListener("abort", onAbort);
-                    sigtermSignal?.removeEventListener("abort", onSigterm);
-                    if (wakeResolve === onNotify) wakeResolve = null;
-                  };
-                  const onNotify = () => {
-                    cleanup();
-                    resolve();
-                  };
-                  const onAbort = () => {
-                    cleanup();
-                    if (cancelledByScope || entryAbort.signal.aborted) {
-                      resolve();
-                    } else {
-                      reject(new WorkflowYieldSignal("fenced_or_aborted"));
-                    }
-                  };
-                  const onSigterm = () => {
-                    cleanup();
-                    reject(new WorkflowSigtermSignal());
-                  };
-                  const timer: ClockTimerHandle | null =
-                    waitMs === Number.POSITIVE_INFINITY
-                      ? null
-                      : clock.setTimeout(() => {
-                          cleanup();
-                          resolve();
-                        }, waitMs);
-
-                  wakeResolve = onNotify;
-                  combined.addEventListener("abort", onAbort, { once: true });
-                  sigtermSignal?.addEventListener("abort", onSigterm, {
-                    once: true,
-                  });
-                  // An abort that came before the listeners were added fires no event.
-                  if (combined.aborted) onAbort();
-                  else if (sigtermSignal?.aborted) onSigterm();
+                const waitUntil = earliestDate([
+                  deadlineMs !== null ? new Date(deadlineMs) : null,
+                  adapter.deadlineAt ?? null,
+                ]);
+                const wait = await wake.wait({
+                  until: waitUntil,
+                  fallbackMs: Math.max(20, fallbackIntervalMs),
+                  clock,
+                  unref: false,
                 });
+                if (wait.kind === "events") {
+                  if (wait.events.includes("abort")) {
+                    if (cancelledByScope || entryAbort.signal.aborted) continue;
+                    throw new WorkflowYieldSignal("fenced_or_aborted");
+                  }
+                  if (wait.events.includes("sigterm")) {
+                    throw new WorkflowSigtermSignal();
+                  }
+                }
               }
             } finally {
+              combined.removeEventListener("abort", onAbort);
+              sigtermSignal?.removeEventListener("abort", onSigterm);
+              wake.close();
               if (unsub) await unsub();
             }
           });

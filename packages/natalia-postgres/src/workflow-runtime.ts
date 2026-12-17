@@ -15,6 +15,7 @@ import type { BackendContext } from "./context";
 import { recordPendingHalt } from "./halts";
 import {
   anyOf,
+  faultJsonb,
   jsonb,
   notify,
   now,
@@ -689,7 +690,7 @@ export function workflowRuntimeMethods<TRaw>(
                           "boolean",
                         )
                         .as("result_defined"),
-                      jsonb(input.error ? input.error : undefined).as("error"),
+                      faultJsonb(input.error ? input.error : undefined).as("error"),
                       eb
                         .cast<string | null>(
                           eb.val(input.terminationReason ?? null),

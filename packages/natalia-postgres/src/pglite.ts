@@ -7,6 +7,7 @@ import {
 import { createSqlStorageDriver } from "./postgres-backend";
 import type { TableNameOverrides } from "./table-names";
 
+export { UnstorableValueError } from "./pg-storable";
 export {
   InvalidTableNameError,
   TableNaming,

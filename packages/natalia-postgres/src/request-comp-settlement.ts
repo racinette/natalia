@@ -8,7 +8,7 @@ import type { RequestCompStateSnapshot } from "natalia/driver";
 import { ATTEMPT_ROW_COLUMNS, attemptEndingColumns } from "./attempts";
 import { decodeSettledResult } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, timestampOrNull } from "./kysely";
+import { faultJsonb, jsonb, notify, now, run, timestampOrNull } from "./kysely";
 import {
   compLookupKey,
   lockLiveComp,
@@ -236,7 +236,7 @@ async function escalateComp<TRaw>(
         status: "manual",
         lease_owner: null,
         manual_at: eb.fn.coalesce("manual_at", now),
-        escalation: jsonb(escalation),
+        escalation: faultJsonb(escalation),
       }))
       .where("id", "=", compId)
       .where("status", "!=", "manual")

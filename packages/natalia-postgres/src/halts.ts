@@ -7,7 +7,8 @@ import {
   type FieldSelection,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, now, run } from "./kysely";
+import { faultJsonb, now, run } from "./kysely";
+import { sanitizePgTextOrNull } from "./pg-storable";
 import { compilePredicate, type TableColumnMap } from "./predicate-compiler";
 import { workflowDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
@@ -38,10 +39,10 @@ export async function recordPendingHalt<TRaw>(
   const db = workflowDb(ctx, definitionName);
   const latest = {
     after_step_id: afterStepId,
-    error_type: error.errorType,
-    error_message: error.errorMessage,
-    error_stacktrace: error.errorStacktrace,
-    error_details: jsonb(error.errorDetails),
+    error_type: sanitizePgTextOrNull(error.errorType),
+    error_message: sanitizePgTextOrNull(error.errorMessage),
+    error_stacktrace: sanitizePgTextOrNull(error.errorStacktrace),
+    error_details: faultJsonb(error.errorDetails),
   };
 
   const pending = db

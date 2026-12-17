@@ -1,5 +1,4 @@
 import type { StandardSchemaV1 } from "../types/standard-schema";
-import { findNul } from "./storable";
 
 /**
  * Thrown when input or stored data fails a definition's Standard Schema validation.
@@ -31,16 +30,6 @@ export class SchemaValidationError extends Error {
   }
 }
 
-/** Storage cannot hold U+0000, so a value containing it fails validation. */
-function rejectNul(value: unknown, context: string): void {
-  const path = findNul(value);
-  if (path !== null) {
-    throw new SchemaValidationError(context, [
-      { message: "contains U+0000 (NUL), which storage cannot hold", path },
-    ]);
-  }
-}
-
 /**
  * Validate a value against a Standard Schema v1 contract (supporting both
  * synchronous and asynchronous validators).
@@ -50,7 +39,6 @@ export async function validateStandardSchema<TSchema extends StandardSchemaV1>(
   value: unknown,
   context: string,
 ): Promise<StandardSchemaV1.InferOutput<TSchema>> {
-  rejectNul(value, context);
   const result = await schema["~standard"].validate(value);
   if (result.issues) {
     throw new SchemaValidationError(context, result.issues);
@@ -67,7 +55,6 @@ export function validateStandardSchemaSync<TSchema extends StandardSchemaV1>(
   value: unknown,
   context: string,
 ): StandardSchemaV1.InferOutput<TSchema> {
-  rejectNul(value, context);
   const maybePromise = schema["~standard"].validate(value);
   if (maybePromise instanceof Promise) {
     throw new TypeError(

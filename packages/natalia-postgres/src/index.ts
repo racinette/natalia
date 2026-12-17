@@ -5,6 +5,7 @@ import { createSqlStorageDriver } from "./postgres-backend";
 import type { TableNameOverrides } from "./table-names";
 
 export { CommitOutcomeUnknownError } from "./pg-transport";
+export { UnstorableValueError } from "./pg-storable";
 export {
   InvalidTableNameError,
   TableNaming,

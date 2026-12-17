@@ -378,4 +378,49 @@ describe("In-memory driver", () => {
       await driver.close();
     }
   });
+
+  it("round-trips strings containing U+0000 without imposing PostgreSQL text restrictions", async () => {
+    const echo = defineStep({
+      name: "echo",
+      args: z.string(),
+      result: z.string(),
+      async execute(ctx) {
+        return ctx.args;
+      },
+    });
+    const wf = defineWorkflow({
+      name: "mem-nul-roundtrip",
+      args: z.object({ id: z.string(), value: z.string() }),
+      metadata: z.undefined(),
+      result: z.string(),
+      identity: {
+        schema: z.object({ id: z.string() }),
+        deriveIdentity: ({ args }) => ({ id: args.id }),
+        deriveIdempotencyKey: ({ id }) => `mem-nul:${id}`,
+      },
+      steps: { echo },
+      async execute(ctx) {
+        return ctx.steps.echo(ctx.args.value);
+      },
+    });
+
+    const driver = createMemoryDriver();
+    const engine = new WorkflowEngine({
+      driver,
+      workflows: { wf },
+      gcIntervalSeconds: null,
+      polling: { fallbackIntervalMs: 60_000 },
+    });
+    await engine.start();
+    try {
+      const res = await engine.workflows.wf.execute(
+        { id: "1", value: "a\u0000b" },
+        { metadata: undefined },
+      );
+      assert.deepEqual(res, { ok: true, status: "completed", data: "a\u0000b" });
+    } finally {
+      await engine.shutdown();
+      await driver.close();
+    }
+  });
 });

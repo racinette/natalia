@@ -15,7 +15,7 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import { recordPendingHalt } from "./halts";
-import { jsonb, notify, now, run, timestamptz } from "./kysely";
+import { faultJsonb, jsonb, notify, now, run, timestamptz } from "./kysely";
 import { eventColumns, eventRows } from "./outbound-commands";
 import { workflowDb, type WorkflowTables } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
@@ -449,7 +449,7 @@ export function childWorkflowRuntimeMethods<TRaw>(
                   status: input.status,
                   result: jsonb(input.result),
                   result_defined: Boolean(input.resultDefined),
-                  error: jsonb(input.error ? input.error : undefined),
+                  error: faultJsonb(input.error ? input.error : undefined),
                   termination_reason: input.terminationReason ?? null,
                   attributes: jsonb(input.attributes),
                   events: jsonb(input.events),

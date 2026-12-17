@@ -11,6 +11,7 @@ import type {
 } from "natalia/driver";
 import type { BackendContext } from "./context";
 import {
+  faultJsonb,
   jsonb,
   notify,
   now,
@@ -19,6 +20,7 @@ import {
   secondsFromNow,
   timestamptz,
 } from "./kysely";
+import { sanitizePgJsonb } from "./pg-storable";
 import {
   queueDb,
   topicDb,
@@ -89,7 +91,10 @@ export async function insertWorkflowEvents<TRaw>(
         seq: ev.seq,
         kind: ev.kind,
         slot: ev.slot ?? null,
-        payload: jsonb(ev.payload),
+        payload:
+          ev.kind === "step_attempt_ended"
+            ? faultJsonb(ev.payload)
+            : jsonb(ev.payload),
       })),
     ),
   );
@@ -107,7 +112,12 @@ export function eventRows(newEvents: readonly WorkflowNewEventInput[]) {
       kind: ev.kind,
       slot: ev.slot ?? null,
       // An undefined payload is left out, and reads back as SQL NULL.
-      payload: ev.payload,
+      // Sanitize `step_attempt_ended` fault payloads so thrown error text
+      // containing U+0000 never fails persistence.
+      payload:
+        ev.kind === "step_attempt_ended"
+          ? sanitizePgJsonb(ev.payload)
+          : ev.payload,
     })),
   )})`.as("e");
 }
