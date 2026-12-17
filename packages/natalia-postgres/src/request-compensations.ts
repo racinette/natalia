@@ -1,56 +1,50 @@
-import { sql, type Kysely, type RawBuilder } from "kysely";
-import type {
-  RequestCompensationInstanceId,
-  RequestCompensationRow,
-  RequestCompensationStatus,
-  RequestCompensationTerminalStatus,
-  RequestEscalation,
-} from "natalia";
+import { sql } from "kysely";
 import {
   RETRY_LIMIT_ESCALATION,
   type ClaimedRequestCompTask,
-  type RequestCompStateSnapshot,
   type StorageBackend,
 } from "natalia/driver";
-import {
-  ATTEMPT_ROW_COLUMNS,
-  attemptEndingColumns,
-  type StoredAttemptEnding,
-} from "./attempts";
-import {
-  decodeJsonbValue,
-  decodeSettledResult,
-  pickProjected,
-  toDate,
-  toDateOrNull,
-} from "./codec";
+import { attemptEndingColumns } from "./attempts";
+import { decodeJsonbValue, toDate } from "./codec";
 import type { BackendContext } from "./context";
-import { jsonb, notify, now, run, timestampOrNull, timestamptz } from "./kysely";
 import {
-  compilePredicate,
-  compileSort,
-  selectLiveArchiveBranch,
-  type TableBranchSelection,
-  type TableColumnMap,
-} from "./predicate-compiler";
+  jsonb,
+  notify,
+  now,
+  queryBuilder,
+  run,
+  timestampOrNull,
+  timestamptz,
+} from "./kysely";
 import {
-  isNull,
-  limitsReached,
-  operatorEscalation,
-  wakeOwningWorkflowForRequest,
-  type SubqueryRow,
-} from "./requests";
+  actOnComp,
+  applyCompSignals,
+  applyStrandedCompSignals,
+  COMP_ARCHIVE_COLUMNS,
+  COMP_ATTEMPT_ROW,
+  COMP_STATE_COLUMNS,
+  COMP_STATE_SELECT,
+  mapRequestCompStateSnapshot,
+  settledCompStatus,
+} from "./request-comp-settlement";
 import {
-  compLookupKey,
   lockHeldComp,
-  lockLiveComp,
-  queueSignal,
   takeSignals,
   type CompSignal,
-  type CompensationLookup,
 } from "./request-inbox";
-import { requestDb, type RequestTables } from "./schema";
-import type { SqlExecutor } from "./sql-transport";
+import {
+  requestCompensationQueryMethods,
+  text,
+  type RequestCompensationQueryDeps,
+} from "./request-queries";
+import { limitsReached, operatorEscalation } from "./requests";
+import { boolean } from "./request-settlement";
+import {
+  requestDb,
+  type RequestTables,
+  type WorkflowInboxTable,
+  type WorkflowLiveTable,
+} from "./schema";
 import { freeOfWorkers } from "./workers";
 
 type RequestCompensationMethods<TRaw> = Pick<
@@ -71,486 +65,11 @@ type RequestCompensationMethods<TRaw> = Pick<
   | "subscribeRequestCompAbort"
 >;
 
-export interface RequestCompensationDeps {
-  /** The id of the workflow `ref` names, or `null` when there is none. */
-  resolveWorkflowId(
-    exec: SqlExecutor,
-    definitionName: string,
-    ref: { readonly workflowId?: string; readonly idempotencyKey?: string },
-  ): Promise<string | null>;
-}
+export type RequestCompensationDeps = RequestCompensationQueryDeps;
 
-const REQUEST_COMP_COLUMNS: TableColumnMap = {
-  id: { kind: "scalar", column: "r.id", scalarType: "text" },
-  requestName: {
-    kind: "scalar",
-    column: "r.request_name",
-    scalarType: "text",
-  },
-  status: { kind: "scalar", column: "r.status", scalarType: "text" },
-  payload: { kind: "jsonb", column: "r.payload" },
-  result: {
-    kind: "jsonb",
-    column: "r.result",
-    unset: { definedColumn: "r.result_defined" },
-  },
-  createdAt: {
-    kind: "scalar",
-    column: "r.created_at",
-    scalarType: "timestamptz",
-  },
-  startedAt: {
-    kind: "scalar",
-    column: "r.started_at",
-    scalarType: "timestamptz",
-  },
-  completedAt: {
-    kind: "scalar",
-    column: "r.completed_at",
-    scalarType: "timestamptz",
-  },
-  manualAt: {
-    kind: "scalar",
-    column: "r.manual_at",
-    scalarType: "timestamptz",
-  },
-  skippedAt: {
-    kind: "scalar",
-    column: "r.skipped_at",
-    scalarType: "timestamptz",
-  },
-  escalation: { kind: "jsonb", column: "r.escalation", unset: "null" },
-};
-
-const REQ_COMP_LIVE_STATUSES = new Set(["pending", "running", "manual"]);
-const REQ_COMP_ARCHIVE_STATUSES = new Set(["completed", "skipped"]);
-
-const lookupKey = compLookupKey;
-
-// -----------------------------------------------------------------------------
-// Operator queries
-// -----------------------------------------------------------------------------
-
-/** Live and archived request compensations of one definition as subquery `r`. */
-function requestCompRows(
-  db: Kysely<RequestTables>,
-  requestName: string,
-  branch: TableBranchSelection,
-) {
-  const columns = [
-    "id",
-    "request_id",
-    sql<string>`${requestName}::text`.as("request_name"),
-    "workflow_id",
-    "workflow_definition",
-    "status",
-    "payload",
-    isNull("payload").as("payload_is_null"),
-    "result",
-    isNull("result").as("result_is_null"),
-    "result_defined",
-    "created_at",
-    "started_at",
-    "completed_at",
-    "manual_at",
-    "skipped_at",
-    "escalation",
-  ] as const;
-  const live = db.selectFrom("comp_live").select(columns);
-  const archive = db.selectFrom("comp_archive").select(columns);
-  if (branch === "live_only") return live.as("r");
-  if (branch === "archive_only") return archive.as("r");
-  return live.unionAll(archive).as("r");
-}
-
-function mapRequestCompRow(
-  row: SubqueryRow<ReturnType<typeof requestCompRows>>,
-  fields?: Readonly<Record<string, true | undefined>>,
-): Partial<RequestCompensationRow> {
-  const full: RequestCompensationRow = {
-    id: row.id as RequestCompensationInstanceId,
-    requestName: row.request_name,
-    status: row.status as RequestCompensationStatus,
-    payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
-    result: decodeSettledResult(
-      row.result,
-      Boolean(row.result_is_null),
-      Boolean(row.result_defined),
-    ),
-    createdAt: toDate(row.created_at),
-    startedAt: toDateOrNull(row.started_at),
-    completedAt: toDateOrNull(row.completed_at),
-    manualAt: toDateOrNull(row.manual_at),
-    skippedAt: toDateOrNull(row.skipped_at),
-    escalation: (row.escalation as RequestEscalation | null) ?? null,
-  };
-  return pickProjected(full, fields);
-}
-
-// -----------------------------------------------------------------------------
-// Runtime
-// -----------------------------------------------------------------------------
-
-const COMP_STATE_COLUMNS = [
-  "id",
-  "request_id",
-  "status",
-  "result",
-  isNull("result").as("result_is_null"),
-  "result_defined",
-] as const;
-
-function mapRequestCompStateSnapshot(row: {
-  id: string;
-  request_id: string;
-  status: string;
-  result: unknown;
-  result_is_null: boolean;
-  result_defined: boolean;
-}): RequestCompStateSnapshot {
-  return {
-    id: row.id,
-    requestId: row.request_id,
-    status: row.status as RequestCompensationStatus,
-    result: decodeSettledResult(
-      row.result,
-      Boolean(row.result_is_null),
-      Boolean(row.result_defined),
-    ),
-    resultDefined: Boolean(row.result_defined),
-  };
-}
-
-function archivedCompStatus(
-  db: Kysely<RequestTables>,
-  lookup: CompensationLookup,
-) {
-  const [column, value] = lookupKey(lookup);
-  return db
-    .selectFrom("comp_archive")
-    .select("status")
-    .where(column, "=", value)
-    .orderBy("finished_at", "desc")
-    .limit(1);
-}
-
-/**
- * Move a live compensation to the archive as completed or skipped. With
- * `runningAttempt` it moves only while it is running on that attempt.
- */
-function archiveRequestComp(
-  db: Kysely<RequestTables>,
-  lookup: CompensationLookup,
-  runningAttempt: number | null,
-  finishedAt: RawBuilder<Date>,
-  status: RequestCompensationTerminalStatus,
-  result: unknown,
-  resultDefined: boolean,
-) {
-  const [column, value] = lookupKey(lookup);
-  return db
-    .with("deleted_comp", (qb) => {
-      const deleted = qb.deleteFrom("comp_live").where(column, "=", value);
-      return (
-        runningAttempt === null
-          ? deleted
-          : deleted
-              .where("status", "=", "running")
-              .where("attempt_count", "=", runningAttempt)
-      ).returningAll();
-    })
-    .insertInto("comp_archive")
-    .columns([
-      "finished_at",
-      "id",
-      "request_id",
-      "workflow_id",
-      "workflow_definition",
-      "status",
-      "attempt_count",
-      "payload",
-      "forward_info",
-      "result",
-      "result_defined",
-      "created_at",
-      "started_at",
-      "completed_at",
-      "manual_at",
-      "skipped_at",
-      "escalation",
-    ])
-    .expression((eb) =>
-      eb
-        .selectFrom("deleted_comp")
-        .select([
-          finishedAt.as("finished_at"),
-          "id",
-          "request_id",
-          "workflow_id",
-          "workflow_definition",
-          sql<string>`${status}::text`.as("status"),
-          "attempt_count",
-          "payload",
-          "forward_info",
-          jsonb(result).as("result"),
-          sql<boolean>`${resultDefined}::boolean`.as("result_defined"),
-          "created_at",
-          "started_at",
-          timestampOrNull(status === "completed" ? finishedAt : null).as(
-            "completed_at",
-          ),
-          "manual_at",
-          timestampOrNull(status === "skipped" ? finishedAt : null).as("skipped_at"),
-          "escalation",
-        ]),
-    )
-    .returning(["id", "workflow_id", "workflow_definition"]);
-}
-
-/** The stored columns of a compensation attempt, as moved to the archive. */
-const COMP_ATTEMPT_ROW = [
-  "comp_id",
-  "request_id",
-  "manual",
-  ...ATTEMPT_ROW_COLUMNS,
-] as const;
-
-/**
- * Move a settling compensation's attempts to the archive, first ending the
- * one still running, if any, as `runningAttempt` says.
- */
-async function archiveCompAttempts(
-  exec: SqlExecutor,
-  db: Kysely<RequestTables>,
-  compId: string,
-  finishedAt: RawBuilder<Date>,
-  runningAttempt: StoredAttemptEnding,
-): Promise<void> {
-  await run(
-    exec,
-    db
-      .updateTable("comp_attempts_live")
-      .set(attemptEndingColumns(runningAttempt))
-      .where("comp_id", "=", compId)
-      .where("status", "=", "running"),
-  );
-  await run(
-    exec,
-    db
-      .with("moved", (qb) =>
-        qb
-          .deleteFrom("comp_attempts_live")
-          .where("comp_id", "=", compId)
-          .returningAll(),
-      )
-      .insertInto("comp_attempts_archive")
-      .columns(["finished_at", ...COMP_ATTEMPT_ROW])
-      .expression((eb) =>
-        eb
-          .selectFrom("moved")
-          .select([finishedAt.as("finished_at"), ...COMP_ATTEMPT_ROW]),
-      ),
-  );
-}
-
-/**
- * Archive the live compensation `compId` as skipped with `result`, ending its
- * running attempt as cancelled, tell its handler and those waiting on it, and
- * wake its workflow. Returns whether it was live.
- */
-async function skipComp<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  compId: string,
-  result: unknown,
-  resultDefined: boolean,
-): Promise<boolean> {
-  const db = requestDb(ctx, requestName);
-  const finishedAt = now;
-  const moved = await run(
-    exec,
-    archiveRequestComp(db, { compId }, null, finishedAt, "skipped", result, resultDefined),
-  );
-  const comp = moved.rows[0];
-  if (!comp) return false;
-  await archiveCompAttempts(exec, db, compId, finishedAt, {
-    status: "cancelled",
-    cancelReason: "skipped",
-  });
-  await wakeOwningWorkflowForRequest(ctx, exec, comp.workflow_definition, comp.workflow_id);
-  await notify(exec, ctx.channels.request("ntrca", requestName), compId);
-  await notify(exec, ctx.channels.request("ntrcs", requestName), compId);
-  return true;
-}
-
-/**
- * Hand the live compensation `compId` to manual handling, ending its running
- * attempt as cancelled, and tell its handler and those waiting on it. An
- * already-manual compensation keeps its first escalation.
- */
-async function escalateComp<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  compId: string,
-  escalation: RequestEscalation,
-): Promise<void> {
-  const db = requestDb(ctx, requestName);
-  const updated = await run(
-    exec,
-    db
-      .updateTable("comp_live")
-      .set((eb) => ({
-        status: "manual",
-        lease_owner: null,
-        manual_at: eb.fn.coalesce("manual_at", now),
-        escalation: jsonb(escalation),
-      }))
-      .where("id", "=", compId)
-      .where("status", "!=", "manual")
-      .returning("id"),
-  );
-  if (updated.rowCount === 0) return;
-  await run(
-    exec,
-    db
-      .updateTable("comp_attempts_live")
-      .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
-      .where("comp_id", "=", compId)
-      .where("status", "=", "running"),
-  );
-  await notify(exec, ctx.channels.request("ntrca", requestName), compId);
-  await notify(exec, ctx.channels.request("ntrcs", requestName), compId);
-}
-
-/**
- * Apply `signals` to the live compensation `compId`, locked by the caller,
- * in order. Returns whether one of them settled it.
- */
-async function applyCompSignals<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  compId: string,
-  signals: readonly CompSignal[],
-): Promise<boolean> {
-  for (const signal of signals) {
-    if (signal.kind === "escalate") {
-      await escalateComp(ctx, exec, requestName, compId, signal.escalation);
-      continue;
-    }
-    await skipComp(ctx, exec, requestName, compId, signal.result, signal.resultDefined);
-    return true;
-  }
-  return false;
-}
-
-/**
- * Take an outsider's action on a compensation: lock it, and leave the action
- * for the worker holding it, if one does (`signalled`); otherwise apply what
- * a lost holder left behind and then the action itself (`applied`).
- * Resolves `settled` when the compensation was settled already or by what was
- * left behind.
- */
-async function actOnComp<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  lookup: CompensationLookup,
-  signal: CompSignal,
-): Promise<"signalled" | "settled" | "applied"> {
-  const db = requestDb(ctx, requestName);
-  const comp = await lockLiveComp(ctx, exec, db, lookup);
-  if (!comp) return "settled";
-  if (comp.held) {
-    await queueSignal(ctx, exec, requestName, "comp", comp.id, signal);
-    return "signalled";
-  }
-  await endAbandonedCompAttempt(exec, db, comp.id);
-  const leftBehind = await takeSignals<CompSignal>(exec, db, "comp", comp.id);
-  if (await applyCompSignals(ctx, exec, requestName, comp.id, leftBehind)) {
-    return "settled";
-  }
-  await applyCompSignals(ctx, exec, requestName, comp.id, [signal]);
-  return "applied";
-}
-
-/**
- * End the attempt a lost worker left running on a compensation no registered
- * worker holds, as abandoned. Does nothing if no attempt is running.
- */
-async function endAbandonedCompAttempt(
-  exec: SqlExecutor,
-  db: Kysely<RequestTables>,
-  compId: string,
-): Promise<void> {
-  await run(
-    exec,
-    db
-      .updateTable("comp_attempts_live")
-      .set(attemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
-      .where("comp_id", "=", compId)
-      .where("status", "=", "running"),
-  );
-}
-
-/**
- * Apply what lost holders left for up to `limit` compensations no
- * registered worker holds, ending the attempts they abandoned first.
- */
-async function applyStrandedCompSignals<TRaw>(
-  ctx: BackendContext<TRaw>,
-  exec: SqlExecutor,
-  requestName: string,
-  limit: number,
-): Promise<void> {
-  const db = requestDb(ctx, requestName);
-  const stranded = await run(
-    exec,
-    db
-      .selectFrom("comp_live")
-      .select("id")
-      .where("status", "=", "running")
-      .where(freeOfWorkers(ctx, "lease_owner"))
-      .where(({ exists, selectFrom }) =>
-        exists(
-          selectFrom("inbox")
-            .select("seq")
-            .where("inbox.target", "=", "comp")
-            .whereRef("inbox.target_id", "=", "comp_live.id"),
-        ),
-      )
-      .limit(limit)
-      .forUpdate()
-      .skipLocked(),
-  );
-  for (const { id } of stranded.rows) {
-    await endAbandonedCompAttempt(exec, db, id);
-    await applyCompSignals(
-      ctx,
-      exec,
-      requestName,
-      id,
-      await takeSignals<CompSignal>(exec, db, "comp", id),
-    );
-  }
-}
-
-/** How a compensation that is no longer live settled, for an operator. */
-async function settledCompStatus(
-  exec: SqlExecutor,
-  db: Kysely<RequestTables>,
-  lookup: CompensationLookup,
-) {
-  const arch = await run(exec, archivedCompStatus(db, lookup));
-  if (arch.rows[0]) {
-    return {
-      status: "already_terminal",
-      current: arch.rows[0].status as RequestCompensationTerminalStatus,
-    } as const;
-  }
-  return { status: "not_found" } as const;
+interface CompleteCompAttemptTables extends RequestTables {
+  wf_live: WorkflowLiveTable;
+  wf_inbox: WorkflowInboxTable;
 }
 
 /** Compensations of requests, and their handling by workers and operators. */
@@ -559,88 +78,7 @@ export function requestCompensationMethods<TRaw>(
   deps: RequestCompensationDeps,
 ): RequestCompensationMethods<TRaw> {
   return {
-    async fetchRequestCompensationRow(raw, requestName, lookup, fields) {
-      const db = requestDb(ctx, requestName);
-      const [column, value] = lookup.compId
-        ? (["r.id", lookup.compId] as const)
-        : (["r.request_id", lookup.requestId ?? ""] as const);
-      const res = await run(
-        ctx.readFor(raw),
-        db
-          .selectFrom(requestCompRows(db, requestName, "both"))
-          .selectAll()
-          .where(column, "=", value)
-          .limit(1),
-      );
-      const row = res.rows[0];
-      return row ? { id: row.id, row: mapRequestCompRow(row, fields) } : undefined;
-    },
-
-    async findRequestCompensations(raw, requestName, query, parentFilter) {
-      const exec = ctx.readFor(raw);
-      const db = requestDb(ctx, requestName);
-      const branch = selectLiveArchiveBranch(
-        query.where,
-        REQ_COMP_LIVE_STATUSES,
-        REQ_COMP_ARCHIVE_STATUSES,
-      );
-      let rows = db
-        .selectFrom(requestCompRows(db, requestName, branch))
-        .selectAll();
-
-      if (parentFilter) {
-        const wfId = await deps.resolveWorkflowId(
-          exec,
-          parentFilter.workflowDefinitionName,
-          parentFilter,
-        );
-        if (!wfId) return [];
-        rows = rows.where("r.workflow_id", "=", wfId);
-      }
-
-      const sort = compileSort(query.sort, REQUEST_COMP_COLUMNS);
-      rows = rows.where(compilePredicate(query.where, REQUEST_COMP_COLUMNS));
-      rows =
-        sort.length > 0
-          ? sort.reduce((qb, item) => qb.orderBy(item), rows)
-          : rows.orderBy("r.created_at", "desc").orderBy("r.id", "asc");
-      if (typeof query.limit === "number") rows = rows.limit(query.limit);
-
-      const res = await run(exec, rows);
-      return res.rows.map((r) => ({
-        id: r.id,
-        row: query.fields ? mapRequestCompRow(r, query.fields) : {},
-      }));
-    },
-
-    async countRequestCompensations(raw, requestName, where, parentFilter) {
-      const exec = ctx.readFor(raw);
-      const db = requestDb(ctx, requestName);
-      const branch = selectLiveArchiveBranch(
-        where,
-        REQ_COMP_LIVE_STATUSES,
-        REQ_COMP_ARCHIVE_STATUSES,
-      );
-      let count = db
-        .selectFrom(requestCompRows(db, requestName, branch))
-        .select((eb) => eb.fn.countAll().as("cnt"));
-
-      if (parentFilter) {
-        const wfId = await deps.resolveWorkflowId(
-          exec,
-          parentFilter.workflowDefinitionName,
-          parentFilter,
-        );
-        if (!wfId) return 0;
-        count = count.where("r.workflow_id", "=", wfId);
-      }
-
-      const res = await run(
-        exec,
-        count.where(compilePredicate(where, REQUEST_COMP_COLUMNS)),
-      );
-      return Number(res.rows[0]?.cnt ?? 0);
-    },
+    ...requestCompensationQueryMethods(ctx, deps),
 
     /**
      * Create the compensation of a request unless one already exists, live or
@@ -649,79 +87,191 @@ export function requestCompensationMethods<TRaw>(
      */
     async upsertRequestCompensation(input) {
       const db = requestDb(ctx, input.requestName);
+      const ntrcChannel = ctx.channels.request("ntrc", input.requestName);
 
-      const archivedByEitherId = db
-        .selectFrom("comp_archive")
-        .select(COMP_STATE_COLUMNS)
-        .where((eb) =>
-          eb.or([
-            eb("id", "=", input.compId),
-            eb("request_id", "=", input.requestId),
-          ]),
+      const attempt = db
+        .with("arch_before", (qb) =>
+          qb
+            .selectFrom("comp_archive")
+            .select(COMP_STATE_COLUMNS)
+            .where((eb) =>
+              eb.or([
+                eb("id", "=", input.compId),
+                eb("request_id", "=", input.requestId),
+              ]),
+            )
+            .orderBy("finished_at", "desc")
+            .limit(1),
         )
-        .orderBy("finished_at", "desc")
-        .limit(1);
-
-      const insert = db
-        .insertInto("comp_live")
-        .values({
-          created_at: now,
-          eligible_at: now,
-          id: input.compId,
-          request_id: input.requestId,
-          workflow_id: input.workflowId,
-          workflow_definition: input.workflowDefinitionName,
-          status: "pending",
-          payload: jsonb(input.payload),
-          forward_info: jsonb(input.forwardInfo),
-        })
-        .onConflict((oc) => oc.column("request_id").doNothing())
-        .returning("id");
-
-      const liveByRequest = db
-        .selectFrom("comp_live")
-        .select(COMP_STATE_COLUMNS)
-        .where("request_id", "=", input.requestId)
-        .limit(1);
-
-      const archivedByRequest = db
-        .selectFrom("comp_archive")
-        .select(COMP_STATE_COLUMNS)
-        .where("request_id", "=", input.requestId)
-        .orderBy("finished_at", "desc")
-        .limit(1);
+        .with("inserted", (qb) =>
+          qb
+            .insertInto("comp_live")
+            .columns([
+              "created_at",
+              "eligible_at",
+              "id",
+              "request_id",
+              "workflow_id",
+              "workflow_definition",
+              "status",
+              "payload",
+              "forward_info",
+            ])
+            .expression(
+              qb
+                .selectNoFrom((eb) => [
+                  now.as("created_at"),
+                  now.as("eligible_at"),
+                  eb.cast<string>(eb.val(input.compId), "text").as("id"),
+                  eb.cast<string>(eb.val(input.requestId), "text").as("request_id"),
+                  eb
+                    .cast<string | null>(eb.val(input.workflowId), "text")
+                    .as("workflow_id"),
+                  eb
+                    .cast<string | null>(
+                      eb.val(input.workflowDefinitionName),
+                      "text",
+                    )
+                    .as("workflow_definition"),
+                  eb.cast<string>(eb.val("pending"), "text").as("status"),
+                  jsonb(input.payload).as("payload"),
+                  jsonb(input.forwardInfo).as("forward_info"),
+                ])
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("arch_before").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                ),
+            )
+            .onConflict((oc) => oc.column("request_id").doNothing())
+            .returning(COMP_STATE_COLUMNS),
+        )
+        .with("live_existing", (qb) =>
+          qb
+            .selectFrom("comp_live")
+            .select(COMP_STATE_COLUMNS)
+            .where("request_id", "=", input.requestId)
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb.selectFrom("arch_before").select(eb.lit(1).as("one")),
+                ),
+              ),
+            )
+            .where((eb) =>
+              eb.not(
+                eb.exists(eb.selectFrom("inserted").select(eb.lit(1).as("one"))),
+              ),
+            )
+            .limit(1),
+        )
+        .selectFrom("arch_before")
+        .select([...COMP_STATE_SELECT, sql<boolean>`false`.as("created")])
+        .unionAll((eb) =>
+          eb
+            .selectFrom("inserted")
+            .select([...COMP_STATE_SELECT, sql<boolean>`true`.as("created")]),
+        )
+        .unionAll((eb) =>
+          eb
+            .selectFrom("live_existing")
+            .select([...COMP_STATE_SELECT, sql<boolean>`false`.as("created")]),
+        );
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        const arch = await run(tx, archivedByEitherId);
-        if (arch.rows[0]) return mapRequestCompStateSnapshot(arch.rows[0]);
+        const first = await run(tx, attempt);
+        const row = first.rows[0];
+        if (row) {
+          if (!row.created) return mapRequestCompStateSnapshot(row);
 
-        const inserted = await run(tx, insert);
-        if (inserted.rowCount > 0) {
-          // The insert waits for a transaction that is settling the same
-          // compensation and then succeeds, because the live row is gone.
-          const settled = await run(tx, archivedByRequest);
-          if (settled.rows[0]) {
-            await run(
-              tx,
-              db.deleteFrom("comp_live").where("request_id", "=", input.requestId),
-            );
-            return mapRequestCompStateSnapshot(settled.rows[0]);
-          }
-          await notify(
+          // Fresh READ COMMITTED snapshot: if the insert waited for a
+          // transaction settling the same compensation and then succeeded,
+          // revert the duplicate insert and return the archived row; otherwise
+          // announce the new compensation to workers.
+          const check = await run(
             tx,
-            ctx.channels.request("ntrc", input.requestName),
-            input.compId,
+            db
+              .with("settled", (qb) =>
+                qb
+                  .selectFrom("comp_archive")
+                  .select(COMP_STATE_COLUMNS)
+                  .where("request_id", "=", input.requestId)
+                  .orderBy("finished_at", "desc")
+                  .limit(1),
+              )
+              .with("reverted", (qb) =>
+                qb
+                  .deleteFrom("comp_live")
+                  .where("request_id", "=", input.requestId)
+                  .where((eb) =>
+                    eb.exists(
+                      eb.selectFrom("settled").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+              )
+              .with("seed", (qb) => qb.selectNoFrom((eb) => eb.lit(1).as("one")))
+              .selectFrom("seed")
+              .leftJoin("settled as s", (join) => join.onTrue())
+              .select([
+                "s.id",
+                "s.request_id",
+                "s.status",
+                "s.result",
+                "s.result_is_null",
+                "s.result_defined",
+                sql<void>`case when s.id is null then pg_notify(${ntrcChannel}::text, ${input.compId}::text) end`.as(
+                  "notified",
+                ),
+              ]),
           );
+          const settled = check.rows[0];
+          if (settled?.id) {
+            return mapRequestCompStateSnapshot({
+              id: settled.id,
+              request_id: settled.request_id!,
+              status: settled.status!,
+              result: settled.result,
+              result_is_null: Boolean(settled.result_is_null),
+              result_defined: Boolean(settled.result_defined),
+            });
+          }
+          return mapRequestCompStateSnapshot(row);
         }
 
-        const live = await run(tx, liveByRequest);
-        if (live.rows[0]) return mapRequestCompStateSnapshot(live.rows[0]);
-
-        // Settled by another session between the two reads above.
-        const archAfter = await run(tx, archivedByRequest);
-        if (archAfter.rows[0]) {
-          return mapRequestCompStateSnapshot(archAfter.rows[0]);
-        }
+        // Another session inserted or settled the row while ON CONFLICT waited,
+        // invisible in the first statement's snapshot.
+        const fallback = await run(
+          tx,
+          db
+            .with("live_row", (qb) =>
+              qb
+                .selectFrom("comp_live")
+                .select(COMP_STATE_COLUMNS)
+                .where("request_id", "=", input.requestId)
+                .limit(1),
+            )
+            .with("arch_row", (qb) =>
+              qb
+                .selectFrom("comp_archive")
+                .select(COMP_STATE_COLUMNS)
+                .where("request_id", "=", input.requestId)
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("live_row").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                )
+                .orderBy("finished_at", "desc")
+                .limit(1),
+            )
+            .selectFrom("live_row")
+            .selectAll()
+            .unionAll((eb) => eb.selectFrom("arch_row").selectAll()),
+        );
+        if (fallback.rows[0]) return mapRequestCompStateSnapshot(fallback.rows[0]);
 
         throw new Error(
           `Failed to upsert request compensation "${input.requestName}" (${input.requestId})`,
@@ -731,25 +281,36 @@ export function requestCompensationMethods<TRaw>(
 
     async fetchRequestCompState(requestName, compId) {
       const db = requestDb(ctx, requestName);
-      const live = await run(
+      const res = await run(
         ctx.transport,
         db
-          .selectFrom("comp_live")
-          .select(COMP_STATE_COLUMNS)
-          .where("id", "=", compId)
-          .limit(1),
+          .with("live_row", (qb) =>
+            qb
+              .selectFrom("comp_live")
+              .select(COMP_STATE_COLUMNS)
+              .where("id", "=", compId)
+              .limit(1),
+          )
+          .with("arch_row", (qb) =>
+            qb
+              .selectFrom("comp_archive")
+              .select(COMP_STATE_COLUMNS)
+              .where("id", "=", compId)
+              .where((eb) =>
+                eb.not(
+                  eb.exists(
+                    eb.selectFrom("live_row").select(eb.lit(1).as("one")),
+                  ),
+                ),
+              )
+              .orderBy("finished_at", "desc")
+              .limit(1),
+          )
+          .selectFrom("live_row")
+          .selectAll()
+          .unionAll((eb) => eb.selectFrom("arch_row").selectAll()),
       );
-      if (live.rows[0]) return mapRequestCompStateSnapshot(live.rows[0]);
-      const arch = await run(
-        ctx.transport,
-        db
-          .selectFrom("comp_archive")
-          .select(COMP_STATE_COLUMNS)
-          .where("id", "=", compId)
-          .orderBy("finished_at", "desc")
-          .limit(1),
-      );
-      return arch.rows[0] ? mapRequestCompStateSnapshot(arch.rows[0]) : null;
+      return res.rows[0] ? mapRequestCompStateSnapshot(res.rows[0]) : null;
     },
 
     /**
@@ -811,21 +372,26 @@ export function requestCompensationMethods<TRaw>(
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
-        // An attempt still running on a claimed row was abandoned: its
-        // worker was lost.
-        await run(
-          tx,
-          db
-            .updateTable("comp_attempts_live")
-            .set(
-              attemptEndingColumns({
-                status: "interrupted",
-                interruption: "worker_lost",
-              }),
-            )
-            .where("comp_id", "in", claimed.rows.map((row) => row.id))
-            .where("status", "=", "running"),
-        );
+        // An attempt still running on a claimed row was abandoned: its worker
+        // was lost. Rows on their first attempt have no prior attempt to mark.
+        const retriedIds = claimed.rows
+          .filter((row) => Number(row.attempt_count) > 1)
+          .map((row) => row.id);
+        if (retriedIds.length > 0) {
+          await run(
+            tx,
+            db
+              .updateTable("comp_attempts_live")
+              .set(
+                attemptEndingColumns({
+                  status: "interrupted",
+                  interruption: "worker_lost",
+                }),
+              )
+              .where("comp_id", "in", retriedIds)
+              .where("status", "=", "running"),
+          );
+        }
 
         // A compensation whose earlier attempts used up the limits goes to
         // manual without another attempt.
@@ -885,39 +451,202 @@ export function requestCompensationMethods<TRaw>(
       resultDefined,
     ) {
       const db = requestDb(ctx, requestName);
+      const reqTables = ctx.naming.requestTableNames(requestName);
+      const ntrcsChannel = ctx.channels.request("ntrcs", requestName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        if (!(await lockHeldComp(tx, db, compId, attemptNumber))) return false;
-        const left = await takeSignals<CompSignal>(tx, db, "comp", compId);
-        if (left.length > 0) {
-          await applyCompSignals(ctx, tx, requestName, compId, left);
+        // Acquire the row lock first so the CTE below takes a fresh READ
+        // COMMITTED snapshot guaranteed to observe any signal an outsider
+        // queued under the same lock.
+        const locked = await run(
+          tx,
+          db
+            .selectFrom("comp_live")
+            .select(["id", "workflow_id", "workflow_definition"])
+            .where("id", "=", compId)
+            .where("status", "=", "running")
+            .where("attempt_count", "=", attemptNumber)
+            .forUpdate(),
+        );
+        const held = locked.rows[0];
+        if (!held) return false;
+
+        const wfDef = held.workflow_definition;
+        const wfId = held.workflow_id;
+        const wfTables = wfDef ? ctx.naming.workflowTableNames(wfDef) : null;
+        const cdb = queryBuilder<CompleteCompAttemptTables>(ctx.schemaName, {
+          live: reqTables.live,
+          archive: reqTables.archive,
+          attempts_live: reqTables.attemptsLive,
+          attempts_archive: reqTables.attemptsArchive,
+          comp_live: reqTables.compLive,
+          comp_archive: reqTables.compArchive,
+          comp_attempts_live: reqTables.compAttemptsLive,
+          comp_attempts_archive: reqTables.compAttemptsArchive,
+          inbox: reqTables.inbox,
+          wf_live: wfTables?.live ?? "",
+          wf_inbox: wfTables?.inbox ?? "",
+        });
+
+        const finishedAt = now;
+        const base = cdb
+          .with("taken_inbox", (qb) =>
+            qb
+              .deleteFrom("inbox")
+              .where("target", "=", "comp")
+              .where("target_id", "=", compId)
+              .returning(["seq", "payload"]),
+          )
+          .with("inbox_list", (qb) =>
+            qb
+              .selectFrom("taken_inbox")
+              .select(
+                sql<CompSignal[] | null>`jsonb_agg(payload order by seq asc)`.as(
+                  "signals",
+                ),
+              ),
+          )
+          .with("deleted_comp", (qb) =>
+            qb
+              .deleteFrom("comp_live")
+              .where("id", "=", compId)
+              .where("status", "=", "running")
+              .where("attempt_count", "=", attemptNumber)
+              .where((eb) =>
+                eb.not(
+                  eb.exists(
+                    eb.selectFrom("taken_inbox").select(eb.lit(1).as("one")),
+                  ),
+                ),
+              )
+              .returningAll(),
+          )
+          .with("archived_comp", (qb) =>
+            qb
+              .insertInto("comp_archive")
+              .columns([...COMP_ARCHIVE_COLUMNS])
+              .expression((eb) =>
+                eb
+                  .selectFrom("deleted_comp")
+                  .select([
+                    finishedAt.as("finished_at"),
+                    "id",
+                    "request_id",
+                    "workflow_id",
+                    "workflow_definition",
+                    text("completed").as("status"),
+                    "attempt_count",
+                    "payload",
+                    "forward_info",
+                    jsonb(result).as("result"),
+                    boolean(resultDefined).as("result_defined"),
+                    "created_at",
+                    "started_at",
+                    timestampOrNull(finishedAt).as("completed_at"),
+                    "manual_at",
+                    "skipped_at",
+                    "escalation",
+                  ]),
+              )
+              .returning("id"),
+          )
+          .with("moved_attempts", (qb) =>
+            qb
+              .deleteFrom("comp_attempts_live")
+              .where("comp_id", "in", (eb) =>
+                eb.selectFrom("archived_comp").select("id"),
+              )
+              .returningAll(),
+          )
+          .with("archived_attempts", (qb) =>
+            qb
+              .insertInto("comp_attempts_archive")
+              .columns(["finished_at", ...COMP_ATTEMPT_ROW])
+              .expression((eb) =>
+                eb.selectFrom("moved_attempts").select([
+                  finishedAt.as("finished_at"),
+                  "comp_id",
+                  "request_id",
+                  "manual",
+                  "attempt_number",
+                  sql<string>`case when status = 'running' then 'succeeded' else status end`.as(
+                    "status",
+                  ),
+                  "started_at",
+                  sql<Date | null>`case when status = 'running' then ${finishedAt} else ended_at end`.as(
+                    "ended_at",
+                  ),
+                  "code",
+                  "message",
+                  "error_type",
+                  "details",
+                  sql<string | null>`case when status = 'running' then null else interruption end`.as(
+                    "interruption",
+                  ),
+                  sql<string | null>`case when status = 'running' then null else cancel_reason end`.as(
+                    "cancel_reason",
+                  ),
+                ]),
+              ),
+          );
+
+        const res =
+          wfDef && wfId
+            ? await run(
+                tx,
+                base
+                  .with("woken_wf", (qb) =>
+                    qb
+                      .insertInto("wf_inbox")
+                      .columns(["workflow_id", "kind"])
+                      .expression(
+                        qb
+                          .selectFrom("wf_live")
+                          .select((eb) => ["id", eb.val("wake").as("kind")])
+                          .where("id", "=", wfId)
+                          .where((eb) =>
+                            eb.exists(
+                              eb
+                                .selectFrom("archived_comp")
+                                .select(eb.lit(1).as("one")),
+                            ),
+                          ),
+                      ),
+                  )
+                  .selectFrom("inbox_list as i")
+                  .leftJoin("archived_comp as a", (join) => join.onTrue())
+                  .select([
+                    "i.signals",
+                    "a.id as archived_id",
+                    sql<void>`case when a.id is not null then pg_notify(${ntrcsChannel}::text, ${compId}::text) end`.as(
+                      "notified_settled",
+                    ),
+                    sql<void>`case when a.id is not null then pg_notify(${ctx.channels.engine}::text, ${`req:${wfDef}:${wfId}`}::text) end`.as(
+                      "notified_engine",
+                    ),
+                  ]),
+              )
+            : await run(
+                tx,
+                base
+                  .selectFrom("inbox_list as i")
+                  .leftJoin("archived_comp as a", (join) => join.onTrue())
+                  .select([
+                    "i.signals",
+                    "a.id as archived_id",
+                    sql<void>`case when a.id is not null then pg_notify(${ntrcsChannel}::text, ${compId}::text) end`.as(
+                      "notified_settled",
+                    ),
+                  ]),
+              );
+
+        const outcome = res.rows[0];
+        const signals = outcome?.signals;
+        if (Array.isArray(signals) && signals.length > 0) {
+          await applyCompSignals(ctx, tx, requestName, compId, signals);
           return false;
         }
-        const finishedAt = now;
-        const moved = await run(
-          tx,
-          archiveRequestComp(
-            db,
-            { compId },
-            attemptNumber,
-            finishedAt,
-            "completed",
-            result,
-            resultDefined,
-          ),
-        );
-        const comp = moved.rows[0];
-        if (!comp) return false;
-
-        await archiveCompAttempts(tx, db, compId, finishedAt, { status: "succeeded" });
-        await wakeOwningWorkflowForRequest(
-          ctx,
-          tx,
-          comp.workflow_definition,
-          comp.workflow_id,
-        );
-        await notify(tx, ctx.channels.request("ntrcs", requestName), compId);
-        return true;
+        return Boolean(outcome?.archived_id);
       });
     },
 

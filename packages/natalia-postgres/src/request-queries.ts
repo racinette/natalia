@@ -2,6 +2,9 @@ import { sql, type AliasedSelectQueryBuilder, type Kysely } from "kysely";
 import type {
   RequestAttemptCancelReason,
   RequestCancellationReason,
+  RequestCompensationInstanceId,
+  RequestCompensationRow,
+  RequestCompensationStatus,
   RequestEscalation,
   RequestHandlerAttempt,
   RequestId,
@@ -32,6 +35,7 @@ import {
   type TableColumnMap,
 } from "./predicate-compiler";
 import { requestDb, type RequestTables } from "./schema";
+import type { SqlExecutor } from "./sql-transport";
 
 type FieldSelection = Readonly<Record<string, true | undefined>>;
 
@@ -361,6 +365,214 @@ export function requestQueryMethods<TRaw>(
           .selectFrom(requestAttemptRows(db, owner))
           .select((eb) => eb.fn.countAll().as("cnt"))
           .where(compilePredicate(where, REQUEST_ATTEMPT_COLUMNS)),
+      );
+      return Number(res.rows[0]?.cnt ?? 0);
+    },
+  };
+}
+
+export interface RequestCompensationQueryDeps {
+  /** The id of the workflow `ref` names, or `null` when there is none. */
+  resolveWorkflowId(
+    exec: SqlExecutor,
+    definitionName: string,
+    ref: { readonly workflowId?: string; readonly idempotencyKey?: string },
+  ): Promise<string | null>;
+}
+
+const REQUEST_COMP_COLUMNS: TableColumnMap = {
+  id: { kind: "scalar", column: "r.id", scalarType: "text" },
+  requestName: {
+    kind: "scalar",
+    column: "r.request_name",
+    scalarType: "text",
+  },
+  status: { kind: "scalar", column: "r.status", scalarType: "text" },
+  payload: { kind: "jsonb", column: "r.payload" },
+  result: {
+    kind: "jsonb",
+    column: "r.result",
+    unset: { definedColumn: "r.result_defined" },
+  },
+  createdAt: {
+    kind: "scalar",
+    column: "r.created_at",
+    scalarType: "timestamptz",
+  },
+  startedAt: {
+    kind: "scalar",
+    column: "r.started_at",
+    scalarType: "timestamptz",
+  },
+  completedAt: {
+    kind: "scalar",
+    column: "r.completed_at",
+    scalarType: "timestamptz",
+  },
+  manualAt: {
+    kind: "scalar",
+    column: "r.manual_at",
+    scalarType: "timestamptz",
+  },
+  skippedAt: {
+    kind: "scalar",
+    column: "r.skipped_at",
+    scalarType: "timestamptz",
+  },
+  escalation: { kind: "jsonb", column: "r.escalation", unset: "null" },
+};
+
+const REQ_COMP_LIVE_STATUSES = new Set(["pending", "running", "manual"]);
+const REQ_COMP_ARCHIVE_STATUSES = new Set(["completed", "skipped"]);
+
+/** Live and archived request compensations of one definition as subquery `r`. */
+function requestCompRows(
+  db: Kysely<RequestTables>,
+  requestName: string,
+  branch: TableBranchSelection,
+) {
+  const columns = [
+    "id",
+    "request_id",
+    sql<string>`${requestName}::text`.as("request_name"),
+    "workflow_id",
+    "workflow_definition",
+    "status",
+    "payload",
+    isNull("payload").as("payload_is_null"),
+    "result",
+    isNull("result").as("result_is_null"),
+    "result_defined",
+    "created_at",
+    "started_at",
+    "completed_at",
+    "manual_at",
+    "skipped_at",
+    "escalation",
+  ] as const;
+  const live = db.selectFrom("comp_live").select(columns);
+  const archive = db.selectFrom("comp_archive").select(columns);
+  if (branch === "live_only") return live.as("r");
+  if (branch === "archive_only") return archive.as("r");
+  return live.unionAll(archive).as("r");
+}
+
+function mapRequestCompRow(
+  row: SubqueryRow<ReturnType<typeof requestCompRows>>,
+  fields?: FieldSelection,
+): Partial<RequestCompensationRow> {
+  const full: RequestCompensationRow = {
+    id: row.id as RequestCompensationInstanceId,
+    requestName: row.request_name,
+    status: row.status as RequestCompensationStatus,
+    payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
+    result: decodeSettledResult(
+      row.result,
+      Boolean(row.result_is_null),
+      Boolean(row.result_defined),
+    ),
+    createdAt: toDate(row.created_at),
+    startedAt: toDateOrNull(row.started_at),
+    completedAt: toDateOrNull(row.completed_at),
+    manualAt: toDateOrNull(row.manual_at),
+    skippedAt: toDateOrNull(row.skipped_at),
+    escalation: (row.escalation as RequestEscalation | null) ?? null,
+  };
+  return pickProjected(full, fields);
+}
+
+type RequestCompensationQueryMethods<TRaw> = Pick<
+  StorageBackend<TRaw>,
+  | "fetchRequestCompensationRow"
+  | "findRequestCompensations"
+  | "countRequestCompensations"
+>;
+
+/** Operator queries over request compensation rows. */
+export function requestCompensationQueryMethods<TRaw>(
+  ctx: BackendContext<TRaw>,
+  deps: RequestCompensationQueryDeps,
+): RequestCompensationQueryMethods<TRaw> {
+  return {
+    async fetchRequestCompensationRow(raw, requestName, lookup, fields) {
+      const db = requestDb(ctx, requestName);
+      const [column, value] = lookup.compId
+        ? (["r.id", lookup.compId] as const)
+        : (["r.request_id", lookup.requestId ?? ""] as const);
+      const res = await run(
+        ctx.readFor(raw),
+        db
+          .selectFrom(requestCompRows(db, requestName, "both"))
+          .selectAll()
+          .where(column, "=", value)
+          .limit(1),
+      );
+      const row = res.rows[0];
+      return row ? { id: row.id, row: mapRequestCompRow(row, fields) } : undefined;
+    },
+
+    async findRequestCompensations(raw, requestName, query, parentFilter) {
+      const exec = ctx.readFor(raw);
+      const db = requestDb(ctx, requestName);
+      const branch = selectLiveArchiveBranch(
+        query.where,
+        REQ_COMP_LIVE_STATUSES,
+        REQ_COMP_ARCHIVE_STATUSES,
+      );
+      let rows = db
+        .selectFrom(requestCompRows(db, requestName, branch))
+        .selectAll();
+
+      if (parentFilter) {
+        const wfId = await deps.resolveWorkflowId(
+          exec,
+          parentFilter.workflowDefinitionName,
+          parentFilter,
+        );
+        if (!wfId) return [];
+        rows = rows.where("r.workflow_id", "=", wfId);
+      }
+
+      const sort = compileSort(query.sort, REQUEST_COMP_COLUMNS);
+      rows = rows.where(compilePredicate(query.where, REQUEST_COMP_COLUMNS));
+      rows =
+        sort.length > 0
+          ? sort.reduce((qb, item) => qb.orderBy(item), rows)
+          : rows.orderBy("r.created_at", "desc").orderBy("r.id", "asc");
+      if (typeof query.limit === "number") rows = rows.limit(query.limit);
+
+      const res = await run(exec, rows);
+      return res.rows.map((r) => ({
+        id: r.id,
+        row: query.fields ? mapRequestCompRow(r, query.fields) : {},
+      }));
+    },
+
+    async countRequestCompensations(raw, requestName, where, parentFilter) {
+      const exec = ctx.readFor(raw);
+      const db = requestDb(ctx, requestName);
+      const branch = selectLiveArchiveBranch(
+        where,
+        REQ_COMP_LIVE_STATUSES,
+        REQ_COMP_ARCHIVE_STATUSES,
+      );
+      let count = db
+        .selectFrom(requestCompRows(db, requestName, branch))
+        .select((eb) => eb.fn.countAll().as("cnt"));
+
+      if (parentFilter) {
+        const wfId = await deps.resolveWorkflowId(
+          exec,
+          parentFilter.workflowDefinitionName,
+          parentFilter,
+        );
+        if (!wfId) return 0;
+        count = count.where("r.workflow_id", "=", wfId);
+      }
+
+      const res = await run(
+        exec,
+        count.where(compilePredicate(where, REQUEST_COMP_COLUMNS)),
       );
       return Number(res.rows[0]?.cnt ?? 0);
     },
