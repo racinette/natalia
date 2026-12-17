@@ -590,7 +590,9 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         );
         const policyTables = new Set(jobs.rows.map((r) => r.hypertable_name));
         assert.ok(policyTables.has(wfTables.archive));
-        assert.ok(policyTables.has(topicTables.records));
+        assert.ok(policyTables.has(qTables.archive));
+        assert.ok(policyTables.has(schedTables.archive));
+        assert.equal(policyTables.has(topicTables.records), false);
       } else {
         // Vanilla PG fallback: complete a workflow, backdate finished_at, verify GC sweep deletes it!
         const res = await engine.workflows.wf.execute(
