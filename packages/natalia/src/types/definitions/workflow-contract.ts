@@ -1,6 +1,10 @@
-import type { StandardSchemaV1 } from "../standard-schema";
 import type { InferRequestCompensationDef } from "../helpers";
-import type { JsonObjectSchemaConstraint, JsonSchemaConstraint } from "../json-input";
+import type {
+  JsonObjectSchemaConstraint,
+  JsonSchemaConstraint,
+  SchemaOutput,
+  ZodSchema,
+} from "../json-input";
 import type { WorkflowExecuteContext } from "../context/context-interfaces";
 import type { ErrorDefinitions, WorkflowErrorDefinitions } from "./errors";
 import type {
@@ -124,7 +128,7 @@ export type StepDefinitionFromInterface<
 > = StepInterface<TName, TArgsSchema, TResultSchema, TCompensation> & {
   readonly execute: (
     ctx: StepExecuteContext<TArgsSchema>,
-  ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+  ) => Promise<SchemaOutput<TResultSchema>>;
 } & ([TCompensation] extends [StepCompensationInterface]
   ? {
       readonly compensation: StepCompensationFromInterface<
@@ -269,7 +273,7 @@ export type WorkflowImplementInput<
       TArgs,
       SchedulesFromInterfaces<TSchedules>
     >,
-  ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+  ) => Promise<SchemaOutput<TResultSchema>>;
 } & ([TSteps] extends [Record<string, never>]
   ? { steps?: StepsFromInterfaces<TSteps> }
   : { steps: StepsFromInterfaces<TSteps> }) &
@@ -292,7 +296,7 @@ export type WorkflowInterface<
   TTopics extends TopicInterfaces = Record<string, never>,
   TChildren extends WorkflowDefinitions = Record<string, never>,
   TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
-  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgs extends JsonSchemaConstraint = ZodSchema<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
   TIdentity extends AnyWorkflowIdentity | undefined = AnyWorkflowIdentity | undefined,

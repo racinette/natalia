@@ -1,6 +1,5 @@
 import type { HasDefaultTtl } from "../helpers";
-import type { JsonSchemaConstraint } from "../json-input";
-import type { StandardSchemaV1 } from "../standard-schema";
+import type { JsonSchemaConstraint, SchemaOutput, ZodSchema } from "../json-input";
 import type { ErrorDefinitions } from "../definitions/errors";
 import type {
   PatchAccessor,
@@ -47,7 +46,6 @@ import type {
   JoinOptions,
   JoinResult,
   JoinTimeoutResult,
-  SchemaInvocationInput,
   StepAccessor,
 } from "./entries";
 import type {
@@ -73,11 +71,11 @@ import type {
 export type ErrorFactories<TErrors extends ErrorDefinitions> = {
   [K in keyof TErrors & string]: TErrors[K] extends true
     ? (message: string) => ExplicitError<K, undefined>
-    : TErrors[K] extends StandardSchemaV1<unknown, unknown>
+    : TErrors[K] extends ZodSchema<unknown, unknown>
       ? (
           message: string,
-          details: SchemaInvocationInput<TErrors[K]>,
-        ) => ExplicitError<K, StandardSchemaV1.InferOutput<TErrors[K]>>
+          details: SchemaOutput<TErrors[K]>,
+        ) => ExplicitError<K, SchemaOutput<TErrors[K]>>
       : never;
 };
 
@@ -100,15 +98,11 @@ export interface BaseContext<
   readonly logger: WorkflowLogger;
 
   readonly channels: {
-    [K in keyof TChannels]: ChannelHandle<
-      StandardSchemaV1.InferOutput<TChannels[K]>
-    >;
+    [K in keyof TChannels]: ChannelHandle<SchemaOutput<TChannels[K]>>;
   };
 
   readonly streams: {
-    [K in keyof TStreams]: StreamAccessor<
-      StandardSchemaV1.InferInput<TStreams[K]>
-    >;
+    [K in keyof TStreams]: StreamAccessor<SchemaOutput<TStreams[K]>>;
   };
 
   readonly events: {
@@ -116,9 +110,7 @@ export interface BaseContext<
   };
 
   readonly attributes: {
-    [K in keyof TAttributes]: AttributeAccessor<
-      StandardSchemaV1.InferInput<TAttributes[K]>
-    >;
+    [K in keyof TAttributes]: AttributeAccessor<SchemaOutput<TAttributes[K]>>;
   };
 
   /**
@@ -164,11 +156,9 @@ export interface CompensationContext<
     BaseContext<TChannels, TStreams, TEvents, TPatches, TRng, TAttributes>,
     CompensationResolver {
   /** Original forward step args (decoded). */
-  readonly args: StandardSchemaV1.InferOutput<TArgsSchema>;
+  readonly args: SchemaOutput<TArgsSchema>;
   /** Forward step settlement snapshot. */
-  readonly info: CompensationInfo<
-    StandardSchemaV1.InferOutput<TForwardResultSchema>
-  >;
+  readonly info: CompensationInfo<SchemaOutput<TForwardResultSchema>>;
 
   readonly steps: {
     [K in keyof TSteps]: TSteps[K] extends StepDefinition<
@@ -177,7 +167,7 @@ export interface CompensationContext<
       infer TResultSchema,
       any
     >
-      ? StepAccessor<TArgs, StandardSchemaV1.InferOutput<TResultSchema>>
+      ? StepAccessor<TArgs, SchemaOutput<TResultSchema>>
       : never;
   };
 
@@ -189,7 +179,7 @@ export interface CompensationContext<
       any,
       any
     >
-      ? RequestAccessor<TPayload, StandardSchemaV1.InferOutput<TResponseSchema>>
+      ? RequestAccessor<TPayload, SchemaOutput<TResponseSchema>>
       : never;
   };
 
@@ -334,14 +324,14 @@ export interface WorkflowContext<
   TRng extends RngDefinitions = Record<string, never>,
   TScopePath extends ScopePath = [],
   TErrors extends ErrorDefinitions = Record<string, never>,
-  TArgsSchema extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgsSchema extends JsonSchemaConstraint = ZodSchema<void, void>,
   TSchedules extends ScheduleDefinitions = Record<string, never>,
 >
   extends
     BaseContext<TChannels, TStreams, TEvents, TPatches, TRng, TAttributes>,
     ExecutionResolver {
   /** Decoded workflow args (from the workflow's declared `args` schema). */
-  readonly args: StandardSchemaV1.InferOutput<TArgsSchema>;
+  readonly args: SchemaOutput<TArgsSchema>;
 
   readonly steps: {
     [K in keyof TSteps]: TSteps[K] extends StepDefinition<
@@ -350,7 +340,7 @@ export interface WorkflowContext<
       infer TResultSchema,
       any
     >
-      ? StepAccessor<TArgs, StandardSchemaV1.InferOutput<TResultSchema>>
+      ? StepAccessor<TArgs, SchemaOutput<TResultSchema>>
       : never;
   };
 
@@ -362,7 +352,7 @@ export interface WorkflowContext<
       any,
       any
     >
-      ? RequestAccessor<TPayload, StandardSchemaV1.InferOutput<TResponseSchema>>
+      ? RequestAccessor<TPayload, SchemaOutput<TResponseSchema>>
       : never;
   };
 
@@ -515,7 +505,7 @@ export type WorkflowConcurrencyContext<
   TRng extends RngDefinitions = Record<string, never>,
   TScopePath extends ScopePath = [],
   TErrors extends ErrorDefinitions = Record<string, never>,
-  TArgsSchema extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgsSchema extends JsonSchemaConstraint = ZodSchema<void, void>,
   TSchedules extends ScheduleDefinitions = Record<string, never>,
 > = Omit<
   WorkflowContext<
@@ -556,7 +546,7 @@ export type WorkflowExecuteContext<
   TPatches extends PatchDefinitions = Record<string, never>,
   TRng extends RngDefinitions = Record<string, never>,
   TErrors extends ErrorDefinitions = Record<string, never>,
-  TArgsSchema extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgsSchema extends JsonSchemaConstraint = ZodSchema<void, void>,
   TSchedules extends ScheduleDefinitions = Record<string, never>,
 > = WorkflowContext<
   TChannels,

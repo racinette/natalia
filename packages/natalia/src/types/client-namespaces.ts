@@ -1,6 +1,10 @@
 import type { ErrorDefinitions } from "./definitions/errors";
-import type { JsonSchemaConstraint } from "./json-input";
-import type { StandardSchemaV1 } from "./standard-schema";
+import type {
+  JsonSchemaConstraint,
+  SchemaInput,
+  SchemaOutput,
+  ZodSchema,
+} from "./json-input";
 import type { AnyWorkflowHeader } from "./definitions/workflow-headers";
 import type {
   AnyScheduleDefinition,
@@ -47,27 +51,53 @@ export type IsAny<T> = 0 extends (1 & T) ? true : false;
 
 export type StepArgsForCompensationNamespace<TStep> =
   TStep extends StepDefinition<string, infer TArgsSchema, any, any>
-    ? StandardSchemaV1.InferOutput<TArgsSchema>
+    ? SchemaOutput<TArgsSchema>
+    : unknown;
+
+export type StepArgsInputForCompensationNamespace<TStep> =
+  TStep extends StepDefinition<string, infer TArgsSchema, any, any>
+    ? SchemaInput<TArgsSchema>
     : unknown;
 
 export type StepCompensationResultForNamespace<TStep> = TStep extends {
   readonly compensation: { readonly result: infer TResultSchema };
 }
-  ? TResultSchema extends StandardSchemaV1<unknown, unknown>
-    ? StandardSchemaV1.InferOutput<TResultSchema>
+  ? TResultSchema extends ZodSchema<unknown, unknown>
+    ? SchemaOutput<TResultSchema>
+    : void
+  : unknown;
+
+export type StepCompensationResultInputForNamespace<TStep> = TStep extends {
+  readonly compensation: { readonly result: infer TResultSchema };
+}
+  ? TResultSchema extends ZodSchema<unknown, unknown>
+    ? SchemaInput<TResultSchema>
     : void
   : unknown;
 
 export type RequestPayloadForCompensationNamespace<TRequest> =
   TRequest extends RequestDefinition<string, infer TPayloadSchema, any, any, any>
-    ? StandardSchemaV1.InferOutput<TPayloadSchema>
+    ? SchemaOutput<TPayloadSchema>
+    : unknown;
+
+export type RequestPayloadInputForCompensationNamespace<TRequest> =
+  TRequest extends RequestDefinition<string, infer TPayloadSchema, any, any, any>
+    ? SchemaInput<TPayloadSchema>
     : unknown;
 
 export type RequestCompensationResultForNamespace<TRequest> = TRequest extends {
   readonly compensation: { readonly result: infer TResultSchema };
 }
-  ? TResultSchema extends StandardSchemaV1<unknown, unknown>
-    ? StandardSchemaV1.InferOutput<TResultSchema>
+  ? TResultSchema extends ZodSchema<unknown, unknown>
+    ? SchemaOutput<TResultSchema>
+    : void
+  : unknown;
+
+export type RequestCompensationResultInputForNamespace<TRequest> = TRequest extends {
+  readonly compensation: { readonly result: infer TResultSchema };
+}
+  ? TResultSchema extends ZodSchema<unknown, unknown>
+    ? SchemaInput<TResultSchema>
     : void
   : unknown;
 
@@ -75,7 +105,6 @@ type WorkflowClientLooseRequests<TMode extends ClientMode> = Record<
   string,
   RequestNamespaceExternal<
     string,
-    unknown,
     unknown,
     unknown,
     Record<string, never>,
@@ -151,17 +180,22 @@ type StepCompensationSchedulesFromStep<TStep> = TStep extends {
 
 type RequestPayloadForNamespace<TRequest> =
   TRequest extends RequestDefinition<string, infer TPayloadSchema, any, any, any>
-    ? StandardSchemaV1.InferOutput<TPayloadSchema>
+    ? SchemaOutput<TPayloadSchema>
+    : unknown;
+
+type RequestPayloadInputForNamespace<TRequest> =
+  TRequest extends RequestDefinition<string, infer TPayloadSchema, any, any, any>
+    ? SchemaInput<TPayloadSchema>
     : unknown;
 
 type RequestResponseForNamespace<TRequest> =
   TRequest extends RequestDefinition<string, any, infer TResponseSchema, any, any>
-    ? StandardSchemaV1.InferOutput<TResponseSchema>
+    ? SchemaOutput<TResponseSchema>
     : unknown;
 
 type RequestResponseInputForNamespace<TRequest> =
   TRequest extends RequestDefinition<string, any, infer TResponseSchema, any, any>
-    ? StandardSchemaV1.InferInput<TResponseSchema>
+    ? SchemaInput<TResponseSchema>
     : unknown;
 
 type RequestErrorsForNamespace<TRequest> = InferRequestErrors<TRequest>;
@@ -207,11 +241,12 @@ type WorkflowClientRequestNamespacesFromUnion<
         TName,
         RequestPayloadForNamespace<TRequest>,
         RequestResponseForNamespace<TRequest>,
-        RequestResponseInputForNamespace<TRequest>,
         RequestErrorsForNamespace<TRequest>,
         RequestCompensationDefForNamespace<TRequest>,
         RequestCompensationErrorsForNamespace<TRequest>,
-        TMode
+        TMode,
+        RequestPayloadInputForNamespace<TRequest>,
+        RequestResponseInputForNamespace<TRequest>
       >
     : never;
 };
@@ -229,7 +264,12 @@ export type WorkflowClientRequestNamespaces<
 
 type QueueMessageForNamespace<TQueue> =
   TQueue extends QueueDefinition<string, infer TMessageSchema, any, any>
-    ? StandardSchemaV1.InferOutput<TMessageSchema>
+    ? SchemaOutput<TMessageSchema>
+    : unknown;
+
+type QueueMessageInputForNamespace<TQueue> =
+  TQueue extends QueueDefinition<string, infer TMessageSchema, any, any>
+    ? SchemaInput<TMessageSchema>
     : unknown;
 
 type QueueErrorsForNamespace<TQueue> = InferQueueErrors<TQueue>;
@@ -273,7 +313,8 @@ type WorkflowClientQueueNamespacesFromUnion<
         TName,
         QueueMessageForNamespace<TQueue>,
         QueueErrorsForNamespace<TQueue>,
-        TMode
+        TMode,
+        QueueMessageInputForNamespace<TQueue>
       >
     : never;
 };
@@ -291,15 +332,29 @@ export type WorkflowClientQueueNamespaces<
 
 type TopicRecordForNamespace<TTopic> =
   TTopic extends TopicDefinition<string, infer TRecordSchema, any>
-    ? StandardSchemaV1.InferOutput<TRecordSchema>
+    ? SchemaOutput<TRecordSchema>
+    : unknown;
+
+type TopicRecordInputForNamespace<TTopic> =
+  TTopic extends TopicDefinition<string, infer TRecordSchema, any>
+    ? SchemaInput<TRecordSchema>
     : unknown;
 
 type TopicMetadataForNamespace<TTopic> =
   TTopic extends TopicDefinition<string, any, infer TMetaSchema>
     ? [TMetaSchema] extends [undefined]
       ? undefined
-      : TMetaSchema extends StandardSchemaV1<unknown, unknown>
-        ? StandardSchemaV1.InferOutput<TMetaSchema>
+      : TMetaSchema extends ZodSchema<unknown, unknown>
+        ? SchemaOutput<TMetaSchema>
+        : undefined
+    : undefined;
+
+type TopicMetadataInputForNamespace<TTopic> =
+  TTopic extends TopicDefinition<string, any, infer TMetaSchema>
+    ? [TMetaSchema] extends [undefined]
+      ? undefined
+      : TMetaSchema extends ZodSchema<unknown, unknown>
+        ? SchemaInput<TMetaSchema>
         : undefined
     : undefined;
 
@@ -344,7 +399,9 @@ type WorkflowClientTopicNamespacesFromUnion<
         TName,
         TopicRecordForNamespace<TTopic>,
         TopicMetadataForNamespace<TTopic>,
-        TMode
+        TMode,
+        TopicRecordInputForNamespace<TTopic>,
+        TopicMetadataInputForNamespace<TTopic>
       >
     : never;
 };
@@ -440,7 +497,9 @@ type WorkflowClientCompensationStepNamespacesFromUnion<
         TStep,
         StepArgsForCompensationNamespace<TStep>,
         StepCompensationResultForNamespace<TStep>,
-        TMode
+        TMode,
+        StepArgsInputForCompensationNamespace<TStep>,
+        StepCompensationResultInputForNamespace<TStep>
       >
     : never;
 };
@@ -460,7 +519,9 @@ type WorkflowClientCompensationRequestNamespacesFromUnion<TRequestUnion> = {
     ? RequestCompensationNamespaceExternal<
         RequestPayloadForCompensationNamespace<TRequest>,
         RequestCompensationResultForNamespace<TRequest>,
-        InferRequestCompensationErrors<TRequest>
+        InferRequestCompensationErrors<TRequest>,
+        RequestPayloadInputForCompensationNamespace<TRequest>,
+        RequestCompensationResultInputForNamespace<TRequest>
       >
     : never;
 };

@@ -1,6 +1,6 @@
 import type { NoDefinitionExtension } from "./definitions/type-augmentation";
 import type { ErrorDefinitions } from "./definitions/errors";
-import type { StandardSchemaV1 } from "./standard-schema";
+import type { SchemaOutput, ZodSchema } from "./json-input";
 import type { TimeBoundary } from "./definitions/policies";
 import type { AnyWorkflowHeader } from "./definitions/workflow-headers";
 import type { AnyScheduleDefinition } from "./definitions/schedules";
@@ -74,24 +74,27 @@ import type {
   HasWorkflowAttributes,
   InferScheduleIdentityOutput,
   InferScheduleMetadata,
+  InferScheduleMetadataInput,
   InferScheduleParams,
-  InferScheduleParamsSchema,
+  InferScheduleParamsInput,
   InferStepCompensationAttributes,
   InferStepCompensationChannels,
   InferStepCompensationChildren,
   InferStepCompensationEvents,
   InferStepCompensationStreams,
   InferWorkflowArgs,
+  InferWorkflowArgsInput,
   InferWorkflowAttributes,
   InferWorkflowChannels,
   InferWorkflowEvents,
   InferWorkflowMetadata,
+  InferWorkflowMetadataInput,
   InferWorkflowResult,
+  InferWorkflowResultInput,
   InferWorkflowStreams,
 } from "./helpers";
 import type { RequestCompensationConfig } from "./definitions/requests";
 import type { IsHeaderAuthoringKind } from "./definitions/authoring-kind";
-import type { SchemaInvocationInput } from "./context/entries";
 import type { ScheduleCreateOptions } from "./context/call-builders";
 
 // =============================================================================
@@ -248,7 +251,7 @@ export type ExtendPublicContract<
 
 /**
  * Channel accessor at client / session level.
- * `T` is `StandardSchemaV1.InferInput<Schema>` (wire input).
+ * `T` is `SchemaOutput<Schema>` (decoded value; Natalia encodes to JSON on send).
  */
 export interface ChannelAccessorExternal<T> {
   send(data: T): Promise<ChannelSendResult>;
@@ -339,9 +342,7 @@ export type CompensationBlockPrimitivePlane<
   readonly attributes: HasStepCompensationAttributes<TStep> extends true
     ? {
         [K in keyof InferStepCompensationAttributes<TStep>]: AttributeReaderAccessorExternal<
-          StandardSchemaV1.InferOutput<
-            InferStepCompensationAttributes<TStep>[K]
-          >,
+          SchemaOutput<InferStepCompensationAttributes<TStep>[K]>,
           TMode
         >;
       }
@@ -354,18 +355,14 @@ export type CompensationBlockPrimitivePlane<
   readonly channels: HasStepCompensationChannels<TStep> extends true
     ? {
         [K in keyof InferStepCompensationChannels<TStep>]: ChannelAccessorExternal<
-          StandardSchemaV1.InferInput<
-            InferStepCompensationChannels<TStep>[K]
-          >
+          SchemaOutput<InferStepCompensationChannels<TStep>[K]>
         >;
       }
     : Record<never, never>;
   readonly streams: HasStepCompensationStreams<TStep> extends true
     ? {
         [K in keyof InferStepCompensationStreams<TStep>]: StreamReaderAccessorExternal<
-          StandardSchemaV1.InferOutput<
-            InferStepCompensationStreams<TStep>[K]
-          >,
+          SchemaOutput<InferStepCompensationStreams<TStep>[K]>,
           TMode
         >;
       }
@@ -410,9 +407,11 @@ export type CompensationBlockNamespaceExternal<
   TArgs = unknown,
   TResult = unknown,
   TMode extends ClientMode = "unbound",
+  TArgsWhere = TArgs,
+  TResultWhere = TResult,
 > = QueryableNamespace<
   CompensationBlockUniqueHandleExternal<TStep, TArgs, TResult, TMode>,
-  CompensationBlockWhereTemplate<TStep, TArgs, TResult>,
+  CompensationBlockWhereTemplate<TStep, TArgsWhere, TResultWhere>,
   CompensationBlockRow<TStep, TArgs, TResult>,
   CompensationId<TStep>
 >;
@@ -454,13 +453,15 @@ export type RequestCompensationNamespaceExternal<
   TPayload = unknown,
   TCompResult = unknown,
   TCompensationErrors extends ErrorDefinitions = Record<string, never>,
+  TPayloadWhere = TPayload,
+  TCompResultWhere = TCompResult,
 > = QueryableNamespace<
   RequestCompensationUniqueHandleExternal<
     TPayload,
     TCompResult,
     TCompensationErrors
   >,
-  RequestCompensationWhereTemplate<TPayload, TCompResult>,
+  RequestCompensationWhereTemplate<TPayloadWhere, TCompResultWhere>,
   RequestCompensationRow<TPayload, TCompResult>,
   RequestCompensationInstanceId
 >;
@@ -472,8 +473,8 @@ export type RequestCompensationNamespaceExternal<
 export type RequestCompensationResultFromBlock<
   TCompensation extends RequestCompensationConfig<any, any> | undefined,
 > = TCompensation extends RequestCompensationConfig<infer TResultSchema>
-  ? TResultSchema extends StandardSchemaV1<unknown, unknown>
-    ? StandardSchemaV1.InferOutput<TResultSchema>
+  ? TResultSchema extends ZodSchema<unknown, unknown>
+    ? SchemaOutput<TResultSchema>
     : void
   : unknown;
 
@@ -506,7 +507,6 @@ interface RequestHandleExternalBase<
   TRequestName extends string = string,
   TPayload = unknown,
   TResponse = unknown,
-  TResponseInput = TResponse,
   TErrors extends ErrorDefinitions = Record<string, never>,
 > extends FetchableHandle<RequestRow<TRequestName, TPayload, TResponse>> {
   readonly id: RequestId<TRequestName>;
@@ -516,7 +516,7 @@ interface RequestHandleExternalBase<
     RequestHandlerAttemptWhereTemplate
   >;
 
-  resolve(response: TResponseInput): Promise<RequestResolveOutcome>;
+  resolve(response: TResponse): Promise<RequestResolveOutcome>;
 
   escalateToManual(
     escalation: RequestManualEscalationInput<TErrors>,
@@ -527,7 +527,6 @@ export type RequestHandleExternal<
   TRequestName extends string = string,
   TPayload = unknown,
   TResponse = unknown,
-  TResponseInput = TResponse,
   TErrors extends ErrorDefinitions = Record<string, never>,
   TCompensation extends RequestCompensationConfig<any, any> | undefined = undefined,
   TCompensationErrors extends ErrorDefinitions = Record<string, never>,
@@ -536,7 +535,6 @@ export type RequestHandleExternal<
   TRequestName,
   TPayload,
   TResponse,
-  TResponseInput,
   TErrors
 > &
   WithRequestCompensationHandle<
@@ -550,23 +548,23 @@ export type RequestNamespaceExternal<
   TRequestName extends string = string,
   TPayload = unknown,
   TResponse = unknown,
-  TResponseInput = TResponse,
   TErrors extends ErrorDefinitions = Record<string, never>,
   TCompensation extends RequestCompensationConfig<any, any> | undefined = undefined,
   TCompensationErrors extends ErrorDefinitions = Record<string, never>,
   TMode extends ClientMode = "unbound",
+  TPayloadWhere = TPayload,
+  TResponseWhere = TResponse,
 > = QueryableNamespace<
   RequestHandleExternal<
     TRequestName,
     TPayload,
     TResponse,
-    TResponseInput,
     TErrors,
     TCompensation,
     TCompensationErrors,
     RequestCompensationResultFromBlock<TCompensation>
   >,
-  RequestWhereTemplate<TRequestName, TPayload, TResponse>,
+  RequestWhereTemplate<TRequestName, TPayloadWhere, TResponseWhere>,
   RequestRow<TRequestName, TPayload, TResponse>,
   RequestId<TRequestName>
 > &
@@ -575,11 +573,11 @@ export type RequestNamespaceExternal<
         registerHandler(
           handler: (
             ctx: RequestHandlerContext<TErrors, TPayload>,
-          ) => Promise<TResponseInput>,
+          ) => Promise<TResponse>,
           options?: RequestHandlerRegistrationOptions<
             TErrors,
             TPayload,
-            TResponseInput,
+            TResponse,
             TCompensation,
             TCompensationErrors
           >,
@@ -627,9 +625,10 @@ export type DeadLetterNamespaceExternal<
   TQueueName extends string = string,
   TMessage = unknown,
   TErrors extends ErrorDefinitions = Record<string, never>,
+  TMessageWhere = TMessage,
 > = QueryableNamespace<
   DeadLetterHandleExternal<TQueueName, TMessage, TErrors>,
-  DeadLetterWhereTemplate<TQueueName, TMessage>,
+  DeadLetterWhereTemplate<TQueueName, TMessageWhere>,
   DeadLetterRow<TQueueName, TMessage>,
   DeadLetterId<TQueueName>
 >;
@@ -642,11 +641,13 @@ export type QueueNamespaceExternal<
   TMessage = unknown,
   TErrors extends ErrorDefinitions = Record<string, never>,
   TMode extends ClientMode = "unbound",
+  TMessageWhere = TMessage,
 > = {
   readonly deadLetters: DeadLetterNamespaceExternal<
     TQueueName,
     TMessage,
-    TErrors
+    TErrors,
+    TMessageWhere
   >;
 } & (TMode extends "unbound"
   ? {
@@ -692,6 +693,8 @@ export type TopicNamespaceExternal<
   TRecord = unknown,
   TMetadata = undefined,
   TMode extends ClientMode = "unbound",
+  TRecordWhere = TRecord,
+  TMetadataWhere = TMetadata,
 > = {
   readonly consumers: TopicConsumersNamespaceExternal<TTopicName>;
 } & (TMode extends "unbound"
@@ -701,7 +704,11 @@ export type TopicNamespaceExternal<
         handler: (
           ctx: TopicConsumerContext<NoInfer<TErrors>, TRecord, TMetadata>,
         ) => Promise<void>,
-        options?: TopicConsumerRegistrationOptions<TRecord, TMetadata, TErrors>,
+        options?: TopicConsumerRegistrationOptions<
+          TRecordWhere,
+          TMetadataWhere,
+          TErrors
+        >,
       ): Unsubscribe;
 
       registerBatchConsumer<
@@ -712,8 +719,8 @@ export type TopicNamespaceExternal<
           ctx: TopicBatchConsumerContext<NoInfer<TErrors>, TRecord, TMetadata>,
         ) => Promise<void>,
         options: TopicBatchConsumerRegistrationOptions<
-          TRecord,
-          TMetadata,
+          TRecordWhere,
+          TMetadataWhere,
           TErrors
         >,
       ): Unsubscribe;
@@ -774,8 +781,8 @@ export interface ScheduleClientAccessor<
       ScheduleHandleExternal<S>,
       ScheduleWhereTemplate<
         S["name"],
-        InferScheduleParams<S>,
-        InferScheduleMetadata<S>
+        InferScheduleParamsInput<S>,
+        InferScheduleMetadataInput<S>
       >,
       ScheduleRow<S["name"], InferScheduleParams<S>, InferScheduleMetadata<S>>,
       never
@@ -789,7 +796,7 @@ export interface ScheduleClientAccessor<
   get(identity: InferScheduleIdentityOutput<S>): GroundedScheduleHandleExternal<S>;
 
   create(
-    params: SchemaInvocationInput<InferScheduleParamsSchema<S>>,
+    params: InferScheduleParams<S>,
     options: ScheduleCreateOptions<S>,
   ): Promise<ScheduleCreateResult<S>>;
 }
@@ -813,14 +820,14 @@ interface AttachedChildWorkflowExternalHandleBase<
   readonly attributes: HasWorkflowAttributes<W> extends true
     ? {
         [K in keyof InferWorkflowAttributes<W>]: AttributeReaderAccessorExternal<
-          StandardSchemaV1.InferOutput<InferWorkflowAttributes<W>[K]>,
+          SchemaOutput<InferWorkflowAttributes<W>[K]>,
           TMode
         >;
       }
     : Record<never, never>;
   readonly streams: {
     [K in keyof InferWorkflowStreams<W>]: StreamReaderAccessorExternal<
-      StandardSchemaV1.InferOutput<InferWorkflowStreams<W>[K]>,
+      SchemaOutput<InferWorkflowStreams<W>[K]>,
       TMode
     >;
   };
@@ -829,7 +836,7 @@ interface AttachedChildWorkflowExternalHandleBase<
   };
   readonly channels: {
     [K in keyof InferWorkflowChannels<W>]: ChannelAccessorExternal<
-      StandardSchemaV1.InferInput<InferWorkflowChannels<W>[K]>
+      SchemaOutput<InferWorkflowChannels<W>[K]>
     >;
   };
 }
@@ -857,9 +864,9 @@ export type AttachedChildWorkflowNamespaceExternal<
 > = QueryableNamespace<
   AttachedChildWorkflowExternalHandle<W, TMode>,
   WorkflowWhereTemplate<
-    InferWorkflowArgs<W>,
-    InferWorkflowResult<W>,
-    InferWorkflowMetadata<W>
+    InferWorkflowArgsInput<W>,
+    InferWorkflowResultInput<W>,
+    InferWorkflowMetadataInput<W>
   >,
   WorkflowRow<
     InferWorkflowArgs<W>,

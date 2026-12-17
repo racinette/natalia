@@ -1,18 +1,18 @@
-import type { TimeBoundary, WorkflowLogger } from "../../types";
+import type { TimeBoundary, WorkflowLogger, ZodSchema } from "../../types";
 import { ExplicitError } from "../../types/results";
-import type { StandardSchemaV1 } from "../../types/standard-schema";
 import { MS_PER_SECOND } from "../clock";
 import { buildRngAccessors } from "../deterministic-rng";
 import {
-  validateStandardSchema,
-  validateStandardSchemaSync,
-} from "../standard-schema";
+  decodeSchema,
+  encodeAndDecodeSchema,
+  encodeSchema,
+  isZodSchema,
+} from "../zod-schema";
 import type { InstanceRuntime, ScopeContextEnv } from "./runtime-state";
 import {
   CHANNEL_HANDLE_SYMBOL,
   CHANNEL_RECEIVE_CALL_SYMBOL,
   FAR_FUTURE_WAKE_AT,
-  isStandardSchema,
   resolveTimeBoundaryMs,
   TicksCancelledError,
   WorkflowYieldSignal,
@@ -70,14 +70,14 @@ export function buildInstanceAccessors<TRaw>(
     if (errDef === true) {
       errorFactories[code] = (message: unknown) =>
         new ExplicitError(code, String(message ?? ""), undefined);
-    } else if (isStandardSchema(errDef)) {
+    } else if (isZodSchema(errDef)) {
       errorFactories[code] = (message: unknown, details: unknown) => {
-        const validated = validateStandardSchemaSync(
+        const { decoded } = encodeAndDecodeSchema(
           errDef,
           details,
           `${wfDef.name}.errors.${code}`,
         );
-        return new ExplicitError(code, String(message ?? ""), validated);
+        return new ExplicitError(code, String(message ?? ""), decoded);
       };
     }
   }
@@ -96,18 +96,14 @@ export function buildInstanceAccessors<TRaw>(
           streamWriteCounters.set(stName, offset + 1);
           const persistedCount = indexed.streamCountByName.get(stName) ?? 0;
           if (offset < persistedCount) return offset;
-          if (isStandardSchema(stSchema)) {
-            validateStandardSchemaSync(
-              stSchema,
-              data,
-              `${wfDef.name}.streams.${stName}`,
-            );
-          }
+          const encoded = isZodSchema(stSchema)
+            ? encodeSchema(stSchema, data, `${wfDef.name}.streams.${stName}`)
+            : data;
           runtime.isLive = true;
           runtime.bufferEvent("stream_written", stName, {
             offset,
-            data: data === undefined ? null : data,
-            isUndefined: data === undefined,
+            data: encoded === undefined ? null : encoded,
+            isUndefined: encoded === undefined,
           });
           return offset;
         },
@@ -138,18 +134,18 @@ export function buildInstanceAccessors<TRaw>(
           attrWriteCounters.set(attrName, nextVersion);
           const persistedCount = indexed.attrCountByName.get(attrName) ?? 0;
           if (nextVersion <= persistedCount) return;
-          if (isStandardSchema(attrSchema)) {
-            validateStandardSchemaSync(
-              attrSchema,
-              value,
-              `${wfDef.name}.attributes.${attrName}`,
-            );
-          }
+          const encoded = isZodSchema(attrSchema)
+            ? encodeSchema(
+                attrSchema,
+                value,
+                `${wfDef.name}.attributes.${attrName}`,
+              )
+            : value;
           runtime.isLive = true;
           const entry = {
             version: nextVersion,
-            value: value === undefined ? null : value,
-            isUndefined: value === undefined,
+            value: encoded === undefined ? null : encoded,
+            isUndefined: encoded === undefined,
           };
           attributesState[attrName] = entry;
           runtime.bufferEvent("attribute_set", attrName, entry);
@@ -307,8 +303,8 @@ export function buildChannelsAccessors<TRaw>(
         const rawMsg = alreadyRecv.payloadIsUndefined
           ? undefined
           : alreadyRecv.payload;
-        return isStandardSchema(desc.schema)
-          ? validateStandardSchema(
+        return isZodSchema(desc.schema)
+          ? decodeSchema(
               desc.schema,
               rawMsg,
               `${wfDef.name}.channels.${desc.channelName}`,
@@ -377,8 +373,8 @@ export function buildChannelsAccessors<TRaw>(
           const rawMsg = popResult.payloadIsUndefined
             ? undefined
             : popResult.payload;
-          return isStandardSchema(desc.schema)
-            ? validateStandardSchema(
+          return isZodSchema(desc.schema)
+            ? decodeSchema(
                 desc.schema,
                 rawMsg,
                 `${wfDef.name}.channels.${desc.channelName}`,
@@ -460,8 +456,8 @@ export function buildChannelsAccessors<TRaw>(
             const rawMsg = parkRes.payloadIsUndefined
               ? undefined
               : parkRes.payload;
-            return isStandardSchema(desc.schema)
-              ? validateStandardSchema(
+            return isZodSchema(desc.schema)
+              ? decodeSchema(
                   desc.schema,
                   rawMsg,
                   `${wfDef.name}.channels.${desc.channelName}`,
@@ -501,7 +497,7 @@ export function buildChannelsAccessors<TRaw>(
 
   const executeChannelReceiveNowait = async (
     channelName: string,
-    schema: StandardSchemaV1,
+    schema: ZodSchema,
     defaultValue: unknown,
   ): Promise<unknown> => {
     const opKey = scopeEnv.nextOpKey();
@@ -515,8 +511,8 @@ export function buildChannelsAccessors<TRaw>(
       const rawMsg = alreadyRecv.payloadIsUndefined
         ? undefined
         : alreadyRecv.payload;
-      return isStandardSchema(schema)
-        ? validateStandardSchema(
+      return isZodSchema(schema)
+        ? decodeSchema(
             schema,
             rawMsg,
             `${wfDef.name}.channels.${channelName}`,
@@ -575,8 +571,8 @@ export function buildChannelsAccessors<TRaw>(
     }
     if (!popRes.found) return defaultValue;
     const rawMsg = popRes.payloadIsUndefined ? undefined : popRes.payload;
-    return isStandardSchema(schema)
-      ? validateStandardSchema(
+    return isZodSchema(schema)
+      ? decodeSchema(
           schema,
           rawMsg,
           `${wfDef.name}.channels.${channelName}`,

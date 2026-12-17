@@ -4,8 +4,8 @@ import type {
   WorkflowId,
   WorkflowLogger,
   WorkflowTerminationReason,
+  ZodSchema,
 } from "../../types";
-import type { StandardSchemaV1 } from "../../types/standard-schema";
 import { MS_PER_SECOND, type RuntimeClock } from "../clock";
 import type {
   RawRuntimeWorkflowDef,
@@ -207,10 +207,6 @@ export function sleepAbortable(
   });
 }
 
-export function isStandardSchema(val: unknown): val is StandardSchemaV1 {
-  return Boolean(val && typeof val === "object" && "~standard" in val);
-}
-
 export interface InternalEntryControl {
   readonly opKey: string;
   readonly entryKind: "step" | "child" | "scope" | "request";
@@ -230,12 +226,12 @@ export interface InternalEntryControl {
 
 export interface ChannelHandleDescriptor {
   readonly channelName: string;
-  readonly schema: StandardSchemaV1;
+  readonly schema: ZodSchema;
 }
 
 export interface ChannelReceiveCallDescriptor {
   readonly channelName: string;
-  readonly schema: StandardSchemaV1;
+  readonly schema: ZodSchema;
   readonly hasDeadline: boolean;
   readonly deadline?: TimeBoundary;
   readonly defaultValue: unknown;
@@ -463,6 +459,7 @@ export type ExecutionInstanceOutcome =
       readonly kind: "failed";
       readonly code: string;
       readonly message: string;
+      readonly rawDetails: unknown;
       readonly details: unknown;
     }
   | { readonly kind: "terminated"; readonly reason: WorkflowTerminationReason }

@@ -11,7 +11,7 @@ import {
   type SagaEntry,
   type SerializedStepAttempt,
 } from "../saga-helpers";
-import { validateStandardSchema } from "../standard-schema";
+import { decodeSchema } from "../zod-schema";
 import type { InstanceRuntime } from "./runtime-state";
 import {
   FAR_FUTURE_WAKE_AT,
@@ -134,7 +134,7 @@ export function createCompensationRunners<TRaw>(
 
     let liveCompInfo: unknown;
     if (storedInfo.status === "completed") {
-      const decodedFwdResult = await validateStandardSchema(
+      const decodedFwdResult = decodeSchema(
         entry.stepDef.result,
         storedInfo.result,
         `${entry.stepDef.name}.result`,

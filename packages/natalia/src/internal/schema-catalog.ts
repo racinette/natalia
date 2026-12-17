@@ -1,5 +1,4 @@
-import type { RetentionValue, ScheduleTick, TimeBoundary } from "../types";
-import type { StandardSchemaV1 } from "../types/standard-schema";
+import type { RetentionValue, ScheduleTick, TimeBoundary, ZodSchema } from "../types";
 import type {
   RegisteredChildWorkflowMeta,
   RegisteredQueueMeta,
@@ -12,7 +11,7 @@ import type {
 } from "./storage-backend";
 
 interface RawIdentityLike {
-  readonly schema?: StandardSchemaV1;
+  readonly schema?: ZodSchema;
   readonly deriveIdentity?: (input: {
     readonly args: unknown;
     readonly metadata: unknown;
@@ -21,7 +20,7 @@ interface RawIdentityLike {
 }
 
 interface RawScheduleIdentityLike {
-  readonly schema?: StandardSchemaV1;
+  readonly schema?: ZodSchema;
   readonly deriveIdentity?: (input: {
     readonly params: unknown;
     readonly metadata: unknown;
@@ -31,19 +30,19 @@ interface RawScheduleIdentityLike {
 
 interface RawRequestLike {
   readonly name?: string;
-  readonly payload?: StandardSchemaV1;
-  readonly response?: StandardSchemaV1;
+  readonly payload?: ZodSchema;
+  readonly response?: ZodSchema;
   readonly errors?: Readonly<Record<string, unknown>>;
   readonly retention?: RetentionValue;
   readonly compensation?: {
-    readonly result?: StandardSchemaV1;
+    readonly result?: ZodSchema;
     readonly errors?: Readonly<Record<string, unknown>>;
   };
 }
 
 interface RawQueueLike {
   readonly name?: string;
-  readonly message?: StandardSchemaV1;
+  readonly message?: ZodSchema;
   readonly errors?: Readonly<Record<string, unknown>>;
   readonly defaultDelay?: TimeBoundary;
   readonly defaultTtl?: TimeBoundary | null;
@@ -53,16 +52,16 @@ interface RawQueueLike {
 
 interface RawTopicLike {
   readonly name?: string;
-  readonly record?: StandardSchemaV1;
-  readonly metadata?: StandardSchemaV1;
+  readonly record?: ZodSchema;
+  readonly metadata?: ZodSchema;
   readonly retention?: RetentionValue;
 }
 
 interface RawScheduleLike {
   readonly name?: string;
   readonly workflow?: RawWorkflowLike;
-  readonly params?: StandardSchemaV1;
-  readonly metadata?: StandardSchemaV1;
+  readonly params?: ZodSchema;
+  readonly metadata?: ZodSchema;
   readonly identity?: RawScheduleIdentityLike;
   readonly expression?:
     | string
@@ -80,9 +79,9 @@ interface RawScheduleLike {
 
 interface RawStepLike {
   readonly name?: string;
-  readonly args?: StandardSchemaV1;
+  readonly args?: ZodSchema;
   readonly compensation?: {
-    readonly result?: StandardSchemaV1;
+    readonly result?: ZodSchema;
     readonly requests?: Record<string, RawRequestLike>;
     readonly queues?: Record<string, RawQueueLike>;
     readonly topics?: Record<string, RawTopicLike>;
@@ -94,9 +93,10 @@ interface RawStepLike {
 
 interface RawWorkflowLike {
   readonly name?: string;
-  readonly args?: StandardSchemaV1;
-  readonly metadata?: StandardSchemaV1;
-  readonly result?: StandardSchemaV1;
+  readonly args?: ZodSchema;
+  readonly metadata?: ZodSchema;
+  readonly result?: ZodSchema;
+  readonly errors?: Readonly<Record<string, unknown>>;
   readonly identity?: RawIdentityLike;
   readonly retention?: RetentionValue;
   readonly steps?: Record<string, RawStepLike>;
@@ -127,8 +127,8 @@ export function buildStorageSchemaCatalog(
     {
       name: string;
       workflowNames: Set<string>;
-      argsSchema?: StandardSchemaV1;
-      compensationResultSchema?: StandardSchemaV1;
+      argsSchema?: ZodSchema;
+      compensationResultSchema?: ZodSchema;
       compensationChildSlots?: Record<string, RegisteredChildWorkflowMeta>;
       isCompensable: boolean;
     }
@@ -300,6 +300,7 @@ export function buildStorageSchemaCatalog(
           argsSchema: childRaw.args,
           metadataSchema: childRaw.metadata,
           resultSchema: childRaw.result,
+          errors: childRaw.errors,
         };
         visitChildDependencies(childRaw);
       }
@@ -363,6 +364,7 @@ export function buildStorageSchemaCatalog(
                 argsSchema: cRaw.args,
                 metadataSchema: cRaw.metadata,
                 resultSchema: cRaw.result,
+                errors: cRaw.errors,
               };
               visitChildDependencies(cRaw);
             }
@@ -421,6 +423,7 @@ export function buildStorageSchemaCatalog(
       argsSchema: wf.args ?? existing?.argsSchema,
       metadataSchema: wf.metadata ?? existing?.metadataSchema,
       resultSchema: wf.result ?? existing?.resultSchema,
+      errors: wf.errors ?? existing?.errors,
       identitySchema: wf.identity?.schema ?? existing?.identitySchema,
       deriveIdentity: wf.identity?.deriveIdentity ?? existing?.deriveIdentity,
       deriveIdempotencyKey:

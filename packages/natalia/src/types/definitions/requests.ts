@@ -1,5 +1,4 @@
-import type { JsonSchemaConstraint } from "../json-input";
-import type { StandardSchemaV1 } from "../standard-schema";
+import type { JsonSchemaConstraint, SchemaOutput, ZodSchema } from "../json-input";
 import type { ErrorDefinitions } from "./errors";
 import type { RetentionValue } from "./policies";
 
@@ -83,7 +82,7 @@ export type NonCompensableRequestDefinitions = Record<
 
 export type InferRequestCompensationResult<TComp> =
   TComp extends RequestCompensationConfig<infer TResultSchema, any>
-    ? TResultSchema extends StandardSchemaV1<unknown, unknown>
-      ? StandardSchemaV1.InferOutput<TResultSchema>
+    ? TResultSchema extends ZodSchema<unknown, unknown>
+      ? SchemaOutput<TResultSchema>
       : never
     : never;

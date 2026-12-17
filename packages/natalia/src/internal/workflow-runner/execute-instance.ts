@@ -3,7 +3,11 @@ import { ExplicitError } from "../../types/results";
 import { MS_PER_SECOND } from "../clock";
 import { EngineShutdownError } from "../errors";
 import { deserializeSagaRefs, flattenSagaEntries } from "../saga-helpers";
-import { validateStandardSchema } from "../standard-schema";
+import {
+  decodeSchema,
+  encodeAndDecodeSchema,
+  isZodSchema,
+} from "../zod-schema";
 import { createCompensationRunners } from "./compensations";
 import {
   buildChannelsAccessors,
@@ -27,7 +31,6 @@ import { createJoinFn, createSelectFn } from "./select-ops";
 import {
   blockingCompId,
   FAR_FUTURE_WAKE_AT,
-  isStandardSchema,
   WorkflowSigtermSignal,
   WorkflowYieldSignal,
   type ExecuteInstanceParams,
@@ -207,7 +210,7 @@ export async function executeWorkflowInstance<TRaw>(
   // Decode args upfront
   let decodedArgs: unknown;
   try {
-    decodedArgs = await validateStandardSchema(
+    decodedArgs = decodeSchema(
       wfDef.args,
       adapter.args,
       `${wfDef.name}.args`,
@@ -346,14 +349,12 @@ export async function executeWorkflowInstance<TRaw>(
     const rawWorkflowReturn = await wfDef.execute(rootCtx);
     await runtime.checkDeadlineOrAbort();
 
-    const decodedWorkflowResult = await validateStandardSchema(
-      wfDef.result,
-      rawWorkflowReturn,
-      `${wfDef.name}.result`,
-    );
-
-    const storedResult =
-      rawWorkflowReturn === undefined ? decodedWorkflowResult : rawWorkflowReturn;
+    const { encoded: storedResult, decoded: decodedWorkflowResult } =
+      encodeAndDecodeSchema(
+        wfDef.result,
+        rawWorkflowReturn,
+        `${wfDef.name}.result`,
+      );
 
     await runtime.withCommitLock(async () => {
       const { events, commands } = runtime.drainBufferedToSequenced();
@@ -461,16 +462,16 @@ export async function executeWorkflowInstance<TRaw>(
       const explicitErr = caughtErr;
       const errDef = declaredErrorDefs[explicitErr.code];
       try {
-        const validatedDetails =
+        const detailsPair =
           errDef === true
-            ? undefined
-            : isStandardSchema(errDef)
-              ? await validateStandardSchema(
+            ? { encoded: undefined, decoded: undefined }
+            : isZodSchema(errDef)
+              ? encodeAndDecodeSchema(
                   errDef,
                   explicitErr.details,
                   `${wfDef.name}.errors.${explicitErr.code}`,
                 )
-              : explicitErr.details;
+              : { encoded: explicitErr.details, decoded: explicitErr.details };
 
         await unwindSagaLifo();
 
@@ -482,7 +483,7 @@ export async function executeWorkflowInstance<TRaw>(
               type: explicitErr.code,
               code: explicitErr.code,
               message: explicitErr.message,
-              details: validatedDetails,
+              details: detailsPair.encoded,
             },
             attributes: attributesState,
             events: eventsState,
@@ -496,7 +497,8 @@ export async function executeWorkflowInstance<TRaw>(
           kind: "failed",
           code: explicitErr.code,
           message: explicitErr.message,
-          details: validatedDetails,
+          rawDetails: detailsPair.encoded,
+          details: detailsPair.decoded,
         };
       } catch (unwindOrValidationFault) {
         if (unwindOrValidationFault instanceof WorkflowYieldSignal) {

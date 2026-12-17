@@ -20,11 +20,12 @@ import {
   type WorkflowNewEventInput,
   type WorkflowOutboundCommand,
 } from "../internal/storage-backend";
+import { decodeSchema } from "../internal/zod-schema";
 import type {
   InferWorkflowResult,
   WorkflowResult,
+  ZodSchema,
 } from "../types";
-import type { StandardSchemaV1 } from "../types/standard-schema";
 import type {
   StartOptions,
   TestHarness,
@@ -357,30 +358,69 @@ function spyOnBackend<TCursor>(
     for (const cmd of commands ?? []) {
       if (cmd.kind === "queue_enqueue") {
         for (const slot of queueSlots.get(cmd.queueName) ?? []) {
+          const queueDef = def.queues?.[slot];
+          const message = queueDef
+            ? decodeSchema(
+                queueDef.message,
+                cmd.payload,
+                `queue "${queueDef.name}" message`,
+              )
+            : cmd.payload;
           recorder.queues[slot]?.enqueued.push({
-            message: cmd.payload,
+            message,
             priority: cmd.priority,
           });
         }
       } else if (cmd.kind === "topic_publish") {
         for (const slot of topicSlots.get(cmd.topicName) ?? []) {
+          const topicDef = def.topics?.[slot];
+          const record = topicDef
+            ? decodeSchema(
+                topicDef.record,
+                cmd.record,
+                `topic "${topicDef.name}" record`,
+              )
+            : cmd.record;
+          const metadata = topicDef?.metadata
+            ? decodeSchema(
+                topicDef.metadata,
+                cmd.metadata,
+                `topic "${topicDef.name}" metadata`,
+              )
+            : cmd.metadata;
           recorder.topics[slot]?.published.push({
-            record: cmd.record,
-            metadata: cmd.metadata,
+            record,
+            metadata,
           });
         }
       } else if (cmd.kind === "start_external") {
+        const extDef = def.externalWorkflows?.[cmd.slot];
+        const args = extDef
+          ? decodeSchema(extDef.args, cmd.args, `${extDef.name}.args`)
+          : cmd.args;
+        const metadata = extDef
+          ? decodeSchema(extDef.metadata, cmd.metadata, `${extDef.name}.metadata`)
+          : cmd.metadata;
         recorder.externalWorkflows[cmd.slot]?.started.push({
-          args: cmd.args,
-          metadata: cmd.metadata,
+          args,
+          metadata,
           idempotencyKey: cmd.idempotencyKey,
         });
       } else if (cmd.kind === "channel_send_external") {
         for (const slot of externalSlots.get(cmd.targetDefinitionName) ?? []) {
+          const extDef = def.externalWorkflows?.[slot];
+          const chSchema = extDef?.channels?.[cmd.channel];
+          const message = chSchema
+            ? decodeSchema(
+                chSchema,
+                cmd.payload,
+                `${extDef?.name ?? cmd.targetDefinitionName}.channels.${cmd.channel}`,
+              )
+            : cmd.payload;
           recorder.externalWorkflows[slot]?.channelSends.push({
             idempotencyKey: cmd.targetIdempotencyKey,
             channel: cmd.channel,
-            message: cmd.payload,
+            message,
           });
         }
       }
@@ -396,14 +436,29 @@ function spyOnBackend<TCursor>(
       if (ev.kind === "attribute_set") {
         const spy = recorder.attributes[slot];
         if (spy && payload) {
-          const value = payload.isUndefined ? undefined : payload.value;
+          const rawValue = payload.isUndefined ? undefined : payload.value;
+          const attrSchema = def.attributes?.[slot];
+          const value = attrSchema
+            ? decodeSchema(
+                attrSchema,
+                rawValue,
+                `${def.name}.attributes.${slot}`,
+              )
+            : rawValue;
           spy.history.push(value);
           spy.value = value;
         }
       } else if (ev.kind === "stream_written") {
-        recorder.streams[slot]?.written.push(
-          payload?.isUndefined ? undefined : payload?.data,
-        );
+        const rawData = payload?.isUndefined ? undefined : payload?.data;
+        const streamSchema = def.streams?.[slot];
+        const data = streamSchema
+          ? decodeSchema(
+              streamSchema,
+              rawData,
+              `${def.name}.streams.${slot}`,
+            )
+          : rawData;
+        recorder.streams[slot]?.written.push(data);
       } else if (ev.kind === "event_set") {
         const spy = recorder.events[slot];
         if (spy) spy.isSet = true;
@@ -818,8 +873,8 @@ export async function launchRun<W>(
 export function createTestHarness<
   W extends {
     readonly name: string;
-    readonly args: StandardSchemaV1;
-    readonly result: StandardSchemaV1;
+    readonly args: ZodSchema<unknown, unknown>;
+    readonly result: ZodSchema<unknown, unknown>;
   },
 >(workflow: W, options: TestHarnessOptions<W> = {}): TestHarness<W> {
   let lastRun: TestRun<W> | null = null;

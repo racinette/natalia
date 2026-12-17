@@ -9,12 +9,9 @@ import type {
   WorkflowId,
   WorkflowRow,
 } from "../types";
-import type { StandardSchemaV1 } from "../types/standard-schema";
 import { buildStorageSchemaCatalog } from "../internal/schema-catalog";
-import {
-  validateStandardSchema,
-  validateStandardSchemaSync,
-} from "../internal/standard-schema";
+import { decodeDeclaredErrorDetails } from "../internal/declared-errors";
+import { decodeSchema, encodeAndDecodeSchema } from "../internal/zod-schema";
 import type { RegisteredWorkflowMeta } from "../internal/storage-backend";
 import {
   buildAttachedChildNamespace,
@@ -58,11 +55,11 @@ export function buildExternalLineageNamespace<TRaw, TMode extends ClientMode>(
     get: (identity: unknown) => {
       assertAvailable();
       const decodedIdentity = targetMeta.identitySchema
-        ? validateStandardSchemaSync(
+        ? encodeAndDecodeSchema(
             targetMeta.identitySchema,
             identity,
             `${targetMeta.name}.identity`,
-          )
+          ).decoded
         : identity;
       if (!targetMeta.deriveIdempotencyKey) {
         throw new Error(
@@ -106,7 +103,7 @@ export function buildExternalLineageNamespace<TRaw, TMode extends ClientMode>(
             assertAvailable,
           );
           const decodedRow = hasFieldsPrefetch
-            ? await decodeWorkflowRow(targetMeta, item.row)
+            ? decodeWorkflowRow(targetMeta, item.row)
             : undefined;
           out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decodedRow));
         }
@@ -129,7 +126,7 @@ export function buildExternalLineageNamespace<TRaw, TMode extends ClientMode>(
   };
 }
 
-async function decodeWaitSnapshot(
+function decodeWaitSnapshot(
   wfMeta: RegisteredWorkflowMeta,
   rawWf: RawPrimitiveMapsLike | undefined,
   snap: Awaited<
@@ -149,7 +146,7 @@ async function decodeWaitSnapshot(
   if (snap.status === "completed") {
     const data =
       wfMeta.resultSchema && snap.resultDefined
-        ? await validateStandardSchema(
+        ? decodeSchema(
             wfMeta.resultSchema,
             snap.result,
             `${wfMeta.name}.result`,
@@ -163,15 +160,12 @@ async function decodeWaitSnapshot(
   }
   if (snap.status === "failed") {
     const code = snap.error?.code ?? snap.error?.type ?? "UnknownError";
-    const errDef = rawWf?.errors?.[code];
-    const decodedDetails =
-      errDef && typeof errDef === "object" && "~standard" in errDef
-        ? await validateStandardSchema(
-            errDef as StandardSchemaV1,
-            snap.error?.details,
-            `${wfMeta.name}.errors.${code}`,
-          )
-        : snap.error?.details;
+    const decodedDetails = decodeDeclaredErrorDetails(
+      rawWf?.errors ?? wfMeta.errors,
+      code,
+      snap.error?.details,
+      wfMeta.name,
+    );
     return {
       ok: false as const,
       status: "failed" as const,
@@ -413,40 +407,36 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
   runTx: TxRunner<TRaw>,
   assertAvailable: () => void,
 ): WorkflowClientAccessor<TopLevelWorkflowHeader, TMode> {
-  const deriveStartInput = async (
+  const deriveStartInput = (
     args: unknown,
     options: Record<string, unknown> | undefined,
   ) => {
-    const decodedArgs = wfMeta.argsSchema
-      ? await validateStandardSchema(
-          wfMeta.argsSchema,
-          args,
-          `${wfMeta.name}.args`,
-        )
-      : args;
+    const argsPair = wfMeta.argsSchema
+      ? encodeAndDecodeSchema(wfMeta.argsSchema, args, `${wfMeta.name}.args`)
+      : { encoded: args, decoded: args };
 
     const rawMeta = options ? options.metadata : undefined;
-    const decodedMetadata = wfMeta.metadataSchema
-      ? await validateStandardSchema(
+    const metaPair = wfMeta.metadataSchema
+      ? encodeAndDecodeSchema(
           wfMeta.metadataSchema,
           rawMeta,
           `${wfMeta.name}.metadata`,
         )
-      : rawMeta;
+      : { encoded: rawMeta, decoded: rawMeta };
 
     const candidateIdentity = wfMeta.deriveIdentity
       ? wfMeta.deriveIdentity({
-          args: decodedArgs,
-          metadata: decodedMetadata,
+          args: argsPair.decoded,
+          metadata: metaPair.decoded,
         })
       : options?.identity;
 
     const decodedIdentity = wfMeta.identitySchema
-      ? await validateStandardSchema(
+      ? encodeAndDecodeSchema(
           wfMeta.identitySchema,
           candidateIdentity,
           `${wfMeta.name}.identity`,
-        )
+        ).decoded
       : candidateIdentity;
 
     if (!wfMeta.deriveIdempotencyKey) {
@@ -464,8 +454,8 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
     return {
       definitionName: wfMeta.name,
       idempotencyKey,
-      args: decodedArgs,
-      metadata: decodedMetadata,
+      args: argsPair.encoded,
+      metadata: metaPair.encoded,
       scheduledAt,
       deadlineAt,
       seed,
@@ -475,7 +465,7 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
   const accessor: Record<string, unknown> = {
     start: async (args: unknown, options: Record<string, unknown>) => {
       assertAvailable();
-      const startInput = await deriveStartInput(args, options);
+      const startInput = deriveStartInput(args, options);
       return runTx(async (backend, raw) => {
         const started = await backend.startWorkflow(raw, startInput);
         const handle = buildWorkflowHandle(
@@ -500,11 +490,11 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
     get: (identity: unknown) => {
       assertAvailable();
       const decodedIdentity = wfMeta.identitySchema
-        ? validateStandardSchemaSync(
+        ? encodeAndDecodeSchema(
             wfMeta.identitySchema,
             identity,
             `${wfMeta.name}.identity`,
-          )
+          ).decoded
         : identity;
       if (!wfMeta.deriveIdempotencyKey) {
         throw new Error(
@@ -542,7 +532,7 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
             assertAvailable,
           );
           const decodedRow = hasFieldsPrefetch
-            ? await decodeWorkflowRow(wfMeta, item.row)
+            ? decodeWorkflowRow(wfMeta, item.row)
             : undefined;
           out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decodedRow));
         }
@@ -571,7 +561,7 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
           new DOMException("The operation was aborted.", "AbortError")
         );
       }
-      const startInput = await deriveStartInput(args, options);
+      const startInput = deriveStartInput(args, options);
       const backend = ctx.getBackend();
       let grounding: {
         readonly id?: WorkflowId;

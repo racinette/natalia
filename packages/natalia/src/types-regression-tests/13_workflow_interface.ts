@@ -10,10 +10,9 @@ import { z } from "zod";
  * externalWorkflows accessors, sleep/sleepUntil, schedule, scope helpers, join, listen,
  * and match.
  *
- * **Transforms:** Zod `.transform` splits Standard Schema **input** vs **output**
- * types; we assert `execute` / steps use **decoded args** (`InferOutput` of args
- * schemas) and workflow **returns** the **encoding** shape (`InferInput` of the
- * result schema).
+ * **Codecs:** Zod `z.codec` splits wire **input** (`SchemaInput`) vs decoded
+ * **output** (`SchemaOutput`) types; we assert `execute`, step calls, and
+ * workflow/step return values all work with **decoded** (`SchemaOutput`) values.
  */
 import {
   defineRequest,
@@ -23,7 +22,7 @@ import {
   defineWorkflowInterface,
 } from "../workflow";
 import { createTestWorkflowClient } from "./test-client";
-import type { StandardSchemaV1 } from "../types/standard-schema";
+import type { SchemaInput, SchemaOutput } from "../types";
 import type {
   AttachedChildWorkflowEntry,
   AttachedChildWorkflowExternalHandle,
@@ -701,38 +700,50 @@ type TripleExternalSlot = Pick<typeof tripleImplementation, "externalWorkflows">
 const _wrongExternalSlot: TripleExternalSlot = { extx: tripleHeader };
 
 // =============================================================================
-// Standard Schema input/output (Zod `.transform` on args / result / steps)
+// Bidirectional Zod v4 codecs on args / result / steps
 // =============================================================================
 
-const transformWorkflowArgs = z
-  .object({ wire: z.string() })
-  .transform((o) => ({ decoded: o.wire, len: o.wire.length }));
+const DOUBLE_FACTOR = 2;
 
-const transformWorkflowResult = z
-  .object({ score: z.number() })
-  .transform((o) => ({ doubled: o.score * 2 }));
+const transformWorkflowArgs = z.codec(
+  z.object({ wire: z.string() }),
+  z.object({ decoded: z.string(), len: z.number() }),
+  {
+    decode: (o) => ({ decoded: o.wire, len: o.wire.length }),
+    encode: (o) => ({ wire: o.decoded }),
+  },
+);
+
+const transformWorkflowResult = z.codec(
+  z.object({ score: z.number() }),
+  z.object({ doubled: z.number() }),
+  {
+    decode: (o) => ({ doubled: o.score * DOUBLE_FACTOR }),
+    encode: (o) => ({ score: o.doubled / DOUBLE_FACTOR }),
+  },
+);
 
 type _StdArgsOut = Assert<
   IsEqual<
-    StandardSchemaV1.InferOutput<typeof transformWorkflowArgs>,
+    SchemaOutput<typeof transformWorkflowArgs>,
     { decoded: string; len: number }
   >
 >;
 type _StdArgsIn = Assert<
   IsEqual<
-    StandardSchemaV1.InferInput<typeof transformWorkflowArgs>,
+    SchemaInput<typeof transformWorkflowArgs>,
     { wire: string }
   >
 >;
 type _StdResultOut = Assert<
   IsEqual<
-    StandardSchemaV1.InferOutput<typeof transformWorkflowResult>,
+    SchemaOutput<typeof transformWorkflowResult>,
     { doubled: number }
   >
 >;
 type _StdResultIn = Assert<
   IsEqual<
-    StandardSchemaV1.InferInput<typeof transformWorkflowResult>,
+    SchemaInput<typeof transformWorkflowResult>,
     { score: number }
   >
 >;
@@ -787,15 +798,15 @@ const transformWorkflowFromInterface = transformWorkflowInterface.implement({
     type _ExArgs = Assert<
       IsEqual<
         (typeof ctx)["args"],
-        StandardSchemaV1.InferOutput<typeof transformWorkflowArgs>
+        SchemaOutput<typeof transformWorkflowArgs>
       >
     >;
     type _ExArgsShape = Assert<
       IsEqual<(typeof ctx)["args"], { decoded: string; len: number }>
     >;
-    // @ts-expect-error — execute receives **decoded** args (`InferOutput`), not wire input
+    // @ts-expect-error — execute receives **decoded** args (`SchemaOutput`), not wire input
     void ctx.args.wire;
-    return { score: ctx.args.len };
+    return { doubled: ctx.args.len * DOUBLE_FACTOR };
   },
 });
 
@@ -807,15 +818,25 @@ const _transformStructuralOk: AssertAssignable<
 > = transformWorkflowFromInterface;
 
 const _badTransformReturn = transformWorkflowInterface.implement({
-  // @ts-expect-error — must return `InferInput` of result schema (`{ score: number }`), not post-transform output
+  // @ts-expect-error — must return decoded `SchemaOutput` (`{ doubled: number }`), not wire input (`{ score: number }`)
   async execute(_ctx) {
-    return { doubled: 2 };
+    return { score: DOUBLE_FACTOR };
   },
 });
 void _badTransformReturn;
 
-const transformStepArgs = z.string().transform((s) => s.length);
-const transformStepResult = z.boolean().transform((b) => ({ wrapped: b }));
+const transformStepArgs = z.codec(z.string(), z.number(), {
+  decode: (s) => Number(s),
+  encode: (n) => String(n),
+});
+const transformStepResult = z.codec(
+  z.boolean(),
+  z.object({ wrapped: z.boolean() }),
+  {
+    decode: (b) => ({ wrapped: b }),
+    encode: (o) => o.wrapped,
+  },
+);
 
 const transformStepIface = defineStepInterface({
   name: "tfStep",
@@ -826,9 +847,9 @@ const transformStepIface = defineStepInterface({
 const transformStepDef = transformStepIface.implement({
   async execute(ctx) {
     type _StepDecodedArgs = Assert<IsEqual<typeof ctx.args, number>>;
-    // @ts-expect-error — step `execute` args are `InferOutput` of the args schema (length), not the raw string input
+    // @ts-expect-error — step `execute` args are `SchemaOutput` (number), not the raw wire string
     void ctx.args.charAt;
-    return ctx.args > 0;
+    return { wrapped: ctx.args > 0 };
   },
 });
 
@@ -843,15 +864,17 @@ const transformStepWorkflowIface = defineWorkflowInterface({
   steps: { tf: transformStepIface },
 });
 
+const STEP_CALL_VALUE = 3;
+
 const transformStepWorkflow = transformStepWorkflowIface.implement({
   steps: { tf: transformStepDef },
   async execute(ctx) {
     type _StepCallArg = Assert<
-      IsEqual<Parameters<(typeof ctx)["steps"]["tf"]>[0], string>
+      IsEqual<Parameters<(typeof ctx)["steps"]["tf"]>[0], number>
     >;
-    // @ts-expect-error — dispatch uses `SchemaInvocationInput` / `InferInput` of args schema (string), not decoded length
-    void ctx.steps.tf(3);
-    const out = await ctx.steps.tf("ab");
+    // @ts-expect-error — dispatch uses decoded `SchemaOutput` of args schema (number), not wire string
+    void ctx.steps.tf("ab");
+    const out = await ctx.steps.tf(STEP_CALL_VALUE);
     type _StepAwaited = Assert<IsEqual<typeof out, { wrapped: boolean }>>;
     void out.wrapped;
     return undefined;

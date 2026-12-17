@@ -15,10 +15,14 @@ import type {
   RequestRow,
 } from "../types";
 import {
+  decodeAttemptErrorRow,
+  decodeSerializedErrorRecord,
+} from "../internal/declared-errors";
+import {
   startRequestHandlerWorker,
   type RequestWorkerOptions,
 } from "../internal/request-worker";
-import { validateStandardSchema } from "../internal/standard-schema";
+import { encodeSchema } from "../internal/zod-schema";
 import {
   attachPrefetchedRow,
   buildManualEscalationRecord,
@@ -43,6 +47,8 @@ export function buildRequestAttemptsNamespace<TRaw>(
   },
   runTx: TxRunner<TRaw>,
   assertAvailable: () => void,
+  errorDefs?: Readonly<Record<string, unknown>>,
+  errorContextLabel: string = requestName,
 ): OperatorAttemptsNamespaceExternal<
   RequestHandlerAttempt,
   RequestHandlerAttemptWhereTemplate
@@ -52,15 +58,16 @@ export function buildRequestAttemptsNamespace<TRaw>(
   ): AttemptHandle<RequestHandlerAttempt> => ({
     id: attemptNumber,
     fetchRow: (async (opts?: FetchRowOptions<RequestHandlerAttempt>) => {
-      return runTx((backend, raw) =>
-        backend.fetchRequestAttemptRow(
+      return runTx(async (backend, raw) => {
+        const row = await backend.fetchRequestAttemptRow(
           raw,
           requestName,
           owner,
           attemptNumber,
           opts?.fields,
-        ),
-      );
+        );
+        return row ? decodeAttemptErrorRow(row, errorDefs, errorContextLabel) : undefined;
+      });
     }) as AttemptHandle<RequestHandlerAttempt>["fetchRow"],
   });
 
@@ -85,7 +92,9 @@ export function buildRequestAttemptsNamespace<TRaw>(
           attachPrefetchedRow(
             makeAttemptHandle(item.id),
             hasFieldsPrefetch,
-            item.row,
+            hasFieldsPrefetch
+              ? decodeAttemptErrorRow(item.row, errorDefs, errorContextLabel)
+              : undefined,
           ),
         );
       });
@@ -106,6 +115,19 @@ export function buildRequestAttemptsNamespace<TRaw>(
 // REQUEST COMPENSATION HANDLE & NAMESPACE
 // =============================================================================
 
+function decodeEscalationIfPresent(
+  target: Record<string, unknown>,
+  errorDefs: Readonly<Record<string, unknown>> | undefined,
+  contextLabel: string,
+): void {
+  if (!("escalation" in target) || !errorDefs) return;
+  target.escalation = decodeSerializedErrorRecord(
+    target.escalation,
+    errorDefs,
+    contextLabel,
+  );
+}
+
 export function buildRequestCompHandle<TRaw>(
   ctx: ClientRuntimeContext<TRaw>,
   requestName: string,
@@ -115,22 +137,27 @@ export function buildRequestCompHandle<TRaw>(
   assertAvailable: () => void,
 ): RequestCompensationUniqueHandleExternal {
   const reqMeta = ctx.schemaCatalog.requestsByName.get(requestName);
-  const decodeRow = async (
+  const decodeRow = (
     row: Partial<RequestCompensationRow>,
-  ): Promise<Partial<RequestCompensationRow>> => {
+  ): Partial<RequestCompensationRow> => {
     const copy: Record<string, unknown> = { ...row };
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "payload",
       reqMeta?.payloadSchema,
       `${requestName}.payload`,
     );
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "result",
       reqMeta?.compensationResultSchema,
       `${requestName}.compensation.result`,
       true,
+    );
+    decodeEscalationIfPresent(
+      copy,
+      reqMeta?.compensationErrors,
+      `${requestName}.compensation`,
     );
     return copy as Partial<RequestCompensationRow>;
   };
@@ -146,6 +173,8 @@ export function buildRequestCompHandle<TRaw>(
       attemptsOwner,
       runTx,
       assertAvailable,
+      reqMeta?.compensationErrors,
+      `${requestName}.compensation`,
     ),
     fetchRow: (async (opts?: FetchRowOptions<RequestCompensationRow>) => {
       return runTx(async (backend, raw) => {
@@ -161,11 +190,11 @@ export function buildRequestCompHandle<TRaw>(
     }) as RequestCompensationUniqueHandleExternal["fetchRow"],
     skip: async (...args: unknown[]) => {
       assertAvailable();
-      let decodedResult: unknown = args.length > 0 ? args[0] : undefined;
+      let encodedResult: unknown = args.length > 0 ? args[0] : undefined;
       if (reqMeta?.compensationResultSchema) {
-        decodedResult = await validateStandardSchema(
+        encodedResult = encodeSchema(
           reqMeta.compensationResultSchema,
-          decodedResult,
+          encodedResult,
           `${requestName}.compensation.result`,
         );
       }
@@ -173,7 +202,7 @@ export function buildRequestCompHandle<TRaw>(
         mode,
         runTx,
         act: (backend, raw) =>
-          backend.skipRequestComp(raw, requestName, lookup, decodedResult, true),
+          backend.skipRequestComp(raw, requestName, lookup, encodedResult, true),
         subscribe: (backend, triggerWake) =>
           backend.subscribeRequestCompSettlement(requestName, triggerWake),
         whenSignalled: { status: "skipped" },
@@ -188,7 +217,7 @@ export function buildRequestCompHandle<TRaw>(
     },
     escalateToManual: async (escalation: unknown) => {
       assertAvailable();
-      const record = await buildManualEscalationRecord(
+      const record = buildManualEscalationRecord(
         escalation,
         reqMeta?.compensationErrors,
         `${requestName}.compensation`,
@@ -224,22 +253,27 @@ export function buildRequestCompNamespace<TRaw>(
 ): RequestCompensationNamespaceExternal {
   const reqMeta = ctx.schemaCatalog.requestsByName.get(requestName);
 
-  const decodeRow = async (
+  const decodeRow = (
     row: Partial<RequestCompensationRow>,
-  ): Promise<Partial<RequestCompensationRow>> => {
+  ): Partial<RequestCompensationRow> => {
     const copy: Record<string, unknown> = { ...row };
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "payload",
       reqMeta?.payloadSchema,
       `${requestName}.payload`,
     );
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "result",
       reqMeta?.compensationResultSchema,
       `${requestName}.compensation.result`,
       true,
+    );
+    decodeEscalationIfPresent(
+      copy,
+      reqMeta?.compensationErrors,
+      `${requestName}.compensation`,
     );
     return copy as Partial<RequestCompensationRow>;
   };
@@ -279,7 +313,7 @@ export function buildRequestCompNamespace<TRaw>(
             assertAvailable,
           );
           const decoded = hasFieldsPrefetch
-            ? await decodeRow(item.row)
+            ? decodeRow(item.row)
             : undefined;
           out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
         }
@@ -313,23 +347,24 @@ export function buildRequestNamespace<TRaw>(
 ): RequestNamespaceExternal {
   const reqMeta = ctx.schemaCatalog.requestsByName.get(requestName);
 
-  const decodeRow = async (
+  const decodeRow = (
     row: Partial<RequestRow>,
-  ): Promise<Partial<RequestRow>> => {
+  ): Partial<RequestRow> => {
     const copy: Record<string, unknown> = { ...row };
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "payload",
       reqMeta?.payloadSchema,
       `${requestName}.payload`,
     );
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "response",
       reqMeta?.responseSchema,
       `${requestName}.response`,
       true,
     );
+    decodeEscalationIfPresent(copy, reqMeta?.errors, requestName);
     return copy as Partial<RequestRow>;
   };
 
@@ -341,6 +376,8 @@ export function buildRequestNamespace<TRaw>(
         { requestId },
         runTx,
         assertAvailable,
+        reqMeta?.errors,
+        requestName,
       ),
       fetchRow: async (opts?: FetchRowOptions<RequestRow>) => {
         return runTx(async (backend, raw) => {
@@ -356,8 +393,8 @@ export function buildRequestNamespace<TRaw>(
       },
       resolve: async (response: unknown) => {
         assertAvailable();
-        const decodedResponse = reqMeta?.responseSchema
-          ? await validateStandardSchema(
+        const encodedResponse = reqMeta?.responseSchema
+          ? encodeSchema(
               reqMeta.responseSchema,
               response,
               `${requestName}.response`,
@@ -367,7 +404,7 @@ export function buildRequestNamespace<TRaw>(
           mode,
           runTx,
           act: (backend, raw) =>
-            backend.resolveRequest(raw, requestName, requestId, decodedResponse, true),
+            backend.resolveRequest(raw, requestName, requestId, encodedResponse, true),
           subscribe: (backend, triggerWake) =>
             backend.subscribeRequestSettlement(requestName, (settledId) => {
               if (!settledId || settledId === requestId) triggerWake();
@@ -384,7 +421,7 @@ export function buildRequestNamespace<TRaw>(
       },
       escalateToManual: async (escalation: unknown) => {
         assertAvailable();
-        const record = await buildManualEscalationRecord(
+        const record = buildManualEscalationRecord(
           escalation,
           reqMeta?.errors,
           requestName,
@@ -439,7 +476,7 @@ export function buildRequestNamespace<TRaw>(
         for (const item of items) {
           const handle = makeHandle(item.id);
           const decoded = hasFieldsPrefetch
-            ? await decodeRow(item.row)
+            ? decodeRow(item.row)
             : undefined;
           out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
         }

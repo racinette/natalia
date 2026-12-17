@@ -151,7 +151,6 @@ type _RequestNamespace = Assert<
       "approvalRequestAcceptance",
       { documentId: string; tenantId: string },
       { approved: boolean; reviewerId: string },
-      { approved: boolean; reviewerId: string },
       InferRequestErrors<typeof approvalRequest>,
       InferRequestCompensationDef<typeof approvalRequest>,
       InferRequestCompensationErrors<typeof approvalRequest>
@@ -538,7 +537,6 @@ async function manualResolution(): Promise<void> {
           RequestHandleExternal<
             "approvalRequestAcceptance",
             { documentId: string; tenantId: string },
-            { approved: boolean; reviewerId: string },
             { approved: boolean; reviewerId: string },
             InferRequestErrors<typeof approvalRequest>,
             InferRequestCompensationDef<typeof approvalRequest>,

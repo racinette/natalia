@@ -1,16 +1,14 @@
-import type { StandardSchemaV1 } from "../standard-schema";
+import type { SchemaOutput, ZodSchema } from "../json-input";
 import type {
   HasDeriveIdentity,
   HasScheduleDeriveIdentity,
-  InferScheduleIdentityInput,
   InferScheduleIdentityOutput,
-  InferScheduleMetadataInput,
+  InferScheduleMetadata,
   InferScheduleParamsSchema,
   InferWorkflowChannels,
   InferWorkflowErrors,
-  InferWorkflowIdentityInput,
   InferWorkflowIdentityOutput,
-  InferWorkflowMetadataInput,
+  InferWorkflowMetadata,
   InferWorkflowResult,
 } from "../helpers";
 import type { ChannelDefinitions } from "../definitions/primitives";
@@ -28,7 +26,6 @@ import type {
 import type { ErrorValue } from "../results";
 import type {
   RequestEntry,
-  SchemaInvocationInput,
   TimeoutResult,
   WorkflowEntry,
 } from "./entries";
@@ -44,7 +41,7 @@ export interface ChannelSendSurface<
 > {
   readonly channels: {
     [K in keyof TChannels]: {
-      send(data: StandardSchemaV1.InferInput<TChannels[K]>): void;
+      send(data: SchemaOutput<TChannels[K]>): void;
     };
   };
 }
@@ -69,7 +66,7 @@ export interface ExternalWorkflowHandle<
  * Child start options without an execution deadline.
  */
 export type AttachedChildWorkflowStartOptions<W extends AnyWorkflowReference> =
-  RequiredInvocationField<"metadata", InferWorkflowMetadataInput<W>> & {
+  RequiredInvocationField<"metadata", InferWorkflowMetadata<W>> & {
     readonly seed?: string;
     readonly delay?: TimeBoundary;
     readonly deadline?: undefined;
@@ -79,7 +76,7 @@ export type AttachedChildWorkflowStartOptions<W extends AnyWorkflowReference> =
  * Child start options with an execution deadline (`deadline: TimeBoundary`).
  */
 export type ChildStartOptionsWithDeadline<W extends AnyWorkflowReference> =
-  RequiredInvocationField<"metadata", InferWorkflowMetadataInput<W>> & {
+  RequiredInvocationField<"metadata", InferWorkflowMetadata<W>> & {
     readonly seed?: string;
     readonly delay?: TimeBoundary;
     readonly deadline: TimeBoundary;
@@ -89,7 +86,7 @@ export type ChildStartOptionsWithDeadline<W extends AnyWorkflowReference> =
  * Combined start options for attached child workflow calls (body and compensation).
  */
 export type ChildStartOptions<W extends AnyWorkflowReference> =
-  RequiredInvocationField<"metadata", InferWorkflowMetadataInput<W>> & {
+  RequiredInvocationField<"metadata", InferWorkflowMetadata<W>> & {
     readonly seed?: string;
   } & DeadlineOptions;
 
@@ -133,20 +130,20 @@ type AttachedChildWorkflowTimedAwaited<W extends AnyWorkflowReference> =
 
 interface ChildWorkflowUnifiedAccessorFn<
   W extends AnyWorkflowReference,
-  TArgsSchema extends StandardSchemaV1<unknown, unknown>,
+  TArgsSchema extends ZodSchema<unknown, unknown>,
 > {
   (
-    args: SchemaInvocationInput<TArgsSchema>,
+    args: SchemaOutput<TArgsSchema>,
     opts: AttachedChildWorkflowStartOptions<W>,
   ): AttachedChildWorkflowEntry<W, AttachedChildWorkflowAwaited<W>>;
 
   (
-    args: SchemaInvocationInput<TArgsSchema>,
+    args: SchemaOutput<TArgsSchema>,
     opts: ChildStartOptionsWithDeadline<W>,
   ): AttachedChildWorkflowEntry<W, AttachedChildWorkflowTimedAwaited<W>>;
 
   (
-    args: SchemaInvocationInput<TArgsSchema>,
+    args: SchemaOutput<TArgsSchema>,
     opts: ChildStartOptions<W>,
   ): AttachedChildWorkflowEntry<W, AttachedChildWorkflowAwaited<W>>;
 }
@@ -186,16 +183,16 @@ export type RequestCallOptions =
   | RequestTimeoutCallOptions;
 
 export interface RequestAccessor<
-  TPayloadSchema extends StandardSchemaV1,
+  TPayloadSchema extends ZodSchema,
   TResponse,
 > {
-  (payload: SchemaInvocationInput<TPayloadSchema>): RequestEntry<TResponse>;
+  (payload: SchemaOutput<TPayloadSchema>): RequestEntry<TResponse>;
   (
-    payload: SchemaInvocationInput<TPayloadSchema>,
+    payload: SchemaOutput<TPayloadSchema>,
     opts: RequestPriorityCallOptions,
   ): RequestEntry<TResponse>;
   (
-    payload: SchemaInvocationInput<TPayloadSchema>,
+    payload: SchemaOutput<TPayloadSchema>,
     opts: RequestTimeoutCallOptions,
   ): RequestEntry<TimeoutResult<TResponse>>;
 }
@@ -210,11 +207,11 @@ import type {
 } from "../definitions/messaging";
 
 export interface QueueAccessor<
-  TMessageSchema extends StandardSchemaV1,
+  TMessageSchema extends ZodSchema,
   THasDefaultTtl extends boolean = false,
 > {
   enqueue(
-    message: SchemaInvocationInput<TMessageSchema>,
+    message: SchemaOutput<TMessageSchema>,
     ...args: THasDefaultTtl extends true
       ? [opts?: QueueEnqueueOptions]
       : [opts: QueueEnqueueOptionsWithRequiredTtl]
@@ -226,13 +223,13 @@ export interface QueueAccessor<
 // =============================================================================
 
 export interface TopicAccessor<
-  TRecordSchema extends StandardSchemaV1,
-  TMetadataSchema extends StandardSchemaV1 | undefined = undefined,
+  TRecordSchema extends ZodSchema,
+  TMetadataSchema extends ZodSchema | undefined = undefined,
 > {
   publish(
-    record: SchemaInvocationInput<TRecordSchema>,
-    ...args: TMetadataSchema extends StandardSchemaV1
-      ? [opts: { metadata: SchemaInvocationInput<TMetadataSchema> }]
+    record: SchemaOutput<TRecordSchema>,
+    ...args: TMetadataSchema extends ZodSchema
+      ? [opts: { metadata: SchemaOutput<TMetadataSchema> }]
       : []
   ): void;
 }
@@ -250,23 +247,23 @@ export type InferTopicPublishAccessor<T> = T extends TopicDefinition<
 // =============================================================================
 
 export type ExternalWorkflowStartOptions<W extends TopLevelWorkflowReference> =
-  RequiredInvocationField<"metadata", InferWorkflowMetadataInput<W>> & {
+  RequiredInvocationField<"metadata", InferWorkflowMetadata<W>> & {
     readonly seed?: string;
   } & DeadlineOptions &
     (HasDeriveIdentity<W> extends true
       ? { readonly identity?: never }
-      : { readonly identity: InferWorkflowIdentityInput<W> });
+      : { readonly identity: InferWorkflowIdentityOutput<W> });
 
 interface ExternalWorkflowAccessorFn<
   W extends TopLevelWorkflowReference,
-  TArgsSchema extends StandardSchemaV1<unknown, unknown>,
+  TArgsSchema extends ZodSchema<unknown, unknown>,
 > {
   get(
     identity: InferWorkflowIdentityOutput<W>,
   ): ExternalWorkflowHandle<InferWorkflowChannels<W>>;
 
   start(
-    args: SchemaInvocationInput<TArgsSchema>,
+    args: SchemaOutput<TArgsSchema>,
     opts: ExternalWorkflowStartOptions<W>,
   ): ExternalWorkflowHandle<InferWorkflowChannels<W>>;
 }
@@ -290,14 +287,14 @@ export interface InBodyScheduleHandle {
 }
 
 export type ScheduleCreateOptions<S extends AnyScheduleDefinition> =
-  RequiredInvocationField<"metadata", InferScheduleMetadataInput<S>> &
+  RequiredInvocationField<"metadata", InferScheduleMetadata<S>> &
     (HasScheduleDeriveIdentity<S> extends true
       ? { readonly identity?: never }
-      : { readonly identity: InferScheduleIdentityInput<S> });
+      : { readonly identity: InferScheduleIdentityOutput<S> });
 
 export interface ScheduleInBodyAccessor<S extends AnyScheduleDefinition> {
   create(
-    params: SchemaInvocationInput<InferScheduleParamsSchema<S>>,
+    params: SchemaOutput<InferScheduleParamsSchema<S>>,
     opts: ScheduleCreateOptions<S>,
   ): InBodyScheduleHandle;
 

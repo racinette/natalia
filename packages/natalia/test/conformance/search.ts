@@ -220,27 +220,22 @@ export function searchScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("dates stored in JSON compare as instants", async (driver) => {
+    scenario("encoded dates stored in JSON compare as raw ISO strings", async (driver) => {
       await withCatalog(driver, async (engine) => {
         assert.deepEqual(
-          await keySetWhere(engine, (w) => eq(w.args.shippedAt, new Date("2026-01-10T00:00:00Z"))),
-          ["a"],
-        );
-        // The same instant written with another UTC offset.
-        assert.deepEqual(
-          await keySetWhere(engine, (w) => eq(w.args.shippedAt, new Date("2026-01-10T02:00:00+02:00"))),
+          await keySetWhere(engine, (w) => eq(w.args.shippedAt, "2026-01-10T00:00:00.000Z")),
           ["a"],
         );
         assert.deepEqual(
-          await keySetWhere(engine, (w) => gt(w.args.shippedAt, new Date("2026-01-10T00:00:00Z"))),
+          await keySetWhere(engine, (w) => gt(w.args.shippedAt, "2026-01-10T00:00:00.000Z")),
           ["b"],
         );
         assert.deepEqual(
-          await keySetWhere(engine, (w) => gte(w.args.shippedAt, new Date("2026-01-10T00:00:00Z"))),
+          await keySetWhere(engine, (w) => gte(w.args.shippedAt, "2026-01-10T00:00:00.000Z")),
           ["a", "b"],
         );
         assert.deepEqual(
-          await keySetWhere(engine, (w) => lt(w.args.shippedAt, new Date("2026-02-10T00:00:00Z"))),
+          await keySetWhere(engine, (w) => lt(w.args.shippedAt, "2026-02-10T00:00:00.000Z")),
           ["a"],
         );
         assert.deepEqual(await keySetWhere(engine, (w) => isMissing(w.args.shippedAt)), ["c", "d"]);

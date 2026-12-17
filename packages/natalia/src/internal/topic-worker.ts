@@ -18,7 +18,7 @@ import {
   earliestNumber,
   remainingDelayMs,
 } from "./event-loop";
-import { validateStandardSchema } from "./standard-schema";
+import { decodeSchema } from "./zod-schema";
 import type {
   RegisteredTopicMeta,
   StorageBackend,
@@ -255,14 +255,14 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
       }[] = [];
       for (const item of batch) {
         const decodedRec = topicMeta.recordSchema
-          ? await validateStandardSchema(
+          ? decodeSchema(
               topicMeta.recordSchema,
               item.record,
               `${topicMeta.name}.record`,
             )
           : item.record;
         const decodedMeta = topicMeta.metadataSchema
-          ? await validateStandardSchema(
+          ? decodeSchema(
               topicMeta.metadataSchema,
               item.metadata,
               `${topicMeta.name}.metadata`,
@@ -466,7 +466,9 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
               : "Error";
           const errorMessage =
             err instanceof Error ? err.message : String(err);
-          const errorDetails = declared ? declared.details : undefined;
+          const errorDetails = declared
+            ? errorRegistry.encodeDetails(declared.code, declared.details)
+            : undefined;
 
           const requestedAction: TopicErrorAction = declared
             ? declared.action

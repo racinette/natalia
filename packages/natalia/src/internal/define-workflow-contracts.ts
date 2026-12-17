@@ -1,4 +1,3 @@
-import type { StandardSchemaV1 } from "../types/standard-schema";
 import type {
   AttributeDefinitions,
   ChannelDefinitions,
@@ -22,6 +21,7 @@ import type {
   QueueInterfaces,
   TopicInterfaces,
   ScheduleInterfaces,
+  ZodSchema,
 } from "../types";
 import type {
   StepsFromInterfaces,
@@ -36,8 +36,10 @@ import {
   validateErrorDefinitions,
   validateIdentityBlock,
   validateRetentionValue,
+  validateSchemaMap,
 } from "./define-primitives";
 import { defineWorkflow } from "./define-workflow";
+import { assertEncodableSchema } from "./zod-schema";
 
 // =============================================================================
 // DEFINE WORKFLOW HEADER
@@ -316,36 +318,11 @@ export function defineWorkflowHeader(config: {
     throw new Error("Workflow name must be a non-empty string");
   }
   if (config.channels !== undefined) {
-    if (typeof config.channels !== "object" || Array.isArray(config.channels)) {
-      throw new Error("channels must be an object");
-    }
-    for (const [name, schema] of Object.entries(config.channels)) {
-      if (!schema || typeof schema !== "object" || !("~standard" in schema)) {
-        throw new Error(`Channel '${name}' must have a standard schema`);
-      }
-    }
+    validateSchemaMap(config.channels, `workflowHeader "${config.name}".channels`);
   }
-  if (
-    !config.args ||
-    typeof config.args !== "object" ||
-    !("~standard" in config.args)
-  ) {
-    throw new Error("args must be a standard schema");
-  }
-  if (
-    !config.metadata ||
-    typeof config.metadata !== "object" ||
-    !("~standard" in config.metadata)
-  ) {
-    throw new Error("metadata must be a standard schema");
-  }
-  if (
-    !config.result ||
-    typeof config.result !== "object" ||
-    !("~standard" in config.result)
-  ) {
-    throw new Error("result must be a standard schema");
-  }
+  assertEncodableSchema(config.args, `workflowHeader "${config.name}".args`);
+  assertEncodableSchema(config.metadata, `workflowHeader "${config.name}".metadata`);
+  assertEncodableSchema(config.result, `workflowHeader "${config.name}".result`);
   if (config.errors !== undefined) {
     validateErrorDefinitions(config.errors, "errors");
   }
@@ -384,7 +361,7 @@ export function defineWorkflowInterface<
   TTopics extends TopicInterfaces = Record<string, never>,
   TChildren extends WorkflowDefinitions = Record<string, never>,
   TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
-  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgs extends JsonSchemaConstraint = ZodSchema<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
   TPatches extends PatchDefinitions = Record<string, never>,
@@ -446,7 +423,7 @@ export function defineWorkflowInterface<
   TTopics extends TopicInterfaces = Record<string, never>,
   TChildren extends WorkflowDefinitions = Record<string, never>,
   TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
-  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgs extends JsonSchemaConstraint = ZodSchema<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
   TPatches extends PatchDefinitions = Record<string, never>,
@@ -507,7 +484,7 @@ export function defineWorkflowInterface<
   TTopics extends TopicInterfaces = Record<string, never>,
   TChildren extends WorkflowDefinitions = Record<string, never>,
   TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
-  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgs extends JsonSchemaConstraint = ZodSchema<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
   const TIdentity extends AnyWorkflowIdentity | undefined = AnyWorkflowIdentity | undefined,
@@ -558,35 +535,15 @@ export function defineWorkflowInterface<
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Workflow name must be a non-empty string");
   }
-  if (
-    !config.result ||
-    typeof config.result !== "object" ||
-    !("~standard" in config.result)
-  ) {
-    throw new Error("result must be a standard schema");
-  }
+  assertEncodableSchema(config.result, `workflowInterface "${config.name}".result`);
   if (config.identity !== undefined) {
     validateIdentityBlock(config.identity);
   }
   if (config.channels !== undefined) {
-    if (typeof config.channels !== "object" || Array.isArray(config.channels)) {
-      throw new Error("channels must be an object");
-    }
-    for (const [name, schema] of Object.entries(config.channels)) {
-      if (!schema || typeof schema !== "object" || !("~standard" in schema)) {
-        throw new Error(`Channel '${name}' must have a standard schema`);
-      }
-    }
+    validateSchemaMap(config.channels, `workflowInterface "${config.name}".channels`);
   }
   if (config.streams !== undefined) {
-    if (typeof config.streams !== "object" || Array.isArray(config.streams)) {
-      throw new Error("streams must be an object");
-    }
-    for (const [name, schema] of Object.entries(config.streams)) {
-      if (!schema || typeof schema !== "object" || !("~standard" in schema)) {
-        throw new Error(`Stream '${name}' must have a standard schema`);
-      }
-    }
+    validateSchemaMap(config.streams, `workflowInterface "${config.name}".streams`);
   }
   if (config.events !== undefined) {
     if (typeof config.events !== "object" || Array.isArray(config.events)) {
@@ -599,14 +556,7 @@ export function defineWorkflowInterface<
     }
   }
   if (config.attributes !== undefined) {
-    if (typeof config.attributes !== "object" || Array.isArray(config.attributes)) {
-      throw new Error("attributes must be an object");
-    }
-    for (const [name, schema] of Object.entries(config.attributes)) {
-      if (!schema || typeof schema !== "object" || !("~standard" in schema)) {
-        throw new Error(`Attribute '${name}' must have a standard schema`);
-      }
-    }
+    validateSchemaMap(config.attributes, `workflowInterface "${config.name}".attributes`);
   }
   if (config.steps !== undefined) {
     if (typeof config.steps !== "object" || Array.isArray(config.steps)) {
@@ -624,20 +574,14 @@ export function defineWorkflowInterface<
       if (!(step as { name?: unknown }).name || typeof (step as { name: string }).name !== "string") {
         throw new Error(`Step interface '${name}' must have a name`);
       }
-      if (
-        !(step as { args?: unknown }).args ||
-        typeof (step as { args: object }).args !== "object" ||
-        !("~standard" in (step as { args: object }).args)
-      ) {
-        throw new Error(`Step interface '${name}' must have a standard args schema`);
-      }
-      if (
-        !(step as { result?: unknown }).result ||
-        typeof (step as { result: object }).result !== "object" ||
-        !("~standard" in (step as { result: object }).result)
-      ) {
-        throw new Error(`Step interface '${name}' must have a standard result schema`);
-      }
+      assertEncodableSchema(
+        (step as { args?: unknown }).args,
+        `stepInterface "${name}".args`,
+      );
+      assertEncodableSchema(
+        (step as { result?: unknown }).result,
+        `stepInterface "${name}".result`,
+      );
       const comp = (step as { compensation?: { undo?: unknown } }).compensation;
       if (comp !== undefined && typeof comp === "object" && comp !== null && typeof comp.undo === "function") {
         throw new Error(
@@ -672,20 +616,14 @@ export function defineWorkflowInterface<
       if (!(request as { name?: unknown }).name || typeof (request as { name: string }).name !== "string") {
         throw new Error(`Request interface '${name}' must have a name`);
       }
-      if (
-        !(request as { payload?: unknown }).payload ||
-        typeof (request as { payload: object }).payload !== "object" ||
-        !("~standard" in (request as { payload: object }).payload)
-      ) {
-        throw new Error(`Request interface '${name}' must have a standard payload schema`);
-      }
-      if (
-        !(request as { response?: unknown }).response ||
-        typeof (request as { response: object }).response !== "object" ||
-        !("~standard" in (request as { response: object }).response)
-      ) {
-        throw new Error(`Request interface '${name}' must have a standard response schema`);
-      }
+      assertEncodableSchema(
+        (request as { payload?: unknown }).payload,
+        `requestInterface "${name}".payload`,
+      );
+      assertEncodableSchema(
+        (request as { response?: unknown }).response,
+        `requestInterface "${name}".response`,
+      );
     }
   }
   if (config.queues !== undefined) {
@@ -704,13 +642,10 @@ export function defineWorkflowInterface<
       if (!(queue as { name?: unknown }).name || typeof (queue as { name: string }).name !== "string") {
         throw new Error(`Queue interface '${name}' must have a name`);
       }
-      if (
-        !(queue as { message?: unknown }).message ||
-        typeof (queue as { message: object }).message !== "object" ||
-        !("~standard" in (queue as { message: object }).message)
-      ) {
-        throw new Error(`Queue interface '${name}' must have a standard message schema`);
-      }
+      assertEncodableSchema(
+        (queue as { message?: unknown }).message,
+        `queueInterface "${name}".message`,
+      );
     }
   }
   if (config.topics !== undefined) {
@@ -724,19 +659,15 @@ export function defineWorkflowInterface<
       if (!(topic as { name?: unknown }).name || typeof (topic as { name: string }).name !== "string") {
         throw new Error(`Topic interface '${name}' must have a name`);
       }
-      if (
-        !(topic as { record?: unknown }).record ||
-        typeof (topic as { record: object }).record !== "object" ||
-        !("~standard" in (topic as { record: object }).record)
-      ) {
-        throw new Error(`Topic interface '${name}' must have a standard record schema`);
-      }
-      if (
-        (topic as { metadata?: unknown }).metadata !== undefined &&
-        (typeof (topic as { metadata: object }).metadata !== "object" ||
-          !("~standard" in (topic as { metadata: object }).metadata))
-      ) {
-        throw new Error(`Topic interface '${name}' metadata must be a standard schema when provided`);
+      assertEncodableSchema(
+        (topic as { record?: unknown }).record,
+        `topicInterface "${name}".record`,
+      );
+      if ((topic as { metadata?: unknown }).metadata !== undefined) {
+        assertEncodableSchema(
+          (topic as { metadata?: unknown }).metadata,
+          `topicInterface "${name}".metadata`,
+        );
       }
     }
   }
@@ -763,20 +694,8 @@ export function defineWorkflowInterface<
       }
     }
   }
-  if (
-    !config.args ||
-    typeof config.args !== "object" ||
-    !("~standard" in config.args)
-  ) {
-    throw new Error("args must be a standard schema");
-  }
-  if (
-    !config.metadata ||
-    typeof config.metadata !== "object" ||
-    !("~standard" in config.metadata)
-  ) {
-    throw new Error("metadata must be a standard schema");
-  }
+  assertEncodableSchema(config.args, `workflowInterface "${config.name}".args`);
+  assertEncodableSchema(config.metadata, `workflowInterface "${config.name}".metadata`);
   if (config.errors !== undefined) {
     validateErrorDefinitions(config.errors, "errors");
   }

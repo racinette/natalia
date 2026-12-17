@@ -6,7 +6,7 @@ Natalia executes long-running business workflows as ordinary `async` functions w
 
 ## Features
 
-- **Zero-dependency core, schema-library agnostic:** `natalia` accepts any [Standard Schema v1](https://standardschema.dev/) validator (Zod, Valibot, ArkType, etc.) with full end-to-end TypeScript inference.
+- **Zod v4 bidirectional codecs:** `natalia` uses Zod v4 schemas (`zod` / `zod/mini`) with bidirectional `encode`/`decode`, so workflows, steps, handlers, and callers work with decoded domain values (`Date`, `bigint`, `Map`, `Set`, custom types) while enforcing JSON-serializable wire representations.
 - **Deterministic durable execution:** Steps, sleeps, cron ticks (`ctx.ticks`), channels, child workflows, and external requests persist their outcomes and replay cleanly across restarts, crashes, and passivation.
 - **Saga compensations:** Compensable steps and compensable requests unwind automatically in strict LIFO order across parent workflows and attached child sagas, with manual intervention and operator `skip` support.
 - **Structured concurrency:** `ctx.scope`, `ctx.select`, `ctx.all`, and `ctx.first` cancel unconsumed branches cleanly on scope exit and unwind their committed work.

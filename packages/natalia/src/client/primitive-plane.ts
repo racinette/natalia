@@ -4,14 +4,15 @@ import type {
   AttachedChildWorkflowId,
   AttachedChildWorkflowNamespaceExternal,
   ClientMode,
+  ErrorDefinitions,
   FetchRowOptions,
   HaltHandle,
   HaltRecord,
   HaltsNamespaceExternal,
   WorkflowRow,
+  ZodSchema,
 } from "../types";
-import type { StandardSchemaV1 } from "../types/standard-schema";
-import { validateStandardSchema } from "../internal/standard-schema";
+import { decodeSchema, encodeSchema, isZodSchema } from "../internal/zod-schema";
 import type {
   PrimitivePlaneTarget,
   RegisteredChildWorkflowMeta,
@@ -20,7 +21,6 @@ import type {
 import {
   attachPrefetchedRow,
   decodeWorkflowRow,
-  isStandardSchema,
   parseCountArgument,
   parseFindArguments,
   runWatchLoop,
@@ -98,15 +98,15 @@ export function buildPrimitivePlane<TRaw>(params: {
       channels[chName] = {
         send: async (data: unknown) => {
           assertAvailable();
-          if (isStandardSchema(rawSchema)) {
-            await validateStandardSchema(
-              rawSchema,
-              data,
-              `${rootDefName}.channels.${chName}`,
-            );
-          }
+          const encoded = isZodSchema(rawSchema)
+            ? encodeSchema(
+                rawSchema,
+                data,
+                `${rootDefName}.channels.${chName}`,
+              )
+            : data;
           return runTx((backend, raw) =>
-            backend.sendChannelMessage(raw, target, chName, data),
+            backend.sendChannelMessage(raw, target, chName, encoded),
           );
         },
       };
@@ -125,8 +125,8 @@ export function buildPrimitivePlane<TRaw>(params: {
           }
           return { ok: false as const, status: res.status };
         }
-        const decoded = isStandardSchema(rawSchema)
-          ? await validateStandardSchema(
+        const decoded = isZodSchema(rawSchema)
+          ? decodeSchema(
               rawSchema,
               res.data,
               `${rootDefName}.streams.${stName}`,
@@ -206,8 +206,8 @@ export function buildPrimitivePlane<TRaw>(params: {
           }
           return { ok: false as const, status: res.status };
         }
-        const decoded = isStandardSchema(rawSchema)
-          ? await validateStandardSchema(
+        const decoded = isZodSchema(rawSchema)
+          ? decodeSchema(
               rawSchema,
               res.value,
               `${rootDefName}.attributes.${attrName}`,
@@ -384,9 +384,10 @@ export function buildAttachedChildHandle<TRaw, TMode extends ClientMode>(
       assertAvailable();
       const c = contract as {
         readonly name?: string;
-        readonly args?: StandardSchemaV1;
-        readonly metadata?: StandardSchemaV1;
-        readonly result?: StandardSchemaV1;
+        readonly args?: ZodSchema;
+        readonly metadata?: ZodSchema;
+        readonly result?: ZodSchema;
+        readonly errors?: ErrorDefinitions;
       } & RawPrimitiveMapsLike;
       const extMeta: RegisteredChildWorkflowMeta = {
         slot: childMeta.slot,
@@ -394,6 +395,7 @@ export function buildAttachedChildHandle<TRaw, TMode extends ClientMode>(
         argsSchema: c.args ?? childMeta.argsSchema,
         metadataSchema: c.metadata ?? childMeta.metadataSchema,
         resultSchema: c.result ?? childMeta.resultSchema,
+        errors: c.errors ?? childMeta.errors,
       };
       return buildAttachedChildHandle(
         ctx,
@@ -495,7 +497,7 @@ export function buildAttachedChildNamespace<TRaw, TMode extends ClientMode>(
             assertAvailable,
           );
           const decodedRow = hasFieldsPrefetch
-            ? await decodeWorkflowRow(childMeta, item.row)
+            ? decodeWorkflowRow(childMeta, item.row)
             : undefined;
           out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decodedRow));
         }

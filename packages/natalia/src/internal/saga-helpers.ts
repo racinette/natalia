@@ -13,12 +13,12 @@ import type {
   StepAttemptCancelReason,
   StepCancellationReason,
   TimeBoundary,
+  ZodSchema,
 } from "../types";
-import type { StandardSchemaV1 } from "../types/standard-schema";
 
 export interface RawRuntimeQueueDef {
   readonly name: string;
-  readonly message: StandardSchemaV1;
+  readonly message: ZodSchema;
   readonly errors?: ErrorDefinitions;
   readonly defaultDelay?: TimeBoundary;
   readonly defaultTtl?: TimeBoundary | null;
@@ -26,12 +26,12 @@ export interface RawRuntimeQueueDef {
 
 export interface RawRuntimeTopicDef {
   readonly name: string;
-  readonly record: StandardSchemaV1;
-  readonly metadata?: StandardSchemaV1;
+  readonly record: ZodSchema;
+  readonly metadata?: ZodSchema;
 }
 
 export interface RawRuntimeScheduleIdentityDef {
-  readonly schema?: StandardSchemaV1;
+  readonly schema?: ZodSchema;
   readonly deriveIdentity?: (input: {
     readonly params: unknown;
     readonly metadata: unknown;
@@ -41,8 +41,8 @@ export interface RawRuntimeScheduleIdentityDef {
 
 export interface RawRuntimeScheduleDef {
   readonly name: string;
-  readonly params?: StandardSchemaV1;
-  readonly metadata?: StandardSchemaV1;
+  readonly params?: ZodSchema;
+  readonly metadata?: ZodSchema;
   readonly identity?: RawRuntimeScheduleIdentityDef;
   readonly expression?:
     | string
@@ -59,10 +59,10 @@ export interface RawRuntimeScheduleDef {
 }
 
 export interface RawRuntimeStepCompDef {
-  readonly channels?: Readonly<Record<string, StandardSchemaV1>>;
-  readonly streams?: Readonly<Record<string, StandardSchemaV1>>;
+  readonly channels?: Readonly<Record<string, ZodSchema>>;
+  readonly streams?: Readonly<Record<string, ZodSchema>>;
   readonly events?: Readonly<Record<string, true>>;
-  readonly attributes?: Readonly<Record<string, StandardSchemaV1>>;
+  readonly attributes?: Readonly<Record<string, ZodSchema>>;
   readonly steps?: Readonly<Record<string, RawRuntimeStepDef>>;
   readonly requests?: Readonly<Record<string, RawRuntimeRequestDef>>;
   readonly queues?: Readonly<Record<string, RawRuntimeQueueDef>>;
@@ -70,14 +70,14 @@ export interface RawRuntimeStepCompDef {
   readonly schedules?: Readonly<Record<string, RawRuntimeScheduleDef>>;
   readonly childWorkflows?: Readonly<Record<string, RawRuntimeWorkflowDef>>;
   readonly externalWorkflows?: Readonly<Record<string, RawRuntimeWorkflowDef>>;
-  readonly result: StandardSchemaV1;
+  readonly result: ZodSchema;
   readonly undo: (ctx: unknown) => Promise<unknown>;
 }
 
 export interface RawRuntimeStepDef {
   readonly name: string;
-  readonly args: StandardSchemaV1;
-  readonly result: StandardSchemaV1;
+  readonly args: ZodSchema;
+  readonly result: ZodSchema;
   readonly retryPolicy?: RetryPolicyOptions;
   readonly compensation?: RawRuntimeStepCompDef;
   readonly execute: (ctx: {
@@ -88,17 +88,17 @@ export interface RawRuntimeStepDef {
 
 export interface RawRuntimeRequestDef {
   readonly name: string;
-  readonly payload: StandardSchemaV1;
-  readonly response: StandardSchemaV1;
+  readonly payload: ZodSchema;
+  readonly response: ZodSchema;
   readonly errors?: ErrorDefinitions;
   readonly compensation?: {
-    readonly result: StandardSchemaV1;
+    readonly result: ZodSchema;
     readonly errors?: ErrorDefinitions;
   };
 }
 
 export interface RawRuntimeIdentityDef {
-  readonly schema?: StandardSchemaV1;
+  readonly schema?: ZodSchema;
   readonly deriveIdentity?: (input: {
     readonly args: unknown;
     readonly metadata: unknown;
@@ -108,15 +108,15 @@ export interface RawRuntimeIdentityDef {
 
 export interface RawRuntimeWorkflowDef {
   readonly name: string;
-  readonly args: StandardSchemaV1;
-  readonly metadata: StandardSchemaV1;
-  readonly result: StandardSchemaV1;
+  readonly args: ZodSchema;
+  readonly metadata: ZodSchema;
+  readonly result: ZodSchema;
   readonly identity?: RawRuntimeIdentityDef;
   readonly errors?: ErrorDefinitions;
-  readonly channels?: Readonly<Record<string, StandardSchemaV1>>;
-  readonly streams?: Readonly<Record<string, StandardSchemaV1>>;
+  readonly channels?: Readonly<Record<string, ZodSchema>>;
+  readonly streams?: Readonly<Record<string, ZodSchema>>;
   readonly events?: Readonly<Record<string, true>>;
-  readonly attributes?: Readonly<Record<string, StandardSchemaV1>>;
+  readonly attributes?: Readonly<Record<string, ZodSchema>>;
   readonly steps?: Readonly<Record<string, RawRuntimeStepDef>>;
   readonly requests?: Readonly<Record<string, RawRuntimeRequestDef>>;
   readonly queues?: Readonly<Record<string, RawRuntimeQueueDef>>;

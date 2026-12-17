@@ -8,7 +8,7 @@ import {
   earliestNumber,
   remainingDelayMs,
 } from "./event-loop";
-import { validateStandardSchema } from "./standard-schema";
+import { decodeSchema, encodeAndDecodeSchema } from "./zod-schema";
 import {
   resolveStartTiming,
   type RegisteredScheduleMeta,
@@ -21,39 +21,39 @@ import type { WorkerSession } from "./worker-session";
 
 const SCHEDULE_CLAIM_LIMIT = 10;
 
-async function buildTargetWorkflowStartInput(
+function buildTargetWorkflowStartInput(
   wfMeta: RegisteredWorkflowMeta,
   startPayload: Record<string, unknown>,
-): Promise<WorkflowStartRecordInput> {
-  const decodedArgs = wfMeta.argsSchema
-    ? await validateStandardSchema(
+): WorkflowStartRecordInput {
+  const argsPair = wfMeta.argsSchema
+    ? encodeAndDecodeSchema(
         wfMeta.argsSchema,
         startPayload.args,
         `${wfMeta.name}.args`,
       )
-    : startPayload.args;
+    : { encoded: startPayload.args, decoded: startPayload.args };
 
-  const decodedMetadata = wfMeta.metadataSchema
-    ? await validateStandardSchema(
+  const metaPair = wfMeta.metadataSchema
+    ? encodeAndDecodeSchema(
         wfMeta.metadataSchema,
         startPayload.metadata,
         `${wfMeta.name}.metadata`,
       )
-    : startPayload.metadata;
+    : { encoded: startPayload.metadata, decoded: startPayload.metadata };
 
   const candidateIdentity = wfMeta.deriveIdentity
     ? wfMeta.deriveIdentity({
-        args: decodedArgs,
-        metadata: decodedMetadata,
+        args: argsPair.decoded,
+        metadata: metaPair.decoded,
       })
     : startPayload.identity;
 
   const decodedIdentity = wfMeta.identitySchema
-    ? await validateStandardSchema(
+    ? encodeAndDecodeSchema(
         wfMeta.identitySchema,
         candidateIdentity,
         `${wfMeta.name}.identity`,
-      )
+      ).decoded
     : candidateIdentity;
 
   if (!wfMeta.deriveIdempotencyKey) {
@@ -73,8 +73,8 @@ async function buildTargetWorkflowStartInput(
   return {
     definitionName: wfMeta.name,
     idempotencyKey,
-    args: decodedArgs,
-    metadata: decodedMetadata,
+    args: argsPair.encoded,
+    metadata: metaPair.encoded,
     scheduledAt,
     deadlineAt,
     seed,
@@ -194,7 +194,7 @@ export function startScheduleDispatcher<TRaw>(params: {
 
                 try {
                   const decodedParams = schedMeta.paramsSchema
-                    ? await validateStandardSchema(
+                    ? decodeSchema(
                         schedMeta.paramsSchema,
                         task.params,
                         `${schedMeta.name}.params`,
@@ -202,7 +202,7 @@ export function startScheduleDispatcher<TRaw>(params: {
                     : task.params;
 
                   const decodedMetadata = schedMeta.metadataSchema
-                    ? await validateStandardSchema(
+                    ? decodeSchema(
                         schedMeta.metadataSchema,
                         task.metadata,
                         `${schedMeta.name}.metadata`,
@@ -231,7 +231,7 @@ export function startScheduleDispatcher<TRaw>(params: {
                     metadata: decodedMetadata,
                   });
 
-                  const targetWorkflowStart = await buildTargetWorkflowStartInput(
+                  const targetWorkflowStart = buildTargetWorkflowStartInput(
                     targetWfMeta,
                     startPayload,
                   );

@@ -36,7 +36,7 @@
     "saga",
     "orchestration",
     "typescript",
-    "standard-schema"
+    "zod"
   ],
   "repository": {
     "type": "git",
@@ -48,7 +48,7 @@
     "url": "https://github.com/racinette/natalia/issues"
   },
   "license": "ISC",
-  "devDependencies": {
+  "dependencies": {
     "zod": "^4.3.5"
   },
   "engines": {

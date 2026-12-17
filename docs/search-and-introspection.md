@@ -4,7 +4,7 @@ Every operator-facing collection in Natalia — top-level workflows, child workf
 
 ## Querying with `find`, `count`, and `fields` prefetch
 
-`find` takes an optional predicate callback `(row) => Predicate | true` and an options bag (`fields`, `sort`, `limit`). When `fields` is provided, each returned handle includes a projected `handle.row` snapshot read in the same query:
+`find` takes an optional predicate callback `(row) => Predicate | true` and an options bag (`fields`, `sort`, `limit`). Predicates and `sort` paths match the raw JSON stored in the database (`z.input<S>` for JSONB-backed columns such as `args`, `metadata`, `result`, `payload`, `response`, `message`, `record`, and `params`, and `Date` for SQL timestamp columns like `createdAt`). When `fields` is provided, each returned handle includes a projected `handle.row` snapshot whose JSONB fields are decoded through their schemas (`z.output<S>`):
 
 ```ts
 import { and, contains, eq, gte, in_, some } from "natalia/search";
@@ -218,7 +218,7 @@ Field refs address every key as one segment, including a key that contains a dot
 
 | Namespace path | Grounding key for `.get(key)` | Row type (`fetchRow` / `fields`) |
 | --- | --- | --- |
-| `client.workflows.<slot>` | Decoded workflow identity (`InferOutput<IdentitySchema>`) | `WorkflowRow<TArgs, TResult, TMetadata>` |
+| `client.workflows.<slot>` | Decoded workflow identity (`z.output<IdentitySchema>`) | `WorkflowRow<TArgs, TResult, TMetadata>` |
 | `wfHandle.childWorkflows.<slot>` | `AttachedChildWorkflowId<W>` | `WorkflowRow<TArgs, TResult, TMetadata>` |
 | `compHandle.childWorkflows.<slot>` | `AttachedChildWorkflowId<W>` | `WorkflowRow<TArgs, TResult, TMetadata>` |
 | `wfHandle.externalWorkflows.<slot>` | Decoded target workflow identity | `WorkflowRow<TArgs, TResult, TMetadata>` |
@@ -227,7 +227,7 @@ Field refs address every key as one segment, including a key that contains a dot
 | `client.requests.<reqName>` | `RequestId<TRequestName>` | `RequestRow<TRequestName, TPayload, TResponse>` |
 | `client.queues.<queueName>.deadLetters` | `DeadLetterId<TQueueName>` | `DeadLetterRow<TQueueName, TMessage>` |
 | `client.topics.<topicName>.consumers` | Consumer `name: string` | `TopicConsumerRow<TTopicName>` |
-| `client.schedules.<scheduleName>` | Decoded schedule identity (`InferOutput<IdentitySchema>`) | `ScheduleRow<TScheduleName, TParams, TMetadata>` |
+| `client.schedules.<scheduleName>` | Decoded schedule identity (`z.output<IdentitySchema>`) | `ScheduleRow<TScheduleName, TParams, TMetadata>` |
 | `wfHandle.halts` / `compHandle.halts` | Halt number (`number`) | `HaltRecord` |
 | `reqHandle.attempts` / `reqCompHandle.attempts` | Attempt number (`number`) | `RequestHandlerAttempt<TErrors>` |
 | `deadLetterHandle.attempts` | Attempt number (`number`) | `QueueHandlerAttempt<TErrors>` |

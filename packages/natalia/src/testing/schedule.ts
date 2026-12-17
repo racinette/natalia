@@ -1,13 +1,13 @@
 import { MS_PER_SECOND } from "../internal/clock";
 import { getNextCronTick } from "../internal/cron";
-import { validateStandardSchema } from "../internal/standard-schema";
-import type { StandardSchemaV1 } from "../types/standard-schema";
-import type { InferIn } from "./shared";
+import { encodeAndDecodeSchema } from "../internal/zod-schema";
+import type { ZodSchema } from "../types";
+import type { InferOut } from "./shared";
 
 interface LooseSchedule {
   readonly name: string;
-  readonly params?: StandardSchemaV1;
-  readonly metadata?: StandardSchemaV1;
+  readonly params?: ZodSchema;
+  readonly metadata?: ZodSchema;
   readonly expression: string | ((input: { params: unknown; metadata: unknown }) => string);
   readonly timezone?: string | ((input: { params: unknown; metadata: unknown }) => string);
   readonly start: (input: {
@@ -17,10 +17,10 @@ interface LooseSchedule {
   }) => unknown;
   readonly workflow: {
     readonly name: string;
-    readonly args?: StandardSchemaV1;
-    readonly metadata?: StandardSchemaV1;
+    readonly args?: ZodSchema;
+    readonly metadata?: ZodSchema;
     readonly identity?: {
-      readonly schema?: StandardSchemaV1;
+      readonly schema?: ZodSchema;
       readonly deriveIdentity?: (input: { args: unknown; metadata: unknown }) => unknown;
       readonly deriveIdempotencyKey?: (identity: unknown) => string;
     };
@@ -28,8 +28,8 @@ interface LooseSchedule {
 }
 
 export interface EvaluateScheduleOptions<S> {
-  readonly params: S extends { readonly params: infer P } ? InferIn<P> : unknown;
-  readonly metadata?: S extends { readonly metadata: infer M } ? InferIn<M> : unknown;
+  readonly params: S extends { readonly params: infer P } ? InferOut<P> : unknown;
+  readonly metadata?: S extends { readonly metadata: infer M } ? InferOut<M> : unknown;
   /** Ticks are computed strictly after this instant. */
   readonly from: Date;
   /** How many consecutive ticks to evaluate. Default: 1. */
@@ -59,10 +59,10 @@ export async function evaluateSchedule<S extends { readonly name: string }>(
 ): Promise<EvaluatedScheduleTick<S>[]> {
   const def = schedule as unknown as LooseSchedule;
   const params = def.params
-    ? await validateStandardSchema(def.params, options.params, `${def.name}.params`)
+    ? encodeAndDecodeSchema(def.params, options.params, `${def.name}.params`).decoded
     : options.params;
   const metadata = def.metadata
-    ? await validateStandardSchema(def.metadata, options.metadata, `${def.name}.metadata`)
+    ? encodeAndDecodeSchema(def.metadata, options.metadata, `${def.name}.metadata`).decoded
     : options.metadata;
 
   const expression =
@@ -92,16 +92,16 @@ export async function evaluateSchedule<S extends { readonly name: string }>(
     };
 
     const args = target.args
-      ? await validateStandardSchema(target.args, start.args, `${target.name}.args`)
+      ? encodeAndDecodeSchema(target.args, start.args, `${target.name}.args`).decoded
       : start.args;
     const targetMetadata = target.metadata
-      ? await validateStandardSchema(target.metadata, start.metadata, `${target.name}.metadata`)
+      ? encodeAndDecodeSchema(target.metadata, start.metadata, `${target.name}.metadata`).decoded
       : start.metadata;
     const candidate = target.identity?.deriveIdentity
       ? target.identity.deriveIdentity({ args, metadata: targetMetadata })
       : start.identity;
     const identity = target.identity?.schema
-      ? await validateStandardSchema(target.identity.schema, candidate, `${target.name}.identity`)
+      ? encodeAndDecodeSchema(target.identity.schema, candidate, `${target.name}.identity`).decoded
       : candidate;
     if (!target.identity?.deriveIdempotencyKey) {
       throw new Error(

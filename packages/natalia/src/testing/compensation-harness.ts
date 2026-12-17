@@ -18,9 +18,9 @@ import {
   type TestHarnessOptions,
   type TestRunSpies,
 } from "./harness";
+import { encodeAndDecodeSchema } from "../internal/zod-schema";
 import {
   PASSTHROUGH_SCHEMA,
-  type InferIn,
   type InferOut,
   type SlotMap,
 } from "./shared";
@@ -46,13 +46,13 @@ export interface CompensationTestHarnessOptions<S> {
 export type CompensationTestInfo<S> =
   | {
       readonly status: "completed";
-      readonly result: S extends { readonly result: infer R } ? InferIn<R> : unknown;
+      readonly result: S extends { readonly result: infer R } ? InferOut<R> : unknown;
     }
   /** The forward call never reported success; its remote effect is unknown. */
   | { readonly status: "cancelled" };
 
 export interface CompensationTestInput<S> {
-  readonly args: S extends { readonly args: infer A } ? InferIn<A> : unknown;
+  readonly args: S extends { readonly args: infer A } ? InferOut<A> : unknown;
   readonly info: CompensationTestInfo<S>;
 }
 
@@ -98,7 +98,7 @@ export function createCompensationTestHarness<
 
       const synthetic: RawRuntimeWorkflowDef = {
         name: `${stepDef.name}.compensation-test`,
-        args: PASSTHROUGH_SCHEMA,
+        args: stepDef.args,
         metadata: PASSTHROUGH_SCHEMA,
         result: PASSTHROUGH_SCHEMA,
         errors: { Rollback: true },
@@ -182,9 +182,14 @@ export function createCompensationTestHarness<
           `The compensation of step "${stepDef.name}" did not complete`,
         );
       }
+      const decodedResult = encodeAndDecodeSchema(
+        compDef.result,
+        captured.value,
+        `${stepDef.name}.compensation.result`,
+      ).decoded;
       const spies = run as unknown as CompensationTestOutcome<S>;
       return {
-        result: captured.value as CompensationTestOutcome<S>["result"],
+        result: decodedResult as CompensationTestOutcome<S>["result"],
         steps: spies.steps,
         requests: spies.requests,
         childWorkflows: spies.childWorkflows,

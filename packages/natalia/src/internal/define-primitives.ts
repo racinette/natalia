@@ -1,4 +1,3 @@
-import type { StandardSchemaV1 } from "../types/standard-schema";
 import type {
   StepDefinition,
   StepCompensationDefinition,
@@ -30,23 +29,17 @@ import type {
   JsonSchemaConstraint,
   JsonObjectSchemaConstraint,
   ErrorDefinitions,
+  SchemaOutput,
   StepInterface,
   StepCompensationInterface,
   StepExecuteContext,
 } from "../types";
 import type { StepDefinitionFromInterface } from "../types/definitions/workflow-contract";
+import { assertEncodableSchema } from "./zod-schema";
 
 // =============================================================================
 // SHARED VALIDATION HELPERS
 // =============================================================================
-
-export function isStandardSchema(value: unknown): value is JsonSchemaConstraint {
-  return (
-    !!value &&
-    typeof value === "object" &&
-    "~standard" in value
-  );
-}
 
 export function validateRetentionValue(retention: unknown, label: string): void {
   if (retention === undefined || retention === null) {
@@ -58,16 +51,10 @@ export function validateRetentionValue(retention: unknown, label: string): void 
 }
 
 export function validateIdentityBlock(identity: unknown): void {
-  if (
-    !identity ||
-    typeof identity !== "object" ||
-    !("schema" in identity) ||
-    !identity.schema ||
-    typeof identity.schema !== "object" ||
-    !("~standard" in identity.schema)
-  ) {
-    throw new Error("identity.schema must be a standard schema");
+  if (!identity || typeof identity !== "object" || !("schema" in identity)) {
+    throw new Error("identity.schema must be a Zod v4 schema");
   }
+  assertEncodableSchema(identity.schema, "identity.schema");
   if (
     !("deriveIdempotencyKey" in identity) ||
     typeof identity.deriveIdempotencyKey !== "function"
@@ -91,11 +78,21 @@ export function validateErrorDefinitions(
     throw new Error(`${label} must be an object`);
   }
   for (const [name, definition] of Object.entries(errors)) {
-    if (definition !== true && !isStandardSchema(definition)) {
-      throw new Error(
-        `${label.slice(0, -1)} '${name}' must be true or a standard schema`,
-      );
+    if (definition !== true) {
+      assertEncodableSchema(definition, `${label}.${name}`);
     }
+  }
+}
+
+export function validateSchemaMap(
+  map: unknown,
+  label: string,
+): void {
+  if (typeof map !== "object" || map === null || Array.isArray(map)) {
+    throw new Error(`${label} must be an object`);
+  }
+  for (const [name, schema] of Object.entries(map)) {
+    assertEncodableSchema(schema, `${label}.${name}`);
   }
 }
 
@@ -141,7 +138,7 @@ export function defineStep<
   >;
   execute: (
     ctx: StepExecuteContext<TArgsSchema>,
-  ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+  ) => Promise<SchemaOutput<TResultSchema>>;
   retryPolicy?: RetryPolicyOptions;
 }): StepDefinition<
   TName,
@@ -175,7 +172,7 @@ export function defineStep<
   compensation?: undefined;
   execute: (
     ctx: StepExecuteContext<TArgsSchema>,
-  ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+  ) => Promise<SchemaOutput<TResultSchema>>;
   retryPolicy?: RetryPolicyOptions;
 }): StepDefinition<TName, TArgsSchema, TResultSchema>;
 export function defineStep(config: {
@@ -193,12 +190,8 @@ export function defineStep(config: {
   if (typeof config.execute !== "function") {
     throw new Error("Step execute must be a function");
   }
-  if (!config.result || !("~standard" in config.result)) {
-    throw new Error("Step result must be a standard schema");
-  }
-  if (!config.args || !("~standard" in config.args)) {
-    throw new Error("Step args must be a standard schema");
-  }
+  assertEncodableSchema(config.result, `step "${config.name}".result`);
+  assertEncodableSchema(config.args, `step "${config.name}".args`);
   if (config.compensation !== undefined) {
     if (
       typeof config.compensation !== "object" ||
@@ -210,12 +203,27 @@ export function defineStep(config: {
     if (typeof config.compensation.undo !== "function") {
       throw new Error("Step compensation undo must be a function");
     }
-    if (
-      !config.compensation.result ||
-      typeof config.compensation.result !== "object" ||
-      !("~standard" in config.compensation.result)
-    ) {
-      throw new Error("Step compensation result must be a standard schema");
+    assertEncodableSchema(
+      config.compensation.result,
+      `step "${config.name}".compensation.result`,
+    );
+    if (config.compensation.channels !== undefined) {
+      validateSchemaMap(
+        config.compensation.channels,
+        `step "${config.name}".compensation.channels`,
+      );
+    }
+    if (config.compensation.streams !== undefined) {
+      validateSchemaMap(
+        config.compensation.streams,
+        `step "${config.name}".compensation.streams`,
+      );
+    }
+    if (config.compensation.attributes !== undefined) {
+      validateSchemaMap(
+        config.compensation.attributes,
+        `step "${config.name}".compensation.attributes`,
+      );
     }
   }
 
@@ -248,13 +256,13 @@ export function defineStepInterface<
       ? {
           execute: (
             ctx: StepExecuteContext<TArgsSchema>,
-          ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+          ) => Promise<SchemaOutput<TResultSchema>>;
           retryPolicy?: RetryPolicyOptions;
         }
       : {
           execute: (
             ctx: StepExecuteContext<TArgsSchema>,
-          ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+          ) => Promise<SchemaOutput<TResultSchema>>;
           retryPolicy?: RetryPolicyOptions;
           compensation: StepCompensationDefinition<
             TArgsSchema,
@@ -296,12 +304,8 @@ export function defineStepInterface<
   if (typeof (config as { execute?: unknown }).execute === "function") {
     throw new Error("Step interface must not include execute — use implement()");
   }
-  if (!config.result || !("~standard" in config.result)) {
-    throw new Error("Step result must be a standard schema");
-  }
-  if (!config.args || !("~standard" in config.args)) {
-    throw new Error("Step args must be a standard schema");
-  }
+  assertEncodableSchema(config.result, `stepInterface "${config.name}".result`);
+  assertEncodableSchema(config.args, `stepInterface "${config.name}".args`);
   if (config.compensation !== undefined) {
     if (
       typeof config.compensation !== "object" ||
@@ -313,12 +317,27 @@ export function defineStepInterface<
     if (typeof (config.compensation as { undo?: unknown }).undo === "function") {
       throw new Error("Step interface compensation must not include undo — add it in implement()");
     }
-    if (
-      !config.compensation.result ||
-      typeof config.compensation.result !== "object" ||
-      !("~standard" in config.compensation.result)
-    ) {
-      throw new Error("Step interface compensation result must be a standard schema");
+    assertEncodableSchema(
+      config.compensation.result,
+      `stepInterface "${config.name}".compensation.result`,
+    );
+    if (config.compensation.channels !== undefined) {
+      validateSchemaMap(
+        config.compensation.channels,
+        `stepInterface "${config.name}".compensation.channels`,
+      );
+    }
+    if (config.compensation.streams !== undefined) {
+      validateSchemaMap(
+        config.compensation.streams,
+        `stepInterface "${config.name}".compensation.streams`,
+      );
+    }
+    if (config.compensation.attributes !== undefined) {
+      validateSchemaMap(
+        config.compensation.attributes,
+        `stepInterface "${config.name}".compensation.attributes`,
+      );
     }
     if ((config.compensation as { externalWorkflows?: unknown }).externalWorkflows !== undefined) {
       throw new Error(
@@ -346,7 +365,7 @@ export function defineStepInterface<
         execute: (impl as {
           execute: (
             ctx: StepExecuteContext<TArgsSchema>,
-          ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+          ) => Promise<SchemaOutput<TResultSchema>>;
         }).execute,
         compensation: mergedComp,
       } as unknown as Parameters<typeof defineStep>[0]) as unknown as StepDefinitionFromInterface<
@@ -363,13 +382,13 @@ export function defineStepInterface<
         ? {
             execute: (
               ctx: StepExecuteContext<TArgsSchema>,
-            ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+            ) => Promise<SchemaOutput<TResultSchema>>;
             retryPolicy?: RetryPolicyOptions;
           }
         : {
             execute: (
               ctx: StepExecuteContext<TArgsSchema>,
-            ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+            ) => Promise<SchemaOutput<TResultSchema>>;
             retryPolicy?: RetryPolicyOptions;
             compensation: StepCompensationDefinition<
               TArgsSchema,
@@ -505,21 +524,11 @@ export function defineRequest(config: {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Request name must be a non-empty string");
   }
-  if (!config.payload || !("~standard" in config.payload)) {
-    throw new Error("Request payload must be a standard schema");
-  }
-  if (!config.response || !("~standard" in config.response)) {
-    throw new Error("Request response must be a standard schema");
-  }
+  assertEncodableSchema(config.payload, `request "${config.name}".payload`);
+  assertEncodableSchema(config.response, `request "${config.name}".response`);
   validateRetentionValue(config.retention, "Request retention");
   if (config.errors !== undefined) {
-    for (const [key, definition] of Object.entries(config.errors)) {
-      if (definition !== true && !isStandardSchema(definition)) {
-        throw new Error(
-          `Request error "${key}" must be \`true\` or a standard schema`,
-        );
-      }
-    }
+    validateErrorDefinitions(config.errors, `request "${config.name}".errors`);
   }
   if (config.compensation !== undefined) {
     if (
@@ -529,20 +538,15 @@ export function defineRequest(config: {
     ) {
       throw new Error("Request compensation must be an object");
     }
-    if (
-      !config.compensation.result ||
-      !isStandardSchema(config.compensation.result)
-    ) {
-      throw new Error("Request compensation result must be a standard schema");
-    }
+    assertEncodableSchema(
+      config.compensation.result,
+      `request "${config.name}".compensation.result`,
+    );
     if (config.compensation.errors !== undefined) {
-      for (const [key, definition] of Object.entries(config.compensation.errors)) {
-        if (definition !== true && !isStandardSchema(definition)) {
-          throw new Error(
-            `Request compensation error "${key}" must be \`true\` or a standard schema`,
-          );
-        }
-      }
+      validateErrorDefinitions(
+        config.compensation.errors,
+        `request "${config.name}".compensation.errors`,
+      );
     }
   }
 
@@ -605,19 +609,11 @@ export function defineQueue<
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Queue name must be a non-empty string");
   }
-  if (!isStandardSchema(config.message)) {
-    throw new Error("Queue message must be a standard schema");
-  }
+  assertEncodableSchema(config.message, `queue "${config.name}".message`);
   validateRetentionValue(config.retention, "Queue retention");
   validateRetentionValue(config.deadLetterRetention, "Queue deadLetterRetention");
   if (config.errors !== undefined) {
-    for (const [key, definition] of Object.entries(config.errors)) {
-      if (definition !== true && !isStandardSchema(definition)) {
-        throw new Error(
-          `Queue error "${key}" must be \`true\` or a standard schema`,
-        );
-      }
-    }
+    validateErrorDefinitions(config.errors, `queue "${config.name}".errors`);
   }
 
   return {
@@ -654,11 +650,9 @@ export function defineTopic(config: {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Topic name must be a non-empty string");
   }
-  if (!isStandardSchema(config.record)) {
-    throw new Error("Topic record must be a standard schema");
-  }
-  if (config.metadata !== undefined && !isStandardSchema(config.metadata)) {
-    throw new Error("Topic metadata must be a standard schema");
+  assertEncodableSchema(config.record, `topic "${config.name}".record`);
+  if (config.metadata !== undefined) {
+    assertEncodableSchema(config.metadata, `topic "${config.name}".metadata`);
   }
   validateRetentionValue(config.retention, "Topic retention");
 
@@ -690,20 +684,20 @@ export function defineSchedule<
   expression:
     | string
     | ((input: {
-        readonly params: StandardSchemaV1.InferOutput<TParams>;
-        readonly metadata: StandardSchemaV1.InferOutput<TMetadata>;
+        readonly params: SchemaOutput<TParams>;
+        readonly metadata: SchemaOutput<TMetadata>;
       }) => string);
   timezone?:
     | string
     | ((input: {
-        readonly params: StandardSchemaV1.InferOutput<TParams>;
-        readonly metadata: StandardSchemaV1.InferOutput<TMetadata>;
+        readonly params: SchemaOutput<TParams>;
+        readonly metadata: SchemaOutput<TMetadata>;
       }) => string);
   retention?: RetentionValue;
   start: (input: {
     readonly tick: ScheduleTick;
-    readonly params: StandardSchemaV1.InferOutput<TParams>;
-    readonly metadata: StandardSchemaV1.InferOutput<TMetadata>;
+    readonly params: SchemaOutput<TParams>;
+    readonly metadata: SchemaOutput<TMetadata>;
   }) => ScheduleTickStartPayload<TWorkflow>;
 }): ScheduleDefinition<TName, TWorkflow, TParams, TMetadata, TIdentity> {
   if (!config.name || typeof config.name !== "string") {
@@ -712,12 +706,8 @@ export function defineSchedule<
   if (!config.workflow || typeof config.workflow !== "object" || !config.workflow.identity) {
     throw new Error("Schedule target workflow must declare an identity block");
   }
-  if (!isStandardSchema(config.params)) {
-    throw new Error("Schedule params must be a standard schema");
-  }
-  if (!isStandardSchema(config.metadata)) {
-    throw new Error("Schedule metadata must be a standard schema");
-  }
+  assertEncodableSchema(config.params, `schedule "${config.name}".params`);
+  assertEncodableSchema(config.metadata, `schedule "${config.name}".metadata`);
   validateIdentityBlock(config.identity);
   if (typeof config.expression !== "string" && typeof config.expression !== "function") {
     throw new Error("Schedule expression must be a cron string or function");

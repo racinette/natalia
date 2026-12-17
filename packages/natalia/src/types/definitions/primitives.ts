@@ -1,37 +1,30 @@
-import type { StandardSchemaV1 } from "../standard-schema";
-import type { JsonInput } from "../json-input";
+import type { JsonSchemaConstraint } from "../json-input";
 
 // =============================================================================
 // SCHEMA DEFINITIONS
 // =============================================================================
 
 /**
- * Channel definitions map - keys are channel names, values are standard schemas.
+ * Channel definitions map - keys are channel names, values are Zod v4 schemas
+ * whose wire input is JSON-serializable.
  * Channels are for async message passing between workflows.
  */
-export type ChannelDefinitions = Record<
-  string,
-  StandardSchemaV1<JsonInput, unknown>
->;
+export type ChannelDefinitions = Record<string, JsonSchemaConstraint>;
 
 /**
- * Stream definitions map - keys are stream names, values are standard schemas.
+ * Stream definitions map - keys are stream names, values are Zod v4 schemas
+ * whose wire input is JSON-serializable.
  * Streams are append-only per-instance logs; external readers consume by offset.
  */
-export type StreamDefinitions = Record<
-  string,
-  StandardSchemaV1<JsonInput, unknown>
->;
+export type StreamDefinitions = Record<string, JsonSchemaConstraint>;
 
 /**
- * Attribute definitions map - keys are attribute names, values are standard
- * schemas. Attributes model an observable single current value on a workflow
- * instance — externally readable, workflow-writable.
+ * Attribute definitions map - keys are attribute names, values are Zod v4
+ * schemas whose wire input is JSON-serializable. Attributes model an observable
+ * single current value on a workflow instance — externally readable,
+ * workflow-writable.
  */
-export type AttributeDefinitions = Record<
-  string,
-  StandardSchemaV1<JsonInput, unknown>
->;
+export type AttributeDefinitions = Record<string, JsonSchemaConstraint>;
 
 /**
  * Event definitions - keys are event names, values are `true`.

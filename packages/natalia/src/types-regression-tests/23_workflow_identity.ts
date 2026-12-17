@@ -150,9 +150,14 @@ const _explicitIdentityWorkflow = defineWorkflow({
   },
 });
 
+const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+  decode: (iso) => new Date(iso),
+  encode: (date) => date.toISOString(),
+});
+
 const _derivedIdentityWorkflow = defineWorkflow({
   name: "derivedIdentityWorkflow",
-  args: z.object({ orderId: z.string(), requestedAt: z.coerce.date() }),
+  args: z.object({ orderId: z.string(), requestedAt: isoDateCodec }),
   metadata: z.undefined(),
   result: z.object({ ok: z.boolean() }),
   identity: orderRequestedAtIdentity,
@@ -259,14 +264,14 @@ async function clientStartAssertions(): Promise<void> {
 
   // deriveIdentity present => args + metadata only
   await derivedClient.start(
-    { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
+    { orderId: "o-1", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
     {
       metadata: undefined,
     },
   );
 
   await derivedClient.start(
-    { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
+    { orderId: "o-1", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
     {
       // @ts-expect-error identity must not be passed when deriveIdentity is declared
       identity: { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
@@ -316,14 +321,14 @@ async function clientExecuteAssertions(): Promise<void> {
   });
 
   await derivedClient.execute(
-    { orderId: "o-exec", requestedAt: "2027-01-01T00:00:00.000Z" },
+    { orderId: "o-exec", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
     {
       metadata: undefined,
     },
   );
 
   await derivedClient.execute(
-    { orderId: "o-exec-2", requestedAt: "2027-01-01T00:00:00.000Z" },
+    { orderId: "o-exec-2", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
     {
       metadata: undefined,
       // @ts-expect-error identity must not be passed when deriveIdentity is declared
@@ -409,7 +414,7 @@ extDerived.get("order:o-ext");
 
 const withDeriveHeader = defineWorkflowHeader({
   name: "withDeriveChild",
-  args: z.object({ orderId: z.string(), requestedAt: z.coerce.date() }),
+  args: z.object({ orderId: z.string(), requestedAt: isoDateCodec }),
   metadata: z.undefined(),
   result: z.object({ ok: z.boolean() }),
   identity: orderRequestedAtIdentity,
@@ -417,7 +422,7 @@ const withDeriveHeader = defineWorkflowHeader({
 
 const withoutDeriveHeader = defineWorkflowHeader({
   name: "withoutDeriveChild",
-  args: z.object({ orderId: z.string(), requestedAt: z.coerce.date() }),
+  args: z.object({ orderId: z.string(), requestedAt: isoDateCodec }),
   metadata: z.undefined(),
   result: z.object({ ok: z.boolean() }),
   identity: {
@@ -439,12 +444,12 @@ const identityParentWorkflow = defineWorkflow({
   },
   async execute(ctx) {
     ctx.externalWorkflows.withDerive.start(
-      { orderId: "o-2", requestedAt: "2027-01-01T00:00:00.000Z" },
+      { orderId: "o-2", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
       { metadata: undefined },
     );
 
     ctx.externalWorkflows.withoutDerive.start(
-      { orderId: "o-4", requestedAt: "2027-01-01T00:00:00.000Z" },
+      { orderId: "o-4", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
       {
         identity: {
           orderId: "o-4",
@@ -461,7 +466,7 @@ const identityParentWorkflow = defineWorkflow({
 const identityClient = createTestWorkflowClient({
   withDerive: defineWorkflow({
     name: "withDeriveWorkflow",
-    args: z.object({ orderId: z.string(), requestedAt: z.coerce.date() }),
+    args: z.object({ orderId: z.string(), requestedAt: isoDateCodec }),
     metadata: z.undefined(),
     result: z.object({ ok: z.boolean() }),
     identity: orderRequestedAtIdentity,
@@ -471,7 +476,7 @@ const identityClient = createTestWorkflowClient({
   }),
   withoutDerive: defineWorkflow({
     name: "withoutDeriveWorkflow",
-    args: z.object({ orderId: z.string(), requestedAt: z.coerce.date() }),
+    args: z.object({ orderId: z.string(), requestedAt: isoDateCodec }),
     metadata: z.undefined(),
     result: z.object({ ok: z.boolean() }),
     identity: {
@@ -488,14 +493,14 @@ const identityClient = createTestWorkflowClient({
 
 async function e2eClientStart(): Promise<void> {
   await identityClient.workflows.withDerive.start(
-    { orderId: "o-1", requestedAt: "2027-01-01T00:00:00.000Z" },
+    { orderId: "o-1", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
     {
       metadata: undefined,
     },
   );
 
   await identityClient.workflows.withDerive.start(
-    { orderId: "o-2", requestedAt: "2027-01-01T00:00:00.000Z" },
+    { orderId: "o-2", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
     {
       metadata: undefined,
       // @ts-expect-error idempotencyKey forbidden on client start
@@ -504,7 +509,7 @@ async function e2eClientStart(): Promise<void> {
   );
 
   await identityClient.workflows.withoutDerive.start(
-    { orderId: "o-3", requestedAt: "2027-01-01T00:00:00.000Z" },
+    { orderId: "o-3", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
     // @ts-expect-error identity required when no deriveIdentity
     {
       metadata: undefined,
@@ -512,7 +517,7 @@ async function e2eClientStart(): Promise<void> {
   );
 
   await identityClient.workflows.withoutDerive.start(
-    { orderId: "o-4", requestedAt: "2027-01-01T00:00:00.000Z" },
+    { orderId: "o-4", requestedAt: new Date("2027-01-01T00:00:00.000Z") },
     {
       metadata: undefined,
       identity: {

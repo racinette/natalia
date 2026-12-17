@@ -1,10 +1,14 @@
-import type { StandardSchemaV1 } from "./standard-schema";
+import type {
+  $ZodType,
+  input as ZodInput,
+  output as ZodOutput,
+} from "zod/v4/core";
 
 /**
- * JSON-like input value allowed for persisted schemas.
+ * JSON-like wire value allowed for persisted schemas.
  *
- * Includes `undefined` so optional/absent keys can be modeled at schema-input
- * level where needed.
+ * Includes `undefined` so optional/absent keys and `z.undefined()` schemas can
+ * be modeled at the wire-input level where needed.
  */
 export type JsonInput =
   | undefined
@@ -16,48 +20,41 @@ export type JsonInput =
   | { readonly [key: string]: JsonInput };
 
 /**
- * Top-level JSON object input shape.
+ * Top-level JSON object wire shape.
  */
 export type JsonInputObject = {
   readonly [key: string]: JsonInput;
 };
 
 /**
- * Decoded output values permitted on persisted JSONB-backed schemas.
- *
- * Permits `Date` (which `JSON.stringify` encodes as an ISO string and coerced
- * schemas such as `z.coerce.date()` decode back to `Date`) and `void` /
- * `undefined` alongside JSON primitives, arrays, and plain objects. Rejects
- * non-JSON types such as `bigint`, `Map`, `Set`, `symbol`, and functions.
+ * Any Zod v4 schema (`zod` or `zod/mini`).
  */
-export type JsonOutput =
-  | void
-  | undefined
-  | string
-  | number
-  | boolean
-  | null
-  | Date
-  | readonly JsonOutput[]
-  | { readonly [key: string]: JsonOutput };
+export type ZodSchema<
+  TOutput = unknown,
+  TInput = unknown,
+> = $ZodType<TOutput, TInput>;
+
+/** Wire / encoded JSON type of a Zod v4 schema (`z.input<S>`). */
+export type SchemaInput<TSchema extends $ZodType> = ZodInput<TSchema>;
+
+/** Decoded application type of a Zod v4 schema (`z.output<S>`). */
+export type SchemaOutput<TSchema extends $ZodType> = ZodOutput<TSchema>;
 
 /**
  * Generic persisted-schema constraint.
  *
- * `Input` remains `unknown` so coercion schemas (`z.coerce.date()`) satisfy the
- * constraint; `Output` must be JSON-serializable (`JsonOutput`), and call sites
- * narrow wire inputs to `JsonInput` via `SchemaInvocationInput`.
+ * The wire/encoded side (`Input`) must be JSON-serializable (`JsonInput | void`),
+ * while the decoded `Output` may be any TypeScript type (e.g., `Date`, `bigint`,
+ * `Map`, `Set`, or domain classes via `z.codec(...)`).
  */
-export type JsonSchemaConstraint = StandardSchemaV1<
-  unknown,
-  JsonOutput
->;
+export type JsonSchemaConstraint = $ZodType<unknown, JsonInput | void>;
 
 /**
- * Object-only persisted-schema constraint: input must be a JSON-like object
- * (or void/undefined). Useful for metadata and identity shapes.
+ * Object-only persisted-schema constraint: wire/encoded input must be a
+ * JSON-like object (or `void` / `undefined`). Used for metadata and identity
+ * shapes.
  */
-export type JsonObjectSchemaConstraint = StandardSchemaV1<
-  JsonInputObject | void | undefined,
-  unknown
+export type JsonObjectSchemaConstraint = $ZodType<
+  unknown,
+  JsonInputObject | void | undefined
 >;

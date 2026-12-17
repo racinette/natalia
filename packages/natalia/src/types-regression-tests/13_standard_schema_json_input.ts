@@ -5,32 +5,29 @@ import type {
   JsonInput,
   JsonInputObject,
   JsonObjectSchemaConstraint,
-  JsonOutput,
   JsonSchemaConstraint,
+  SchemaInput,
+  SchemaOutput,
   StreamDefinitions,
+  ZodSchema,
 } from "../types";
-import type { SchemaInvocationInput } from "../types/context/entries";
-import type { StandardSchemaV1 } from "../types/standard-schema";
 import type { Assert, IsEqual } from "./type-assertions";
 
 // =============================================================================
-// STANDARD SCHEMA × JSON — compile-time regression
+// ZOD V4 CODECS × JSON — compile-time regression
 //
-// Some persisted / cross-boundary Standard Schema slots constrain the schema's
-// Standard Schema *Input* generic to `JsonInput` (channels, streams, attributes)
-// or to `JsonObjectSchemaConstraint` (workflow metadata). Those are asserted here.
-//
-// `JsonSchemaConstraint` (`StandardSchemaV1<unknown, JsonOutput>`) statically
-// rejects non-JSON outputs (`bigint`, `Map`, `Set`, `symbol`, functions) while
-// permitting `Date` outputs (for `z.coerce.date()`).
+// Persisted / cross-boundary Zod v4 schemas constrain the wire (`Input`) side
+// to `JsonInput | void` (`JsonSchemaConstraint`) or
+// `JsonInputObject | void | undefined` (`JsonObjectSchemaConstraint`), while
+// allowing arbitrary decoded (`Output`) types through bidirectional `z.codec()`.
 // =============================================================================
 
 // -----------------------------------------------------------------------------
 // 1. JsonInput — structural sanity
 // -----------------------------------------------------------------------------
 
-type _JsonScalar = Assert<JsonScalar extends JsonInput ? true : false>;
 type JsonScalar = string | number | boolean | null;
+type _JsonScalar = Assert<JsonScalar extends JsonInput ? true : false>;
 
 type _JsonNestedObject = Assert<
   { readonly nested: { readonly x: string } } extends JsonInput ? true : false
@@ -42,8 +39,6 @@ type _BigintNotJsonInput = Assert<bigint extends JsonInput ? false : true>;
 type _MapNotJsonInput = Assert<Map<string, string> extends JsonInput ? false : true>;
 type _FnNotJsonInput = Assert<(() => void) extends JsonInput ? false : true>;
 type _SymbolNotJsonInput = Assert<symbol extends JsonInput ? false : true>;
-
-// Date is not part of the JsonInput union (opaque class instance).
 type _DateNotJsonInput = Assert<Date extends JsonInput ? false : true>;
 
 // -----------------------------------------------------------------------------
@@ -62,50 +57,75 @@ type _MetaRejectsBigintField = Assert<
 
 // -----------------------------------------------------------------------------
 // 3. Primitive plane — channels, streams, attributes
-//
-// Definitions use `StandardSchemaV1<JsonInput, unknown>` so the schema's input
-// side must be JSON-compatible at the type level.
 // -----------------------------------------------------------------------------
+
+const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+  decode: (iso) => new Date(iso),
+  encode: (date) => date.toISOString(),
+});
+
+const bigintCodec = z.codec(z.string(), z.bigint(), {
+  decode: (s) => BigInt(s),
+  encode: (n) => n.toString(),
+});
+
+const mapCodec = z.codec(
+  z.array(z.tuple([z.string(), z.string()])),
+  z.map(z.string(), z.string()),
+  {
+    decode: (entries) => new Map(entries),
+    encode: (m) => [...m.entries()],
+  },
+);
+
+const setCodec = z.codec(z.array(z.string()), z.set(z.string()), {
+  decode: (items) => new Set(items),
+  encode: (s) => [...s],
+});
 
 const _channelOk: ChannelDefinitions = {
   ping: z.object({ msg: z.string(), n: z.number().optional() }),
+  dated: z.object({ at: isoDateCodec }),
+  big: bigintCodec,
 };
 
 const _streamOk: StreamDefinitions = {
   tail: z.object({ seq: z.number(), body: z.string() }),
+  entries: mapCodec,
 };
 
 const _attrOk: AttributeDefinitions = {
   revision: z.object({ version: z.number(), label: z.string() }),
+  tags: setCodec,
 };
 
-declare const dateAsSchemaInput: StandardSchemaV1<Date, unknown>;
-declare const bigintFieldSchema: StandardSchemaV1<{ id: bigint }, unknown>;
-declare const mapFieldSchema: StandardSchemaV1<{ m: ReadonlyMap<string, string> }, unknown>;
-
 const _channelRejectsDate: ChannelDefinitions = {
-  // @ts-expect-error Date is not JsonInput
-  bad: dateAsSchemaInput,
+  // @ts-expect-error plain z.date() wire input is Date, not JsonInput
+  bad: z.date(),
+};
+
+const _channelRejectsCoerceDate: ChannelDefinitions = {
+  // @ts-expect-error z.coerce.date() wire input is unknown, not JsonInput
+  bad: z.object({ at: z.coerce.date() }),
 };
 
 const _channelRejectsBigint: ChannelDefinitions = {
-  // @ts-expect-error bigint property value is not JsonInput
-  bad: bigintFieldSchema,
+  // @ts-expect-error bigint wire input is not JsonInput
+  bad: z.object({ id: z.bigint() }),
 };
 
 const _streamRejectsMap: StreamDefinitions = {
-  // @ts-expect-error Map is not JsonInput
-  bad: mapFieldSchema,
+  // @ts-expect-error Map wire input is not JsonInput
+  bad: z.object({ m: z.map(z.string(), z.string()) }),
 };
 
 const _attrRejectsDate: AttributeDefinitions = {
-  // @ts-expect-error Date is not JsonInput
-  bad: dateAsSchemaInput,
+  // @ts-expect-error plain z.date() is not JsonInput
+  bad: z.date(),
 };
 
-// Homogeneous Record assignability: a wider map must still satisfy per-value JsonInput input.
 type _ChannelMapVariance = Assert<
-  Record<string, StandardSchemaV1<JsonInput, unknown>> extends ChannelDefinitions
+  Record<string, ZodSchema<unknown, JsonInput | void>> extends ChannelDefinitions
     ? true
     : false
 >;
@@ -117,82 +137,80 @@ type _ChannelMapVariance = Assert<
 const _metadataOk: JsonObjectSchemaConstraint = z.object({
   tenant: z.string(),
   tier: z.enum(["free", "paid"]),
+  expiresAt: isoDateCodec.optional(),
 });
 
-declare const nonObjectRootSchema: StandardSchemaV1<string, unknown>;
+const _metadataUndefinedOk: JsonObjectSchemaConstraint = z.undefined();
+const _metadataVoidOk: JsonObjectSchemaConstraint = z.void();
 
-// @ts-expect-error metadata input must be JsonInputObject | void | undefined, not a string root
-const _metadataRejectsScalarRoot: JsonObjectSchemaConstraint = nonObjectRootSchema;
-
-declare const objectWithBigintSchema: StandardSchemaV1<
-  { readonly trace: bigint },
-  unknown
->;
+// @ts-expect-error metadata wire input must be JsonInputObject | void | undefined, not a string root
+const _metadataRejectsScalarRoot: JsonObjectSchemaConstraint = z.string();
 
 // @ts-expect-error object field trace uses bigint, which is not JsonInput
-const _metadataRejectsBigintField: JsonObjectSchemaConstraint = objectWithBigintSchema;
+const _metadataRejectsBigintField: JsonObjectSchemaConstraint = z.object({
+  trace: z.bigint(),
+});
 
 // -----------------------------------------------------------------------------
-// 5. SchemaInvocationInput — encoded / wire args stay JSON-serializable
-//
-// When `InferInput` is `unknown` (typical for z.coerce.*), `SchemaInvocationInput`
-// derives from `InferOutput` via `SerializedInputFromOutput`, mapping `Date` to
-// `string | number` so call sites cannot pass raw `Date` where only JSON is safe.
+// 5. SchemaInput / SchemaOutput on bidirectional codecs
 // -----------------------------------------------------------------------------
 
-const coerceDateArg = z.object({ at: z.coerce.date() });
+const codecObject = z.object({ at: isoDateCodec, count: bigintCodec });
 
-type InvokeCoerceDate = SchemaInvocationInput<typeof coerceDateArg>;
-
-type _CoerceDateAcceptsIsoString = Assert<
-  { at: string } extends InvokeCoerceDate ? true : false
+type _CodecWireInput = Assert<
+  IsEqual<SchemaInput<typeof codecObject>, { at: string; count: string }>
 >;
 
-type _CoerceDateAcceptsNumericEpoch = Assert<
-  { at: number } extends InvokeCoerceDate ? true : false
+type _CodecDecodedOutput = Assert<
+  IsEqual<SchemaOutput<typeof codecObject>, { at: Date; count: bigint }>
 >;
-
-// Raw Date must not be the *only* accepted invocation shape when input is unknown.
-type _CoerceDateDoesNotRequireDateInstance = Assert<
-  IsEqual<InvokeCoerceDate, { at: Date }> extends true ? false : true
->;
-
-const strictObject = z.object({ a: z.string() });
-
-type InvokeStrict = SchemaInvocationInput<typeof strictObject>;
-
-type _StrictUsesInferInput = Assert<IsEqual<InvokeStrict, { a: string }>>;
 
 // -----------------------------------------------------------------------------
-// 6. Positive — zod primitives used across definitions stay within JsonInput
+// 6. Positive & negative JsonSchemaConstraint checks
 // -----------------------------------------------------------------------------
 
 const _zodRecordChannel: ChannelDefinitions = {
   row: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])),
 };
 
-const _coerceDateSchemaOk: JsonSchemaConstraint = z.object({ at: z.coerce.date() });
-type _DateInJsonOutput = Assert<Date extends JsonOutput ? true : false>;
-type _BigintNotJsonOutput = Assert<bigint extends JsonOutput ? false : true>;
+const _jsonValueOk: JsonSchemaConstraint = z.json();
+const _dateCodecOk: JsonSchemaConstraint = z.object({ at: isoDateCodec });
+const _bigintCodecOk: JsonSchemaConstraint = bigintCodec;
+const _mapCodecOk: JsonSchemaConstraint = mapCodec;
+const _setCodecOk: JsonSchemaConstraint = setCodec;
 
-// @ts-expect-error bigint output violates JsonSchemaConstraint
+// @ts-expect-error z.coerce.date() violates JsonSchemaConstraint (unknown wire input)
+const _coerceDateSchemaBad: JsonSchemaConstraint = z.object({ at: z.coerce.date() });
+
+// @ts-expect-error plain z.bigint() violates JsonSchemaConstraint
 const _bigintSchemaBad: JsonSchemaConstraint = z.object({ id: z.bigint() });
 
-// @ts-expect-error Set output violates JsonSchemaConstraint
+// @ts-expect-error plain z.set() violates JsonSchemaConstraint
 const _setSchemaBad: JsonSchemaConstraint = z.set(z.string());
 
+// @ts-expect-error plain z.unknown() violates JsonSchemaConstraint
+const _unknownSchemaBad: JsonSchemaConstraint = z.unknown();
+
 void (
-  _coerceDateSchemaOk &&
+  _jsonValueOk &&
+  _dateCodecOk &&
+  _bigintCodecOk &&
+  _mapCodecOk &&
+  _setCodecOk &&
+  _coerceDateSchemaBad &&
   _bigintSchemaBad &&
   _setSchemaBad &&
+  _unknownSchemaBad &&
   _channelOk &&
   _streamOk &&
   _attrOk &&
   _metadataOk &&
+  _metadataUndefinedOk &&
+  _metadataVoidOk &&
   _zodRecordChannel &&
-  coerceDateArg &&
-  strictObject &&
+  codecObject &&
   _channelRejectsDate &&
+  _channelRejectsCoerceDate &&
   _channelRejectsBigint &&
   _streamRejectsMap &&
   _attrRejectsDate &&

@@ -8,11 +8,12 @@ import type {
   WhereTemplateRecord,
   WorkflowId,
   WorkflowRow,
+  ZodSchema,
 } from "../types";
-import type { StandardSchemaV1 } from "../types/standard-schema";
 import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
 import type { RuntimeClock } from "../internal/clock";
-import { validateStandardSchema } from "../internal/standard-schema";
+import { decodeDeclaredErrorDetails } from "../internal/declared-errors";
+import { decodeSchema, encodeSchema, isZodSchema } from "../internal/zod-schema";
 import { createWakeSignal } from "../internal/event-loop";
 import {
   resolveStartTiming,
@@ -137,60 +138,87 @@ export function attachPrefetchedRow<THandle extends object>(
   return handle;
 }
 
-export async function decodeFieldIfPresent(
+export function decodeFieldIfPresent(
   target: Record<string, unknown>,
   key: string,
-  schema: StandardSchemaV1 | undefined,
+  schema: ZodSchema | undefined,
   context: string,
   skipWhenNull = false,
-): Promise<void> {
+): void {
   if (!(key in target) || !schema) return;
   const val = target[key];
   if (skipWhenNull && val === null) return;
-  target[key] = await validateStandardSchema(schema, val, context);
+  target[key] = decodeSchema(schema, val, context);
 }
 
-export async function decodeWorkflowRow(
+export function decodeWorkflowRow(
   wfMeta: {
     readonly name: string;
-    readonly argsSchema?: StandardSchemaV1;
-    readonly metadataSchema?: StandardSchemaV1;
-    readonly resultSchema?: StandardSchemaV1;
+    readonly argsSchema?: ZodSchema;
+    readonly metadataSchema?: ZodSchema;
+    readonly resultSchema?: ZodSchema;
+    readonly errors?: Readonly<Record<string, unknown>>;
   },
   row: Partial<WorkflowRow>,
-): Promise<Partial<WorkflowRow>> {
+): Partial<WorkflowRow> {
   const copy: Record<string, unknown> = { ...row };
-  await decodeFieldIfPresent(
+  decodeFieldIfPresent(
     copy,
     "args",
     wfMeta.argsSchema,
     `${wfMeta.name}.args`,
   );
-  await decodeFieldIfPresent(
+  decodeFieldIfPresent(
     copy,
     "metadata",
     wfMeta.metadataSchema,
     `${wfMeta.name}.metadata`,
   );
-  await decodeFieldIfPresent(
+  decodeFieldIfPresent(
     copy,
     "result",
     wfMeta.resultSchema,
     `${wfMeta.name}.result`,
     true,
   );
+  if (
+    "error" in copy &&
+    copy.error !== null &&
+    typeof copy.error === "object" &&
+    wfMeta.errors
+  ) {
+    const err = copy.error as {
+      readonly code?: string | null;
+      readonly type?: string | null;
+      readonly message?: string | null;
+      readonly details?: unknown;
+    };
+    const errCode =
+      typeof err.code === "string"
+        ? err.code
+        : typeof err.type === "string"
+          ? err.type
+          : null;
+    if (errCode !== null) {
+      copy.error = {
+        ...err,
+        details: decodeDeclaredErrorDetails(
+          wfMeta.errors,
+          errCode,
+          err.details,
+          wfMeta.name,
+        ),
+      };
+    }
+  }
   return copy as Partial<WorkflowRow>;
 }
 
-export function isStandardSchema(val: unknown): val is StandardSchemaV1 {
-  return Boolean(val && typeof val === "object" && "~standard" in val);
-}
-
-export async function buildManualEscalationRecord(
+export function buildManualEscalationRecord(
   escalation: unknown,
   errorDefs: Readonly<Record<string, unknown>> | undefined,
   contextLabel: string,
-): Promise<RequestManualEscalationRecord> {
+): RequestManualEscalationRecord {
   const esc = escalation as {
     readonly code?: string;
     readonly message?: string;
@@ -213,8 +241,8 @@ export async function buildManualEscalationRecord(
         details: undefined,
       };
     }
-    const validatedDetails = isStandardSchema(errDef)
-      ? await validateStandardSchema(
+    const encodedDetails = isZodSchema(errDef)
+      ? encodeSchema(
           errDef,
           esc.details,
           `${contextLabel}.errors.${esc.code}`,
@@ -227,7 +255,7 @@ export async function buildManualEscalationRecord(
       details: {
         ok: true,
         status: "serialized",
-        result: validatedDetails,
+        result: encodedDetails,
       },
     };
   }

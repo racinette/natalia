@@ -1,8 +1,13 @@
-import type { StandardSchemaV1 } from "./standard-schema";
 import type { AttributeDefinitions, ChannelDefinitions, EventDefinitions, StreamDefinitions } from "./definitions/primitives";
 import type { ErrorDefinitions } from "./definitions/errors";
 import type { QueueDefinition, QueueDefinitions, TopicDefinitions } from "./definitions/messaging";
-import type { JsonObjectSchemaConstraint, JsonSchemaConstraint } from "./json-input";
+import type {
+  JsonObjectSchemaConstraint,
+  JsonSchemaConstraint,
+  SchemaInput,
+  SchemaOutput,
+  ZodSchema,
+} from "./json-input";
 import type {
   RequestCompensationConfig,
   RequestDefinitions,
@@ -16,9 +21,15 @@ import type { AnyWorkflowIdentity, TopLevelWorkflowDefinitions, WorkflowDefiniti
 // =============================================================================
 
 export type InferWorkflowResult<W> = W extends {
-  readonly result: infer TResultSchema extends StandardSchemaV1<unknown, unknown>;
+  readonly result: infer TResultSchema extends ZodSchema<unknown, unknown>;
 }
-  ? StandardSchemaV1.InferOutput<TResultSchema>
+  ? SchemaOutput<TResultSchema>
+  : never;
+
+export type InferWorkflowResultInput<W> = W extends {
+  readonly result: infer TResultSchema extends ZodSchema<unknown, unknown>;
+}
+  ? SchemaInput<TResultSchema>
   : never;
 
 export type InferWorkflowChannels<W> = W extends {
@@ -122,33 +133,33 @@ export type InferWorkflowEvents<W> = W extends { events?: infer TEvents }
   : Record<string, never>;
 
 export type InferWorkflowArgs<W> = W extends { args: infer TArgs }
-  ? TArgs extends StandardSchemaV1<unknown, unknown>
-    ? StandardSchemaV1.InferOutput<TArgs>
+  ? TArgs extends ZodSchema<unknown, unknown>
+    ? SchemaOutput<TArgs>
     : never
   : never;
 
 export type InferWorkflowArgsInput<W> = W extends { args: infer TArgSchema }
-  ? TArgSchema extends StandardSchemaV1<unknown, unknown>
-    ? StandardSchemaV1.InferInput<TArgSchema>
+  ? TArgSchema extends ZodSchema<unknown, unknown>
+    ? SchemaInput<TArgSchema>
     : never
   : never;
 
 export type InferWorkflowArgsSchema<W> = W extends { args: infer TArgSchema }
-  ? TArgSchema extends StandardSchemaV1<unknown, unknown>
+  ? TArgSchema extends ZodSchema<unknown, unknown>
     ? TArgSchema
     : never
   : never;
 
 export type InferWorkflowMetadataInput<W> = W extends {
-  readonly metadata: infer TMetadataSchema extends StandardSchemaV1<unknown, unknown>;
+  readonly metadata: infer TMetadataSchema extends ZodSchema<unknown, unknown>;
 }
-  ? StandardSchemaV1.InferInput<TMetadataSchema>
+  ? SchemaInput<TMetadataSchema>
   : never;
 
 export type InferWorkflowMetadata<W> = W extends {
-  readonly metadata: infer TMetadataSchema extends StandardSchemaV1<unknown, unknown>;
+  readonly metadata: infer TMetadataSchema extends ZodSchema<unknown, unknown>;
 }
-  ? StandardSchemaV1.InferOutput<TMetadataSchema>
+  ? SchemaOutput<TMetadataSchema>
   : never;
 
 export type InferWorkflowErrors<W> = W extends { errors?: infer TErrors }
@@ -227,11 +238,11 @@ export type InferWorkflowIdentitySchema<W> = InferWorkflowIdentity<W> extends {
     : never
   : never;
 
-export type InferWorkflowIdentityInput<W> = StandardSchemaV1.InferInput<
+export type InferWorkflowIdentityInput<W> = SchemaInput<
   InferWorkflowIdentitySchema<W>
 >;
 
-export type InferWorkflowIdentityOutput<W> = StandardSchemaV1.InferOutput<
+export type InferWorkflowIdentityOutput<W> = SchemaOutput<
   InferWorkflowIdentitySchema<W>
 >;
 
@@ -308,29 +319,29 @@ export type InferRequestCompensationDef<R> = R extends {
 // =============================================================================
 
 export type InferScheduleParamsSchema<S> = S extends {
-  readonly params: infer P extends StandardSchemaV1<unknown, unknown>;
+  readonly params: infer P extends ZodSchema<unknown, unknown>;
 }
   ? P
   : never;
 
-export type InferScheduleParams<S> = StandardSchemaV1.InferOutput<
+export type InferScheduleParams<S> = SchemaOutput<
   InferScheduleParamsSchema<S>
 >;
 
-export type InferScheduleParamsInput<S> = StandardSchemaV1.InferInput<
+export type InferScheduleParamsInput<S> = SchemaInput<
   InferScheduleParamsSchema<S>
 >;
 
 export type InferScheduleMetadata<S> = S extends {
-  readonly metadata: infer M extends StandardSchemaV1<unknown, unknown>;
+  readonly metadata: infer M extends ZodSchema<unknown, unknown>;
 }
-  ? StandardSchemaV1.InferOutput<M>
+  ? SchemaOutput<M>
   : never;
 
 export type InferScheduleMetadataInput<S> = S extends {
-  readonly metadata: infer M extends StandardSchemaV1<unknown, unknown>;
+  readonly metadata: infer M extends ZodSchema<unknown, unknown>;
 }
-  ? StandardSchemaV1.InferInput<M>
+  ? SchemaInput<M>
   : never;
 
 export type InferScheduleIdentity<S> = S extends { readonly identity: infer I }
@@ -343,11 +354,11 @@ export type InferScheduleIdentitySchema<S> = InferScheduleIdentity<S> extends {
   ? Sch
   : never;
 
-export type InferScheduleIdentityInput<S> = StandardSchemaV1.InferInput<
+export type InferScheduleIdentityInput<S> = SchemaInput<
   InferScheduleIdentitySchema<S>
 >;
 
-export type InferScheduleIdentityOutput<S> = StandardSchemaV1.InferOutput<
+export type InferScheduleIdentityOutput<S> = SchemaOutput<
   InferScheduleIdentitySchema<S>
 >;
 

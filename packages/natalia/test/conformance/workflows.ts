@@ -641,13 +641,17 @@ export function workflowScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("a coerced Date in args and result is a Date in the body, the result and the row", async (driver) => {
+    scenario("a codec Date in args and result is a Date in the body, the result and the row", async (driver) => {
+      const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+        decode: (iso) => new Date(iso),
+        encode: (date) => date.toISOString(),
+      });
       let bodySawDate = false;
       const dated = defineWorkflow({
         name: "conf-workflows-date-io",
-        args: z.object({ id: z.string(), at: z.coerce.date() }),
+        args: z.object({ id: z.string(), at: isoDateCodec }),
         metadata: z.undefined(),
-        result: z.object({ at: z.coerce.date() }),
+        result: z.object({ at: isoDateCodec }),
         identity: identityById("conf-workflows-date-io"),
         async execute(ctx) {
           bodySawDate = ctx.args.at instanceof Date;
@@ -657,7 +661,7 @@ export function workflowScenarios(target: ConformanceTarget): void {
       await running(engineOn(driver, { dated }), async (engine) => {
         const result = await within(
           engine.workflows.dated.execute(
-            { id: "d", at: "2026-01-02T03:04:05.678Z" },
+            { id: "d", at: new Date("2026-01-02T03:04:05.678Z") },
             { metadata: undefined },
           ),
         );
@@ -674,6 +678,55 @@ export function workflowScenarios(target: ConformanceTarget): void {
           args: { id: "d", at: new Date("2026-01-02T03:04:05.678Z") },
           result: { at: new Date("2026-01-02T03:04:06.678Z") },
         });
+      });
+    });
+
+    scenario("bigint codecs round-trip across args, errors, fetchRow and raw-JSON find", async (driver) => {
+      const bigintCodec = z.codec(z.string().regex(/^-?\d+$/), z.bigint(), {
+        decode: (s) => BigInt(s),
+        encode: (n) => n.toString(),
+      });
+      const big = 9_007_199_254_740_993n;
+      const wf = defineWorkflow({
+        name: "conf-workflows-bigint-codec",
+        args: z.object({ id: z.string(), amount: bigintCodec, fail: z.boolean().optional() }),
+        metadata: z.undefined(),
+        result: z.object({ total: bigintCodec }),
+        identity: identityById("conf-workflows-bigint-codec"),
+        errors: {
+          TooBig: z.object({ limit: bigintCodec }),
+        },
+        async execute(ctx) {
+          if (ctx.args.fail) {
+            throw ctx.errors.TooBig("limit exceeded", { limit: ctx.args.amount });
+          }
+          return { total: ctx.args.amount + 1n };
+        },
+      });
+      await running(engineOn(driver, { wf }), async (engine) => {
+        const okRes = await within(
+          engine.workflows.wf.execute({ id: "ok", amount: big }, { metadata: undefined }),
+        );
+        assert.deepEqual(okRes, { ok: true, status: "completed", data: { total: big + 1n } });
+
+        const matched = await engine.workflows.wf.find(
+          (w) => eq(w.args.amount, big.toString()),
+          { fields: { args: true, result: true } },
+        );
+        assert.equal(matched.length, 1);
+        assert.equal(matched[0]!.row.args.amount, big);
+        assert.equal(matched[0]!.row.result?.total, big + 1n);
+
+        const failRes = await within(
+          engine.workflows.wf.execute({ id: "fail", amount: big, fail: true }, { metadata: undefined }),
+        );
+        assert.equal(failRes.ok, false);
+        if (!failRes.ok && failRes.status === "failed") {
+          assert.equal(failRes.error.code, "TooBig");
+          assert.equal(failRes.error.details.limit, big);
+        }
+        const failRow = await engine.workflows.wf.get({ id: "fail" }).fetchRow();
+        assert.deepEqual(failRow?.error?.details, { limit: big });
       });
     });
 

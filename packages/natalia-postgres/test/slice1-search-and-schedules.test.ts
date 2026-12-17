@@ -115,11 +115,16 @@ const orderAuditTopic = defineTopic({
   retention: 120,
 });
 
+const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+  decode: (iso) => new Date(iso),
+  encode: (date) => date.toISOString(),
+});
+
 const orderArgsSchema = z.object({
   orderId: z.string(),
   path: z.string(),
   amountCents: z.number(),
-  dueAt: z.coerce.date(),
+  dueAt: isoDateCodec,
   coupon: z.string().nullable(),
   notes: z.string().optional(),
   overrideReason: z.string().nullable().optional(),
@@ -238,7 +243,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
         orderId: "o-1",
         path: "/api/v1/orders",
         amountCents: 1500,
-        dueAt: "2026-03-01T00:00:00.000Z",
+        dueAt: new Date("2026-03-01T00:00:00.000Z"),
         coupon: null,
         // `notes` omitted (`undefined`), `overrideReason` explicitly `null`
         overrideReason: null,
@@ -262,7 +267,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
         orderId: "o-2",
         path: "/api/v2/orders",
         amountCents: 12000,
-        dueAt: "2026-04-01T00:00:00.000Z",
+        dueAt: new Date("2026-04-01T00:00:00.000Z"),
         coupon: "SAVE20",
         notes: "leave at door",
         // `overrideReason` omitted (`undefined`)
@@ -283,7 +288,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
         orderId: "o-3",
         path: "/api/v2/orders",
         amountCents: 500,
-        dueAt: "2026-05-01T00:00:00.000Z",
+        dueAt: new Date("2026-05-01T00:00:00.000Z"),
         coupon: null,
         notes: "gift wrap",
         overrideReason: "manager-approved",
@@ -497,7 +502,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
         orderId: "ord-nested",
         path: "/orders",
         amountCents: 8000,
-        dueAt: "2026-09-01T00:00:00.000Z",
+        dueAt: new Date("2026-09-01T00:00:00.000Z"),
         coupon: null,
         tags: [],
         lineItems: [{ sku: "item-1", qty: 4 }],

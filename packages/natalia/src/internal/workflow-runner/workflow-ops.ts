@@ -5,14 +5,15 @@ import {
   serializeSagaEntries,
 } from "../saga-helpers";
 import {
-  validateStandardSchema,
-  validateStandardSchemaSync,
-} from "../standard-schema";
+  decodeSchema,
+  encodeAndDecodeSchema,
+  encodeSchema,
+  isZodSchema,
+} from "../zod-schema";
 import { indexHistory } from "./history-index";
 import type { ScopeContextEnv } from "./runtime-state";
 import {
   ChildWorkflowHaltedError,
-  isStandardSchema,
   resolveTimeBoundaryMs,
   WorkflowSigtermSignal,
   WorkflowYieldSignal,
@@ -80,7 +81,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
           settledListeners.clear();
         };
 
-        const decodeChildFailedError = async (
+        const decodeChildFailedError = (
           rawErr:
             | {
                 readonly type?: string | null;
@@ -94,8 +95,8 @@ export function buildChildWorkflowsAccessors<TRaw>(
           const code = rawErr?.code ?? rawErr?.type ?? "UnknownError";
           const errDef = childDef.errors?.[code];
           const decodedDetails =
-            errDef && isStandardSchema(errDef)
-              ? await validateStandardSchema(
+            errDef && isZodSchema(errDef)
+              ? decodeSchema(
                   errDef,
                   rawErr?.details,
                   `${childDef.name}.errors.${code}`,
@@ -126,9 +127,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
                 return { ok: false as const, status: "timeout" as const };
               }
               if (histSettled.outcome === "failed") {
-                const decodedErr = await decodeChildFailedError(
-                  histSettled.error,
-                );
+                const decodedErr = decodeChildFailedError(histSettled.error);
                 return {
                   ok: false as const,
                   status: "failed" as const,
@@ -152,7 +151,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
                   });
                 }
               }
-              const decodedRes = await validateStandardSchema(
+              const decodedRes = decodeSchema(
                 childDef.result,
                 histSettled.result,
                 `${childDef.name}.result`,
@@ -163,13 +162,13 @@ export function buildChildWorkflowsAccessors<TRaw>(
             runtime.isLive = true;
             await runtime.checkDeadlineOrAbort(scopeAbortSignal);
 
-            const decodedChildArgs = await validateStandardSchema(
+            const encodedChildArgs = encodeSchema(
               childDef.args,
               rawChildArgs,
               `${childDef.name}.args`,
             );
             const rawChildMeta = callOpts ? callOpts.metadata : undefined;
-            const decodedChildMeta = await validateStandardSchema(
+            const encodedChildMeta = encodeSchema(
               childDef.metadata,
               rawChildMeta,
               `${childDef.name}.metadata`,
@@ -213,8 +212,8 @@ export function buildChildWorkflowsAccessors<TRaw>(
               parentIsComp: isComp,
               childSlot,
               childDefinitionName: childDef.name,
-              args: decodedChildArgs,
-              metadata: decodedChildMeta,
+              args: encodedChildArgs,
+              metadata: encodedChildMeta,
               seed,
               scheduledAt: scheduledMs !== null ? new Date(scheduledMs) : null,
               deadlineAt: deadlineMs !== null ? new Date(deadlineMs) : null,
@@ -239,7 +238,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
                   entries: childEntries,
                 });
               }
-              const decodedRes = await validateStandardSchema(
+              const decodedRes = decodeSchema(
                 childDef.result,
                 childSnap.result,
                 `${childDef.name}.result`,
@@ -262,7 +261,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
               return { ok: true as const, result: decodedRes };
             }
             if (childSnap.status === "failed") {
-              const decodedErr = await decodeChildFailedError(childSnap.error);
+              const decodedErr = decodeChildFailedError(childSnap.error);
               const atMs = clock.now();
               if (atMs > runtime.currentTimestampMs) {
                 runtime.currentTimestampMs = atMs;
@@ -271,7 +270,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
                 opId: opKey,
                 childId,
                 outcome: "failed",
-                error: decodedErr,
+                error: childSnap.error,
                 atMs,
               });
               if (runtime.getActiveWaits() > 1) {
@@ -478,7 +477,13 @@ export function buildChildWorkflowsAccessors<TRaw>(
             }
 
             if (childOutcome.kind === "failed") {
-              const errVal = {
+              const storedErrVal = {
+                type: "ExplicitError" as const,
+                code: childOutcome.code,
+                message: childOutcome.message,
+                details: childOutcome.rawDetails,
+              };
+              const decodedErrVal = {
                 type: "ExplicitError" as const,
                 code: childOutcome.code,
                 message: childOutcome.message,
@@ -488,7 +493,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
                 opId: opKey,
                 childId,
                 outcome: "failed",
-                error: errVal,
+                error: storedErrVal,
                 atMs,
               });
               if (runtime.getActiveWaits() > 1) {
@@ -497,7 +502,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
               return {
                 ok: false as const,
                 status: "failed" as const,
-                error: errVal,
+                error: decodedErrVal,
               };
             }
 
@@ -524,19 +529,19 @@ export function buildChildWorkflowsAccessors<TRaw>(
             )) {
               channelsMap[chName] = {
                 send(data: unknown): void {
-                  if (isStandardSchema(chSchema)) {
-                    validateStandardSchemaSync(
-                      chSchema,
-                      data,
-                      `${childDef.name}.channels.${chName}`,
-                    );
-                  }
+                  const encoded = isZodSchema(chSchema)
+                    ? encodeSchema(
+                        chSchema,
+                        data,
+                        `${childDef.name}.channels.${chName}`,
+                      )
+                    : data;
                   runtime.bufferOutboundCommand(scopePrefix, {
                     kind: "channel_send_child",
                     rootDefinitionName: adapter.rootDefinitionName,
                     childId,
                     channel: chName,
-                    payload: data,
+                    payload: encoded,
                   });
                 },
               };
@@ -650,19 +655,19 @@ export function buildExternalWorkflowsAccessors<TRaw>(
           for (const [chName, chSchema] of Object.entries(extDef.channels)) {
             extChannels[chName] = {
               send(data: unknown): void {
-                if (isStandardSchema(chSchema)) {
-                  validateStandardSchemaSync(
-                    chSchema,
-                    data,
-                    `${extDef.name}.channels.${chName}`,
-                  );
-                }
+                const encoded = isZodSchema(chSchema)
+                  ? encodeSchema(
+                      chSchema,
+                      data,
+                      `${extDef.name}.channels.${chName}`,
+                    )
+                  : data;
                 runtime.bufferOutboundCommand(scopePrefix, {
                   kind: "channel_send_external",
                   targetDefinitionName: extDef.name,
                   targetIdempotencyKey: idempotencyKey,
                   channel: chName,
-                  payload: data,
+                  payload: encoded,
                 });
               },
             };
@@ -674,11 +679,11 @@ export function buildExternalWorkflowsAccessors<TRaw>(
       externalWorkflowsAccessors[extSlot] = {
         get(identity: unknown) {
           const decodedId = extDef.identity?.schema
-            ? validateStandardSchemaSync(
+            ? encodeAndDecodeSchema(
                 extDef.identity.schema,
                 identity,
                 `${extDef.name}.identity`,
-              )
+              ).decoded
             : identity;
           if (!extDef.identity?.deriveIdempotencyKey) {
             throw new Error(
@@ -690,29 +695,29 @@ export function buildExternalWorkflowsAccessors<TRaw>(
           );
         },
         start(args: unknown, startOpts: Record<string, unknown>) {
-          const decodedExtArgs = validateStandardSchemaSync(
+          const argsPair = encodeAndDecodeSchema(
             extDef.args,
             args,
             `${extDef.name}.args`,
           );
           const rawExtMeta = startOpts ? startOpts.metadata : undefined;
-          const decodedExtMeta = validateStandardSchemaSync(
+          const metaPair = encodeAndDecodeSchema(
             extDef.metadata,
             rawExtMeta,
             `${extDef.name}.metadata`,
           );
           const candidateIdentity = extDef.identity?.deriveIdentity
             ? extDef.identity.deriveIdentity({
-                args: decodedExtArgs,
-                metadata: decodedExtMeta,
+                args: argsPair.decoded,
+                metadata: metaPair.decoded,
               })
             : startOpts?.identity;
           const decodedId = extDef.identity?.schema
-            ? validateStandardSchemaSync(
+            ? encodeAndDecodeSchema(
                 extDef.identity.schema,
                 candidateIdentity,
                 `${extDef.name}.identity`,
-              )
+              ).decoded
             : candidateIdentity;
           if (!extDef.identity?.deriveIdempotencyKey) {
             throw new Error(
@@ -742,8 +747,8 @@ export function buildExternalWorkflowsAccessors<TRaw>(
             slot: extSlot,
             targetDefinitionName: extDef.name,
             idempotencyKey,
-            args: decodedExtArgs,
-            metadata: decodedExtMeta,
+            args: argsPair.encoded,
+            metadata: metaPair.encoded,
             scheduledAt: scheduledMs !== null ? new Date(scheduledMs) : null,
             deadlineAt: deadlineMs !== null ? new Date(deadlineMs) : null,
             seed,

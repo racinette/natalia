@@ -11,7 +11,7 @@ import {
   type MutableStepAttempt,
   type SagaEntry,
 } from "../saga-helpers";
-import { validateStandardSchema } from "../standard-schema";
+import { decodeSchema, encodeAndDecodeSchema, encodeSchema } from "../zod-schema";
 import type { ScopeContextEnv } from "./runtime-state";
 import {
   parseStepBoundary,
@@ -93,7 +93,11 @@ export function buildStepsAccessors<TRaw>(
               opKey,
               stepSlot: slot,
               stepDef,
-              rawArgs: rawStepArgs,
+              rawArgs: encodeSchema(
+                stepDef.args,
+                rawStepArgs,
+                `${stepDef.name}.args`,
+              ),
               status: "cancelled",
               cancelReason: "workflow_ended",
               attempts: attemptsList,
@@ -167,7 +171,7 @@ export function buildStepsAccessors<TRaw>(
                 }
               }
 
-              const decodedRes = await validateStandardSchema(
+              const decodedRes = decodeSchema(
                 stepDef.result,
                 histSettled.result,
                 `${stepDef.name}.result`,
@@ -180,11 +184,12 @@ export function buildStepsAccessors<TRaw>(
             runtime.isLive = true;
             await runtime.checkDeadlineOrAbort(scopeAbortSignal);
 
-            const decodedStepArgs = await validateStandardSchema(
-              stepDef.args,
-              rawStepArgs,
-              `${stepDef.name}.args`,
-            );
+            const { encoded: encodedStepArgs, decoded: decodedStepArgs } =
+              encodeAndDecodeSchema(
+                stepDef.args,
+                rawStepArgs,
+                `${stepDef.name}.args`,
+              );
 
             const existingDispatch = indexed.stepDispatchedByOp.get(opKey);
             const dispatchAnchorMs =
@@ -195,7 +200,7 @@ export function buildStepsAccessors<TRaw>(
               runtime.bufferEvent("step_dispatched", slot, {
                 opId: opKey,
                 stepName: stepDef.name,
-                args: rawStepArgs,
+                args: encodedStepArgs,
                 hasTimeout,
                 dispatchedAtMs: dispatchAnchorMs,
               });
@@ -299,7 +304,7 @@ export function buildStepsAccessors<TRaw>(
                 attemptNumber,
                 startedAtMs: attemptStartedAtMs,
                 compensable: isCompensable,
-                args: attemptNumber === 1 ? rawStepArgs : undefined,
+                args: attemptNumber === 1 ? encodedStepArgs : undefined,
               });
               openStepAttempts.set(opKey, {
                 slot,
@@ -474,11 +479,12 @@ export function buildStepsAccessors<TRaw>(
                   return { ok: false as const, status: "timeout" as const };
                 }
 
-                const decodedResult = await validateStandardSchema(
-                  stepDef.result,
-                  rawResult,
-                  `${stepDef.name}.result`,
-                );
+                const { encoded: encodedResult, decoded: decodedResult } =
+                  encodeAndDecodeSchema(
+                    stepDef.result,
+                    rawResult,
+                    `${stepDef.name}.result`,
+                  );
                 const atMs = clock.now();
                 if (atMs > runtime.currentTimestampMs) {
                   runtime.currentTimestampMs = atMs;
@@ -493,7 +499,7 @@ export function buildStepsAccessors<TRaw>(
                   opId: opKey,
                   stepName: stepDef.name,
                   outcome: "completed",
-                  result: rawResult,
+                  result: encodedResult,
                   atMs,
                 });
                 // If another wait is still running concurrently in this
@@ -506,7 +512,7 @@ export function buildStepsAccessors<TRaw>(
 
                 if (stepSagaEntry) {
                   stepSagaEntry.status = "completed";
-                  stepSagaEntry.result = rawResult;
+                  stepSagaEntry.result = encodedResult;
                 }
 
                 return hasTimeout

@@ -92,10 +92,10 @@ try {
   ]);
 
   const corePkg = readTarballJson(coreTgz, "package/package.json");
-  assert.equal(
-    Object.keys(corePkg.dependencies ?? {}).length,
-    0,
-    "natalia must ship with zero runtime dependencies",
+  assert.deepEqual(
+    Object.keys(corePkg.dependencies ?? {}),
+    ["zod"],
+    "natalia must declare zod as its only runtime dependency",
   );
   const pgPkg = readTarballJson(pgTgz, "package/package.json");
   assert.ok(
@@ -122,7 +122,7 @@ try {
   const peerLinks = [
     ["kysely", path.join(repoRoot, "packages/natalia-postgres/node_modules/kysely")],
     ["pg", path.join(repoRoot, "packages/natalia-postgres/node_modules/pg")],
-    ["zod", path.join(repoRoot, "packages/natalia-postgres/node_modules/zod")],
+    ["zod", path.join(repoRoot, "packages/natalia/node_modules/zod")],
     [
       "@electric-sql/pglite",
       path.join(repoRoot, "packages/natalia-postgres/node_modules/@electric-sql/pglite"),
@@ -161,38 +161,51 @@ assert.equal(typeof createPostgresDriver, "function");
 assert.equal(typeof TableNaming, "function");
 assert.equal(typeof CommitOutcomeUnknownError, "function");
 
+const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+  decode: (iso) => new Date(iso),
+  encode: (date) => date.toISOString(),
+});
 const step = defineStep({
   name: "pack-double",
-  args: z.object({ n: z.number() }),
-  result: z.object({ out: z.number() }),
-  async execute({ args }) { return { out: args.n * 2 }; },
+  args: z.object({ n: z.number(), at: isoDateCodec }),
+  result: z.object({ out: z.number(), at: isoDateCodec }),
+  async execute({ args }) {
+    assert.ok(args.at instanceof Date);
+    return { out: args.n * 2, at: args.at };
+  },
 });
 const wf = defineWorkflow({
   name: "pack_wf",
-  args: z.object({ id: z.string(), n: z.number() }),
+  args: z.object({ id: z.string(), n: z.number(), at: isoDateCodec }),
   metadata: z.undefined(),
-  result: z.object({ out: z.number() }),
+  result: z.object({ out: z.number(), at: isoDateCodec }),
   identity: {
     schema: z.object({ id: z.string() }),
     deriveIdentity: ({ args }) => ({ id: args.id }),
     deriveIdempotencyKey: ({ id }) => \`pack:\${id}\`,
   },
   steps: { step },
-  async execute(ctx) { return ctx.steps.step({ n: ctx.args.n }); },
+  async execute(ctx) {
+    assert.ok(ctx.args.at instanceof Date);
+    return ctx.steps.step({ n: ctx.args.n, at: ctx.args.at });
+  },
 });
 
-const harness = createTestHarness(wf, { steps: { step: ({ args }) => ({ out: args.n * 10 }) } });
-assert.deepEqual(await harness.execute({ id: "h1", n: 3 }, { metadata: undefined }), {
-  ok: true, status: "completed", data: { out: 30 },
+const sampleDate = new Date("2026-06-01T00:00:00.000Z");
+const harness = createTestHarness(wf, {
+  steps: { step: ({ args }) => ({ out: args.n * 10, at: args.at }) },
+});
+assert.deepEqual(await harness.execute({ id: "h1", n: 3, at: sampleDate }, { metadata: undefined }), {
+  ok: true, status: "completed", data: { out: 30, at: sampleDate },
 });
 
 const memEngine = new WorkflowEngine({ driver: createMemoryDriver(), workflows: { wf }, gcIntervalSeconds: null });
 await memEngine.start();
 try {
-  assert.deepEqual(await memEngine.workflows.wf.execute({ id: "m1", n: 7 }, { metadata: undefined }), {
-    ok: true, status: "completed", data: { out: 14 },
+  assert.deepEqual(await memEngine.workflows.wf.execute({ id: "m1", n: 7, at: sampleDate }, { metadata: undefined }), {
+    ok: true, status: "completed", data: { out: 14, at: sampleDate },
   });
-  assert.equal((await memEngine.workflows.wf.find((w) => eq(w.args.id, "m1"))).length, 1);
+  assert.equal((await memEngine.workflows.wf.find((w) => eq(w.args.at, sampleDate.toISOString()))).length, 1);
 } finally {
   await memEngine.shutdown();
 }
@@ -202,8 +215,8 @@ const pgDriver = createPgliteDriver({ db, schemaName: "pack_esm" });
 const pgEngine = new WorkflowEngine({ driver: pgDriver, workflows: { wf }, gcIntervalSeconds: null });
 await pgEngine.start();
 try {
-  assert.deepEqual(await pgEngine.workflows.wf.execute({ id: "p1", n: 21 }, { metadata: undefined }), {
-    ok: true, status: "completed", data: { out: 42 },
+  assert.deepEqual(await pgEngine.workflows.wf.execute({ id: "p1", n: 21, at: sampleDate }, { metadata: undefined }), {
+    ok: true, status: "completed", data: { out: 42, at: sampleDate },
   });
   assert.equal(await pgEngine.workflows.wf.count((w) => eq(w.status, "completed")), 1);
 } finally {
@@ -352,7 +365,7 @@ export async function verify(): Promise<void> {
   run(process.execPath, [tscBin, "-p", "tsconfig.nodenext.json"], fullConsumer);
   run(process.execPath, [tscBin, "-p", "tsconfig.bundler.json"], fullConsumer);
 
-  // PGlite-only consumer (no pg, no @types/pg, no zod)
+  // PGlite-only consumer (no pg, no @types/pg)
   const pgliteOnly = path.join(tmpDir, "consumer-pglite-only");
   const pgliteNm = path.join(pgliteOnly, "node_modules");
   fs.mkdirSync(path.join(pgliteNm, "natalia"), { recursive: true });
@@ -366,6 +379,7 @@ export async function verify(): Promise<void> {
   );
   for (const [name, target] of [
     ["kysely", path.join(repoRoot, "packages/natalia-postgres/node_modules/kysely")],
+    ["zod", path.join(repoRoot, "packages/natalia/node_modules/zod")],
     ["@types/node", path.join(repoRoot, "node_modules/@types/node")],
     ["typescript", path.join(repoRoot, "node_modules/typescript")],
   ]) {

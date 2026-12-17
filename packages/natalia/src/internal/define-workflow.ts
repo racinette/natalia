@@ -1,4 +1,3 @@
-import type { StandardSchemaV1 } from "../types/standard-schema";
 import type {
   QueueDefinitions,
   TopicDefinitions,
@@ -17,6 +16,7 @@ import type {
   WorkflowIdentityBlock,
   JsonSchemaConstraint,
   JsonObjectSchemaConstraint,
+  SchemaOutput,
   WorkflowExecuteContext,
   PatchDefinitions,
   RngDefinitions,
@@ -26,7 +26,9 @@ import {
   validateErrorDefinitions,
   validateIdentityBlock,
   validateRetentionValue,
+  validateSchemaMap,
 } from "./define-primitives";
+import { assertEncodableSchema } from "./zod-schema";
 
 // =============================================================================
 // DEFINE WORKFLOW
@@ -94,7 +96,7 @@ export function defineWorkflow<
       TArgs,
       TSchedules
     >,
-  ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+  ) => Promise<SchemaOutput<TResultSchema>>;
 }): WorkflowDefinition<
   TName,
   TChannels,
@@ -175,7 +177,7 @@ export function defineWorkflow<
       TArgs,
       TSchedules
     >,
-  ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+  ) => Promise<SchemaOutput<TResultSchema>>;
 }): WorkflowDefinition<
   TName,
   TChannels,
@@ -226,36 +228,16 @@ export function defineWorkflow(config: {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Workflow name must be a non-empty string");
   }
-  if (
-    !config.result ||
-    typeof config.result !== "object" ||
-    !("~standard" in config.result)
-  ) {
-    throw new Error("result must be a standard schema");
-  }
+  assertEncodableSchema(config.result, `workflow "${config.name}".result`);
 
   const channels = config.channels ?? {};
   if (config.channels !== undefined) {
-    if (typeof config.channels !== "object" || Array.isArray(config.channels)) {
-      throw new Error("channels must be an object");
-    }
-    for (const [name, schema] of Object.entries(config.channels)) {
-      if (!schema || typeof schema !== "object" || !("~standard" in schema)) {
-        throw new Error(`Channel '${name}' must have a standard schema`);
-      }
-    }
+    validateSchemaMap(config.channels, `workflow "${config.name}".channels`);
   }
 
   const streams = config.streams ?? {};
   if (config.streams !== undefined) {
-    if (typeof config.streams !== "object" || Array.isArray(config.streams)) {
-      throw new Error("streams must be an object");
-    }
-    for (const [name, schema] of Object.entries(config.streams)) {
-      if (!schema || typeof schema !== "object" || !("~standard" in schema)) {
-        throw new Error(`Stream '${name}' must have a standard schema`);
-      }
-    }
+    validateSchemaMap(config.streams, `workflow "${config.name}".streams`);
   }
 
   const events = config.events ?? {};
@@ -272,14 +254,7 @@ export function defineWorkflow(config: {
 
   const attributes = config.attributes ?? {};
   if (config.attributes !== undefined) {
-    if (typeof config.attributes !== "object" || Array.isArray(config.attributes)) {
-      throw new Error("attributes must be an object");
-    }
-    for (const [name, schema] of Object.entries(config.attributes)) {
-      if (!schema || typeof schema !== "object" || !("~standard" in schema)) {
-        throw new Error(`Attribute '${name}' must have a standard schema`);
-      }
-    }
+    validateSchemaMap(config.attributes, `workflow "${config.name}".attributes`);
   }
 
   const steps = config.steps ?? {};
@@ -309,12 +284,8 @@ export function defineWorkflow(config: {
       if (!request.name || typeof request.name !== "string") {
         throw new Error(`Request '${name}' must have a name`);
       }
-      if (!request.payload || !("~standard" in request.payload)) {
-        throw new Error(`Request '${name}' must have a standard payload schema`);
-      }
-      if (!request.response || !("~standard" in request.response)) {
-        throw new Error(`Request '${name}' must have a standard response schema`);
-      }
+      assertEncodableSchema(request.payload, `request "${name}".payload`);
+      assertEncodableSchema(request.response, `request "${name}".response`);
     }
   }
 
@@ -330,9 +301,7 @@ export function defineWorkflow(config: {
       if (!queue.name || typeof queue.name !== "string") {
         throw new Error(`Queue '${name}' must have a name`);
       }
-      if (!queue.message || !("~standard" in queue.message)) {
-        throw new Error(`Queue '${name}' must have a standard message schema`);
-      }
+      assertEncodableSchema(queue.message, `queue "${name}".message`);
     }
   }
 
@@ -348,14 +317,9 @@ export function defineWorkflow(config: {
       if (!topic.name || typeof topic.name !== "string") {
         throw new Error(`Topic '${name}' must have a name`);
       }
-      if (!topic.record || !("~standard" in topic.record)) {
-        throw new Error(`Topic '${name}' must have a standard record schema`);
-      }
-      if (
-        topic.metadata !== undefined &&
-        (typeof topic.metadata !== "object" || !("~standard" in topic.metadata))
-      ) {
-        throw new Error(`Topic '${name}' metadata must be a standard schema when provided`);
+      assertEncodableSchema(topic.record, `topic "${name}".record`);
+      if (topic.metadata !== undefined) {
+        assertEncodableSchema(topic.metadata, `topic "${name}".metadata`);
       }
     }
   }
@@ -409,20 +373,8 @@ export function defineWorkflow(config: {
   if (typeof config.execute !== "function") {
     throw new Error("execute must be a function");
   }
-  if (
-    !config.args ||
-    typeof config.args !== "object" ||
-    !("~standard" in config.args)
-  ) {
-    throw new Error("args must be a standard schema");
-  }
-  if (
-    !config.metadata ||
-    typeof config.metadata !== "object" ||
-    !("~standard" in config.metadata)
-  ) {
-    throw new Error("metadata must be a standard schema");
-  }
+  assertEncodableSchema(config.args, `workflow "${config.name}".args`);
+  assertEncodableSchema(config.metadata, `workflow "${config.name}".metadata`);
 
   if (config.identity !== undefined) {
     validateIdentityBlock(config.identity);

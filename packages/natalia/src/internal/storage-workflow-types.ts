@@ -10,8 +10,8 @@ import type {
   WorkflowStatus,
   WorkflowTerminalStatus,
   WorkflowTerminationReason,
+  ZodSchema,
 } from "../types";
-import type { StandardSchemaV1 } from "../types/standard-schema";
 import { MS_PER_SECOND } from "./clock";
 
 // =============================================================================
@@ -21,18 +21,18 @@ import { MS_PER_SECOND } from "./clock";
 export interface RegisteredStepMeta {
   readonly name: string;
   readonly workflowNames: ReadonlySet<string>;
-  readonly argsSchema?: StandardSchemaV1;
-  readonly compensationResultSchema?: StandardSchemaV1;
+  readonly argsSchema?: ZodSchema;
+  readonly compensationResultSchema?: ZodSchema;
   readonly compensationChildSlots?: Readonly<Record<string, RegisteredChildWorkflowMeta>>;
   readonly isCompensable: boolean;
 }
 
 export interface RegisteredRequestMeta {
   readonly name: string;
-  readonly payloadSchema?: StandardSchemaV1;
-  readonly responseSchema?: StandardSchemaV1;
+  readonly payloadSchema?: ZodSchema;
+  readonly responseSchema?: ZodSchema;
   readonly errors?: Readonly<Record<string, unknown>>;
-  readonly compensationResultSchema?: StandardSchemaV1;
+  readonly compensationResultSchema?: ZodSchema;
   readonly compensationErrors?: Readonly<Record<string, unknown>>;
   readonly isCompensable: boolean;
   readonly retention?: RetentionValue;
@@ -40,7 +40,7 @@ export interface RegisteredRequestMeta {
 
 export interface RegisteredQueueMeta {
   readonly name: string;
-  readonly messageSchema?: StandardSchemaV1;
+  readonly messageSchema?: ZodSchema;
   readonly errors?: Readonly<Record<string, unknown>>;
   readonly defaultDelay?: TimeBoundary;
   readonly defaultTtl?: TimeBoundary | null;
@@ -50,17 +50,17 @@ export interface RegisteredQueueMeta {
 
 export interface RegisteredTopicMeta {
   readonly name: string;
-  readonly recordSchema?: StandardSchemaV1;
-  readonly metadataSchema?: StandardSchemaV1;
+  readonly recordSchema?: ZodSchema;
+  readonly metadataSchema?: ZodSchema;
   readonly retention?: RetentionValue;
 }
 
 export interface RegisteredScheduleMeta {
   readonly name: string;
   readonly workflowName: string;
-  readonly paramsSchema?: StandardSchemaV1;
-  readonly metadataSchema?: StandardSchemaV1;
-  readonly identitySchema?: StandardSchemaV1;
+  readonly paramsSchema?: ZodSchema;
+  readonly metadataSchema?: ZodSchema;
+  readonly identitySchema?: ZodSchema;
   readonly deriveIdentity?: (input: {
     readonly params: unknown;
     readonly metadata: unknown;
@@ -79,10 +79,11 @@ export interface RegisteredScheduleMeta {
 export interface RegisteredWorkflowMeta {
   readonly slot: string;
   readonly name: string;
-  readonly argsSchema?: StandardSchemaV1;
-  readonly metadataSchema?: StandardSchemaV1;
-  readonly resultSchema?: StandardSchemaV1;
-  readonly identitySchema?: StandardSchemaV1;
+  readonly argsSchema?: ZodSchema;
+  readonly metadataSchema?: ZodSchema;
+  readonly resultSchema?: ZodSchema;
+  readonly errors?: Readonly<Record<string, unknown>>;
+  readonly identitySchema?: ZodSchema;
   readonly deriveIdentity?: (input: {
     readonly args: unknown;
     readonly metadata: unknown;
@@ -98,9 +99,10 @@ export interface RegisteredWorkflowMeta {
 export interface RegisteredChildWorkflowMeta {
   readonly slot: string;
   readonly name: string;
-  readonly argsSchema?: StandardSchemaV1;
-  readonly metadataSchema?: StandardSchemaV1;
-  readonly resultSchema?: StandardSchemaV1;
+  readonly argsSchema?: ZodSchema;
+  readonly metadataSchema?: ZodSchema;
+  readonly resultSchema?: ZodSchema;
+  readonly errors?: Readonly<Record<string, unknown>>;
 }
 
 export interface StorageSchemaCatalog {

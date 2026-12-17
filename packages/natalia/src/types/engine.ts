@@ -1,5 +1,5 @@
 import type { NoDefinitionExtension } from "./definitions/type-augmentation";
-import type { StandardSchemaV1 } from "./standard-schema";
+import type { SchemaOutput } from "./json-input";
 import type { WorkflowInvocationOptions } from "./definitions/policies";
 import type {
   AnyWorkflowHeader,
@@ -39,24 +39,23 @@ import type {
   InferRequestCompensationDef,
   InferRequestCompensationErrors,
   InferWorkflowArgs,
-  InferWorkflowArgsSchema,
+  InferWorkflowArgsInput,
   InferWorkflowAttributes,
   InferWorkflowChannels,
   InferWorkflowChildren,
   InferWorkflowErrors,
   InferWorkflowEvents,
   InferWorkflowExternal,
-  InferWorkflowIdentityInput,
   InferWorkflowIdentityOutput,
   InferWorkflowMetadata,
   InferWorkflowMetadataInput,
   InferWorkflowRequests,
   InferWorkflowResult,
+  InferWorkflowResultInput,
   InferWorkflowSteps,
   InferWorkflowStreams,
 } from "./helpers";
 import type { IsHeaderAuthoringKind } from "./definitions/authoring-kind";
-import type { SchemaInvocationInput } from "./context/entries";
 import type {
   AttachedChildWorkflowNamespaceExternal,
   AttributeReaderAccessorExternal,
@@ -72,9 +71,13 @@ import type {
 import type {
   IsAny,
   RequestCompensationResultForNamespace,
+  RequestCompensationResultInputForNamespace,
   RequestPayloadForCompensationNamespace,
+  RequestPayloadInputForCompensationNamespace,
   StepArgsForCompensationNamespace,
+  StepArgsInputForCompensationNamespace,
   StepCompensationResultForNamespace,
+  StepCompensationResultInputForNamespace,
   WorkflowClientCompensationsTree,
   WorkflowClientQueueNamespaces,
   WorkflowClientRequestNamespaces,
@@ -157,7 +160,9 @@ type WorkflowHandleCompensationNamespaces<
     TSteps[K],
     StepArgsForCompensationNamespace<TSteps[K]>,
     StepCompensationResultForNamespace<TSteps[K]>,
-    TMode
+    TMode,
+    StepArgsInputForCompensationNamespace<TSteps[K]>,
+    StepCompensationResultInputForNamespace<TSteps[K]>
   >;
 };
 
@@ -175,7 +180,9 @@ type WorkflowHandleRequestCompensationNamespaces<
   [K in CompensableRequestKeys<TRequests>]: RequestCompensationNamespaceExternal<
     RequestPayloadForCompensationNamespace<TRequests[K]>,
     RequestCompensationResultForNamespace<TRequests[K]>,
-    InferRequestCompensationErrors<TRequests[K]>
+    InferRequestCompensationErrors<TRequests[K]>,
+    RequestPayloadInputForCompensationNamespace<TRequests[K]>,
+    RequestCompensationResultInputForNamespace<TRequests[K]>
   >;
 };
 
@@ -245,9 +252,9 @@ export type ExternalWorkflowLineageNamespaceExternal<
   QueryableNamespace<
     WorkflowHandleExternal<W, TMode>,
     WorkflowWhereTemplate<
-      InferWorkflowArgs<W>,
-      InferWorkflowResult<W>,
-      InferWorkflowMetadata<W>
+      InferWorkflowArgsInput<W>,
+      InferWorkflowResultInput<W>,
+      InferWorkflowMetadataInput<W>
     >,
     WorkflowRow<
       InferWorkflowArgs<W>,
@@ -315,14 +322,14 @@ interface WorkflowHandleExternalCore<
   readonly attributes: HasWorkflowAttributes<W> extends true
     ? {
         [K in keyof InferWorkflowAttributes<W>]: AttributeReaderAccessorExternal<
-          StandardSchemaV1.InferOutput<InferWorkflowAttributes<W>[K]>,
+          SchemaOutput<InferWorkflowAttributes<W>[K]>,
           TMode
         >;
       }
     : Record<never, never>;
   readonly streams: {
     [K in keyof InferWorkflowStreams<W>]: StreamReaderAccessorExternal<
-      StandardSchemaV1.InferOutput<InferWorkflowStreams<W>[K]>,
+      SchemaOutput<InferWorkflowStreams<W>[K]>,
       TMode
     >;
   };
@@ -331,7 +338,7 @@ interface WorkflowHandleExternalCore<
   };
   readonly channels: {
     [K in keyof InferWorkflowChannels<W>]: ChannelAccessorExternal<
-      StandardSchemaV1.InferInput<InferWorkflowChannels<W>[K]>
+      SchemaOutput<InferWorkflowChannels<W>[K]>
     >;
   };
 
@@ -405,13 +412,13 @@ export type WorkflowHandleExternal<
 export type IdentityStartField<W extends AnyWorkflowHeader> =
   HasDeriveIdentity<W> extends true
     ? { readonly identity?: never }
-    : { readonly identity: InferWorkflowIdentityInput<W> };
+    : { readonly identity: InferWorkflowIdentityOutput<W> };
 
 /**
  * Options bag for `client.workflows.<def>.start(args, opts)` (and `s.workflows.<def>.start`).
  */
 export type WorkflowStartOptions<W extends AnyWorkflowHeader> =
-  WorkflowInvocationOptions<InferWorkflowMetadataInput<W>> &
+  WorkflowInvocationOptions<InferWorkflowMetadata<W>> &
     IdentityStartField<W>;
 
 /**
@@ -448,9 +455,9 @@ export interface WorkflowClientAccessorBase<
     QueryableNamespace<
       WorkflowHandleExternal<W, TMode>,
       WorkflowWhereTemplate<
-        InferWorkflowArgs<W>,
-        InferWorkflowResult<W>,
-        InferWorkflowMetadata<W>
+        InferWorkflowArgsInput<W>,
+        InferWorkflowResultInput<W>,
+        InferWorkflowMetadataInput<W>
       >,
       WorkflowRow<
         InferWorkflowArgs<W>,
@@ -466,7 +473,7 @@ export interface WorkflowClientAccessorBase<
    * existing live/archived row sharing the derived idempotency key).
    */
   start(
-    args: SchemaInvocationInput<InferWorkflowArgsSchema<W>>,
+    args: InferWorkflowArgs<W>,
     options: WorkflowStartOptions<W>,
   ): Promise<WorkflowStartResult<W, TMode>>;
 
@@ -488,7 +495,7 @@ export type WorkflowClientAccessor<
          * Watch IO — omitted on session-bound clients.
          */
         execute(
-          args: SchemaInvocationInput<InferWorkflowArgsSchema<W>>,
+          args: InferWorkflowArgs<W>,
           options: WorkflowExecuteOptions<W>,
         ): Promise<
           WorkflowResult<

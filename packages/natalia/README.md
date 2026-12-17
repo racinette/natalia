@@ -2,7 +2,7 @@
 
 Core type-safe durable workflow engine for TypeScript and Node.js.
 
-Zero runtime dependencies. Accepts any [Standard Schema v1](https://standardschema.dev/) schema library (Zod, Valibot, ArkType, etc.).
+Uses Zod v4 bidirectional schemas (`zod` or `zod/mini`) for end-to-end decoded TypeScript types over JSON-serializable storage.
 
 ## Installation
 

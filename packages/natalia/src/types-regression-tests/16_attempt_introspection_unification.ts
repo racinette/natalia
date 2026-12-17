@@ -516,7 +516,6 @@ type _CompRequestHandle = RequestHandleExternal<
   "aiuCompensableRequest",
   { id: string },
   { ok: boolean },
-  { ok: boolean },
   InferRequestErrors<typeof compensableRequest>,
   InferRequestCompensationDef<typeof compensableRequest>,
   InferRequestCompensationErrors<typeof compensableRequest>,
@@ -528,7 +527,6 @@ type _CompRequestHandle = RequestHandleExternal<
 type _PlainRequestHandle = RequestHandleExternal<
   "aiuPlainRequest",
   { id: string },
-  { ok: boolean },
   { ok: boolean },
   Record<string, never>,
   undefined,

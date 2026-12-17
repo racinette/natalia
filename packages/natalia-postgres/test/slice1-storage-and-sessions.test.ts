@@ -96,11 +96,16 @@ const orderAuditTopic = defineTopic({
   retention: 120,
 });
 
+const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+  decode: (iso) => new Date(iso),
+  encode: (date) => date.toISOString(),
+});
+
 const orderArgsSchema = z.object({
   orderId: z.string(),
   path: z.string(),
   amountCents: z.number(),
-  dueAt: z.coerce.date(),
+  dueAt: isoDateCodec,
   coupon: z.string().nullable(),
   notes: z.string().optional(),
   overrideReason: z.string().nullable().optional(),
@@ -347,7 +352,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
         orderId: "ord-100",
         path: "/checkout/v2",
         amountCents: 4500,
-        dueAt: dueIso,
+        dueAt: new Date(dueIso),
         coupon: null,
         tags: ["priority"],
         lineItems: [{ sku: "sku-a", qty: 2 }],
@@ -369,7 +374,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
         orderId: "ord-100",
         path: "/checkout/v2",
         amountCents: 99999,
-        dueAt: dueIso,
+        dueAt: new Date(dueIso),
         coupon: null,
         tags: [],
         lineItems: [],
@@ -382,7 +387,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     assert.equal(dupLive.created, false);
     assert.equal(dupLive.handle.id, first.handle.id);
 
-    // Synchronous `.get(identity)` grounding + `fetchRow()` with `z.coerce.date()` output decoding:
+    // Synchronous `.get(identity)` grounding + `fetchRow()` with bidirectional codec decoding:
     const grounded = engine.workflows.order.get({
       tenantId: "acme",
       orderId: "ord-100",
@@ -506,7 +511,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
             orderId: "bad",
             path: "/bad",
             amountCents: "not-a-number" as unknown as number,
-            dueAt: dueIso,
+            dueAt: new Date(dueIso),
             coupon: null,
             tags: [],
             lineItems: [],

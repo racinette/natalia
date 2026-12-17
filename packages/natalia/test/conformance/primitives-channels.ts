@@ -411,29 +411,35 @@ export function channelScenarios(target: ConformanceTarget): void {
     });
 
     scenario("decodes a received payload through the channel schema", async (driver) => {
+      const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+        decode: (iso) => new Date(iso),
+        encode: (date) => date.toISOString(),
+      });
       const decodeWorkflow = defineWorkflow({
         name: "conf-primitives-decode",
         args: idArgs,
         metadata: z.undefined(),
-        result: z.object({ priority: z.number(), tag: z.string() }),
+        result: z.object({ at: isoDateCodec, tag: z.string() }),
         identity: idIdentity("conf-primitives-decode"),
         channels: {
           inbox: z.object({
-            priority: z.number().default(5),
-            tag: z.string().transform((value) => value.toUpperCase()),
+            at: isoDateCodec,
+            tag: z.string().overwrite((value) => value.toUpperCase()),
           }),
         },
         async execute(ctx) {
           const message = await ctx.channels.inbox.receive();
-          return { priority: message.priority, tag: message.tag };
+          assert.ok(message.at instanceof Date);
+          return { at: message.at, tag: message.tag };
         },
       });
       const engine = await startEngine(driver, { decodeWorkflow });
       try {
+        const sentAt = new Date("2026-04-01T12:30:00.000Z");
         const { handle } = await engine.workflows.decodeWorkflow.start({ id: "a" }, START);
-        await handle.channels.inbox.send({ tag: "urgent" });
+        await handle.channels.inbox.send({ at: sentAt, tag: "urgent" });
         const result = await handle.wait();
-        assert.deepEqual(result.ok && result.data, { priority: 5, tag: "URGENT" });
+        assert.deepEqual(result.ok && result.data, { at: sentAt, tag: "URGENT" });
       } finally {
         await engine.shutdown();
       }

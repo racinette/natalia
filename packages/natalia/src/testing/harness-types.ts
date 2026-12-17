@@ -1,11 +1,11 @@
 import type {
-  InferWorkflowArgsInput,
+  InferWorkflowArgs,
   InferWorkflowAttributes,
   InferWorkflowChannels,
   InferWorkflowChildren,
   InferWorkflowEvents,
   InferWorkflowExternal,
-  InferWorkflowMetadataInput,
+  InferWorkflowMetadata,
   InferWorkflowQueues,
   InferWorkflowRequests,
   InferWorkflowResult,
@@ -15,7 +15,7 @@ import type {
   TimeBoundary,
   WorkflowResult,
 } from "../types";
-import type { InferIn, InferOut, MaybePromise, SlotMap } from "./shared";
+import type { InferOut, MaybePromise, SlotMap } from "./shared";
 
 // =============================================================================
 // MOCK TYPES
@@ -26,13 +26,13 @@ export interface StepMockContext<TStep> {
   readonly signal: AbortSignal;
 }
 
-type StepResultInput<TStep> = TStep extends { readonly result: infer R }
-  ? InferIn<R>
+type StepResultOutput<TStep> = TStep extends { readonly result: infer R }
+  ? InferOut<R>
   : unknown;
 
 export type StepMockFn<TStep> = (
   ctx: StepMockContext<TStep>,
-) => MaybePromise<StepResultInput<TStep>>;
+) => MaybePromise<StepResultOutput<TStep>>;
 
 /** What a step's `undo` receives; `info` is the engine's view of the forward call. */
 export interface StepCompensationMockContext<TStep> {
@@ -62,15 +62,15 @@ export interface RequestMockContext<TRequest> {
   >;
 }
 
-type RequestResponseInput<TRequest> = TRequest extends {
+type RequestResponseOutput<TRequest> = TRequest extends {
   readonly response: infer R;
 }
-  ? InferIn<R>
+  ? InferOut<R>
   : unknown;
 
 export type RequestMockFn<TRequest> = (
   ctx: RequestMockContext<TRequest>,
-) => MaybePromise<RequestResponseInput<TRequest>>;
+) => MaybePromise<RequestResponseOutput<TRequest>>;
 
 export type RequestMock<TRequest> =
   | RequestMockFn<TRequest>
@@ -108,7 +108,7 @@ export interface ChildWorkflowMockContext<TChild> {
 export type ChildWorkflowMock<TChild> = (
   ctx: ChildWorkflowMockContext<TChild>,
 ) => MaybePromise<
-  TChild extends { readonly result: infer R } ? InferIn<R> : unknown
+  TChild extends { readonly result: infer R } ? InferOut<R> : unknown
 >;
 
 export interface TestClockOptions {
@@ -189,11 +189,11 @@ export interface TestRun<W> extends TestRunSpies<W> {
   /** Resolves once the workflow has stopped making progress (parked or settled). */
   waitUntilIdle(): Promise<void>;
   readonly clock: TestRunClock;
-  readonly channels: { readonly [K in keyof SlotMap<InferWorkflowChannels<W>>]: { send(message: InferIn<SlotMap<InferWorkflowChannels<W>>[K]>): Promise<void> } };
+  readonly channels: { readonly [K in keyof SlotMap<InferWorkflowChannels<W>>]: { send(message: InferOut<SlotMap<InferWorkflowChannels<W>>[K]>): Promise<void> } };
   readonly requests: TestRunSpies<W>["requests"] & {
     readonly [K in keyof SlotMap<InferWorkflowRequests<W>>]: {
       /** Resolve the oldest request of this slot parked by a `"manual"` mock. */
-      resolve(response: RequestResponseInput<SlotMap<InferWorkflowRequests<W>>[K]>): Promise<void>;
+      resolve(response: RequestResponseOutput<SlotMap<InferWorkflowRequests<W>>[K]>): Promise<void>;
     };
   };
   sigterm(): Promise<void>;
@@ -205,7 +205,7 @@ export interface TestRun<W> extends TestRunSpies<W> {
 }
 
 export interface StartOptions<W> {
-  readonly metadata?: InferWorkflowMetadataInput<W>;
+  readonly metadata?: InferWorkflowMetadata<W>;
   readonly seed?: string;
   readonly deadline?: TimeBoundary;
 }
@@ -213,12 +213,12 @@ export interface StartOptions<W> {
 export interface TestHarness<W> {
   /** Run to completion on an auto-advancing clock and return the outcome. */
   execute(
-    args: InferWorkflowArgsInput<W>,
+    args: InferWorkflowArgs<W>,
     options?: StartOptions<W>,
   ): Promise<WorkflowResult<InferWorkflowResult<W>>>;
   /** Start a run the test drives step by step (manual clock by default). */
   start(
-    args: InferWorkflowArgsInput<W>,
+    args: InferWorkflowArgs<W>,
     options?: StartOptions<W>,
   ): Promise<TestRun<W>>;
   /** Continue the run captured in `options.initialHistory` with this workflow's code. */

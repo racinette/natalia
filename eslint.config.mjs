@@ -45,8 +45,6 @@ export default defineConfig(
       "**/dist/**",
       // Spec / scratch TS under refactor — not part of main tsconfig project
       "refactor/**",
-      // Vendored Standard Schema spec — must match upstream verbatim
-      "packages/natalia/src/types/standard-schema.ts",
     ],
   },
   {

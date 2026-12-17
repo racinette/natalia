@@ -1,5 +1,9 @@
-import type { StandardSchemaV1 } from "../standard-schema";
-import type { JsonObjectSchemaConstraint, JsonSchemaConstraint } from "../json-input";
+import type {
+  JsonObjectSchemaConstraint,
+  JsonSchemaConstraint,
+  SchemaOutput,
+  ZodSchema,
+} from "../json-input";
 import type { WorkflowExecuteContext } from "../context/context-interfaces";
 import type { WorkflowErrorDefinitions } from "./errors";
 import type {
@@ -92,7 +96,7 @@ export type WorkflowDefinition<
   TChildren extends WorkflowDefinitions = Record<string, never>,
   TExternalWorkflows extends TopLevelWorkflowDefinitions = Record<string, never>,
   TResultSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
-  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgs extends JsonSchemaConstraint = ZodSchema<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
   TPatches extends PatchDefinitions = Record<string, never>,
@@ -176,5 +180,5 @@ export type WorkflowDefinition<
       TArgs,
       TSchedules
     >,
-  ): Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+  ): Promise<SchemaOutput<TResultSchema>>;
 };

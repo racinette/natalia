@@ -17,6 +17,7 @@ import { raceWithAttemptAbort } from "./attempt-abort";
 import { MS_PER_SECOND, type ClockTimerHandle } from "./clock";
 import {
   compileDeclaredErrors,
+  decodeAttemptErrorRow,
   type DeclaredErrorRegistry,
 } from "./declared-errors";
 import {
@@ -27,7 +28,7 @@ import {
   remainingDelayMs,
   type WakeSignal,
 } from "./event-loop";
-import { validateStandardSchema } from "./standard-schema";
+import { decodeSchema, encodeSchema } from "./zod-schema";
 import type {
   ClaimedRequestCompTask,
   ClaimedRequestTask,
@@ -144,18 +145,21 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
   backend: StorageBackend<TRaw>,
   requestName: string,
   requestId: string,
+  errorDefs?: Readonly<Record<string, unknown>>,
 ): HandlerAttemptsReadNamespace<RequestHandlerAttempt> {
   const getFn = async (
     attemptNumber: number,
     fields?: Readonly<Record<string, true | undefined>>,
-  ) =>
-    backend.fetchRequestAttemptRow(
+  ) => {
+    const row = await backend.fetchRequestAttemptRow(
       undefined,
       requestName,
       { requestId },
       attemptNumber,
       fields,
     );
+    return row ? decodeAttemptErrorRow(row, errorDefs, requestName) : undefined;
+  };
 
   const findFn = async (
     arg0?:
@@ -195,7 +199,9 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
       },
     );
     if (opts?.fields) {
-      return items.map((item) => item.row);
+      return items.map((item) =>
+        decodeAttemptErrorRow(item.row, errorDefs, requestName),
+      );
     }
     const fullRows = [];
     for (const item of items) {
@@ -205,7 +211,7 @@ function createDbRequestAttemptsReadNamespace<TRaw>(
         { requestId },
         item.id,
       );
-      if (full) fullRows.push(full);
+      if (full) fullRows.push(decodeAttemptErrorRow(full, errorDefs, requestName));
     }
     return fullRows;
   };
@@ -442,7 +448,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
 
     try {
       const decodedPayload = requestMeta.payloadSchema
-        ? await validateStandardSchema(
+        ? decodeSchema(
             requestMeta.payloadSchema,
             task.payload,
             `${requestMeta.name}.payload`,
@@ -472,19 +478,19 @@ export function startRequestHandlerWorker<TRaw>(params: {
         return;
       }
 
-      if (requestMeta.responseSchema) {
-        await validateStandardSchema(
-          requestMeta.responseSchema,
-          rawResponse,
-          `${requestMeta.name}.response`,
-        );
-      }
+      const encodedResponse = requestMeta.responseSchema
+        ? encodeSchema(
+            requestMeta.responseSchema,
+            rawResponse,
+            `${requestMeta.name}.response`,
+          )
+        : rawResponse;
 
       await backend.completeRequestAttempt(
         requestMeta.name,
         task.id,
         task.attemptNumber,
-        rawResponse,
+        encodedResponse,
         true,
       );
     } catch (err) {
@@ -546,7 +552,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
 
     try {
       const decodedPayload = requestMeta.payloadSchema
-        ? await validateStandardSchema(
+        ? decodeSchema(
             requestMeta.payloadSchema,
             task.payload,
             `${requestMeta.name}.payload`,
@@ -557,13 +563,14 @@ export function startRequestHandlerWorker<TRaw>(params: {
         backend,
         requestMeta.name,
         task.requestId,
+        requestMeta.errors,
       );
 
       let forwardCtx: unknown;
       if (task.forwardInfo.status === "completed") {
         const decodedResponse =
           requestMeta.responseSchema && task.forwardInfo.responseDefined
-            ? await validateStandardSchema(
+            ? decodeSchema(
                 requestMeta.responseSchema,
                 task.forwardInfo.response,
                 `${requestMeta.name}.response`,
@@ -606,19 +613,19 @@ export function startRequestHandlerWorker<TRaw>(params: {
         return;
       }
 
-      if (requestMeta.compensationResultSchema) {
-        await validateStandardSchema(
-          requestMeta.compensationResultSchema,
-          rawResult,
-          `${requestMeta.name}.compensation.result`,
-        );
-      }
+      const encodedResult = requestMeta.compensationResultSchema
+        ? encodeSchema(
+            requestMeta.compensationResultSchema,
+            rawResult,
+            `${requestMeta.name}.compensation.result`,
+          )
+        : rawResult;
 
       await backend.completeRequestCompAttempt(
         requestMeta.name,
         task.id,
         task.attemptNumber,
-        rawResult,
+        encodedResult,
         true,
       );
     } catch (err) {

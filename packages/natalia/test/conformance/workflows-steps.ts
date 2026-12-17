@@ -86,12 +86,16 @@ export function workflowStepScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("a coerced Date in step args and result is a Date on both sides", async (driver) => {
+    scenario("a codec Date in step args and result is a Date on both sides", async (driver) => {
+      const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+        decode: (iso) => new Date(iso),
+        encode: (date) => date.toISOString(),
+      });
       let stepSawDate = false;
       const nextDay = defineStep({
         name: "conf-workflows-steps-date-next-day",
-        args: z.object({ at: z.coerce.date() }),
-        result: z.object({ at: z.coerce.date() }),
+        args: z.object({ at: isoDateCodec }),
+        result: z.object({ at: isoDateCodec }),
         async execute(ctx) {
           stepSawDate = ctx.args.at instanceof Date;
           return { at: new Date(ctx.args.at.getTime() + 86_400_000) };
@@ -106,12 +110,11 @@ export function workflowStepScenarios(target: ConformanceTarget): void {
         steps: { nextDay },
         async execute(ctx) {
           const next = await ctx.steps.nextDay({
-            at: "2026-03-01T00:00:00.000Z",
+            at: new Date("2026-03-01T00:00:00.000Z"),
           });
-          const at: unknown = next.at;
           return {
-            bodySawDate: at instanceof Date,
-            iso: new Date(next.at).toISOString(),
+            bodySawDate: next.at instanceof Date,
+            iso: next.at.toISOString(),
           };
         },
       });

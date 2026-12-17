@@ -12,7 +12,7 @@ import {
   dueTargetMonotonicMs,
   remainingDelayMs,
 } from "./event-loop";
-import { validateStandardSchema } from "./standard-schema";
+import { decodeSchema } from "./zod-schema";
 import type {
   ClaimedQueueTask,
   RegisteredQueueMeta,
@@ -143,7 +143,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
       let decodedMessage: unknown;
       try {
         decodedMessage = queueMeta.messageSchema
-          ? await validateStandardSchema(
+          ? decodeSchema(
               queueMeta.messageSchema,
               task.payload,
               `${queueMeta.name}.message`,

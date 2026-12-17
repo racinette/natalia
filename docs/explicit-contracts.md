@@ -13,7 +13,7 @@ Every workflow (`defineWorkflowHeader`, `defineWorkflowInterface`, `defineWorkfl
 | `result` | No completion payload | `z.void()` |
 | `identity` | Required for top-level workflows; omitted for child-only workflows | `{ schema, deriveIdempotencyKey, deriveIdentity? }` |
 
-Persisted JSONB-backed schemas (`args`, `result`, step `args`/`result`, queue `message`, request `payload`/`response`, topic `record`/`metadata`, schedule `params`) statically require JSON-serializable decoded outputs (primitives, plain objects, arrays, `void`/`undefined`, plus `Date` for coerced schemas like `z.coerce.date()`), rejecting `bigint`, `Map`, `Set`, `symbol`, and functions at compile time.
+Persisted JSONB-backed schemas (`args`, `result`, step `args`/`result`, queue `message`, request `payload`/`response`, topic `record`/`metadata`, schedule `params`, channels, streams, attributes, and error details) use Zod v4 schemas whose wire (`z.input`) side is JSON-serializable (primitives, plain objects, arrays, `void`/`undefined`). Application call sites, handlers, and row reads operate on decoded values (`z.output`): wrap rich decoded types (`Date`, `bigint`, `Map`, `Set`, domain classes) in bidirectional `z.codec(wireJsonSchema, decodedSchema, { decode, encode })`. Plain non-JSON wire schemas (`z.date()`, `z.coerce.*`, `z.bigint()`, `z.map()`, `z.set()`, `z.unknown()`) are rejected at compile time, and unidirectional `.transform()` nodes are rejected at definition time.
 
 Compensable **steps** and **requests** declare an explicit `compensation.result` schema (`z.void()` when there is no structured return):
 

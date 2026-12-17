@@ -1,14 +1,12 @@
-import type { JoinOptions, TimeBoundary } from "../../types";
-import type { StandardSchemaV1 } from "../../types/standard-schema";
+import type { JoinOptions, TimeBoundary, ZodSchema } from "../../types";
 import { MS_PER_SECOND, type ClockTimerHandle } from "../clock";
-import { validateStandardSchema } from "../standard-schema";
+import { decodeSchema, isZodSchema } from "../zod-schema";
 import type { ScopeContextEnv } from "./runtime-state";
 import {
   FAR_FUTURE_WAKE_AT,
   getChannelHandleDesc,
   getChannelReceiveCallDesc,
   getEntryControl,
-  isStandardSchema,
   MIN_HEARTBEAT_POLL_MS,
   MIN_WAIT_FALLBACK_MS,
   resolveTimeBoundaryMs,
@@ -176,7 +174,7 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
     interface SelectChannelBranch {
       readonly key: string;
       readonly channelName: string;
-      readonly schema: StandardSchemaV1;
+      readonly schema: ZodSchema;
       readonly oneShot: boolean;
       readonly hasDeadline: boolean;
       readonly deadline?: TimeBoundary;
@@ -401,8 +399,8 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
           const rawMsg = histYield.payloadIsUndefined
             ? undefined
             : histYield.payload;
-          const decoded = isStandardSchema(br.schema)
-            ? await validateStandardSchema(
+          const decoded = isZodSchema(br.schema)
+            ? decodeSchema(
                 br.schema,
                 rawMsg,
                 `${wfDef.name}.channels.${br.channelName}`,
@@ -509,8 +507,8 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
               const rawMsg = popRes.payloadIsUndefined
                 ? undefined
                 : popRes.payload;
-              const decoded = isStandardSchema(matchedBr.schema)
-                ? await validateStandardSchema(
+              const decoded = isZodSchema(matchedBr.schema)
+                ? decodeSchema(
                     matchedBr.schema,
                     rawMsg,
                     `${wfDef.name}.channels.${matchedBr.channelName}`,
@@ -633,8 +631,8 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
               const rawMsg = parkRes.payloadIsUndefined
                 ? undefined
                 : parkRes.payload;
-              const decoded = isStandardSchema(matchedBr.schema)
-                ? await validateStandardSchema(
+              const decoded = isZodSchema(matchedBr.schema)
+                ? decodeSchema(
                     matchedBr.schema,
                     rawMsg,
                     `${wfDef.name}.channels.${matchedBr.channelName}`,

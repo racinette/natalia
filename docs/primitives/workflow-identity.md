@@ -56,8 +56,8 @@ identity: {
 | Field | Required | Role |
 | --- | --- | --- |
 | `schema` | yes | JSON object schema for the identity value passed to `.get(...)` and `deriveIdempotencyKey`. |
-| `deriveIdempotencyKey` | yes | Maps decoded identity (`InferOutput<schema>`) to the persisted idempotency key string. |
-| `deriveIdentity` | no | Builds identity (`InferInput<schema>`) from decoded `args` and `metadata` at start time. |
+| `deriveIdempotencyKey` | yes | Maps decoded identity (`z.output<schema>`) to the persisted idempotency key string. |
+| `deriveIdentity` | no | Builds decoded identity (`z.output<schema>`) from decoded `args` and `metadata` at start time. |
 
 ### Child-only workflows
 

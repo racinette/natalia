@@ -92,9 +92,6 @@ Run `pnpm --filter natalia test` for unit and memory-conformance tests, and `pnp
     │  │  │  │
     │  │  │  └─ [module@kebab].ts 1+       a definition or contract type module
     │  │  │
-    │  │  ├─ standard-schema.ts            vendored Standard Schema v1
-    │  │  │                                specification
-    │  │  │
     │  │  └─ [module@kebab].ts 1+          a shared public type module
     │  │
     │  ├─ types-regression-tests/          Compile-time TypeScript type
@@ -237,7 +234,7 @@ Reference implementation: packages/natalia/src/internal/queue-worker.ts
 
 ### `[module@kebab].ts` — an internal runtime utility module
 
-Focused internal helper (clocks, cron parsing, declared errors, deterministic RNG, event loop mailbox, errors, field paths, predicate evaluation, saga helpers, schema catalog, or Standard Schema validation).
+Focused internal helper (clocks, cron parsing, declared errors, deterministic RNG, event loop mailbox, errors, field paths, predicate evaluation, saga helpers, schema catalog, or Zod v4 codec validation).
 
 Reference implementation: packages/natalia/src/internal/clock.ts
 
@@ -254,10 +251,6 @@ Reference implementation: packages/natalia/src/internal/workflow-runner/signals.
 ## `src/types/` — Public TypeScript type system modules
 
 Type-only modules forming Natalia's public type surface (re-exported via `src/types.ts`). Generic bounds may use `any` (permitted by `eslint.config.mjs` here). Never use `Record<string, never>` as an empty intersection operand—use `Record<never, never>` so no string index signature leaks onto the intersected type.
-
-### `standard-schema.ts` — vendored Standard Schema v1 specification
-
-Vendored verbatim from upstream Standard Schema (excluded from ESLint in `eslint.config.mjs`). Do not make local edits here.
 
 ### `[module@kebab].ts` — a shared public type module
 

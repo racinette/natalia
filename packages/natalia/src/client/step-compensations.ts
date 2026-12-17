@@ -6,7 +6,7 @@ import type {
   CompensationId,
   FetchRowOptions,
 } from "../types";
-import { validateStandardSchema } from "../internal/standard-schema";
+import { encodeSchema } from "../internal/zod-schema";
 import {
   buildAttachedChildNamespace,
   buildHaltsNamespace,
@@ -39,17 +39,17 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
   const stepMeta = ctx.schemaCatalog.stepsByName.get(stepName);
   const rawStep = ctx.rawStepsByName.get(stepName);
 
-  const decodeCompRow = async (
+  const decodeCompRow = (
     row: Partial<CompensationBlockRow<unknown>>,
-  ): Promise<Partial<CompensationBlockRow<unknown>>> => {
+  ): Partial<CompensationBlockRow<unknown>> => {
     const copy: Record<string, unknown> = { ...row };
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "args",
       stepMeta?.argsSchema,
       `${stepName}.args`,
     );
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "result",
       stepMeta?.compensationResultSchema,
@@ -143,11 +143,11 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
       >["fetchRow"],
       skip: async (...args: unknown[]) => {
         assertAvailable();
-        let decodedResult: unknown = args.length > 0 ? args[0] : undefined;
+        let encodedResult: unknown = args.length > 0 ? args[0] : undefined;
         if (stepMeta?.compensationResultSchema) {
-          decodedResult = await validateStandardSchema(
+          encodedResult = encodeSchema(
             stepMeta.compensationResultSchema,
-            decodedResult,
+            encodedResult,
             `${stepName}.compensation.result`,
           );
         }
@@ -157,7 +157,7 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
             knownWfDefName ? [knownWfDefName] : workflowDefinitionNames,
             stepName,
             compId,
-            decodedResult,
+            encodedResult,
             true,
           ),
         );
@@ -187,7 +187,7 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
         for (const item of items) {
           const handle = makeHandle(item.id, item.workflowDefinitionName);
           const decoded = hasFieldsPrefetch
-            ? await decodeCompRow(item.row)
+            ? decodeCompRow(item.row)
             : undefined;
           out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
         }

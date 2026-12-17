@@ -10,10 +10,14 @@ import {
   parseCronExpression,
   validateTimezone,
 } from "../cron";
-import { validateStandardSchemaSync } from "../standard-schema";
+import {
+  encodeAndDecodeSchema,
+  encodeSchema,
+  isZodSchema,
+} from "../zod-schema";
 import type { DurableTimerExecutor } from "./io-ops";
 import type { ScopeContextEnv } from "./runtime-state";
-import { isStandardSchema, TicksCancelledError } from "./signals";
+import { TicksCancelledError } from "./signals";
 
 // =============================================================================
 // `ctx.queues`, `ctx.topics`, `ctx.schedules` & `ctx.ticks` ACCESSORS
@@ -37,13 +41,9 @@ export function buildQueuesAccessors<TRaw>(
             readonly ttl?: TimeBoundary | null;
           },
         ): void {
-          if (isStandardSchema(qDef.message)) {
-            validateStandardSchemaSync(
-              qDef.message,
-              message,
-              `${qDef.name}.message`,
-            );
-          }
+          const encodedMessage = isZodSchema(qDef.message)
+            ? encodeSchema(qDef.message, message, `${qDef.name}.message`)
+            : message;
           const priority = enqueueOpts?.priority ?? 0;
           const rawDelay =
             enqueueOpts?.delay !== undefined
@@ -71,7 +71,7 @@ export function buildQueuesAccessors<TRaw>(
           runtime.bufferOutboundCommand(scopePrefix, {
             kind: "queue_enqueue",
             queueName: qDef.name,
-            payload: message,
+            payload: encodedMessage,
             priority,
             delaySeconds,
             eligibleAt,
@@ -99,26 +99,19 @@ export function buildTopicsAccessors<TRaw>(
           record: unknown,
           publishOpts?: { readonly metadata?: unknown },
         ): void {
-          if (isStandardSchema(tDef.record)) {
-            validateStandardSchemaSync(
-              tDef.record,
-              record,
-              `${tDef.name}.record`,
-            );
-          }
+          const encodedRecord = isZodSchema(tDef.record)
+            ? encodeSchema(tDef.record, record, `${tDef.name}.record`)
+            : record;
           const rawMeta = publishOpts ? publishOpts.metadata : undefined;
-          if (tDef.metadata && isStandardSchema(tDef.metadata)) {
-            validateStandardSchemaSync(
-              tDef.metadata,
-              rawMeta,
-              `${tDef.name}.metadata`,
-            );
-          }
+          const encodedMeta =
+            tDef.metadata && isZodSchema(tDef.metadata)
+              ? encodeSchema(tDef.metadata, rawMeta, `${tDef.name}.metadata`)
+              : rawMeta;
           runtime.bufferOutboundCommand(scopePrefix, {
             kind: "topic_publish",
             topicName: tDef.name,
-            record,
-            metadata: rawMeta,
+            record: encodedRecord,
+            metadata: encodedMeta,
           });
         },
       };
@@ -164,11 +157,11 @@ export function buildSchedulesAccessors<TRaw>(
       schedulesAccessors[sSlot] = {
         get(identity: unknown) {
           const decodedId = sDef.identity?.schema
-            ? validateStandardSchemaSync(
+            ? encodeAndDecodeSchema(
                 sDef.identity.schema,
                 identity,
                 `${sDef.name}.identity`,
-              )
+              ).decoded
             : identity;
           if (!sDef.identity?.deriveIdempotencyKey) {
             throw new Error(
@@ -180,33 +173,33 @@ export function buildSchedulesAccessors<TRaw>(
           );
         },
         create(paramsArg: unknown, createOpts: Record<string, unknown>) {
-          const decodedParams = sDef.params
-            ? validateStandardSchemaSync(
+          const paramsPair = sDef.params
+            ? encodeAndDecodeSchema(
                 sDef.params,
                 paramsArg,
                 `${sDef.name}.params`,
               )
-            : paramsArg;
+            : { encoded: paramsArg, decoded: paramsArg };
           const rawMeta = createOpts ? createOpts.metadata : undefined;
-          const decodedMeta = sDef.metadata
-            ? validateStandardSchemaSync(
+          const metaPair = sDef.metadata
+            ? encodeAndDecodeSchema(
                 sDef.metadata,
                 rawMeta,
                 `${sDef.name}.metadata`,
               )
-            : rawMeta;
+            : { encoded: rawMeta, decoded: rawMeta };
           const candidateIdentity = sDef.identity?.deriveIdentity
             ? sDef.identity.deriveIdentity({
-                params: decodedParams,
-                metadata: decodedMeta,
+                params: paramsPair.decoded,
+                metadata: metaPair.decoded,
               })
             : createOpts?.identity;
           const decodedId = sDef.identity?.schema
-            ? validateStandardSchemaSync(
+            ? encodeAndDecodeSchema(
                 sDef.identity.schema,
                 candidateIdentity,
                 `${sDef.name}.identity`,
-              )
+              ).decoded
             : candidateIdentity;
           if (!sDef.identity?.deriveIdempotencyKey) {
             throw new Error(
@@ -217,12 +210,18 @@ export function buildSchedulesAccessors<TRaw>(
           const exprSource = sDef.expression;
           const expression =
             typeof exprSource === "function"
-              ? exprSource({ params: decodedParams, metadata: decodedMeta })
+              ? exprSource({
+                  params: paramsPair.decoded,
+                  metadata: metaPair.decoded,
+                })
               : (exprSource ?? "* * * * *");
           const tzSource = sDef.timezone;
           const timezone =
             typeof tzSource === "function"
-              ? tzSource({ params: decodedParams, metadata: decodedMeta })
+              ? tzSource({
+                  params: paramsPair.decoded,
+                  metadata: metaPair.decoded,
+                })
               : (tzSource ?? "UTC");
 
           const parsed = parseCronExpression(expression);
@@ -237,8 +236,8 @@ export function buildSchedulesAccessors<TRaw>(
             kind: "schedule_create",
             scheduleName: sDef.name,
             idempotencyKey,
-            params: decodedParams,
-            metadata: decodedMeta,
+            params: paramsPair.encoded,
+            metadata: metaPair.encoded,
             expression,
             timezone,
             nextTickAt,

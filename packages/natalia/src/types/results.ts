@@ -1,7 +1,5 @@
 import type { ErrorDefinitions } from "./definitions/errors";
-import type { JsonInput } from "./json-input";
-import type { SchemaInvocationInput } from "./context/entries";
-import type { StandardSchemaV1 } from "./standard-schema";
+import type { JsonInput, SchemaOutput, ZodSchema } from "./json-input";
 import type {
   CompensationBlockStatus,
 } from "./definitions/steps";
@@ -36,8 +34,8 @@ export type ErrorValue<TErrors> = {
     readonly message: string;
     readonly details: TErrors[K] extends true
       ? undefined
-      : TErrors[K] extends StandardSchemaV1<unknown, unknown>
-        ? StandardSchemaV1.InferOutput<TErrors[K]>
+      : TErrors[K] extends ZodSchema<unknown, unknown>
+        ? SchemaOutput<TErrors[K]>
         : never;
   };
 }[keyof TErrors & string];
@@ -159,15 +157,12 @@ export type QueueErrorFactories<TErrors extends ErrorDefinitions> = {
         message: string,
         options: QueueErrorDisposition,
       ) => QueueHandlerDeclaredError<K, undefined>
-    : TErrors[K] extends StandardSchemaV1<unknown, unknown>
+    : TErrors[K] extends ZodSchema<unknown, unknown>
       ? (
           message: string,
-          details: SchemaInvocationInput<TErrors[K]>,
+          details: SchemaOutput<TErrors[K]>,
           options: QueueErrorDisposition,
-        ) => QueueHandlerDeclaredError<
-          K,
-          StandardSchemaV1.InferOutput<TErrors[K]>
-        >
+        ) => QueueHandlerDeclaredError<K, SchemaOutput<TErrors[K]>>
       : never;
 };
 
@@ -219,9 +214,7 @@ export type DeclaredQueueHandlerAttemptError<
   readonly details: TErrors[TCode] extends true
     ? undefined
     : QueueHandlerAttemptDetails<
-        StandardSchemaV1.InferOutput<
-          Extract<TErrors[TCode], StandardSchemaV1<unknown, unknown>>
-        >
+        SchemaOutput<Extract<TErrors[TCode], ZodSchema<unknown, unknown>>>
       >;
 };
 
@@ -318,15 +311,12 @@ export type RequestErrorFactories<TErrors extends ErrorDefinitions> = {
         message: string,
         options: RequestErrorDisposition,
       ) => RequestHandlerDeclaredError<K, undefined>
-    : TErrors[K] extends StandardSchemaV1<unknown, unknown>
+    : TErrors[K] extends ZodSchema<unknown, unknown>
       ? (
           message: string,
-          details: SchemaInvocationInput<TErrors[K]>,
+          details: SchemaOutput<TErrors[K]>,
           options: RequestErrorDisposition,
-        ) => RequestHandlerDeclaredError<
-          K,
-          StandardSchemaV1.InferOutput<TErrors[K]>
-        >
+        ) => RequestHandlerDeclaredError<K, SchemaOutput<TErrors[K]>>
       : never;
 };
 
@@ -365,9 +355,7 @@ export type DeclaredRequestHandlerAttemptError<
   readonly details: TErrors[TCode] extends true
     ? undefined
     : RequestHandlerAttemptDetails<
-        StandardSchemaV1.InferOutput<
-          Extract<TErrors[TCode], StandardSchemaV1<unknown, unknown>>
-        >
+        SchemaOutput<Extract<TErrors[TCode], ZodSchema<unknown, unknown>>>
       >;
 };
 
@@ -432,8 +420,8 @@ export type RequestDeclaredManualEscalationInput<
     : {
         readonly code: K;
         readonly message: string;
-        readonly details: SchemaInvocationInput<
-          Extract<TErrors[K], StandardSchemaV1<unknown, unknown>>
+        readonly details: SchemaOutput<
+          Extract<TErrors[K], ZodSchema<unknown, unknown>>
         >;
       };
 }[keyof TErrors & string];
@@ -462,15 +450,12 @@ export type TopicErrorFactories<TErrors extends ErrorDefinitions> = {
         message: string,
         options: TopicErrorDisposition,
       ) => TopicHandlerDeclaredError<K, undefined>
-    : TErrors[K] extends StandardSchemaV1<unknown, unknown>
+    : TErrors[K] extends ZodSchema<unknown, unknown>
       ? (
           message: string,
-          details: SchemaInvocationInput<TErrors[K]>,
+          details: SchemaOutput<TErrors[K]>,
           options: TopicErrorDisposition,
-        ) => TopicHandlerDeclaredError<
-          K,
-          StandardSchemaV1.InferOutput<TErrors[K]>
-        >
+        ) => TopicHandlerDeclaredError<K, SchemaOutput<TErrors[K]>>
       : never;
 };
 

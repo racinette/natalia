@@ -5,9 +5,15 @@ import {
   defineWorkflow,
   type FindOptions,
   type WorkflowRow,
+  type WorkflowWhereTemplate,
 } from "../../src";
 import type { WhereFn } from "../../src/search";
 import { NO_POLLING, eventually, type ConformanceDriver } from "./harness";
+
+const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+  decode: (iso) => new Date(iso),
+  encode: (date) => date.toISOString(),
+});
 
 const catalogArgs = z.object({
   key: z.string(),
@@ -19,7 +25,7 @@ const catalogArgs = z.object({
   "unit.price": z.number().optional(),
   coupon: z.string().nullable().optional(),
   rank: z.number().nullable().optional(),
-  shippedAt: z.coerce.date().optional(),
+  shippedAt: isoDateCodec.optional(),
   tags: z.array(z.string()).optional(),
   items: z
     .array(
@@ -88,7 +94,12 @@ export type CatalogRow = WorkflowRow<
   z.output<typeof catalogResult>,
   z.output<typeof catalogMetadata>
 >;
-export type CatalogWhere = WhereFn<CatalogRow>;
+export type CatalogWhereRow = WorkflowWhereTemplate<
+  z.input<typeof catalogArgs>,
+  z.input<typeof catalogResult>,
+  z.input<typeof catalogMetadata>
+>;
+export type CatalogWhere = WhereFn<CatalogWhereRow>;
 
 /**
  * The `id` column of a predicate scope as a field ref. `WorkflowId` is a
@@ -130,7 +141,7 @@ const CATALOG: readonly Seed[] = [
       "unit.price": 7,
       coupon: "SAVE",
       rank: 1,
-      shippedAt: "2026-01-10T00:00:00.000Z",
+      shippedAt: new Date("2026-01-10T00:00:00.000Z"),
       tags: ["express", "gift"],
       items: [
         { sku: "s1", qty: 1 },
@@ -148,7 +159,7 @@ const CATALOG: readonly Seed[] = [
       vip: false,
       coupon: null,
       rank: null,
-      shippedAt: "2026-02-10T00:00:00.000Z",
+      shippedAt: new Date("2026-02-10T00:00:00.000Z"),
       tags: [],
       items: [],
       address: { city: "Lima", zip: null },
@@ -209,7 +220,7 @@ async function seed(
 export async function keysWhere(
   engine: Engine,
   where: CatalogWhere,
-  opts: FindOptions<CatalogRow> = {},
+  opts: FindOptions<CatalogWhereRow> = {},
 ): Promise<string[]> {
   const found = await engine.workflows.catalog.find(where, {
     ...opts,

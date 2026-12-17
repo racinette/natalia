@@ -1,5 +1,9 @@
-import type { StandardSchemaV1 } from "../standard-schema";
-import type { JsonObjectSchemaConstraint, JsonSchemaConstraint } from "../json-input";
+import type {
+  JsonObjectSchemaConstraint,
+  JsonSchemaConstraint,
+  SchemaOutput,
+  ZodSchema,
+} from "../json-input";
 import type { AttributeDefinitions, ChannelDefinitions, EventDefinitions, StreamDefinitions } from "./primitives";
 import type { WorkflowErrorDefinitions } from "./errors";
 
@@ -30,11 +34,11 @@ export type WorkflowIdentityBlock<
 > = {
   readonly schema: TIdentitySchema;
   readonly deriveIdentity?: (input: {
-    readonly args: NoInfer<StandardSchemaV1.InferOutput<TArgs>>;
-    readonly metadata: NoInfer<StandardSchemaV1.InferOutput<TMetadata>>;
-  }) => NoInfer<StandardSchemaV1.InferInput<TIdentitySchema>>;
+    readonly args: NoInfer<SchemaOutput<TArgs>>;
+    readonly metadata: NoInfer<SchemaOutput<TMetadata>>;
+  }) => NoInfer<SchemaOutput<TIdentitySchema>>;
   readonly deriveIdempotencyKey: (
-    identity: NoInfer<StandardSchemaV1.InferOutput<TIdentitySchema>>,
+    identity: NoInfer<SchemaOutput<TIdentitySchema>>,
   ) => string;
 };
 
@@ -62,7 +66,7 @@ export type WorkflowIdentityField<
  */
 export type WorkflowContractCore<
   TName extends string = string,
-  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgs extends JsonSchemaConstraint = ZodSchema<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TResult extends JsonSchemaConstraint = JsonSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
@@ -84,7 +88,7 @@ export type WorkflowContractCore<
 export type WorkflowReference<
   TName extends string = string,
   TChannels extends ChannelDefinitions = Record<string, never>,
-  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgs extends JsonSchemaConstraint = ZodSchema<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TResult extends JsonSchemaConstraint = JsonSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,
@@ -112,7 +116,7 @@ export type WorkflowHeader<
   TStreams extends StreamDefinitions = Record<string, never>,
   TEvents extends EventDefinitions = Record<string, never>,
   TAttributes extends AttributeDefinitions = Record<string, never>,
-  TArgs extends JsonSchemaConstraint = StandardSchemaV1<void, void>,
+  TArgs extends JsonSchemaConstraint = ZodSchema<void, void>,
   TMetadata extends JsonObjectSchemaConstraint = JsonObjectSchemaConstraint,
   TResult extends JsonSchemaConstraint = JsonSchemaConstraint,
   TErrors extends WorkflowErrorDefinitions = Record<string, never>,

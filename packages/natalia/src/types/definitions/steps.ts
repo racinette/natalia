@@ -1,4 +1,3 @@
-import type { StandardSchemaV1 } from "../standard-schema";
 import type {
   RequestHandlerAttempt,
   RequestHandlerAttemptWhereTemplate,
@@ -6,7 +5,7 @@ import type {
 } from "../results";
 import type { ErrorDefinitions } from "./errors";
 import type { HandlerAttemptsReadNamespace } from "../introspection";
-import type { JsonSchemaConstraint } from "../json-input";
+import type { JsonSchemaConstraint, SchemaOutput } from "../json-input";
 import type { CompensationContext } from "../context/context-interfaces";
 import type { StepExecuteContext } from "./handlers";
 import type { QueueDefinitions, TopicDefinitions } from "./messaging";
@@ -58,12 +57,13 @@ export type StepDefinition<
 > = {
   readonly name: TName;
   /**
-   * Execute function — must return z.input<schema>.
+   * Execute function — returns the decoded value (`z.output<schema>`), which
+   * Natalia encodes to JSON before persisting.
    * Use your own application logger for step-level logging.
    */
   readonly execute: (
     ctx: StepExecuteContext<TArgsSchema>,
-  ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+  ) => Promise<SchemaOutput<TResultSchema>>;
   /** Argument schema for observable, serializable step input. */
   readonly args: TArgsSchema;
   /** Result schema for encoding/decoding. */
@@ -213,7 +213,7 @@ export interface StepCompensationDefinition<
       TForwardResultSchema,
       TSchedules
     >,
-  ) => Promise<StandardSchemaV1.InferInput<TResultSchema>>;
+  ) => Promise<SchemaOutput<TResultSchema>>;
 }
 
 /**

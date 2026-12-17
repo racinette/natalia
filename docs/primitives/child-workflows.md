@@ -65,7 +65,7 @@ The same `ctx.childWorkflows.<slot>(args, opts)` accessor is used in both workfl
 
 | Option | Type | Meaning |
 | --- | --- | --- |
-| `metadata` | `InferInput<child.metadata>` | Required (`undefined` when child `metadata` is `z.undefined()`). |
+| `metadata` | `z.output<child.metadata>` | Required (`undefined` when child `metadata` is `z.undefined()`). |
 | `delay` | `TimeBoundary` (`number` \| `Date`) | Optional delay before the child becomes eligible to run. |
 | `deadline` | `TimeBoundary` (`number` \| `Date`) | Optional execution window measured from eligibility (when numeric seconds) or absolute `Date`. Adds `{ ok: false, status: "timeout" }` to the awaited union. |
 | `seed` | `string` | Optional deterministic RNG seed override. |

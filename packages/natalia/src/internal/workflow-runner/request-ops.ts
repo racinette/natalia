@@ -6,7 +6,7 @@ import type {
 import { MS_PER_SECOND } from "../clock";
 import { createWakeSignal, earliestDate } from "../event-loop";
 import { deriveDeterministicRequestId, type SagaEntry } from "../saga-helpers";
-import { validateStandardSchema } from "../standard-schema";
+import { decodeSchema, encodeSchema } from "../zod-schema";
 import type { ScopeContextEnv } from "./runtime-state";
 import {
   FAR_FUTURE_WAKE_AT,
@@ -112,7 +112,13 @@ export function buildRequestsAccessors<TRaw>(
 
               if (histSettled.outcome === "resolved") {
                 if (isCompensable) {
-                  const saga = ensureReqSagaRegistered(rawPayload);
+                  const saga = ensureReqSagaRegistered(
+                    encodeSchema(
+                      reqDef.payload,
+                      rawPayload,
+                      `${reqDef.name}.payload`,
+                    ),
+                  );
                   if (saga) {
                     saga.status = "completed";
                     saga.response = histSettled.response;
@@ -122,7 +128,7 @@ export function buildRequestsAccessors<TRaw>(
                 const decodedResp =
                   histSettled.responseDefined ||
                   histSettled.response !== undefined
-                    ? await validateStandardSchema(
+                    ? decodeSchema(
                         reqDef.response,
                         histSettled.response,
                         `${reqDef.name}.response`,
@@ -140,7 +146,13 @@ export function buildRequestsAccessors<TRaw>(
                   requestId,
                 );
                 if (state && state.attemptCount >= 1) {
-                  const saga = ensureReqSagaRegistered(rawPayload);
+                  const saga = ensureReqSagaRegistered(
+                    encodeSchema(
+                      reqDef.payload,
+                      rawPayload,
+                      `${reqDef.name}.payload`,
+                    ),
+                  );
                   if (saga) {
                     saga.status = "cancelled";
                     saga.cancelReason =
@@ -157,7 +169,7 @@ export function buildRequestsAccessors<TRaw>(
             runtime.isLive = true;
             await runtime.checkDeadlineOrAbort(scopeAbortSignal);
 
-            await validateStandardSchema(
+            const encodedPayload = encodeSchema(
               reqDef.payload,
               rawPayload,
               `${reqDef.name}.payload`,
@@ -180,7 +192,7 @@ export function buildRequestsAccessors<TRaw>(
                 opId: opKey,
                 requestId,
                 reqName: reqDef.name,
-                payload: rawPayload,
+                payload: encodedPayload,
                 compensable: isCompensable,
                 hasTimeout,
                 dispatchedAtMs: dispatchAnchorMs,
@@ -191,7 +203,7 @@ export function buildRequestsAccessors<TRaw>(
               await runtime.flushBatch({ onlyIfDirty: true });
             }
 
-            ensureReqSagaRegistered(rawPayload);
+            ensureReqSagaRegistered(encodedPayload);
             liveRequestsToCancel.set(requestId, {
               reqName: reqDef.name,
               requestId,
@@ -202,7 +214,7 @@ export function buildRequestsAccessors<TRaw>(
               respDefined: boolean,
             ) => {
               liveRequestsToCancel.delete(requestId);
-              const decodedResp = await validateStandardSchema(
+              const decodedResp = decodeSchema(
                 reqDef.response,
                 rawResp,
                 `${reqDef.name}.response`,
@@ -275,7 +287,7 @@ export function buildRequestsAccessors<TRaw>(
                 workflowId: adapter.rootWorkflowId,
                 workflowDefinitionName: adapter.rootDefinitionName,
                 priority,
-                payload: rawPayload,
+                payload: encodedPayload,
                 deadlineAt: deadlineMs !== null ? new Date(deadlineMs) : null,
               });
 

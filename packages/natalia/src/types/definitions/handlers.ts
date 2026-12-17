@@ -1,5 +1,4 @@
-import type { JsonSchemaConstraint } from "../json-input";
-import type { StandardSchemaV1 } from "../standard-schema";
+import type { JsonSchemaConstraint, SchemaOutput, ZodSchema } from "../json-input";
 import type { ErrorDefinitions } from "./errors";
 import type { RequestCompensationConfig } from "./requests";
 import type { RequestCompensationInfo } from "./steps";
@@ -32,7 +31,7 @@ export interface HandlerContext {
 export interface StepExecuteContext<
   TArgsSchema extends JsonSchemaConstraint = JsonSchemaConstraint,
 > extends HandlerContext {
-  readonly args: StandardSchemaV1.InferOutput<TArgsSchema>;
+  readonly args: SchemaOutput<TArgsSchema>;
 }
 
 /**
@@ -119,8 +118,8 @@ export interface RequestHandlerRetryPolicy extends RetryPolicyOptions {
 export type RequestCompensationHandlerReturn<
   TCompensation extends RequestCompensationConfig<any, any>,
 > = TCompensation extends RequestCompensationConfig<infer TResultSchema, any>
-  ? TResultSchema extends StandardSchemaV1<unknown, unknown>
-    ? StandardSchemaV1.InferInput<TResultSchema>
+  ? TResultSchema extends ZodSchema<unknown, unknown>
+    ? SchemaOutput<TResultSchema>
     : never
   : never;
 

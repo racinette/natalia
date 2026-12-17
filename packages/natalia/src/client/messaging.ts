@@ -28,11 +28,9 @@ import {
   parseCronExpression,
   validateTimezone,
 } from "../internal/cron";
+import { decodeAttemptErrorRow } from "../internal/declared-errors";
 import { startQueueHandlerWorker } from "../internal/queue-worker";
-import {
-  validateStandardSchema,
-  validateStandardSchemaSync,
-} from "../internal/standard-schema";
+import { encodeAndDecodeSchema } from "../internal/zod-schema";
 import {
   startTopicConsumerWorker,
   type TopicWorkerRegistrationOptions,
@@ -57,6 +55,7 @@ function buildQueueAttemptsNamespace<TRaw>(
   messageId: string,
   runTx: TxRunner<TRaw>,
   assertAvailable: () => void,
+  errorDefs?: Readonly<Record<string, unknown>>,
 ): OperatorAttemptsNamespaceExternal<
   QueueHandlerAttempt,
   QueueHandlerAttemptWhereTemplate
@@ -66,15 +65,16 @@ function buildQueueAttemptsNamespace<TRaw>(
   ): AttemptHandle<QueueHandlerAttempt> => ({
     id: attemptNumber,
     fetchRow: (async (opts?: FetchRowOptions<QueueHandlerAttempt>) => {
-      return runTx((backend, raw) =>
-        backend.fetchQueueAttemptRow(
+      return runTx(async (backend, raw) => {
+        const row = await backend.fetchQueueAttemptRow(
           raw,
           queueName,
           messageId,
           attemptNumber,
           opts?.fields,
-        ),
-      );
+        );
+        return row ? decodeAttemptErrorRow(row, errorDefs, queueName) : undefined;
+      });
     }) as AttemptHandle<QueueHandlerAttempt>["fetchRow"],
   });
 
@@ -99,7 +99,9 @@ function buildQueueAttemptsNamespace<TRaw>(
           attachPrefetchedRow(
             makeAttemptHandle(item.id),
             hasFieldsPrefetch,
-            item.row,
+            hasFieldsPrefetch
+              ? decodeAttemptErrorRow(item.row, errorDefs, queueName)
+              : undefined,
           ),
         );
       });
@@ -125,11 +127,11 @@ export function buildQueueNamespace<TRaw>(
 ): QueueNamespaceExternal {
   const queueMeta = ctx.schemaCatalog.queuesByName.get(queueName);
 
-  const decodeDeadLetter = async (
+  const decodeDeadLetter = (
     row: Partial<DeadLetterRow>,
-  ): Promise<Partial<DeadLetterRow>> => {
+  ): Partial<DeadLetterRow> => {
     const copy: Record<string, unknown> = { ...row };
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "payload",
       queueMeta?.messageSchema,
@@ -145,6 +147,7 @@ export function buildQueueNamespace<TRaw>(
       id,
       runTx,
       assertAvailable,
+      queueMeta?.errors,
     ),
     fetchRow: (async (opts?: FetchRowOptions<DeadLetterRow>) => {
       return runTx(async (backend, raw) => {
@@ -197,7 +200,7 @@ export function buildQueueNamespace<TRaw>(
         for (const item of items) {
           const handle = makeDeadLetterHandle(item.id);
           const decoded = hasFieldsPrefetch
-            ? await decodeDeadLetter(item.row)
+            ? decodeDeadLetter(item.row)
             : undefined;
           out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
         }
@@ -448,17 +451,17 @@ export function buildScheduleAccessor<TRaw>(
 ): ScheduleClientAccessor<AnyScheduleDefinition> {
   const schedMeta = ctx.schemaCatalog.schedulesByName.get(scheduleName);
 
-  const decodeRow = async (
+  const decodeRow = (
     row: Partial<ScheduleRow>,
-  ): Promise<Partial<ScheduleRow>> => {
+  ): Partial<ScheduleRow> => {
     const copy: Record<string, unknown> = { ...row };
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "params",
       schedMeta?.paramsSchema,
       `${scheduleName}.params`,
     );
-    await decodeFieldIfPresent(
+    decodeFieldIfPresent(
       copy,
       "metadata",
       schedMeta?.metadataSchema,
@@ -508,34 +511,34 @@ export function buildScheduleAccessor<TRaw>(
   return {
     create: async (params: unknown, options: Record<string, unknown>) => {
       assertAvailable();
-      const decodedParams = schedMeta?.paramsSchema
-        ? await validateStandardSchema(
+      const paramsPair = schedMeta?.paramsSchema
+        ? encodeAndDecodeSchema(
             schedMeta.paramsSchema,
             params,
             `${scheduleName}.params`,
           )
-        : params;
-      const decodedMetadata = schedMeta?.metadataSchema
-        ? await validateStandardSchema(
+        : { encoded: params, decoded: params };
+      const metaPair = schedMeta?.metadataSchema
+        ? encodeAndDecodeSchema(
             schedMeta.metadataSchema,
             options?.metadata,
             `${scheduleName}.metadata`,
           )
-        : options?.metadata;
+        : { encoded: options?.metadata, decoded: options?.metadata };
 
       const candidateIdentity = schedMeta?.deriveIdentity
         ? schedMeta.deriveIdentity({
-            params: decodedParams,
-            metadata: decodedMetadata,
+            params: paramsPair.decoded,
+            metadata: metaPair.decoded,
           })
         : options?.identity;
 
       const decodedIdentity = schedMeta?.identitySchema
-        ? await validateStandardSchema(
+        ? encodeAndDecodeSchema(
             schedMeta.identitySchema,
             candidateIdentity,
             `${scheduleName}.identity`,
-          )
+          ).decoded
         : candidateIdentity;
 
       if (!schedMeta?.deriveIdempotencyKey) {
@@ -547,12 +550,12 @@ export function buildScheduleAccessor<TRaw>(
       const exprSource = schedMeta.expression;
       const expression =
         typeof exprSource === "function"
-          ? exprSource({ params: decodedParams, metadata: decodedMetadata })
+          ? exprSource({ params: paramsPair.decoded, metadata: metaPair.decoded })
           : (exprSource ?? "* * * * *");
       const tzSource = schedMeta.timezone;
       const timezone =
         typeof tzSource === "function"
-          ? tzSource({ params: decodedParams, metadata: decodedMetadata })
+          ? tzSource({ params: paramsPair.decoded, metadata: metaPair.decoded })
           : (tzSource ?? "UTC");
 
       parseCronExpression(expression);
@@ -562,8 +565,8 @@ export function buildScheduleAccessor<TRaw>(
         const created = await backend.createSchedule(raw, {
           scheduleName,
           idempotencyKey,
-          params: decodedParams,
-          metadata: decodedMetadata,
+          params: paramsPair.encoded,
+          metadata: metaPair.encoded,
           expression,
           timezone,
           nextTickAt: null,
@@ -578,11 +581,11 @@ export function buildScheduleAccessor<TRaw>(
     get: (identity: unknown) => {
       assertAvailable();
       const decodedIdentity = schedMeta?.identitySchema
-        ? validateStandardSchemaSync(
+        ? encodeAndDecodeSchema(
             schedMeta.identitySchema,
             identity,
             `${scheduleName}.identity`,
-          )
+          ).decoded
         : identity;
       if (!schedMeta?.deriveIdempotencyKey) {
         throw new Error(
@@ -604,7 +607,7 @@ export function buildScheduleAccessor<TRaw>(
         for (const item of items) {
           const handle = makeHandle(item.idempotencyKey, item.id);
           const decoded = hasFieldsPrefetch
-            ? await decodeRow(item.row)
+            ? decodeRow(item.row)
             : undefined;
           out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
         }

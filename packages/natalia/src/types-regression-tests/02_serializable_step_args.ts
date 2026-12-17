@@ -8,20 +8,25 @@ type IsAny<T> = 0 extends 1 & T ? true : false;
 // =============================================================================
 // SCHEMA-BACKED STEP DEFINITION
 //
-// Every step has an `args` schema and a `result` schema. The `execute`
-// callback receives the *decoded* args (`InferOutput<TArgs>`); the call site
-// accepts the *encoded* args (`InferInput<TArgs>`).
+// Every step has an `args` schema and a `result` schema. Both call sites and
+// `execute` callbacks work with decoded values (`SchemaOutput<S>`), while
+// bidirectional codecs encode/decode to JSON (`SchemaInput<S>`) for storage.
 // =============================================================================
+
+const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
+  decode: (iso) => new Date(iso),
+  encode: (date) => date.toISOString(),
+});
 
 const SerializableStepArgs = z.object({
   destination: z.string(),
   passengerId: z.string(),
-  requestedAt: z.coerce.date(),
+  requestedAt: isoDateCodec,
 });
 
 const SerializableStepResult = z.object({
   confirmationId: z.string(),
-  bookedAt: z.coerce.date(),
+  bookedAt: isoDateCodec,
 });
 
 const bookSerializableFlight = defineStep({
@@ -75,8 +80,8 @@ defineStep({
 // =============================================================================
 // CALL-SITE INPUT/OUTPUT DISCIPLINE
 //
-// - Call sites accept `InferInput<TArgs>` (encoded).
-// - `await` resolves to `InferOutput<TResult>` (decoded).
+// - Call sites accept `SchemaOutput<TArgs>` (decoded).
+// - `await` resolves to `SchemaOutput<TResult>` (decoded).
 // - Positional call sites are rejected.
 // - Missing required props are rejected.
 // =============================================================================
@@ -87,12 +92,12 @@ export const serializableStepArgsAcceptanceWorkflow = defineWorkflow({
   metadata: z.undefined(),
   identity: explicitKeyIdentity,
   steps: { bookSerializableFlight },
-  result: z.object({ confirmationId: z.string(), bookedAt: z.coerce.date() }),
+  result: z.object({ confirmationId: z.string(), bookedAt: isoDateCodec }),
   async execute(ctx) {
     const booking = await ctx.steps.bookSerializableFlight({
       destination: "Paris",
       passengerId: "p-123",
-      requestedAt: "2027-01-01T00:00:00.000Z",
+      requestedAt: new Date("2027-01-01T00:00:00.000Z"),
     });
 
     type _BookingNoAny = Assert<IsAny<typeof booking> extends false ? true : false>;
@@ -106,14 +111,21 @@ export const serializableStepArgsAcceptanceWorkflow = defineWorkflow({
     await ctx.steps.bookSerializableFlight({
       destination: "Paris",
       passengerId: "p-123",
-      // @ts-expect-error call sites accept encoded input, not arbitrary decoded-only values
+      // @ts-expect-error call sites accept decoded Date, not raw wire ISO strings
+      requestedAt: "2027-01-01T00:00:00.000Z",
+    });
+
+    await ctx.steps.bookSerializableFlight({
+      destination: "Paris",
+      passengerId: "p-123",
+      // @ts-expect-error call sites reject arbitrary objects
       requestedAt: { not: "serializable" },
     });
 
-    // @ts-expect-error missing required serialized step arg
+    // @ts-expect-error missing required step arg
     await ctx.steps.bookSerializableFlight({
       destination: "Paris",
-      requestedAt: "2027-01-01T00:00:00.000Z",
+      requestedAt: new Date("2027-01-01T00:00:00.000Z"),
     });
 
     return booking;
@@ -134,13 +146,29 @@ type _DefinitionStoresArgsSchema = Assert<
 >;
 
 // =============================================================================
-// NON-JSON SCHEMA OUTPUTS REJECTED (#21b)
+// NON-JSON WIRE SCHEMAS REJECTED, CODECS ACCEPTED
 // =============================================================================
 
 defineStep({
   name: "bigintArgsRejected",
-  // @ts-expect-error bigint output is not JSON-serializable
+  // @ts-expect-error plain z.bigint() is not JSON-serializable on the wire
   args: z.object({ id: z.bigint() }),
+  result: z.void(),
+  async execute() {},
+});
+
+defineStep({
+  name: "coerceDateArgsRejected",
+  // @ts-expect-error z.coerce.date() has unknown wire input; use z.codec()
+  args: z.object({ at: z.coerce.date() }),
+  result: z.void(),
+  async execute() {},
+});
+
+defineStep({
+  name: "plainDateArgsRejected",
+  // @ts-expect-error plain z.date() is not JSON-serializable on the wire
+  args: z.object({ at: z.date() }),
   result: z.void(),
   async execute() {},
 });
@@ -148,7 +176,7 @@ defineStep({
 defineStep({
   name: "mapResultRejected",
   args: z.undefined(),
-  // @ts-expect-error Map output is not JSON-serializable
+  // @ts-expect-error plain z.map() is not JSON-serializable on the wire
   result: z.map(z.string(), z.string()),
   async execute() {
     return new Map();
@@ -157,9 +185,31 @@ defineStep({
 
 defineWorkflow({
   name: "setArgsWorkflowRejected",
-  // @ts-expect-error Set output is not JSON-serializable
+  // @ts-expect-error plain z.set() is not JSON-serializable on the wire
   args: z.set(z.string()),
   metadata: z.undefined(),
   result: z.void(),
   async execute() {},
 });
+
+// Bidirectional codecs for bigint and Set ARE accepted because their wire side is JSON.
+const bigintCodec = z.codec(z.string(), z.bigint(), {
+  decode: (s) => BigInt(s),
+  encode: (n) => n.toString(),
+});
+
+const stringSetCodec = z.codec(z.array(z.string()), z.set(z.string()), {
+  decode: (arr) => new Set(arr),
+  encode: (set) => [...set],
+});
+
+const _codecStepAccepted = defineStep({
+  name: "codecStepAccepted",
+  args: z.object({ id: bigintCodec }),
+  result: stringSetCodec,
+  async execute(ctx) {
+    type _ArgIsBigint = Assert<IsEqual<typeof ctx.args, { id: bigint }>>;
+    return new Set([ctx.args.id.toString()]);
+  },
+});
+void _codecStepAccepted;
