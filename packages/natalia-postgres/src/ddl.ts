@@ -1,7 +1,11 @@
 import type { RetentionValue } from "natalia";
 import type { StorageSchemaCatalog } from "natalia/driver";
 import { quotePgIdentifier, type TableNaming } from "./table-names";
-import { WORKERS_LOCK_KEY_SEQUENCE, WORKERS_TABLE } from "./workers";
+import {
+  WORKER_ALIVE_FUNCTION,
+  WORKERS_LOCK_KEY_SEQUENCE,
+  WORKERS_TABLE,
+} from "./workers";
 import type { SqlExecutor } from "./sql-transport";
 
 export function qualifiedTable(schemaName: string, tableName: string): string {
@@ -24,14 +28,20 @@ export async function detectTimescaleDb(exec: SqlExecutor): Promise<boolean> {
  * the schema's worker namespace, while it lives; one whose lock is free is gone, and is reaped.
  */
 function buildWorkersDdl(schemaName: string): string {
+  const workers = qualifiedTable(schemaName, WORKERS_TABLE);
+  const workerAlive = qualifiedTable(schemaName, WORKER_ALIVE_FUNCTION);
+  const bodySql = `SELECT EXISTS (SELECT 1 FROM ${workers} w WHERE w.id = $1)`;
+  const quotedBody = `'${bodySql.replaceAll("'", "''")}'`;
   return `
 CREATE SEQUENCE IF NOT EXISTS ${qualifiedTable(schemaName, WORKERS_LOCK_KEY_SEQUENCE)}
   AS integer MINVALUE 1 CYCLE;
-CREATE TABLE IF NOT EXISTS ${qualifiedTable(schemaName, WORKERS_TABLE)} (
+CREATE TABLE IF NOT EXISTS ${workers} (
   id             TEXT PRIMARY KEY,
   lock_key       INTEGER NOT NULL UNIQUE,
   registered_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE OR REPLACE FUNCTION ${workerAlive}(TEXT)
+RETURNS BOOLEAN LANGUAGE sql VOLATILE AS ${quotedBody};
 `;
 }
 

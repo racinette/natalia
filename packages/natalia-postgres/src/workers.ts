@@ -7,6 +7,7 @@ import { quotePgIdentifier } from "./table-names";
 
 export const WORKERS_TABLE = "natalia_workers";
 export const WORKERS_LOCK_KEY_SEQUENCE = "natalia_workers_lock_key_seq";
+export const WORKER_ALIVE_FUNCTION = "natalia_worker_alive";
 
 /**
  * The advisory lock namespace of the worker registrations in `schemaName`.
@@ -28,22 +29,40 @@ function qualified<TRaw>(ctx: BackendContext<TRaw>, name: string): string {
 
 /**
  * Whether the worker in `ownerColumn` is registered: what it claimed is still
- * its own. A registered worker that is gone holds its work until it is
- * reaped.
+ * its own. A registered worker that is gone holds its work until it is reaped.
+ *
+ * Uses the schema's `VOLATILE` liveness function so `FOR UPDATE` lock checks
+ * read `natalia_workers` under a fresh `READ COMMITTED` snapshot rather than
+ * missing a worker that registered after the outer statement began.
  */
 export function heldByWorker<TRaw>(
   ctx: BackendContext<TRaw>,
   ownerColumn: string,
 ): RawBuilder<boolean> {
-  return sql<boolean>`exists (select 1 from ${sql.raw(qualified(ctx, WORKERS_TABLE))} w where w.id = ${sql.ref(ownerColumn)})`;
+  const owner = sql.ref(ownerColumn);
+  const workerAlive = sql.raw(qualified(ctx, WORKER_ALIVE_FUNCTION));
+  return sql<boolean>`(case when ${owner} is null then false else ${workerAlive}(${owner}) end)`;
 }
 
-/** The negation of `heldByWorker`: no registered worker holds the row. */
+/**
+ * The negation of `heldByWorker`: no registered worker holds the row.
+ *
+ * Evaluates a `CASE` against an `InitPlan` worker array plus the `VOLATILE`
+ * liveness function instead of a `NOT EXISTS` subquery so PostgreSQL cannot
+ * pull `natalia_workers` into an anti-join whose `NULL` rowmark defeats
+ * `EvalPlanQual` rechecks under concurrent `FOR UPDATE SKIP LOCKED` claims or
+ * `DELETE` expirations. The `VOLATILE` fallback also sees workers registered
+ * after the statement's initial snapshot without running on `NULL` or
+ * already-known live owners.
+ */
 export function freeOfWorkers<TRaw>(
   ctx: BackendContext<TRaw>,
   ownerColumn: string,
 ): RawBuilder<boolean> {
-  return sql<boolean>`not ${heldByWorker(ctx, ownerColumn)}`;
+  const owner = sql.ref(ownerColumn);
+  const workers = sql.raw(qualified(ctx, WORKERS_TABLE));
+  const workerAlive = sql.raw(qualified(ctx, WORKER_ALIVE_FUNCTION));
+  return sql<boolean>`(case when ${owner} is null then true when ${owner} = any(array(select w.id from ${workers} w)) then false else not ${workerAlive}(${owner}) end)`;
 }
 
 /**

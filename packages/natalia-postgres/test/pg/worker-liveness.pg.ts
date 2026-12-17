@@ -4,7 +4,8 @@ import { createServer, connect, type Server, type Socket } from "node:net";
 import { describe, it } from "node:test";
 import { Pool } from "pg";
 import { z } from "zod";
-import { WorkflowEngine, defineStep, defineWorkflow } from "natalia";
+import { WorkflowEngine, defineQueue, defineStep, defineWorkflow } from "natalia";
+import { getStorageBackend } from "natalia/driver";
 import { createPostgresDriver } from "../../src";
 import { workerLockNamespace } from "../../src/workers";
 
@@ -214,6 +215,177 @@ describe("Worker liveness on PostgreSQL", () => {
       await proxy.close();
       await Promise.allSettled([engineA.shutdown(), engineB.shutdown()]);
       await Promise.allSettled([driverA.close(), driverB.close()]);
+      await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+      await adminPool.end();
+    }
+  });
+
+  it("competing engines draining a queue deliver every message once without stealing live leases", async () => {
+    const schemaName = uniqueSchema("q_race");
+    const adminPool = new Pool({ connectionString: CONNECTION_STRING });
+    const queue = defineQueue({
+      name: "race_q",
+      message: z.object({ i: z.number() }),
+      defaultTtl: 60,
+    });
+    const enqWorkflow = defineWorkflow({
+      name: "race_enq",
+      args: z.object({ id: z.string(), count: z.number() }),
+      metadata: z.undefined(),
+      result: z.number(),
+      identity: {
+        schema: z.object({ id: z.string() }),
+        deriveIdentity: ({ args }) => ({ id: args.id }),
+        deriveIdempotencyKey: ({ id }) => `race-enq:${id}`,
+      },
+      queues: { q: queue },
+      async execute(ctx) {
+        for (let i = 0; i < ctx.args.count; i++) ctx.queues.q.enqueue({ i });
+        return ctx.args.count;
+      },
+    });
+
+    const drivers = Array.from({ length: 4 }, () =>
+      createPostgresDriver({ connection: CONNECTION_STRING, schemaName }),
+    );
+    const engines = drivers.map(
+      (driver) =>
+        new WorkflowEngine({
+          driver,
+          workflows: { enq: enqWorkflow },
+          gcIntervalSeconds: null,
+        }),
+    );
+
+    try {
+      await Promise.all(engines.map((engine) => engine.start()));
+      await Promise.all(
+        Array.from({ length: 10 }, (_, i) =>
+          engines[0]!.workflows.enq.execute(
+            { id: String(i), count: 20 },
+            { metadata: undefined, signal: AbortSignal.timeout(15_000) },
+          ),
+        ),
+      );
+
+      let handled = 0;
+      const unregisters = engines.map((engine) =>
+        engine.queues.race_q.registerHandler(
+          async () => {
+            handled += 1;
+          },
+          { maxConcurrent: 10 },
+        ),
+      );
+      try {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          const res = await adminPool.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."queue_race_q_archive"`,
+          );
+          if ((res.rows[0]?.cnt ?? 0) >= 200) break;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+      } finally {
+        for (const unreg of unregisters) unreg();
+      }
+
+      const arch = await adminPool.query<{ cnt: number; max_att: number }>(
+        `SELECT COUNT(*)::int AS cnt, COALESCE(MAX(attempt_count), 0)::int AS max_att
+         FROM "${schemaName}"."queue_race_q_archive"`,
+      );
+      const lostAttempts = await adminPool.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt
+         FROM "${schemaName}"."queue_race_q_attempts_archive"
+         WHERE interruption = 'worker_lost'`,
+      );
+      assert.equal(arch.rows[0]?.cnt, 200);
+      assert.equal(arch.rows[0]?.max_att, 1);
+      assert.equal(handled, 200);
+      assert.equal(lostAttempts.rows[0]?.cnt, 0);
+    } finally {
+      await Promise.allSettled(engines.map((engine) => engine.shutdown()));
+      await Promise.allSettled(drivers.map((driver) => driver.close()));
+      await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+      await adminPool.end();
+    }
+  });
+
+  it("concurrent expiration does not dead-letter a message just claimed by a newly registered worker", async () => {
+    const schemaName = uniqueSchema("epq_exp");
+    const adminPool = new Pool({ connectionString: CONNECTION_STRING });
+    const queue = defineQueue({
+      name: "epq_q",
+      message: z.object({ n: z.number() }),
+      defaultTtl: 60,
+    });
+    const enqWorkflow = defineWorkflow({
+      name: "epq_enq",
+      args: z.object({ id: z.string() }),
+      metadata: z.undefined(),
+      result: z.undefined(),
+      identity: {
+        schema: z.object({ id: z.string() }),
+        deriveIdentity: ({ args }) => ({ id: args.id }),
+        deriveIdempotencyKey: ({ id }) => `epq:${id}`,
+      },
+      queues: { q: queue },
+      async execute(ctx) {
+        ctx.queues.q.enqueue({ n: 1 });
+        return undefined;
+      },
+    });
+
+    const driver = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const engine = new WorkflowEngine({
+      driver,
+      workflows: { enq: enqWorkflow },
+      gcIntervalSeconds: null,
+    });
+    const backend = getStorageBackend(driver);
+
+    try {
+      await engine.start();
+      await adminPool.query(
+        `INSERT INTO "${schemaName}"."queue_epq_q_live"
+           (id, payload, priority, attempt_count, cycle_attempts, eligible_at, expires_at)
+         VALUES ('msg-1', '{"n":1}'::jsonb, 0, 0, 0, NOW() - INTERVAL '5 seconds', NOW() - INTERVAL '1 second')`,
+      );
+
+      // Hold a row lock on msg-1 so expireOverdueQueueMessages blocks on it
+      // under a snapshot taken BEFORE worker-new exists, then register
+      // worker-new, lease msg-1 to it, and commit to force EvalPlanQual.
+      const blocker = await adminPool.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query(
+          `UPDATE "${schemaName}"."queue_epq_q_live" SET attempt_count = 1 WHERE id = 'msg-1'`,
+        );
+
+        const expirePromise = backend.expireOverdueQueueMessages("epq_q");
+        await new Promise((resolve) => setTimeout(resolve, 40));
+
+        await blocker.query(
+          `INSERT INTO "${schemaName}"."natalia_workers" (id, lock_key) VALUES ('worker-new', 99999)`,
+        );
+        await blocker.query(
+          `UPDATE "${schemaName}"."queue_epq_q_live" SET lease_owner = 'worker-new' WHERE id = 'msg-1'`,
+        );
+        await blocker.query("COMMIT");
+
+        const expired = await expirePromise;
+        assert.equal(expired, 0);
+      } finally {
+        blocker.release();
+      }
+
+      const live = await adminPool.query<{ id: string; lease_owner: string | null }>(
+        `SELECT id, lease_owner FROM "${schemaName}"."queue_epq_q_live" WHERE id = 'msg-1'`,
+      );
+      assert.deepEqual(live.rows, [{ id: "msg-1", lease_owner: "worker-new" }]);
+    } finally {
+      await engine.shutdown();
+      await driver.close();
       await adminPool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
       await adminPool.end();
     }
