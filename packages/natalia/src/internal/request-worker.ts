@@ -21,10 +21,11 @@ import {
 } from "./declared-errors";
 import {
   createEventMailbox,
+  createWakeSignal,
   DEFAULT_FALLBACK_INTERVAL_MS,
   dueTargetMonotonicMs,
   remainingDelayMs,
-  type EventMailbox,
+  type WakeSignal,
 } from "./event-loop";
 import { validateStandardSchema } from "./standard-schema";
 import type {
@@ -247,7 +248,7 @@ export interface RunningRequestWorker {
 /** A request or compensation currently executing on this worker. */
 interface ActiveClaim {
   readonly externalAbort: AbortController;
-  readonly inbox: EventMailbox<void>;
+  readonly abortWake: WakeSignal;
   promise: Promise<void>;
 }
 
@@ -307,27 +308,21 @@ export function startRequestHandlerWorker<TRaw>(params: {
     apply: () => Promise<boolean>,
     release: () => Promise<void>,
   ): Promise<void> => {
-    const onStopOrLost = () => claim.inbox.close();
-    stopAbort.signal.addEventListener("abort", onStopOrLost, { once: true });
-    worker.lost.addEventListener("abort", onStopOrLost, { once: true });
-    try {
-      while (!stopAbort.signal.aborted && !worker.lost.aborted) {
-        claim.inbox.drainNow();
-        const held = await apply().catch(() => true);
-        if (!held) return;
-        const wait = await claim.inbox.wait({
-          delayMs: clock.isVirtual ? fallbackIntervalMs : null,
-          fallbackMs: fallbackIntervalMs,
-          clock,
-        });
-        if (wait.kind === "closed") break;
-      }
-      if (stopAbort.signal.aborted && !worker.lost.aborted) {
-        await release();
-      }
-    } finally {
-      stopAbort.signal.removeEventListener("abort", onStopOrLost);
-      worker.lost.removeEventListener("abort", onStopOrLost);
+    const stopSignal = AbortSignal.any([stopAbort.signal, worker.lost]);
+    while (!stopSignal.aborted) {
+      const beforeCheck = claim.abortWake.version;
+      const stillHeld = await apply().catch(() => true);
+      if (!stillHeld) return;
+      const wait = await claim.abortWake.waitSince(beforeCheck, {
+        delayMs: clock.isVirtual ? fallbackIntervalMs : null,
+        fallbackMs: fallbackIntervalMs,
+        clock,
+        signal: stopSignal,
+      });
+      if (wait === "aborted" || wait === "closed") break;
+    }
+    if (stopAbort.signal.aborted && !worker.lost.aborted) {
+      await release();
     }
   };
 
@@ -659,13 +654,13 @@ export function startRequestHandlerWorker<TRaw>(params: {
           case "forward_abort": {
             const claim = activeForward.get(ev.id);
             claim?.externalAbort.abort();
-            claim?.inbox.push(undefined);
+            claim?.abortWake.notify();
             break;
           }
           case "comp_abort": {
             const claim = activeComp.get(ev.id);
             claim?.externalAbort.abort();
-            claim?.inbox.push(undefined);
+            claim?.abortWake.notify();
             break;
           }
           case "forward_done":
@@ -754,14 +749,14 @@ export function startRequestHandlerWorker<TRaw>(params: {
               }
               const claim: ActiveClaim = {
                 externalAbort: new AbortController(),
-                inbox: createEventMailbox<void>(),
+                abortWake: createWakeSignal(),
                 promise: Promise.resolve(),
               };
               activeForward.set(task.id, claim);
               claim.promise = executeForwardTask(task, claim, worker)
                 .catch(() => undefined)
                 .finally(() => {
-                  claim.inbox.close();
+                  claim.abortWake.close();
                   mailbox.push({ kind: "forward_done", id: task.id });
                 });
             }
@@ -791,14 +786,14 @@ export function startRequestHandlerWorker<TRaw>(params: {
               }
               const claim: ActiveClaim = {
                 externalAbort: new AbortController(),
-                inbox: createEventMailbox<void>(),
+                abortWake: createWakeSignal(),
                 promise: Promise.resolve(),
               };
               activeComp.set(task.id, claim);
               claim.promise = executeCompTask(task, claim, worker)
                 .catch(() => undefined)
                 .finally(() => {
-                  claim.inbox.close();
+                  claim.abortWake.close();
                   mailbox.push({ kind: "comp_done", id: task.id });
                 });
             }
@@ -823,7 +818,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         await unlisten().catch(() => undefined);
       }
       for (const claim of [...activeForward.values(), ...activeComp.values()]) {
-        claim.inbox.close();
+        claim.abortWake.close();
       }
       await Promise.allSettled([
         ...[...activeForward.values()].map((c) => c.promise),

@@ -63,6 +63,161 @@ export interface EventMailbox<TEvent> {
   close(): void;
 }
 
+/** Outcome returned by `WakeSignal.waitSince()`. */
+export type WakeWaitResult =
+  | "notified"
+  | "due"
+  | "fallback"
+  | "aborted"
+  | "closed";
+
+export interface WakeWaitOptions extends MailboxWaitOptions {
+  /** Abort the wait early and resolve `"aborted"`. */
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Versioned coalescing wakeup signal for "check storage, then wait for a
+ * notification or timer" loops.
+ *
+ * Capture `const beforeCheck = wake.version` before querying storage and pass
+ * it to `await wake.waitSince(beforeCheck, ...)`. Any `notify()` arriving
+ * while the query is in flight advances `version`, causing `waitSince()` to
+ * return `"notified"` immediately with no lost-wakeup race.
+ */
+export interface WakeSignal {
+  /** Monotonically increasing count of `notify()` calls. */
+  readonly version: number;
+  readonly closed: boolean;
+  /** Advance `version` and wake all pending `waitSince()` callers. */
+  notify(): void;
+  /**
+   * Wait until `version > sinceVersion`, `signal` aborts, the signal closes,
+   * `until`/`delayMs` elapses on `clock`, or `fallbackMs` elapses.
+   */
+  waitSince(
+    sinceVersion: number,
+    options: WakeWaitOptions,
+  ): Promise<WakeWaitResult>;
+  /** Close the signal permanently, waking any waiters with `"closed"`. */
+  close(): void;
+}
+
+function computeEffectiveDelayMs(options: MailboxWaitOptions): number | null {
+  const { clock } = options;
+  const until = options.until ?? null;
+  const explicitDelayMs = options.delayMs ?? null;
+
+  let effectiveDelayMs: number | null = null;
+  if (until !== null) {
+    effectiveDelayMs = Math.max(0, until.getTime() - clock.now());
+  }
+  if (explicitDelayMs !== null) {
+    const clamped = Math.max(0, explicitDelayMs);
+    effectiveDelayMs =
+      effectiveDelayMs === null
+        ? clamped
+        : Math.min(effectiveDelayMs, clamped);
+  }
+  return effectiveDelayMs;
+}
+
+/** Create a new versioned coalescing `WakeSignal`. */
+export function createWakeSignal(): WakeSignal {
+  let currentVersion = 0;
+  let isClosed = false;
+  const waiters = new Set<(reason: "notified" | "closed") => void>();
+
+  const flushWaiters = (reason: "notified" | "closed"): void => {
+    if (waiters.size === 0) return;
+    const pending = [...waiters];
+    waiters.clear();
+    for (const wake of pending) wake(reason);
+  };
+
+  return {
+    get version(): number {
+      return currentVersion;
+    },
+
+    get closed(): boolean {
+      return isClosed;
+    },
+
+    notify(): void {
+      if (isClosed) return;
+      currentVersion += 1;
+      flushWaiters("notified");
+    },
+
+    waitSince(
+      sinceVersion: number,
+      options: WakeWaitOptions,
+    ): Promise<WakeWaitResult> {
+      if (isClosed) return Promise.resolve("closed");
+      if (options.signal?.aborted) return Promise.resolve("aborted");
+      if (currentVersion > sinceVersion) return Promise.resolve("notified");
+
+      const { clock, signal } = options;
+      const fallbackMs = options.fallbackMs ?? 0;
+      const unref = options.unref ?? true;
+      const effectiveDelayMs = computeEffectiveDelayMs(options);
+
+      return new Promise<WakeWaitResult>((resolve) => {
+        let settled = false;
+        let dueTimer: ClockTimerHandle | null = null;
+        let fallbackTimer: ReturnType<typeof globalThis.setTimeout> | null =
+          null;
+
+        const finish = (result: WakeWaitResult) => {
+          if (settled) return;
+          settled = true;
+          waiters.delete(onWake);
+          signal?.removeEventListener("abort", onAbort);
+          dueTimer?.cancel();
+          dueTimer = null;
+          if (fallbackTimer !== null) {
+            globalThis.clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+          resolve(result);
+        };
+
+        const onWake = (reason: "notified" | "closed") => finish(reason);
+        const onAbort = () => finish("aborted");
+
+        waiters.add(onWake);
+        signal?.addEventListener("abort", onAbort, { once: true });
+
+        if (
+          effectiveDelayMs !== null &&
+          effectiveDelayMs <= MAX_TIMER_DELAY_MS
+        ) {
+          dueTimer = clock.setTimeout(
+            () => finish("due"),
+            effectiveDelayMs,
+          );
+          if (unref) dueTimer.unref();
+        }
+
+        if (!clock.isVirtual && fallbackMs > 0) {
+          fallbackTimer = globalThis.setTimeout(
+            () => finish("fallback"),
+            fallbackMs,
+          );
+          if (unref) fallbackTimer.unref();
+        }
+      });
+    },
+
+    close(): void {
+      if (isClosed) return;
+      isClosed = true;
+      flushWaiters("closed");
+    },
+  };
+}
+
 /** Create a new single-consumer procedural `EventMailbox`. */
 export function createEventMailbox<TEvent>(): EventMailbox<TEvent> {
   const buffer: TEvent[] = [];
@@ -99,22 +254,9 @@ export function createEventMailbox<TEvent>(): EventMailbox<TEvent> {
       }
 
       const { clock } = options;
-      const until = options.until ?? null;
-      const explicitDelayMs = options.delayMs ?? null;
       const fallbackMs = options.fallbackMs ?? 0;
       const unref = options.unref ?? true;
-
-      let effectiveDelayMs: number | null = null;
-      if (until !== null) {
-        effectiveDelayMs = Math.max(0, until.getTime() - clock.now());
-      }
-      if (explicitDelayMs !== null) {
-        const clamped = Math.max(0, explicitDelayMs);
-        effectiveDelayMs =
-          effectiveDelayMs === null
-            ? clamped
-            : Math.min(effectiveDelayMs, clamped);
-      }
+      const effectiveDelayMs = computeEffectiveDelayMs(options);
 
       return new Promise<MailboxWaitResult<TEvent>>((resolve) => {
         let settled = false;

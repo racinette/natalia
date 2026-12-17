@@ -1,5 +1,5 @@
 import type { StepCancellationReason } from "../../types";
-import { createEventMailbox } from "../event-loop";
+import { createWakeSignal } from "../event-loop";
 import { createStepAttemptsReadNamespace } from "../predicate-eval";
 import {
   deriveDeterministicCompId,
@@ -367,15 +367,12 @@ export function createCompensationRunners<TRaw>(
     }
 
     const waitStartedAtMs = clock.monotonicNow();
-    const wake = createEventMailbox<void>();
-    const onAbort = () => wake.close();
-    abortSignal.addEventListener("abort", onAbort, { once: true });
-
+    const wake = createWakeSignal();
     const unsub = await backend.subscribeRequestCompSettlement(
       entry.reqDef.name,
       (settledCompId) => {
         if (!settledCompId || settledCompId === initial.id) {
-          wake.push(undefined);
+          wake.notify();
         }
       },
     );
@@ -385,7 +382,7 @@ export function createCompensationRunners<TRaw>(
         if (abortSignal.aborted) {
           throw new WorkflowYieldSignal("fenced_or_aborted");
         }
-        wake.drainNow();
+        const beforeCheck = wake.version;
         const state = await backend.fetchRequestCompState(
           entry.reqDef.name,
           initial.id,
@@ -426,18 +423,17 @@ export function createCompensationRunners<TRaw>(
           });
         }
 
-        const wait = await wake.wait({
+        const wait = await wake.waitSince(beforeCheck, {
           fallbackMs: Math.max(20, fallbackIntervalMs),
           clock,
+          signal: abortSignal,
           unref: false,
         });
-        if (wait.kind === "closed" || abortSignal.aborted) {
+        if (wait === "aborted" || abortSignal.aborted) {
           throw new WorkflowYieldSignal("fenced_or_aborted");
         }
       }
     } finally {
-      abortSignal.removeEventListener("abort", onAbort);
-      wake.close();
       await unsub();
     }
   };

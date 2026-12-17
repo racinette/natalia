@@ -5,6 +5,7 @@ import { SYSTEM_CLOCK, VirtualClock } from "../src/internal/clock";
 import { compileDeclaredErrors } from "../src/internal/declared-errors";
 import {
   createEventMailbox,
+  createWakeSignal,
   dueTargetMonotonicMs,
   earliestDate,
   remainingDelayMs,
@@ -83,6 +84,55 @@ describe("EventMailbox", () => {
     const b = new Date(1000);
     assert.equal(earliestDate([null, a, b, null]), b);
     assert.equal(earliestDate([null, null]), null);
+  });
+});
+
+describe("WakeSignal", () => {
+  it("resolves immediately if notified after checkpoint and blocks only when version is unchanged", async () => {
+    const clock = new VirtualClock(1_000);
+    const wake = createWakeSignal();
+
+    const beforeCheck = wake.version;
+    wake.notify(); // arrived while an async check was in flight
+    assert.equal(
+      await wake.waitSince(beforeCheck, { delayMs: 5_000, clock }),
+      "notified",
+    );
+
+    // Next pass captures the updated version and sleeps until notified or due.
+    const nextCheck = wake.version;
+    const pending = wake.waitSince(nextCheck, { delayMs: 5_000, clock });
+    assert.equal(clock.nextTimerAtMs(), 6_000);
+    wake.notify();
+    assert.equal(await pending, "notified");
+    assert.equal(clock.pendingTimerCount(), 0);
+  });
+
+  it("wakes on AbortSignal, timer due, and close", async () => {
+    const clock = new VirtualClock(1_000);
+    const wake = createWakeSignal();
+
+    const ac = new AbortController();
+    const abortedWait = wake.waitSince(wake.version, {
+      delayMs: 5_000,
+      clock,
+      signal: ac.signal,
+    });
+    ac.abort();
+    assert.equal(await abortedWait, "aborted");
+    assert.equal(
+      await wake.waitSince(wake.version, { clock, signal: ac.signal }),
+      "aborted",
+    );
+
+    const dueWait = wake.waitSince(wake.version, { delayMs: 2_000, clock });
+    await clock.advanceTo(3_000);
+    assert.equal(await dueWait, "due");
+
+    const closeWait = wake.waitSince(wake.version, { clock });
+    wake.close();
+    assert.equal(await closeWait, "closed");
+    assert.equal(await wake.waitSince(0, { clock }), "closed");
   });
 });
 

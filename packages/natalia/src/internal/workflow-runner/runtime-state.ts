@@ -1,5 +1,5 @@
 import type { RequestCancellationReason } from "../../types";
-import { createEventMailbox } from "../event-loop";
+import { createWakeSignal } from "../event-loop";
 import {
   endStepAttemptRecord,
   type MutableStepAttempt,
@@ -389,13 +389,11 @@ export function createInstanceRuntime<TRaw>(
       const first = await backend.cancelRequest(requestName, requestId, reason);
       if (first.status !== "signalled") return first;
 
-      const settled = createEventMailbox<void>();
-      const onAbort = () => settled.close();
-      abortSignal.addEventListener("abort", onAbort, { once: true });
+      const wake = createWakeSignal();
       const unsub = await backend.subscribeRequestSettlement(
         requestName,
         (settledId) => {
-          if (!settledId || settledId === requestId) settled.push(undefined);
+          if (!settledId || settledId === requestId) wake.notify();
         },
       );
       try {
@@ -403,24 +401,23 @@ export function createInstanceRuntime<TRaw>(
           if (abortSignal.aborted) {
             throw new WorkflowYieldSignal("fenced_or_aborted");
           }
-          settled.drainNow();
+          const beforeCheck = wake.version;
           const outcome = await backend.cancelRequest(
             requestName,
             requestId,
             reason,
           );
           if (outcome.status !== "signalled") return outcome;
-          const wait = await settled.wait({
+          const wait = await wake.waitSince(beforeCheck, {
             fallbackMs: Math.max(20, fallbackIntervalMs),
             clock,
+            signal: abortSignal,
           });
-          if (wait.kind === "closed" || abortSignal.aborted) {
+          if (wait === "aborted" || abortSignal.aborted) {
             throw new WorkflowYieldSignal("fenced_or_aborted");
           }
         }
       } finally {
-        abortSignal.removeEventListener("abort", onAbort);
-        settled.close();
         await unsub();
       }
     },
@@ -573,39 +570,29 @@ export function createInstanceRuntime<TRaw>(
       if (stopMs <= now) return;
       if (channelHub.seq(adapter.instanceId) !== seenNotifications) return;
 
-      const wake = createEventMailbox<"channel" | "abort" | "sigterm">();
-      const onAbort = () => wake.push("abort");
-      const onSigterm = () => wake.push("sigterm");
-      combinedSignal.addEventListener("abort", onAbort, { once: true });
-      sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
+      const stopSignal = sigtermSignal
+        ? AbortSignal.any([combinedSignal, sigtermSignal])
+        : combinedSignal;
+      const wake = createWakeSignal();
       const unsubHub = channelHub.listen(adapter.instanceId, () =>
-        wake.push("channel"),
+        wake.notify(),
       );
       try {
+        if (channelHub.seq(adapter.instanceId) !== seenNotifications) return;
+        await wake.waitSince(0, {
+          until: Number.isFinite(stopMs) ? new Date(stopMs) : null,
+          fallbackMs: Math.max(20, fallbackIntervalMs),
+          clock,
+          signal: stopSignal,
+        });
         if (combinedSignal.aborted) {
           throw new WorkflowYieldSignal("fenced_or_aborted");
         }
         if (sigtermSignal?.aborted) {
           throw new WorkflowSigtermSignal();
         }
-        const wait = await wake.wait({
-          until: Number.isFinite(stopMs) ? new Date(stopMs) : null,
-          fallbackMs: Math.max(20, fallbackIntervalMs),
-          clock,
-        });
-        if (wait.kind === "events") {
-          if (wait.events.includes("abort")) {
-            throw new WorkflowYieldSignal("fenced_or_aborted");
-          }
-          if (wait.events.includes("sigterm")) {
-            throw new WorkflowSigtermSignal();
-          }
-        }
       } finally {
-        combinedSignal.removeEventListener("abort", onAbort);
-        sigtermSignal?.removeEventListener("abort", onSigterm);
         unsubHub();
-        wake.close();
       }
     },
   };

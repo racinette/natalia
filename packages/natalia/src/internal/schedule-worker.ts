@@ -1,7 +1,7 @@
 import type { ScheduleTick, TimeBoundary } from "../types";
 import { getNextCronTick } from "./cron";
 import {
-  createEventMailbox,
+  createWakeSignal,
   DEFAULT_FALLBACK_INTERVAL_MS,
   dueTargetMonotonicMs,
   earliestNumber,
@@ -117,22 +117,22 @@ export function startScheduleDispatcher<TRaw>(params: {
     };
   }
 
-  const mailbox = createEventMailbox<"wake">();
+  const wake = createWakeSignal();
 
   const runLoop = async (): Promise<void> => {
     const unlisteners: (() => Promise<void>)[] = [];
 
     try {
       for (const schedMeta of runnableSchedules) {
-        if (mailbox.closed) return;
+        if (wake.closed) return;
         const unlisten = await backend
-          .subscribeScheduleNotify(schedMeta.name, () => mailbox.push("wake"))
+          .subscribeScheduleNotify(schedMeta.name, () => wake.notify())
           .catch(() => null);
         if (unlisten) unlisteners.push(unlisten);
       }
 
-      while (!mailbox.closed) {
-        mailbox.drainNow();
+      while (!wake.closed) {
+        const beforePass = wake.version;
 
         let nextDueTargetMs: number | null = null;
         let catchupRemaining = false;
@@ -153,7 +153,7 @@ export function startScheduleDispatcher<TRaw>(params: {
           const beforeClaimDueMs = dueTargetMonotonicMs(dues, dueReadAt);
 
           for (const schedMeta of runnableSchedules) {
-            if (mailbox.closed) break;
+            if (wake.closed) break;
             const targetWfMeta = schemaCatalog.workflowsByName.get(
               schedMeta.workflowName,
             );
@@ -169,7 +169,7 @@ export function startScheduleDispatcher<TRaw>(params: {
               catchupRemaining = true;
             }
 
-            if (mailbox.closed) {
+            if (wake.closed) {
               await Promise.all(
                 claimed.map((task) =>
                   backend
@@ -182,7 +182,7 @@ export function startScheduleDispatcher<TRaw>(params: {
 
             await Promise.all(
               claimed.map(async (task) => {
-                if (mailbox.closed) {
+                if (wake.closed) {
                   await backend
                     .releaseScheduleLease(schedMeta.name, task.id, executorId)
                     .catch(() => undefined);
@@ -260,7 +260,7 @@ export function startScheduleDispatcher<TRaw>(params: {
             );
           }
 
-          if (mailbox.closed) break;
+          if (wake.closed) break;
           if (catchupRemaining) continue;
 
           // Completing a tick wrote the schedule's next one: read again for it.
@@ -279,19 +279,19 @@ export function startScheduleDispatcher<TRaw>(params: {
             nextDueTargetMs = beforeClaimDueMs;
           }
         } catch (err) {
-          if (!mailbox.closed) {
+          if (!wake.closed) {
             logger?.error("Schedule dispatcher pump failed", { error: err });
           }
         }
 
-        if (mailbox.closed) break;
+        if (wake.closed) break;
 
-        const wait = await mailbox.wait({
+        const wait = await wake.waitSince(beforePass, {
           delayMs: remainingDelayMs(nextDueTargetMs, clock),
           fallbackMs,
           clock,
         });
-        if (wait.kind === "closed") break;
+        if (wait === "closed") break;
       }
     } finally {
       for (const unlisten of unlisteners) {
@@ -303,9 +303,9 @@ export function startScheduleDispatcher<TRaw>(params: {
   const loopPromise = runLoop();
 
   return {
-    triggerPump: () => mailbox.push("wake"),
+    triggerPump: () => wake.notify(),
     stop: () => {
-      mailbox.close();
+      wake.close();
       return loopPromise;
     },
   };

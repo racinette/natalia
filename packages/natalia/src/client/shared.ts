@@ -13,7 +13,7 @@ import type { StandardSchemaV1 } from "../types/standard-schema";
 import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
 import type { RuntimeClock } from "../internal/clock";
 import { validateStandardSchema } from "../internal/standard-schema";
-import { createEventMailbox } from "../internal/event-loop";
+import { createWakeSignal } from "../internal/event-loop";
 import {
   resolveStartTiming,
   type BackendQuerySpec,
@@ -281,12 +281,10 @@ export async function runWatchLoop<TResult>(params: {
   assertAvailable();
   throwIfAborted(signal);
 
-  const wake = createEventMailbox<void>();
-  const onAbort = () => wake.close();
-  signal?.addEventListener("abort", onAbort, { once: true });
-
-  const unlisten = await subscribe(() => wake.push(undefined));
+  const wake = createWakeSignal();
+  const unlisten = await subscribe(() => wake.notify());
   try {
+    let beforeCheck = wake.version;
     let skipInitialCheck = false;
     if (onSubscribed) {
       const res = await onSubscribed();
@@ -296,29 +294,28 @@ export async function runWatchLoop<TResult>(params: {
       assertAvailable();
       throwIfAborted(signal);
 
-      const pending = wake.drainNow();
-      if (skipInitialCheck && pending.length === 0) {
+      if (skipInitialCheck && wake.version === beforeCheck) {
         skipInitialCheck = false;
       } else {
         skipInitialCheck = false;
+        beforeCheck = wake.version;
         const settled = await checkOnce();
         if (settled !== null) {
           return settled;
         }
       }
 
-      const wait = await wake.wait({
+      const wait = await wake.waitSince(beforeCheck, {
         fallbackMs: pollMs,
         clock,
+        signal,
         unref: false,
       });
-      if (wait.kind === "closed") {
+      if (wait === "aborted") {
         throwIfAborted(signal);
       }
     }
   } finally {
-    signal?.removeEventListener("abort", onAbort);
-    wake.close();
     await unlisten();
   }
 }
