@@ -1,3 +1,4 @@
+import { MS_PER_SECOND } from "../../internal/clock";
 import type {
   ChannelSendResult,
   HaltStatus,
@@ -354,7 +355,7 @@ export function createWorkflowContext(store: MemoryStore) {
         ? null
         : time instanceof Date
           ? new Date(time)
-          : new Date(now.getTime() + time.secondsFromNow * 1000);
+          : new Date(now.getTime() + time.secondsFromNow * MS_PER_SECOND);
     const scheduledAt = at(input.scheduledAt);
     const deadlineAt = at(input.deadlineAt);
     t.live.set(id, {

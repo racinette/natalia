@@ -4,6 +4,7 @@ import type {
   TicksOptions,
   TimeBoundary,
 } from "../../types";
+import { MS_PER_SECOND } from "../clock";
 import {
   getNextCronTick,
   parseCronExpression,
@@ -283,7 +284,7 @@ export function createTicksFactory<TRaw>(
       );
       const nextScheduledAt = getNextCronTick(parsed, timezone, scheduledAt);
       const secondsUntilNext =
-        (nextScheduledAt.getTime() - scheduledAt.getTime()) / 1000;
+        (nextScheduledAt.getTime() - scheduledAt.getTime()) / MS_PER_SECOND;
       const currentIndex = tickIndex++;
       cursorMs = scheduledAt.getTime();
 

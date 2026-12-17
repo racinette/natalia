@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import type { SqlExecutor, SqlTransport } from "./sql-transport";
 import { TableNaming, type TableNameOverrides } from "./table-names";
 
+const ENGINE_CHANNEL_HASH_LENGTH = 8;
+const SCHEMA_TAG_HASH_LENGTH = 6;
+
 export type RequestChannelPrefix =
   | "ntr"
   | "ntrs"
@@ -21,8 +24,8 @@ export class ChannelNames {
     private readonly naming: TableNaming,
   ) {
     const hash = createHash("sha256").update(schemaName).digest("hex");
-    this.engine = `nt_eng_${hash.slice(0, 8)}`;
-    this.schemaTag = hash.slice(0, 6);
+    this.engine = `nt_eng_${hash.slice(0, ENGINE_CHANNEL_HASH_LENGTH)}`;
+    this.schemaTag = hash.slice(0, SCHEMA_TAG_HASH_LENGTH);
   }
 
   workflowSettlement(definitionName: string): string {

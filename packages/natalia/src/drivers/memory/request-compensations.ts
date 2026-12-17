@@ -1,3 +1,4 @@
+import { MS_PER_SECOND } from "../../internal/clock";
 import {
   RETRY_LIMIT_ESCALATION,
   type ClaimedRequestCompTask,
@@ -446,7 +447,7 @@ export function createRequestCompOps(
       c.leaseOwner = null;
       c.eligibleAt =
         input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
-          ? now + input.retryAfterSeconds * 1000
+          ? now + input.retryAfterSeconds * MS_PER_SECOND
           : now;
       if (manual) {
         c.manualAt ??= now;

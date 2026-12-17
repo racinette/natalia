@@ -35,6 +35,9 @@ import type {
 } from "./harness-types";
 import { PASSTHROUGH_SCHEMA, type MaybePromise } from "./shared";
 
+const IDLE_STABLE_TICKS = 3;
+const DEFAULT_MAX_AUTO_ADVANCES = 10_000;
+
 export type {
   CallSpy,
   ChildWorkflowMock,
@@ -644,7 +647,7 @@ export async function launchRun<W>(
   const waitUntilIdle = async (): Promise<void> => {
     let stable = 0;
     let last = store.activityCount();
-    while (stable < 3) {
+    while (stable < IDLE_STABLE_TICKS) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       const current = store.activityCount();
       if (control.inFlight === 0 && current === last) {
@@ -710,7 +713,7 @@ export async function launchRun<W>(
   outcome.catch(() => undefined);
 
   if (mode === "auto") {
-    const maxAdvances = options.clock?.maxAutoAdvances ?? 10_000;
+    const maxAdvances = options.clock?.maxAutoAdvances ?? DEFAULT_MAX_AUTO_ADVANCES;
     void (async () => {
       for (let advances = 0; ; advances++) {
         await waitUntilIdle();

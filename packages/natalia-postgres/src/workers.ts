@@ -9,6 +9,12 @@ export const WORKERS_TABLE = "natalia_workers";
 export const WORKERS_LOCK_KEY_SEQUENCE = "natalia_workers_lock_key_seq";
 export const WORKER_ALIVE_FUNCTION = "natalia_worker_alive";
 
+const WORKER_LOCK_NAMESPACE_MASK = 0x3fffffff;
+const WORKER_LOCK_NAMESPACE_BASE = 0x40000000;
+
+/** How many fresh lock keys to try before giving up on registering. */
+const REGISTER_ATTEMPTS = 10;
+
 /**
  * The advisory lock namespace of the worker registrations in `schemaName`.
  * Lock keys come from a sequence of the schema, while advisory locks are
@@ -17,11 +23,8 @@ export const WORKER_ALIVE_FUNCTION = "natalia_worker_alive";
  */
 export function workerLockNamespace(schemaName: string): number {
   const digest = createHash("sha256").update(`natalia:workers:${schemaName}`).digest();
-  return (digest.readUInt32BE(0) & 0x3fffffff) | 0x40000000;
+  return (digest.readUInt32BE(0) & WORKER_LOCK_NAMESPACE_MASK) | WORKER_LOCK_NAMESPACE_BASE;
 }
-
-/** How many fresh lock keys to try before giving up on registering. */
-const REGISTER_ATTEMPTS = 10;
 
 function qualified<TRaw>(ctx: BackendContext<TRaw>, name: string): string {
   return `${quotePgIdentifier(ctx.schemaName)}.${quotePgIdentifier(name)}`;

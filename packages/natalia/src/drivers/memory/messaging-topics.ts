@@ -1,3 +1,4 @@
+import { MS_PER_SECOND } from "../../internal/clock";
 import { evaluatePredicateInMemory } from "../../internal/predicate-eval";
 import {
   RETRY_LIMIT_ERROR,
@@ -576,7 +577,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         attemptsSoFar >= 1 &&
         ((maxAttempts !== null && attemptsSoFar >= maxAttempts) ||
           (totalTimeoutSeconds !== null &&
-            now - firstStartedAt >= totalTimeoutSeconds * 1000));
+            now - firstStartedAt >= totalTimeoutSeconds * MS_PER_SECOND));
       if (exhausted) {
         applyTopicDisposition(
           consumer,
@@ -812,7 +813,7 @@ export function sweepExpiredTopicRows(
   for (const topic of catalog.topicsByName.values()) {
     if (typeof topic.retention !== "number" || topic.retention <= 0) continue;
     const t = topicTables(store, topic.name);
-    const cutoff = now - topic.retention * 1000;
+    const cutoff = now - topic.retention * MS_PER_SECOND;
     const { kept, removed } = removeBatch(
       t.records,
       (r) => r.createdAt < cutoff,

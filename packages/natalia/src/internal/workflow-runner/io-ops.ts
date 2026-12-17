@@ -1,6 +1,7 @@
 import type { TimeBoundary, WorkflowLogger } from "../../types";
 import { ExplicitError } from "../../types/results";
 import type { StandardSchemaV1 } from "../../types/standard-schema";
+import { MS_PER_SECOND } from "../clock";
 import { buildRngAccessors } from "../deterministic-rng";
 import {
   validateStandardSchema,
@@ -414,7 +415,8 @@ export function buildChannelsAccessors<TRaw>(
         if (
           effectiveEvictAfter !== undefined &&
           effectiveEvictAfter !== null &&
-          clock.monotonicNow() - waitStartedAtMs >= effectiveEvictAfter * 1000
+          clock.monotonicNow() - waitStartedAtMs >=
+            effectiveEvictAfter * MS_PER_SECOND
         ) {
           const parkWakeAt =
             deadlineMs !== null ? new Date(deadlineMs) : FAR_FUTURE_WAKE_AT;
@@ -475,13 +477,20 @@ export function buildChannelsAccessors<TRaw>(
           }
         }
 
-        const nextWaitCap =
+        const remainingEvictMs =
           effectiveEvictAfter !== undefined && effectiveEvictAfter !== null
-            ? Math.min(
-                deadlineMs ?? Number.POSITIVE_INFINITY,
-                waitStartedAtMs + effectiveEvictAfter * 1000,
+            ? Math.max(
+                0,
+                effectiveEvictAfter * MS_PER_SECOND -
+                  (clock.monotonicNow() - waitStartedAtMs),
               )
-            : deadlineMs;
+            : Number.POSITIVE_INFINITY;
+        const nextWaitCap = Number.isFinite(remainingEvictMs)
+          ? Math.min(
+              deadlineMs ?? Number.POSITIVE_INFINITY,
+              clock.now() + remainingEvictMs,
+            )
+          : deadlineMs;
         await runtime.waitForChannelOrTimeout(
           nextWaitCap === Number.POSITIVE_INFINITY ? null : nextWaitCap,
           seenNotifications,
@@ -590,7 +599,7 @@ export function buildChannelsAccessors<TRaw>(
           schema: chSchema,
           hasDeadline,
           deadline: hasDeadline ? (args[0] as TimeBoundary) : undefined,
-          defaultValue: args.length >= 2 ? args[1] : undefined,
+          defaultValue: args[1],
         };
         let standalonePromise: Promise<unknown> | null = null;
         return {

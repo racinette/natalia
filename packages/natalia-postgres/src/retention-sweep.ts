@@ -5,6 +5,8 @@ import { sweepFreedKeys } from "./idempotency-keys";
 import type { SqlExecutor } from "./sql-transport";
 import { quotePgIdentifier, type TableNaming } from "./table-names";
 
+const DEFAULT_RETENTION_BATCH_SIZE = 1_000;
+
 /**
  * Batched retention sweep: archive tables on standard PostgreSQL (TimescaleDB
  * drops their chunks instead), topic records everywhere, and
@@ -15,7 +17,7 @@ export async function sweepPostgresExpiredRows(
   schemaName: string,
   naming: TableNaming,
   catalog: StorageSchemaCatalog,
-  batchSize = 1000,
+  batchSize = DEFAULT_RETENTION_BATCH_SIZE,
 ): Promise<number> {
   const timescaleDbEnabled = await detectTimescaleDb(exec);
   let totalDeleted = 0;

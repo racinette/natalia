@@ -1,4 +1,5 @@
 import type { ScheduleTick, TimeBoundary } from "../types";
+import { MS_PER_SECOND } from "./clock";
 import { getNextCronTick } from "./cron";
 import {
   createWakeSignal,
@@ -17,6 +18,8 @@ import {
   type WorkflowStartRecordInput,
 } from "./storage-backend";
 import type { WorkerSession } from "./worker-session";
+
+const SCHEDULE_CLAIM_LIMIT = 10;
 
 async function buildTargetWorkflowStartInput(
   wfMeta: RegisteredWorkflowMeta,
@@ -141,7 +144,7 @@ export function startScheduleDispatcher<TRaw>(params: {
           await clock.ready();
           const executorId = (await session.acquire()).workerId;
           let anyTickCompleted = false;
-          const claimLimit = 10;
+          const claimLimit = SCHEDULE_CLAIM_LIMIT;
 
           // Read before claiming so ticks coming due during the claim are not missed.
           const dueReadAt = clock.monotonicNow();
@@ -213,7 +216,7 @@ export function startScheduleDispatcher<TRaw>(params: {
                   );
                   const secondsUntilNext =
                     (nextScheduledAt.getTime() - task.scheduledAt.getTime()) /
-                    1000;
+                    MS_PER_SECOND;
 
                   const tick: ScheduleTick = {
                     scheduledAt: task.scheduledAt,

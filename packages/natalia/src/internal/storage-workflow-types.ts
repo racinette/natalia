@@ -12,6 +12,7 @@ import type {
   WorkflowTerminationReason,
 } from "../types";
 import type { StandardSchemaV1 } from "../types/standard-schema";
+import { MS_PER_SECOND } from "./clock";
 
 // =============================================================================
 // SCHEMA CATALOG — extracted from registered workflows, schedules, and topics
@@ -181,7 +182,7 @@ export function resolveStartTiming(
   if (delay instanceof Date) {
     return {
       scheduledAt,
-      deadlineAt: new Date(delay.getTime() + deadline * 1000),
+      deadlineAt: new Date(delay.getTime() + deadline * MS_PER_SECOND),
     };
   }
   return {

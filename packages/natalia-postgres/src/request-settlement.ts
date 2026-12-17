@@ -4,10 +4,11 @@ import type {
   RequestEscalation,
   RequestStatus,
 } from "natalia";
-import type {
-  AttemptLimits,
-  RequestManualEscalationRecord,
-  RequestStateSnapshot,
+import {
+  MS_PER_SECOND,
+  type AttemptLimits,
+  type RequestManualEscalationRecord,
+  type RequestStateSnapshot,
 } from "natalia/driver";
 import { ATTEMPT_ROW_COLUMNS, attemptEndingColumns } from "./attempts";
 import { decodeSettledResult, toDate } from "./codec";
@@ -560,6 +561,6 @@ export function limitsReached(
     (limits.totalTimeoutSeconds !== null &&
       attemptCount >= 1 &&
       toDate(nowDate).getTime() - toDate(createdAt).getTime() >=
-        limits.totalTimeoutSeconds * 1000)
+        limits.totalTimeoutSeconds * MS_PER_SECOND)
   );
 }

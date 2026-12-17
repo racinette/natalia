@@ -1,3 +1,4 @@
+import { MS_PER_SECOND } from "../internal/clock";
 import { getNextCronTick } from "../internal/cron";
 import { validateStandardSchema } from "../internal/standard-schema";
 import type { StandardSchemaV1 } from "../types/standard-schema";
@@ -81,7 +82,7 @@ export async function evaluateSchedule<S extends { readonly name: string }>(
     const tick = {
       scheduledAt,
       nextScheduledAt,
-      secondsUntilNext: (nextScheduledAt.getTime() - scheduledAt.getTime()) / 1000,
+      secondsUntilNext: (nextScheduledAt.getTime() - scheduledAt.getTime()) / MS_PER_SECOND,
       index,
     };
     const start = def.start({ tick, params, metadata }) as {

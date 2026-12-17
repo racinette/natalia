@@ -40,6 +40,8 @@ export interface MemoryStorageDriver
   transaction<R>(fn: (tx: MemoryTransaction) => Promise<R>): Promise<R>;
 }
 
+const DEFAULT_GC_BATCH_SIZE = 1_000;
+
 const MEMORY_CAPABILITIES: SessionCapabilities = {
   atomic: true,
   isolated: true,
@@ -60,7 +62,7 @@ export function createMemoryBackend(
 
     async runGarbageCollection(
       catalog: StorageSchemaCatalog,
-      batchSize = 1000,
+      batchSize = DEFAULT_GC_BATCH_SIZE,
     ): Promise<number> {
       await store.enter();
       return (

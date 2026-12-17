@@ -1,6 +1,6 @@
 import type { JoinOptions, TimeBoundary } from "../../types";
 import type { StandardSchemaV1 } from "../../types/standard-schema";
-import type { ClockTimerHandle } from "../clock";
+import { MS_PER_SECOND, type ClockTimerHandle } from "../clock";
 import { validateStandardSchema } from "../standard-schema";
 import type { ScopeContextEnv } from "./runtime-state";
 import {
@@ -9,6 +9,8 @@ import {
   getChannelReceiveCallDesc,
   getEntryControl,
   isStandardSchema,
+  MIN_HEARTBEAT_POLL_MS,
+  MIN_WAIT_FALLBACK_MS,
   resolveTimeBoundaryMs,
   WorkflowSigtermSignal,
   WorkflowYieldSignal,
@@ -557,7 +559,8 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
             activeChannels.length > 0 &&
             effectiveEvictAfter !== undefined &&
             effectiveEvictAfter !== null &&
-            clock.monotonicNow() - waitStartedAtMs >= effectiveEvictAfter * 1000
+            clock.monotonicNow() - waitStartedAtMs >=
+              effectiveEvictAfter * MS_PER_SECOND
           ) {
             const earliestDeadline = activeChannels.reduce<number>(
               (min, b) =>
@@ -663,8 +666,8 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
           const pollWaitMs = clock.isVirtual
             ? Number.POSITIVE_INFINITY
             : activeChannels.length > 0
-              ? Math.max(20, fallbackIntervalMs)
-              : Math.max(250, fallbackIntervalMs);
+              ? Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs)
+              : Math.max(MIN_HEARTBEAT_POLL_MS, fallbackIntervalMs);
           const targetStopMs = Math.min(earliestDeadline, wfDeadlineMs);
           const deadlineWaitMs =
             targetStopMs === Number.POSITIVE_INFINITY

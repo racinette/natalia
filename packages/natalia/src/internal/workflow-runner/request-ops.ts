@@ -3,12 +3,14 @@ import type {
   RequestCancellationReason,
   TimeBoundary,
 } from "../../types";
+import { MS_PER_SECOND } from "../clock";
 import { createWakeSignal, earliestDate } from "../event-loop";
 import { deriveDeterministicRequestId, type SagaEntry } from "../saga-helpers";
 import { validateStandardSchema } from "../standard-schema";
 import type { ScopeContextEnv } from "./runtime-state";
 import {
   FAR_FUTURE_WAKE_AT,
+  MIN_WAIT_FALLBACK_MS,
   resolveTimeBoundaryMs,
   WorkflowSigtermSignal,
   WorkflowYieldSignal,
@@ -362,7 +364,8 @@ export function buildRequestsAccessors<TRaw>(
                   runtime.activeScopeDepth === 0 &&
                   effectiveEvictAfter !== undefined &&
                   effectiveEvictAfter !== null &&
-                  clock.monotonicNow() - waitStartedAtMs >= effectiveEvictAfter * 1000
+                  clock.monotonicNow() - waitStartedAtMs >=
+                    effectiveEvictAfter * MS_PER_SECOND
                 ) {
                   const parkWakeAt =
                     deadlineMs !== null
@@ -399,7 +402,7 @@ export function buildRequestsAccessors<TRaw>(
                 ]);
                 await settledWake.waitSince(beforeCheck, {
                   until: waitUntil,
-                  fallbackMs: Math.max(20, fallbackIntervalMs),
+                  fallbackMs: Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs),
                   clock,
                   signal: stopSignal,
                   unref: false,

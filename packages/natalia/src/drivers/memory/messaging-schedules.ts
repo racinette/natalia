@@ -1,3 +1,4 @@
+import { MS_PER_SECOND } from "../../internal/clock";
 import { getNextCronTick } from "../../internal/cron";
 import type {
   ScheduleCreateRecordInput,
@@ -415,7 +416,7 @@ export function sweepExpiredScheduleRows(
   for (const sched of catalog.schedulesByName.values()) {
     if (typeof sched.retention !== "number" || sched.retention <= 0) continue;
     const t = scheduleTables(store, sched.name);
-    const cutoff = now - sched.retention * 1000;
+    const cutoff = now - sched.retention * MS_PER_SECOND;
     const { kept, removed } = removeBatch(t.archive, (r) => r.finishedAt < cutoff, batchSize);
     t.archive = kept;
     total += removed.length;

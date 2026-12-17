@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Client, Pool, type ClientBase, type ClientConfig, type PoolConfig } from "pg";
+import { MS_PER_SECOND } from "natalia/driver";
 import {
   reportingMissingSchema,
   type SqlExecutor,
@@ -53,12 +54,25 @@ export interface PgTransportOptions {
   readonly clockSyncIntervalMs?: number;
 }
 
+/** Minimum allowed `livenessTimeoutMs`. */
+const MIN_LIVENESS_TIMEOUT_MS = 3_000;
+
+/** Fractions of `livenessTimeoutMs` for connection checks, heartbeats, and local fencing. */
+const LIVENESS_HEARTBEAT_DIVISOR = 3;
+const LIVENESS_FENCE_MARGIN_DIVISOR = 6;
+const HEARTBEAT_POLL_DIVISOR = 4;
+const MIN_HEARTBEAT_POLL_MS = 250;
+const MIN_CONNECTION_CHECK_INTERVAL_MS = MS_PER_SECOND;
+
 /** Backoff for reconnecting a lost connection that has listeners. */
 const RECONNECT_MIN_MS = 100;
 const RECONNECT_MAX_MS = 5_000;
+const RECONNECT_BACKOFF_MULTIPLIER = 2;
 
 /** The most operations committed together. */
 const MAX_BATCH = 64;
+const CONTENTION_BATCH_SHRINK_DIVISOR = 4;
+const SETTLE_BATCH_GROWTH_MULTIPLIER = 2;
 
 /** How often an operation that lost a lock conflict is tried again. */
 const MAX_CONTENTION_RETRIES = 5;
@@ -71,6 +85,7 @@ const MAX_CONNECTION_RETRIES = 3;
 
 /** How long to wait for a lost connection's last transaction to end. */
 const XACT_STATUS_WAIT_MS = 10_000;
+const XACT_STATUS_POLL_MS = 50;
 
 /** Maximum distinct SQL strings promoted to named prepared statements per scope. */
 const MAX_PREPARED_STATEMENTS = 256;
@@ -168,7 +183,10 @@ export class CommitOutcomeUnknownError extends Error {
  * unacknowledged data), and lock waits by `lockTimeoutMs`.
  */
 function sessionSettings(timeoutMs: number, lockTimeoutMs: number): string {
-  const checkMs = Math.max(1000, Math.floor(timeoutMs / 3));
+  const checkMs = Math.max(
+    MIN_CONNECTION_CHECK_INTERVAL_MS,
+    Math.floor(timeoutMs / LIVENESS_HEARTBEAT_DIVISOR),
+  );
   return [
     `SET idle_session_timeout = ${timeoutMs}`,
     `SET idle_in_transaction_session_timeout = ${timeoutMs}`,
@@ -267,12 +285,15 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
     return operatorPool;
   };
   const livenessTimeoutMs = options.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS;
-  if (!Number.isInteger(livenessTimeoutMs) || livenessTimeoutMs < 3000) {
-    throw new RangeError("livenessTimeoutMs must be an integer of at least 3000");
+  if (!Number.isInteger(livenessTimeoutMs) || livenessTimeoutMs < MIN_LIVENESS_TIMEOUT_MS) {
+    throw new RangeError(
+      `livenessTimeoutMs must be an integer of at least ${MIN_LIVENESS_TIMEOUT_MS}`,
+    );
   }
   const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-  const heartbeatMs = Math.floor(livenessTimeoutMs / 3);
-  const fenceAfterMs = livenessTimeoutMs - Math.floor(livenessTimeoutMs / 6);
+  const heartbeatMs = Math.floor(livenessTimeoutMs / LIVENESS_HEARTBEAT_DIVISOR);
+  const fenceAfterMs =
+    livenessTimeoutMs - Math.floor(livenessTimeoutMs / LIVENESS_FENCE_MARGIN_DIVISOR);
   const clockSyncIntervalMs =
     options.clockSyncIntervalMs ?? DEFAULT_CLOCK_SYNC_INTERVAL_MS;
   let lastClockSampleAt = Number.NEGATIVE_INFINITY;
@@ -331,7 +352,10 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       connect().catch(() => {
-        reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_MS);
+        reconnectDelayMs = Math.min(
+          reconnectDelayMs * RECONNECT_BACKOFF_MULTIPLIER,
+          RECONNECT_MAX_MS,
+        );
         scheduleReconnect();
       });
     }, reconnectDelayMs);
@@ -456,7 +480,7 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
         } else {
           enqueue(false, (c) => c.query("SELECT 1")).catch(() => undefined);
         }
-      }, Math.max(250, Math.floor(heartbeatMs / 4)));
+      }, Math.max(MIN_HEARTBEAT_POLL_MS, Math.floor(heartbeatMs / HEARTBEAT_POLL_DIVISOR)));
       heartbeat.unref();
       if (lostWhileListening) {
         lostWhileListening = false;
@@ -489,7 +513,10 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
       if (batch.length > 1) {
         // Shrink group-commit batches under lock contention to break multi-key
         // deadlock cycles across competing connections.
-        batchLimit = Math.max(1, Math.floor(batch.length / 4));
+        batchLimit = Math.max(
+          1,
+          Math.floor(batch.length / CONTENTION_BATCH_SHRINK_DIVISOR),
+        );
       }
     } else if (others.length > 0) {
       failed.alone = true;
@@ -503,7 +530,10 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
   /** Release each operation's result, once its batch has committed. */
   const settle = (batch: Operation[], values: unknown[]) => {
     if (batchLimit < MAX_BATCH) {
-      batchLimit = Math.min(MAX_BATCH, batchLimit * 2);
+      batchLimit = Math.min(
+        MAX_BATCH,
+        batchLimit * SETTLE_BATCH_GROWTH_MULTIPLIER,
+      );
     }
     batch.forEach((op, i) => op.resolve(values[i]));
   };
@@ -605,7 +635,7 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
       );
       const status = res.rows[0]?.status;
       if (status === "in progress" && performance.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise((resolve) => setTimeout(resolve, XACT_STATUS_POLL_MS));
         continue;
       }
       inDoubt.shift();

@@ -14,7 +14,7 @@ import {
   resolveSortOption,
 } from "../types/search-query";
 import { raceWithAttemptAbort } from "./attempt-abort";
-import type { ClockTimerHandle } from "./clock";
+import { MS_PER_SECOND, type ClockTimerHandle } from "./clock";
 import {
   compileDeclaredErrors,
   type DeclaredErrorRegistry,
@@ -35,6 +35,10 @@ import type {
   StorageBackend,
 } from "./storage-backend";
 import type { ActiveWorker, WorkerSession } from "./worker-session";
+
+const DEFAULT_MAX_CONCURRENT = 10;
+const DEFAULT_BACKOFF_RATE = 2;
+const DEFAULT_MAX_RETRY_INTERVAL_SECONDS = 300;
 
 function createRequestError(
   code: string,
@@ -87,8 +91,9 @@ function resolveRequestFailure(params: {
 } {
   const { err, registry, attemptNumber, totalElapsedMs, policy } = params;
   const intervalSeconds = policy.intervalSeconds ?? 1;
-  const backoffRate = policy.backoffRate ?? 2;
-  const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
+  const backoffRate = policy.backoffRate ?? DEFAULT_BACKOFF_RATE;
+  const maxIntervalSeconds =
+    policy.maxIntervalSeconds ?? DEFAULT_MAX_RETRY_INTERVAL_SECONDS;
   const maxAttempts = policy.maxAttempts ?? null;
   const totalTimeoutSeconds = policy.totalTimeoutSeconds;
 
@@ -102,7 +107,7 @@ function resolveRequestFailure(params: {
     maxAttempts !== null && attemptNumber >= maxAttempts;
   const exceededTotalTimeout =
     totalTimeoutSeconds !== undefined &&
-    totalElapsedMs >= totalTimeoutSeconds * 1000;
+    totalElapsedMs >= totalTimeoutSeconds * MS_PER_SECOND;
   const failure = {
     code: classified.code,
     type: classified.errorType,
@@ -273,9 +278,10 @@ export function startRequestHandlerWorker<TRaw>(params: {
 }): RunningRequestWorker {
   const { backend, requestMeta, forwardHandler, options, session } = params;
   const { clock } = backend;
-  const maxConcurrent = options?.maxConcurrent ?? 10;
+  const maxConcurrent = options?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
   const compHandler = options?.compensation?.handler;
-  const compMaxConcurrent = options?.compensation?.maxConcurrent ?? 10;
+  const compMaxConcurrent =
+    options?.compensation?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
   const fallbackIntervalMs =
     params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
 
@@ -422,7 +428,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         clock.setTimeout(() => {
           timedOutPerAttempt = true;
           localAbort.abort();
-        }, timeoutSeconds * 1000),
+        }, timeoutSeconds * MS_PER_SECOND),
       );
     }
     if (task.deadlineAt) {
@@ -534,7 +540,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         clock.setTimeout(() => {
           timedOutPerAttempt = true;
           localAbort.abort();
-        }, timeoutSeconds * 1000),
+        }, timeoutSeconds * MS_PER_SECOND),
       );
     }
 

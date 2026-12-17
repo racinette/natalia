@@ -1,4 +1,5 @@
 import type { WorkflowId } from "../../types";
+import { MS_PER_SECOND } from "../../internal/clock";
 import type {
   ClaimedWorkflowSnapshot,
   StorageBackend,
@@ -444,7 +445,7 @@ export function sweepExpiredWorkflowRows(
   for (const wf of catalog.workflowsByName.values()) {
     const retention = wf.retention;
     if (typeof retention !== "number" || retention <= 0) continue;
-    const cutoffMs = nowMs - retention * 1000;
+    const cutoffMs = nowMs - retention * MS_PER_SECOND;
     const t = workflowTables(store, wf.name);
 
     const takeExpired = <T extends { finishedAt: Date }>(

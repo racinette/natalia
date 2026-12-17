@@ -6,6 +6,7 @@ import type {
   TopLevelWorkflowDefinition,
 } from "./types";
 import { AbstractWorkflowClient } from "./client";
+import { MS_PER_SECOND } from "./internal/clock";
 import { EngineShutdownError } from "./internal/errors";
 import {
   createEventMailbox,
@@ -26,6 +27,10 @@ import {
 } from "./internal/storage-backend";
 import { whenLost } from "./internal/worker-session";
 import { runClaimedWorkflow } from "./internal/workflow-runner";
+
+const DEFAULT_GC_INTERVAL_SECONDS = 3_600;
+const DEFAULT_GC_BATCH_SIZE = 1_000;
+const DEFAULT_MAX_CONCURRENT_EXECUTIONS = 10;
 
 // =============================================================================
 // ENGINE CONFIGURATION
@@ -223,7 +228,7 @@ export class WorkflowEngine<
 
     const gcSecs =
       this.config.gcIntervalSeconds === undefined
-        ? 3600
+        ? DEFAULT_GC_INTERVAL_SECONDS
         : this.config.gcIntervalSeconds;
 
     const backend = tryGetStorageBackend(this.driver);
@@ -263,7 +268,7 @@ export class WorkflowEngine<
   /**
    * Manually trigger archive retention sweep.
    */
-  async runGarbageCollection(batchSize = 1000): Promise<number> {
+  async runGarbageCollection(batchSize = DEFAULT_GC_BATCH_SIZE): Promise<number> {
     this.assertNotShutdown();
     const backend = tryGetStorageBackend(this.driver);
     if (!backend) {
@@ -325,7 +330,8 @@ export class WorkflowEngine<
     unlistenWakeup: () => Promise<void>,
     gcIntervalSeconds: number | null,
   ): Promise<void> {
-    const maxConcurrent = this.config.maxConcurrentExecutions ?? 10;
+    const maxConcurrent =
+      this.config.maxConcurrentExecutions ?? DEFAULT_MAX_CONCURRENT_EXECUTIONS;
     const fallbackMs = this.fallbackIntervalMs();
     const { clock } = backend;
 
@@ -338,7 +344,10 @@ export class WorkflowEngine<
 
     const gcTimer =
       gcIntervalSeconds !== null
-        ? setInterval(() => mailbox.push({ kind: "gc" }), gcIntervalSeconds * 1000)
+        ? setInterval(
+            () => mailbox.push({ kind: "gc" }),
+            gcIntervalSeconds * MS_PER_SECOND,
+          )
         : null;
     gcTimer?.unref();
 
@@ -406,7 +415,7 @@ export class WorkflowEngine<
           case "gc":
             if (!gcInFlight && !this.isShutdown) {
               gcInFlight = backend
-                .runGarbageCollection(this.schemaCatalog, 1000)
+                .runGarbageCollection(this.schemaCatalog, DEFAULT_GC_BATCH_SIZE)
                 .then(() => undefined)
                 .catch((err) => {
                   this.config.logger?.error("Garbage collection failed", {

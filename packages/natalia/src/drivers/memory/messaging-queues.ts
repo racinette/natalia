@@ -1,3 +1,4 @@
+import { MS_PER_SECOND } from "../../internal/clock";
 import type {
   ClaimedQueueTask,
   StorageBackend,
@@ -180,16 +181,16 @@ function enqueueQueueMessage(store: MemoryStore, cmd: QueueEnqueueCommand): void
   if (cmd.eligibleAt) {
     eligibleAt = cmd.eligibleAt.getTime();
   } else if (cmd.delaySeconds !== null && cmd.delaySeconds > 0) {
-    eligibleAt = now + cmd.delaySeconds * 1000;
+    eligibleAt = now + cmd.delaySeconds * MS_PER_SECOND;
   }
 
   let expiresAt: number | null = null;
   let windowSecs: number | null = null;
   if (cmd.expiresAt) {
     expiresAt = cmd.expiresAt.getTime();
-    windowSecs = Math.max(0, (expiresAt - eligibleAt) / 1000);
+    windowSecs = Math.max(0, (expiresAt - eligibleAt) / MS_PER_SECOND);
   } else if (cmd.ttlSeconds !== null) {
-    expiresAt = eligibleAt + cmd.ttlSeconds * 1000;
+    expiresAt = eligibleAt + cmd.ttlSeconds * MS_PER_SECOND;
     windowSecs = cmd.ttlSeconds;
   }
 
@@ -455,7 +456,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       msg.leaseOwner = null;
       msg.eligibleAt =
         input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
-          ? now + input.retryAfterSeconds * 1000
+          ? now + input.retryAfterSeconds * MS_PER_SECOND
           : now;
       wakeAt(store, MEMORY_CHANNELS.queue(input.queueName), msg.id, msg.eligibleAt);
       return true;
@@ -476,14 +477,14 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         // Explicit override (an explicit `null` TTL means "never expires").
         if (spec.expiresAt) {
           expiresAt = spec.expiresAt.getTime();
-          windowSecs = Math.max(0, (expiresAt - now) / 1000);
+          windowSecs = Math.max(0, (expiresAt - now) / MS_PER_SECOND);
         } else if (spec.ttlSeconds !== null) {
-          expiresAt = now + spec.ttlSeconds * 1000;
+          expiresAt = now + spec.ttlSeconds * MS_PER_SECOND;
           windowSecs = spec.ttlSeconds;
         }
       } else if (dead.originalWindowSecs !== null) {
         // Preserve the original TTL window, restarted from now.
-        expiresAt = now + dead.originalWindowSecs * 1000;
+        expiresAt = now + dead.originalWindowSecs * MS_PER_SECOND;
         windowSecs = dead.originalWindowSecs;
       }
 
@@ -538,7 +539,7 @@ export function sweepExpiredQueueRows(
     const t = queueTables(store, q.name);
 
     if (typeof q.retention === "number" && q.retention > 0) {
-      const cutoff = now - q.retention * 1000;
+      const cutoff = now - q.retention * MS_PER_SECOND;
       const archive = removeBatch(t.archive, (r) => r.finishedAt < cutoff, batchSize);
       t.archive = archive.kept;
       const attempts = removeBatch(
@@ -551,7 +552,7 @@ export function sweepExpiredQueueRows(
     }
 
     if (typeof q.deadLetterRetention === "number" && q.deadLetterRetention > 0) {
-      const cutoff = now - q.deadLetterRetention * 1000;
+      const cutoff = now - q.deadLetterRetention * MS_PER_SECOND;
       const purged = new Set<string>();
       for (const dead of t.deadLetters.values()) {
         if (purged.size >= batchSize) break;

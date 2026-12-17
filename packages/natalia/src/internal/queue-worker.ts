@@ -4,7 +4,7 @@ import type {
 } from "../types";
 import { QueueHandlerDeclaredError } from "../types/results";
 import { raceWithAttemptAbort } from "./attempt-abort";
-import type { ClockTimerHandle } from "./clock";
+import { MS_PER_SECOND, type ClockTimerHandle } from "./clock";
 import { compileDeclaredErrors } from "./declared-errors";
 import {
   createEventMailbox,
@@ -19,6 +19,10 @@ import type {
   StorageBackend,
 } from "./storage-backend";
 import type { ActiveWorker, WorkerSession } from "./worker-session";
+
+const DEFAULT_MAX_CONCURRENT = 10;
+const DEFAULT_BACKOFF_RATE = 2;
+const DEFAULT_MAX_RETRY_INTERVAL_SECONDS = 300;
 
 export function buildQueueErrorFactories(
   queueName: string,
@@ -58,7 +62,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
 }): RunningQueueWorker {
   const { backend, queueMeta, handler, options, session } = params;
   const { clock } = backend;
-  const maxConcurrent = options.maxConcurrent ?? 10;
+  const maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
   const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
   const errorRegistry = compileDeclaredErrors(queueMeta.name, queueMeta.errors);
   const errorFactories = errorRegistry.buildFactories(
@@ -98,8 +102,9 @@ export function startQueueHandlerWorker<TRaw>(params: {
   ): Promise<void> => {
     const policy = options.retryPolicy ?? {};
     const intervalSeconds = policy.intervalSeconds ?? 1;
-    const backoffRate = policy.backoffRate ?? 2;
-    const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
+    const backoffRate = policy.backoffRate ?? DEFAULT_BACKOFF_RATE;
+    const maxIntervalSeconds =
+      policy.maxIntervalSeconds ?? DEFAULT_MAX_RETRY_INTERVAL_SECONDS;
     const maxAttempts = policy.maxAttempts ?? null;
     const timeoutSeconds = policy.timeoutSeconds;
 
@@ -119,7 +124,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
         clock.setTimeout(() => {
           timedOutPerAttempt = true;
           attemptAbort.abort();
-        }, timeoutSeconds * 1000),
+        }, timeoutSeconds * MS_PER_SECOND),
       );
     }
 

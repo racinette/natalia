@@ -10,7 +10,7 @@ import type {
 import { TopicHandlerDeclaredError } from "../types/results";
 import { createWhereScopeProxy } from "../types/search-query";
 import { raceWithAttemptAbort } from "./attempt-abort";
-import type { ClockTimerHandle, RuntimeClock } from "./clock";
+import { MS_PER_SECOND, type ClockTimerHandle, type RuntimeClock } from "./clock";
 import { compileDeclaredErrors } from "./declared-errors";
 import {
   createEventMailbox,
@@ -28,6 +28,13 @@ import type {
 /** First and longest wait before looking again at records held back. */
 const HELD_BACK_FIRST_RETRY_MS = 25;
 const HELD_BACK_MAX_RETRY_MS = 1_000;
+const HELD_BACK_BACKOFF_MULTIPLIER = 2;
+const DEFAULT_BATCH_MAX_RECORDS = 100;
+const SINGLE_MODE_PREFETCH_LIMIT = 32;
+const DEFAULT_BATCH_INTERVAL_SECONDS = 5;
+const DEFAULT_BACKOFF_RATE = 2;
+const DEFAULT_MAX_RETRY_INTERVAL_SECONDS = 300;
+const MIN_BATCH_FLUSH_REMAINING_MS = 5;
 
 function createTopicError(
   code: string,
@@ -135,13 +142,19 @@ export function startTopicConsumerWorker<TRaw>(params: {
   const { clock } = backend;
   const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
   const deliverMax =
-    mode === "batch" ? Math.max(1, options.batch?.maxRecords ?? 100) : 1;
+    mode === "batch"
+      ? Math.max(1, options.batch?.maxRecords ?? DEFAULT_BATCH_MAX_RECORDS)
+      : 1;
   // Single-record consumers still prefetch a small chunk in memory and deliver
   // records one by one, upholding the buffer-safe cursor invariant.
-  const fetchTarget = mode === "batch" ? deliverMax : 32;
+  const fetchTarget = mode === "batch" ? deliverMax : SINGLE_MODE_PREFETCH_LIMIT;
   const batchIntervalMs =
     mode === "batch"
-      ? Math.max(0, (options.batch?.intervalSeconds ?? 5) * 1000)
+      ? Math.max(
+          0,
+          (options.batch?.intervalSeconds ?? DEFAULT_BATCH_INTERVAL_SECONDS) *
+            MS_PER_SECOND,
+        )
       : 0;
   const onRetriesExhausted: TopicFailureDisposition =
     options.onRetriesExhausted ?? "halt";
@@ -254,13 +267,14 @@ export function startTopicConsumerWorker<TRaw>(params: {
       const last = batch[batch.length - 1]!;
       const policy = options.retryPolicy ?? {};
       const intervalSeconds = policy.intervalSeconds ?? 1;
-      const backoffRate = policy.backoffRate ?? 2;
-      const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
+      const backoffRate = policy.backoffRate ?? DEFAULT_BACKOFF_RATE;
+      const maxIntervalSeconds =
+        policy.maxIntervalSeconds ?? DEFAULT_MAX_RETRY_INTERVAL_SECONDS;
       const maxAttempts = policy.maxAttempts ?? null;
       const totalTimeoutMs =
         policy.totalTimeoutSeconds === undefined
           ? null
-          : policy.totalTimeoutSeconds * 1000;
+          : policy.totalTimeoutSeconds * MS_PER_SECOND;
       const timeoutSeconds = policy.timeoutSeconds;
 
       const decodedItems: {
@@ -405,7 +419,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
           timeoutTimer = clock.setTimeout(() => {
             timedOut = true;
             timeoutAbort.abort();
-          }, timeoutSeconds * 1000);
+          }, timeoutSeconds * MS_PER_SECOND);
           timeoutTimer.unref();
         }
 
@@ -518,7 +532,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
           );
           await sleepAbortable(
             clock,
-            Math.max(0, backoffSecs) * 1000,
+            Math.max(0, backoffSecs) * MS_PER_SECOND,
             stopSignal,
           );
         } finally {
@@ -719,7 +733,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
               if (heldBack) {
                 heldBackTargetMs = clock.monotonicNow() + heldBackDelayMs;
                 heldBackDelayMs = Math.min(
-                  heldBackDelayMs * 2,
+                  heldBackDelayMs * HELD_BACK_BACKOFF_MULTIPLIER,
                   HELD_BACK_MAX_RETRY_MS,
                 );
               } else {
@@ -748,7 +762,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
                   if (!shouldFlush) {
                     await persistSafeCursor();
                     const remainingMs = Math.max(
-                      5,
+                      MIN_BATCH_FLUSH_REMAINING_MS,
                       batchIntervalMs - elapsedMs,
                     );
                     const batchFlushTargetMs =

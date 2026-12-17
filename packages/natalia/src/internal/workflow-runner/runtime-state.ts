@@ -1,4 +1,5 @@
 import type { RequestCancellationReason } from "../../types";
+import { MS_PER_SECOND } from "../clock";
 import { createWakeSignal } from "../event-loop";
 import {
   endStepAttemptRecord,
@@ -14,6 +15,8 @@ import type {
 } from "../storage-backend";
 import { indexHistory, type IndexedOpHistory } from "./history-index";
 import {
+  MIN_HEARTBEAT_POLL_MS,
+  MIN_WAIT_FALLBACK_MS,
   sleepAbortable,
   WorkflowSigtermSignal,
   WorkflowYieldSignal,
@@ -409,7 +412,7 @@ export function createInstanceRuntime<TRaw>(
           );
           if (outcome.status !== "signalled") return outcome;
           const wait = await wake.waitSince(beforeCheck, {
-            fallbackMs: Math.max(20, fallbackIntervalMs),
+            fallbackMs: Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs),
             clock,
             signal: abortSignal,
           });
@@ -499,7 +502,7 @@ export function createInstanceRuntime<TRaw>(
         runtime.activeScopeDepth === 0 &&
         effectiveEvictAfter !== undefined &&
         effectiveEvictAfter !== null &&
-        remainingMs > effectiveEvictAfter * 1000
+        remainingMs > effectiveEvictAfter * MS_PER_SECOND
       ) {
         const wakeAt = new Date(targetWakeMs);
         if (isRoot) {
@@ -524,7 +527,7 @@ export function createInstanceRuntime<TRaw>(
           : Number.POSITIVE_INFINITY;
         const heartbeatMs = clock.isVirtual
           ? Number.POSITIVE_INFINITY
-          : Math.max(250, fallbackIntervalMs);
+          : Math.max(MIN_HEARTBEAT_POLL_MS, fallbackIntervalMs);
         const chunkMs = Math.min(
           targetWakeMs - now,
           deadlineRemaining,
@@ -581,7 +584,7 @@ export function createInstanceRuntime<TRaw>(
         if (channelHub.seq(adapter.instanceId) !== seenNotifications) return;
         await wake.waitSince(0, {
           until: Number.isFinite(stopMs) ? new Date(stopMs) : null,
-          fallbackMs: Math.max(20, fallbackIntervalMs),
+          fallbackMs: Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs),
           clock,
           signal: stopSignal,
         });

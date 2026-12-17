@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import { check, runAggregate, runRule } from "espalier";
 import * as linkedFromReadme from "../docs/[...path]/linked-from-readme.md.mjs";
 import * as maxFileLength from "../[...path]/max-file-length.mjs";
+import * as noMagicNumbers from "../[...path]/no-magic-numbers.mjs";
 import * as noCoreInternals from "../packages/natalia-postgres/src/[...path]/no-core-internals.ts.mjs";
 import * as registeredScenarios from "../packages/natalia/test/conformance/[...path]/registered-scenarios.ts.mjs";
 
@@ -286,6 +287,69 @@ describe("[...path]/max-file-length", () => {
         },
       ],
     );
+  });
+});
+
+describe("[...path]/no-magic-numbers", () => {
+  test("allows 0, 1, -1 inline and top-of-file UPPER_SNAKE_CASE constants", async () => {
+    const filePath = "packages/natalia/src/internal/good.ts";
+    const source = [
+      'import type { Foo } from "./foo";',
+      "type Mode = 0 | 1 | 2;",
+      "const MS_PER_SECOND = 1_000;",
+      "const DEFAULT_MAX_CONCURRENT = 10;",
+      "const MAX_DELAY_MS = 2 ** 31 - 1;",
+      "const THRESHOLDS = { warn: 50, fail: 200 } as const;",
+      "export function compute(secs = 0, list: string[] = []): number {",
+      "  const idx = list.indexOf('x');",
+      "  if (idx === -1) return 1;",
+      "  return Math.min(MAX_DELAY_MS, secs * MS_PER_SECOND + DEFAULT_MAX_CONCURRENT + THRESHOLDS.warn);",
+      "}",
+      "export type { Foo, Mode };",
+    ].join("\n");
+
+    const issues = await runRule(noMagicNumbers, {
+      path: filePath,
+      tree: { [filePath]: source },
+    });
+    assert.deepEqual(issues, []);
+  });
+
+  test("rejects magic numbers in functions, non-UPPER_SNAKE_CASE constants, and constants after functions", async () => {
+    const filePath = "packages/natalia/src/internal/bad.ts";
+    const source = [
+      "const badName = 500;",
+      "export function work(limit = 10): number {",
+      "  return limit * 1000 + badName;",
+      "}",
+      "const LATE_CONSTANT = 42;",
+      "export const extra = LATE_CONSTANT;",
+    ].join("\n");
+
+    const issues = await runRule(noMagicNumbers, {
+      path: filePath,
+      tree: { [filePath]: source },
+    });
+    assert.deepEqual(
+      issues.map((i) => ({ code: i.code, line: i.line })),
+      [
+        { code: "constant_naming", line: 1 },
+        { code: "magic_number_in_function", line: 2 },
+        { code: "magic_number_in_function", line: 3 },
+        { code: "constant_not_at_top", line: 5 },
+      ],
+    );
+  });
+
+  test("skips types-regression-tests files", async () => {
+    const filePath = "packages/natalia/src/types-regression-tests/01_example.ts";
+    const source = "export function f() { return 42; }\n";
+
+    const issues = await runRule(noMagicNumbers, {
+      path: filePath,
+      tree: { [filePath]: source },
+    });
+    assert.deepEqual(issues, []);
   });
 });
 

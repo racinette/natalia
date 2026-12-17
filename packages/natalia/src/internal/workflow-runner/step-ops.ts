@@ -5,7 +5,7 @@ import type {
   StepCancellationReason,
   StepTimeoutCallOptions,
 } from "../../types";
-import type { ClockTimerHandle } from "../clock";
+import { MS_PER_SECOND, type ClockTimerHandle } from "../clock";
 import {
   runningStepAttempt,
   type MutableStepAttempt,
@@ -24,6 +24,9 @@ import {
 // =============================================================================
 // `ctx.steps` ACCESSORS (WRITE-AHEAD ATTEMPTS + EAGER/LIFO COMPENSATION)
 // =============================================================================
+
+const DEFAULT_STEP_BACKOFF_RATE = 2;
+const DEFAULT_STEP_MAX_RETRY_INTERVAL_SECONDS = 300;
 
 export function buildStepsAccessors<TRaw>(
   scopeEnv: ScopeContextEnv<TRaw>,
@@ -216,11 +219,11 @@ export function buildStepsAccessors<TRaw>(
               backoffRate:
                 callOpts?.retry?.backoffRate ??
                 stepDef.retryPolicy?.backoffRate ??
-                2,
+                DEFAULT_STEP_BACKOFF_RATE,
               maxIntervalSeconds:
                 callOpts?.retry?.maxIntervalSeconds ??
                 stepDef.retryPolicy?.maxIntervalSeconds ??
-                300,
+                DEFAULT_STEP_MAX_RETRY_INTERVAL_SECONDS,
               timeoutSeconds:
                 callOpts?.retry?.timeoutSeconds ??
                 stepDef.retryPolicy?.timeoutSeconds,
@@ -371,7 +374,7 @@ export function buildStepsAccessors<TRaw>(
                   clock.setTimeout(() => {
                     abortedByAttemptTimeout = true;
                     attemptAbort.abort();
-                  }, retryPolicy.timeoutSeconds * 1000),
+                  }, retryPolicy.timeoutSeconds * MS_PER_SECOND),
                 );
               }
 
@@ -601,7 +604,7 @@ export function buildStepsAccessors<TRaw>(
                     Math.pow(retryPolicy.backoffRate, attemptNumber - 1),
                 );
                 const nextRetryMs =
-                  clock.now() + Math.max(0, rawBackoffSecs) * 1000;
+                  clock.now() + Math.max(0, rawBackoffSecs) * MS_PER_SECOND;
 
                 if (
                   boundary.wallDeadlineMs !== undefined &&

@@ -55,6 +55,8 @@ import {
 } from "./workflow-queries";
 import { workflowRuntimeMethods } from "./workflow-runtime";
 
+const DEFAULT_GC_BATCH_SIZE = 1_000;
+
 /** The storage backend, assembled from the parts that each own a set of tables. */
 function createBackend<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -107,7 +109,7 @@ function createBackend<TRaw>(
       }
     },
 
-    runGarbageCollection(catalog, batchSize = 1000) {
+    runGarbageCollection(catalog, batchSize = DEFAULT_GC_BATCH_SIZE) {
       return sweepPostgresExpiredRows(
         ctx.transport,
         ctx.schemaName,

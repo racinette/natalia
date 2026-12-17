@@ -1,3 +1,6 @@
+export const MS_PER_SECOND = 1_000;
+const DEFAULT_FLUSH_MICROTASK_ROUNDS = 16;
+
 export interface ClockTimerHandle {
   cancel(): void;
   /** Let the process exit while this timer is pending (no-op for virtual timers). */
@@ -174,7 +177,7 @@ export class VirtualClock implements RuntimeClock {
   }
 
   /** Drain pending microtasks so async continuations reach their next park/settle point. */
-  async flushMicrotasks(rounds = 16): Promise<void> {
+  async flushMicrotasks(rounds = DEFAULT_FLUSH_MICROTASK_ROUNDS): Promise<void> {
     for (let i = 0; i < rounds; i++) {
       await Promise.resolve();
     }
@@ -188,7 +191,7 @@ export class VirtualClock implements RuntimeClock {
     if (seconds < 0) {
       throw new RangeError(`VirtualClock.advance(seconds) requires non-negative seconds, got ${seconds}`);
     }
-    await this.advanceTo(this.currentMs + seconds * 1000);
+    await this.advanceTo(this.currentMs + seconds * MS_PER_SECOND);
   }
 
   /**

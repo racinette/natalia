@@ -6,7 +6,7 @@ import type {
   WorkflowTerminationReason,
 } from "../../types";
 import type { StandardSchemaV1 } from "../../types/standard-schema";
-import type { RuntimeClock } from "../clock";
+import { MS_PER_SECOND, type RuntimeClock } from "../clock";
 import type {
   RawRuntimeWorkflowDef,
   SagaEntry,
@@ -37,6 +37,8 @@ export const CHANNEL_RECEIVE_CALL_SYMBOL: unique symbol = Symbol.for(
 );
 
 export const FAR_FUTURE_WAKE_AT = new Date("9999-12-31T23:59:59.000Z");
+export const MIN_WAIT_FALLBACK_MS = 20;
+export const MIN_HEARTBEAT_POLL_MS = 250;
 
 export class WorkflowYieldSignal extends Error {
   readonly reason: "passivated" | "fenced_or_aborted";
@@ -140,7 +142,7 @@ export function parseStepBoundary(
 ): ParsedStepBoundary {
   if (boundary === undefined) return {};
   if (typeof boundary === "number") {
-    return { wallDeadlineMs: anchorMs + Math.max(0, boundary) * 1000 };
+    return { wallDeadlineMs: anchorMs + Math.max(0, boundary) * MS_PER_SECOND };
   }
   if (boundary instanceof Date) {
     return { wallDeadlineMs: boundary.getTime() };
@@ -155,7 +157,7 @@ export function parseStepBoundary(
     maxAttempts: boundary.maxAttempts,
     wallDeadlineMs:
       boundary.seconds !== undefined
-        ? anchorMs + Math.max(0, boundary.seconds) * 1000
+        ? anchorMs + Math.max(0, boundary.seconds) * MS_PER_SECOND
         : undefined,
   };
 }
@@ -166,7 +168,7 @@ export function resolveTimeBoundaryMs(
 ): number | null {
   if (boundary === undefined) return null;
   if (boundary instanceof Date) return boundary.getTime();
-  return anchorMs + Math.max(0, boundary) * 1000;
+  return anchorMs + Math.max(0, boundary) * MS_PER_SECOND;
 }
 
 export function sleepAbortable(

@@ -1,4 +1,5 @@
 import type { StepCancellationReason } from "../../types";
+import { MS_PER_SECOND } from "../clock";
 import { createWakeSignal } from "../event-loop";
 import { createStepAttemptsReadNamespace } from "../predicate-eval";
 import {
@@ -14,6 +15,7 @@ import { validateStandardSchema } from "../standard-schema";
 import type { InstanceRuntime } from "./runtime-state";
 import {
   FAR_FUTURE_WAKE_AT,
+  MIN_WAIT_FALLBACK_MS,
   StepCompensationHaltedError,
   WorkflowYieldSignal,
   type ExecuteNestedInstanceFn,
@@ -404,7 +406,8 @@ export function createCompensationRunners<TRaw>(
         if (
           effectiveEvictAfter !== undefined &&
           effectiveEvictAfter !== null &&
-          clock.monotonicNow() - waitStartedAtMs >= effectiveEvictAfter * 1000
+          clock.monotonicNow() - waitStartedAtMs >=
+            effectiveEvictAfter * MS_PER_SECOND
         ) {
           if (isRoot) {
             await runtime.flushBatch({
@@ -424,7 +427,7 @@ export function createCompensationRunners<TRaw>(
         }
 
         const wait = await wake.waitSince(beforeCheck, {
-          fallbackMs: Math.max(20, fallbackIntervalMs),
+          fallbackMs: Math.max(MIN_WAIT_FALLBACK_MS, fallbackIntervalMs),
           clock,
           signal: abortSignal,
           unref: false,

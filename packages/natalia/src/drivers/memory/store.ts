@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { SYSTEM_CLOCK, type RuntimeClock } from "../../internal/clock";
 import { SessionClosedError } from "../../internal/errors";
+
+const WORKER_ID_SUFFIX_LENGTH = 8;
 import {
   evaluatePredicateInMemory,
   projectRowFields,
@@ -250,7 +252,7 @@ export class MemoryStore {
   private readonly workers = new Map<string, { alive: boolean }>();
 
   registerWorker(): string {
-    const id = `worker-${randomUUID().slice(0, 8)}`;
+    const id = `worker-${randomUUID().slice(0, WORKER_ID_SUFFIX_LENGTH)}`;
     this.workers.set(id, { alive: true });
     return id;
   }

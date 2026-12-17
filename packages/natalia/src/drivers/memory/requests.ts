@@ -1,3 +1,4 @@
+import { MS_PER_SECOND } from "../../internal/clock";
 import {
   RETRY_LIMIT_ESCALATION,
   type AttemptLimits,
@@ -345,7 +346,7 @@ export function limitsReached(
     (limits.maxAttempts !== null && attemptCount >= limits.maxAttempts) ||
     (limits.totalTimeoutSeconds !== null &&
       attemptCount >= 1 &&
-      now - createdAt >= limits.totalTimeoutSeconds * 1000)
+      now - createdAt >= limits.totalTimeoutSeconds * MS_PER_SECOND)
   );
 }
 
@@ -812,7 +813,7 @@ export function createRequestOps(
       r.leaseOwner = null;
       r.eligibleAt =
         input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
-          ? now + input.retryAfterSeconds * 1000
+          ? now + input.retryAfterSeconds * MS_PER_SECOND
           : now;
       if (manual) {
         r.manualAt ??= now;
@@ -957,7 +958,7 @@ export function sweepExpiredRequestRows(
   for (const req of catalog.requestsByName.values()) {
     const retention = req.retention;
     if (typeof retention !== "number" || retention <= 0) continue;
-    const cutoff = now - retention * 1000;
+    const cutoff = now - retention * MS_PER_SECOND;
     const expired = (row: { finishedAt: number | null }): boolean =>
       row.finishedAt !== null && row.finishedAt < cutoff;
     const t = tablesOf(store, req.name);

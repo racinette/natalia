@@ -16,6 +16,7 @@ export {
   validateTimezone,
 } from "./internal/cron";
 export {
+  MS_PER_SECOND,
   SYSTEM_CLOCK,
   VirtualClock,
   type ClockTimerHandle,

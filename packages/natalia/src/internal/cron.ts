@@ -20,6 +20,8 @@
  * repeated one.
  */
 
+import { MS_PER_SECOND } from "./clock";
+
 export interface ParsedCronExpression {
   readonly source: string;
   readonly seconds: readonly number[];
@@ -74,6 +76,30 @@ const WEEKDAY_SHORT_TO_DOW: Readonly<Record<string, number>> = {
   Sat: 6,
 };
 
+const SUNDAY_ALT_VALUE = 7;
+const PAIR_LENGTH = 2;
+const CRON_FIVE_FIELD_COUNT = 5;
+const CRON_SIX_FIELD_COUNT = 6;
+const MAX_SECOND = 59;
+const MAX_MINUTE = 59;
+const MAX_HOUR = 23;
+const MAX_DAY_OF_MONTH = 31;
+const MAX_MONTH = 12;
+const MAX_DAY_OF_WEEK = 6;
+const HOURS_PER_DAY = 24;
+const MINUTES_PER_HOUR = 60;
+const SECONDS_PER_MINUTE = 60;
+const MINUTE_MS = SECONDS_PER_MINUTE * MS_PER_SECOND;
+const DAY_MS = HOURS_PER_DAY * MINUTES_PER_HOUR * MINUTE_MS;
+const OFFSET_SPAN_MS = 14 * MINUTES_PER_HOUR * MINUTE_MS;
+const MAX_CRON_CACHE_SIZE = 1_024;
+const MAX_DTF_CACHE_SIZE = 256;
+const BINARY_SEARCH_DIVISOR = 2;
+const SEARCH_YEARS = 8;
+const MAX_DAYS_PER_YEAR = 366;
+const FIXED_TIME_SEARCH_DAYS = SEARCH_YEARS * MAX_DAYS_PER_YEAR + 3;
+const ROLLING_SEARCH_MS = (SEARCH_YEARS * MAX_DAYS_PER_YEAR + 2) * DAY_MS;
+
 function parseFieldValue(
   raw: string,
   min: number,
@@ -89,12 +115,12 @@ function parseFieldValue(
     throw new Error(`Invalid cron token "${raw}"`);
   }
   const num = Number(raw);
-  if (allowSevenAsZero && num === 7) {
-    return 7;
+  if (allowSevenAsZero && num === SUNDAY_ALT_VALUE) {
+    return SUNDAY_ALT_VALUE;
   }
   if (!Number.isInteger(num) || num < min || num > max) {
     throw new Error(
-      `Cron value ${raw} out of range [${min}, ${allowSevenAsZero ? 7 : max}]`,
+      `Cron value ${raw} out of range [${min}, ${allowSevenAsZero ? SUNDAY_ALT_VALUE : max}]`,
     );
   }
   return num;
@@ -120,13 +146,13 @@ function parseCronField(
     }
 
     const slashParts = part.split("/");
-    if (slashParts.length > 2) {
+    if (slashParts.length > PAIR_LENGTH) {
       throw new Error(`Invalid step syntax "${part}" in cron field "${field}"`);
     }
 
     const rangePart = slashParts[0]!;
     let step = 1;
-    if (slashParts.length === 2) {
+    if (slashParts.length === PAIR_LENGTH) {
       const stepStr = slashParts[1]!;
       if (!/^\d+$/.test(stepStr)) {
         throw new Error(`Invalid step "${stepStr}" in cron field "${field}"`);
@@ -145,13 +171,17 @@ function parseCronField(
       end = max;
     } else if (rangePart.includes("-")) {
       const bounds = rangePart.split("-");
-      if (bounds.length !== 2) {
+      if (bounds.length !== PAIR_LENGTH) {
         throw new Error(`Invalid range "${rangePart}" in cron field "${field}"`);
       }
       start = parseFieldValue(bounds[0]!, min, max, names, allowSevenAsZero);
       end = parseFieldValue(bounds[1]!, min, max, names, allowSevenAsZero);
       // Allow `5-7` for Fri-Sun when `allowSevenAsZero` is enabled.
-      if (allowSevenAsZero && start === 7 && end !== 7) {
+      if (
+        allowSevenAsZero &&
+        start === SUNDAY_ALT_VALUE &&
+        end !== SUNDAY_ALT_VALUE
+      ) {
         start = 0;
       }
       if (start > end) {
@@ -161,8 +191,8 @@ function parseCronField(
       }
     } else {
       start = parseFieldValue(rangePart, min, max, names, allowSevenAsZero);
-      end = slashParts.length === 2 ? max : start;
-      if (allowSevenAsZero && start === 7) {
+      end = slashParts.length === PAIR_LENGTH ? max : start;
+      if (allowSevenAsZero && start === SUNDAY_ALT_VALUE) {
         start = 0;
         if (slashParts.length === 1) {
           end = 0;
@@ -171,7 +201,7 @@ function parseCronField(
     }
 
     for (let v = start; v <= end; v += step) {
-      values.add(allowSevenAsZero && v === 7 ? 0 : v);
+      values.add(allowSevenAsZero && v === SUNDAY_ALT_VALUE ? 0 : v);
     }
   }
 
@@ -186,22 +216,25 @@ export function parseCronExpression(expression: string): ParsedCronExpression {
   if (cached) return cached;
 
   const fields = trimmed.split(/\s+/);
-  if (fields.length !== 5 && fields.length !== 6) {
+  if (
+    fields.length !== CRON_FIVE_FIELD_COUNT &&
+    fields.length !== CRON_SIX_FIELD_COUNT
+  ) {
     throw new Error(
       `Invalid cron expression "${expression}": expected 5 fields (minute hour dom month dow) or 6 (second minute hour dom month dow), got ${fields.length}`,
     );
   }
 
   const [secField, minField, hourField, domField, monthField, dowField] = (
-    fields.length === 6 ? fields : ["0", ...fields]
+    fields.length === CRON_SIX_FIELD_COUNT ? fields : ["0", ...fields]
   ) as [string, string, string, string, string, string];
 
-  const seconds = parseCronField(secField, 0, 59);
-  const minutes = parseCronField(minField, 0, 59);
-  const hours = parseCronField(hourField, 0, 23);
-  const daysOfMonth = parseCronField(domField, 1, 31);
-  const months = parseCronField(monthField, 1, 12, MONTH_NAMES);
-  const daysOfWeek = parseCronField(dowField, 0, 6, DOW_NAMES, true);
+  const seconds = parseCronField(secField, 0, MAX_SECOND);
+  const minutes = parseCronField(minField, 0, MAX_MINUTE);
+  const hours = parseCronField(hourField, 0, MAX_HOUR);
+  const daysOfMonth = parseCronField(domField, 1, MAX_DAY_OF_MONTH);
+  const months = parseCronField(monthField, 1, MAX_MONTH, MONTH_NAMES);
+  const daysOfWeek = parseCronField(dowField, 0, MAX_DAY_OF_WEEK, DOW_NAMES, true);
 
   if (
     seconds.length === 0 ||
@@ -232,7 +265,7 @@ export function parseCronExpression(expression: string): ParsedCronExpression {
     fixedTime: ![secField, minField, hourField].some((field) => field.startsWith("*")),
   };
 
-  if (parsedCronCache.size < 1024) {
+  if (parsedCronCache.size < MAX_CRON_CACHE_SIZE) {
     parsedCronCache.set(trimmed, parsed);
   }
   return parsed;
@@ -253,7 +286,7 @@ function getFormatterForTimezone(timezone: string): Intl.DateTimeFormat {
       minute: "2-digit",
       weekday: "short",
     });
-    if (dtfCache.size < 256) {
+    if (dtfCache.size < MAX_DTF_CACHE_SIZE) {
       dtfCache.set(timezone, fmt);
     }
   }
@@ -309,7 +342,7 @@ function getWallClockParts(epochMs: number, timezone: string): WallClockParts {
         break;
       case "hour": {
         const h = Number(p.value);
-        hour = h === 24 ? 0 : h;
+        hour = h === HOURS_PER_DAY ? 0 : h;
         break;
       }
       case "minute":
@@ -347,8 +380,6 @@ function findNextGreater(
   return null;
 }
 
-const MINUTE_MS = 60_000;
-
 /**
  * Compute the first nominal cron tick STRICTLY after `afterDate` in `timezone`.
  *
@@ -380,7 +411,7 @@ export function getNextCronTick(
   const sameMinute = firstMatchingMinute(parsed, tz, minuteStartMs, afterDate);
   if (sameMinute === minuteStartMs) {
     for (const second of parsed.seconds) {
-      const tickMs = minuteStartMs + second * 1000;
+      const tickMs = minuteStartMs + second * MS_PER_SECOND;
       if (tickMs > afterMs) return new Date(tickMs);
     }
   }
@@ -388,7 +419,7 @@ export function getNextCronTick(
     sameMinute === minuteStartMs
       ? firstMatchingMinute(parsed, tz, minuteStartMs + MINUTE_MS, afterDate)
       : sameMinute;
-  return new Date(nextMinute + parsed.seconds[0]! * 1000);
+  return new Date(nextMinute + parsed.seconds[0]! * MS_PER_SECOND);
 }
 
 /** `local - utc` in `tz` at instant `atMs`, in milliseconds (whole minutes). */
@@ -397,8 +428,6 @@ function offsetAt(atMs: number, tz: string): number {
   const p = getWallClockParts(minuteMs, tz);
   return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - minuteMs;
 }
-
-const OFFSET_SPAN_MS = 14 * 3_600_000;
 
 /**
  * The instant a fixed-time expression fires for wall-clock time `localMs`
@@ -415,7 +444,8 @@ function resolveWallTime(localMs: number, tz: string, before: number, after: num
   let low = localMs - after;
   let high = localMs - before;
   while (high - low > MINUTE_MS) {
-    const mid = Math.floor((low + high) / 2 / MINUTE_MS) * MINUTE_MS;
+    const mid =
+      Math.floor((low + high) / BINARY_SEARCH_DIVISOR / MINUTE_MS) * MINUTE_MS;
     if (offsetAt(mid, tz) === after) high = mid;
     else low = mid;
   }
@@ -428,18 +458,21 @@ function nextFixedTimeTick(parsed: ParsedCronExpression, tz: string, afterDate: 
   const start = getWallClockParts(afterMs, tz);
   // From the local day before, for an instant that maps to an earlier day.
   const firstDayMs = Date.UTC(start.year, start.month - 1, start.day - 1);
-  for (let k = 0; k <= 8 * 366 + 3; k++) {
-    const dayMs = firstDayMs + k * 86_400_000;
+  for (let k = 0; k <= FIXED_TIME_SEARCH_DAYS; k++) {
+    const dayMs = firstDayMs + k * DAY_MS;
     const day = new Date(dayMs);
     if (!parsed.monthSet.has(day.getUTCMonth() + 1)) continue;
     if (!dayMatches(parsed, day.getUTCDate(), day.getUTCDay())) continue;
 
     const before = offsetAt(dayMs - OFFSET_SPAN_MS, tz);
-    const after = offsetAt(dayMs + 86_400_000 + OFFSET_SPAN_MS, tz);
+    const after = offsetAt(dayMs + DAY_MS + OFFSET_SPAN_MS, tz);
     for (const hour of parsed.hours) {
       for (const minute of parsed.minutes) {
         for (const second of parsed.seconds) {
-          const localMs = dayMs + ((hour * 60 + minute) * 60 + second) * 1000;
+          const localMs =
+            dayMs +
+            ((hour * MINUTES_PER_HOUR + minute) * SECONDS_PER_MINUTE + second) *
+              MS_PER_SECOND;
           const atMs =
             before === after
               ? localMs - before
@@ -464,7 +497,7 @@ function firstMatchingMinute(
   let candidateMs = fromMs;
 
   // Search ceiling: 8 years + 2 days ahead
-  const maxMs = candidateMs + (8 * 366 + 2) * 86_400_000;
+  const maxMs = candidateMs + ROLLING_SEARCH_MS;
 
   if (tz === "UTC" || tz === "Etc/UTC") {
     while (candidateMs <= maxMs) {
@@ -525,14 +558,15 @@ function firstMatchingMinute(
 
     if (!parsed.monthSet.has(p.month) || !dayMatches(parsed, p.day, p.dow)) {
       // Advance to the next local day's start (`00:00` or first post-midnight DST minute).
-      const minsToNextDay = (23 - p.hour) * 60 + (60 - p.minute);
+      const minsToNextDay =
+        (MAX_HOUR - p.hour) * MINUTES_PER_HOUR + (MINUTES_PER_HOUR - p.minute);
       candidateMs += Math.max(1, minsToNextDay) * MINUTE_MS;
       continue;
     }
 
     if (!parsed.hourSet.has(p.hour)) {
       // Advance to the start of the next local hour (`:00` or first post-gap DST minute).
-      const minsToNextHour = 60 - p.minute;
+      const minsToNextHour = MINUTES_PER_HOUR - p.minute;
       candidateMs += Math.max(1, minsToNextHour) * MINUTE_MS;
       continue;
     }
@@ -542,7 +576,7 @@ function firstMatchingMinute(
       if (nextMinute !== null) {
         candidateMs += (nextMinute - p.minute) * MINUTE_MS;
       } else {
-        candidateMs += Math.max(1, 60 - p.minute) * MINUTE_MS;
+        candidateMs += Math.max(1, MINUTES_PER_HOUR - p.minute) * MINUTE_MS;
       }
       continue;
     }

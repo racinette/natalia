@@ -45,8 +45,17 @@ export interface SyncedClockOptions {
 }
 
 const MAX_RECENT_RTTS = 8;
+const DEFAULT_INITIAL_SAMPLES = 2;
+const MIDPOINT_DIVISOR = 2;
 const LARGE_STEP_THRESHOLD_MS = 500;
 const OUTLIER_MIN_RTT_MS = 50;
+const OUTLIER_RTT_MULTIPLIER = 4;
+const CLEAN_STEP_MIN_RTT_MS = 25;
+const CLEAN_STEP_RTT_MULTIPLIER = 2;
+const HIGH_CONFIDENCE_MIN_RTT_MS = 10;
+const HIGH_CONFIDENCE_RTT_MULTIPLIER = 1.5;
+const HIGH_CONFIDENCE_SMOOTHING_ALPHA = 0.5;
+const LOW_CONFIDENCE_SMOOTHING_ALPHA = 0.25;
 const DEFAULT_STALE_AFTER_MS = 120_000;
 
 function parseSample(sample: ClockSample): {
@@ -63,7 +72,7 @@ function parseSample(sample: ClockSample): {
     return null;
   }
   const rttMs = Math.max(0, receivedAtMonotonicMs - sentAtMonotonicMs);
-  const midpointMs = sentAtMonotonicMs + rttMs / 2;
+  const midpointMs = sentAtMonotonicMs + rttMs / MIDPOINT_DIVISOR;
   return {
     rttMs,
     offsetMs: remoteTimeMs - midpointMs,
@@ -82,7 +91,10 @@ function parseSample(sample: ClockSample): {
  */
 export function createSyncedClock(options: SyncedClockOptions): SyncedClock {
   const getMonotonicNow = options.monotonicNow ?? (() => performance.now());
-  const initialSamples = Math.max(1, options.initialSamples ?? 2);
+  const initialSamples = Math.max(
+    1,
+    options.initialSamples ?? DEFAULT_INITIAL_SAMPLES,
+  );
   const staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
 
   let isSynced = false;
@@ -135,8 +147,8 @@ export function createSyncedClock(options: SyncedClockOptions): SyncedClock {
     // Ignore isolated high-RTT spikes whose apparent offset shift is larger
     // than their own half-RTT uncertainty, unless the estimate has gone stale.
     const isHighRttOutlier =
-      rttMs > Math.max(OUTLIER_MIN_RTT_MS, minRtt * 4) &&
-      Math.abs(delta) > rttMs / 2;
+      rttMs > Math.max(OUTLIER_MIN_RTT_MS, minRtt * OUTLIER_RTT_MULTIPLIER) &&
+      Math.abs(delta) > rttMs / MIDPOINT_DIVISOR;
     if (isHighRttOutlier && !isStale) {
       return;
     }
@@ -145,7 +157,7 @@ export function createSyncedClock(options: SyncedClockOptions): SyncedClock {
       // Snap immediately on a clean low-RTT sample, a stale clock, or a
       // second consecutive agreeing sample (handles DB NTP steps / VM resume).
       if (
-        rttMs <= Math.max(25, minRtt * 2) ||
+        rttMs <= Math.max(CLEAN_STEP_MIN_RTT_MS, minRtt * CLEAN_STEP_RTT_MULTIPLIER) ||
         consecutiveLargeDelta >= 1 ||
         isStale
       ) {
@@ -157,7 +169,14 @@ export function createSyncedClock(options: SyncedClockOptions): SyncedClock {
     }
 
     consecutiveLargeDelta = 0;
-    const alpha = rttMs <= Math.max(10, minRtt * 1.5) ? 0.5 : 0.25;
+    const alpha =
+      rttMs <=
+      Math.max(
+        HIGH_CONFIDENCE_MIN_RTT_MS,
+        minRtt * HIGH_CONFIDENCE_RTT_MULTIPLIER,
+      )
+        ? HIGH_CONFIDENCE_SMOOTHING_ALPHA
+        : LOW_CONFIDENCE_SMOOTHING_ALPHA;
     offsetMs += delta * alpha;
     pushRtt(rttMs);
     lastAcceptedAtMs = receivedAtMs;

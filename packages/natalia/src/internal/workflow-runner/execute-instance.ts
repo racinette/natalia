@@ -1,5 +1,6 @@
 import type { WorkflowTerminationReason } from "../../types";
 import { ExplicitError } from "../../types/results";
+import { MS_PER_SECOND } from "../clock";
 import { EngineShutdownError } from "../errors";
 import { deserializeSagaRefs, flattenSagaEntries } from "../saga-helpers";
 import { validateStandardSchema } from "../standard-schema";
@@ -309,7 +310,7 @@ export async function executeWorkflowInstance<TRaw>(
       },
       sleep(seconds: number) {
         return executeDurableTimer(
-          () => runtime.currentTimestampMs + Math.max(0, seconds) * 1000,
+          () => runtime.currentTimestampMs + Math.max(0, seconds) * MS_PER_SECOND,
         );
       },
       sleepUntil(target: Date | number) {

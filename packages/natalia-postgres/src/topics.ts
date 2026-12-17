@@ -8,6 +8,7 @@ import type {
   WorkflowErrorEnvelope,
 } from "natalia";
 import {
+  MS_PER_SECOND,
   RETRY_LIMIT_ERROR,
   deriveStableInt32,
   type AttemptEnding,
@@ -39,6 +40,8 @@ import {
   type TopicDb,
 } from "./topic-inbox";
 import { topicQueryMethods } from "./topic-queries";
+
+const TOPIC_CONSUMER_LOCK_NAMESPACE = 2;
 
 const TOPIC_RECORD_COLUMNS: TableColumnMap = {
   record: { kind: "jsonb", column: "r.record" },
@@ -183,7 +186,11 @@ export function topicMethods<TRaw>(
 
     /** Session advisory lock (namespace 2) that keeps a consumer single-instance. */
     async tryAcquireTopicConsumerLock(topicName, lockId, onLost) {
-      const release = await ctx.transport.acquireAdvisoryLock(2, lockId, onLost);
+      const release = await ctx.transport.acquireAdvisoryLock(
+        TOPIC_CONSUMER_LOCK_NAMESPACE,
+        lockId,
+        onLost,
+      );
       if (!release) return null;
       return async () => {
         await release();
@@ -480,7 +487,7 @@ export function topicMethods<TRaw>(
       const totalTimeoutMs =
         input.limits.totalTimeoutSeconds === null
           ? null
-          : input.limits.totalTimeoutSeconds * 1000;
+          : input.limits.totalTimeoutSeconds * MS_PER_SECOND;
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const res = await run(

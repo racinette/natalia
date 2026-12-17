@@ -84,6 +84,13 @@ Each file whose name ends in `.ts` in this project must follow this rule.
 
 Keep TypeScript files at or below 1000 lines (excluding top-level `import` declarations). When a file grows past the limit, split it along cohesive domain or lifecycle boundaries rather than mechanical part files or generic helper dumps.
 
+### no-magic-numbers — numeric literals other than 0, 1, and -1 are declared as top-of-file UPPER_SNAKE_CASE constants
+
+Each path matching `packages/*/src/**/*.ts` in this project must follow this
+rule.
+
+Do not place numeric literals other than `0`, `1`, or `-1` inside function, method, constructor, accessor, or class bodies (including default parameters). Declare named `UPPER_SNAKE_CASE` `const` constants at the top of the file (before function and class declarations) instead.
+
 ## `docs/` — User-facing guides and implementation specifications
 
 Write for a reader with no prior design-discussion context. Describe what the feature does and how to use it; omit design history, rejected alternatives, and changelog prose. Link new guides from `docs/README.md`.
