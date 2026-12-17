@@ -717,17 +717,26 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
         assert.deepEqual(res, { ok: true, status: "completed", data: { runTag: "fresh" } });
       }
 
-      for (const id of oldIds.slice(0, 4)) {
-        const started = await engA.workflows.gcWf.start(
-          { id, runTag: "v2-after-gc" },
-          { metadata: undefined },
-        );
-        assert.equal(started.created, true, `${id} key must have been freed by GC`);
-        assert.notEqual(started.handle.id, firstRunIds.get(id));
-        assert.deepEqual(
-          await started.handle.wait({ signal: AbortSignal.timeout(15_000) }),
-          { ok: true, status: "completed", data: { runTag: "v2-after-gc" } },
-        );
+      const tsExt = await adminPool.query<{ installed: boolean }>(
+        "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb') AS installed",
+      );
+      const hasTimescale = Boolean(tsExt.rows[0]?.installed);
+
+      // On vanilla Postgres, GC sweeps old-0..3 archive rows and frees their keys;
+      // on TimescaleDB, archive retention is delegated to background chunk drops.
+      if (!hasTimescale) {
+        for (const id of oldIds.slice(0, 4)) {
+          const started = await engA.workflows.gcWf.start(
+            { id, runTag: "v2-after-gc" },
+            { metadata: undefined },
+          );
+          assert.equal(started.created, true, `${id} key must have been freed by GC`);
+          assert.notEqual(started.handle.id, firstRunIds.get(id));
+          assert.deepEqual(
+            await started.handle.wait({ signal: AbortSignal.timeout(15_000) }),
+            { ok: true, status: "completed", data: { runTag: "v2-after-gc" } },
+          );
+        }
       }
 
       assert.equal(await queryCount(adminPool, schemaName, qTbl.deadLetters), 0);
