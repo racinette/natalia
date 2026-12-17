@@ -272,6 +272,58 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     );
     assert.equal(topicVisible.rows.length, 1);
 
+    // 5. Verify HOT-update invariant: no mutable column is indexed on any _live table,
+    //    and immutable/archive read & expiry indexes are provisioned.
+    const mutableLiveIndexes = await db.query<{
+      tbl: string;
+      idx: string;
+      col: string;
+    }>(
+      `SELECT tbl.relname AS tbl, idx.relname AS idx, att.attname AS col
+       FROM pg_index i
+       JOIN pg_class tbl ON tbl.oid = i.indrelid
+       JOIN pg_class idx ON idx.oid = i.indexrelid
+       JOIN pg_namespace n ON n.oid = tbl.relnamespace
+       JOIN pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = ANY(i.indkey)
+       WHERE n.nspname = $1
+         AND tbl.relname LIKE '%_live'
+         AND att.attname = ANY($2::text[])`,
+      [
+        schemaName,
+        [
+          "status",
+          "last_seq",
+          "lease_owner",
+          "lease_epoch",
+          "wake_at",
+          "eligible_at",
+          "next_tick_at",
+          "attributes",
+          "events",
+          "patches",
+          "consumed",
+        ],
+      ],
+    );
+    assert.deepEqual(mutableLiveIndexes.rows, []);
+
+    const expectedIndexes = [
+      `${wfTables.live}_created_idx`,
+      `${wfTables.live}_deadline_idx`,
+      `${wfTables.archive}_created_idx`,
+      `${wfTables.archive}_status_idx`,
+      `${wfTables.haltsLive}_comp_idx`,
+    ];
+    const presentIndexes = await db.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes
+       WHERE schemaname = $1 AND indexname = ANY($2::text[])`,
+      [schemaName, expectedIndexes],
+    );
+    assert.deepEqual(
+      presentIndexes.rows.map((r) => r.indexname).sort(),
+      [...expectedIndexes].sort(),
+    );
+
     await engine.shutdown();
     await driver.close();
   });

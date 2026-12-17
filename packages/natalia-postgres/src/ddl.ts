@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   scheduled_at      TIMESTAMPTZ,
   deadline_at       TIMESTAMPTZ
 ) WITH (fillfactor = 70);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_created_idx`)} ON ${q(t.live)} (created_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_deadline_idx`)} ON ${q(t.live)} (deadline_at) WHERE deadline_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
   finished_at         TIMESTAMPTZ NOT NULL,
@@ -97,6 +99,8 @@ CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON ${q(t.archive)} (finished_at);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_idem_idx`)} ON ${q(t.archive)} (idempotency_key, finished_at DESC);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.archive)} (id);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_created_idx`)} ON ${q(t.archive)} (created_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_status_idx`)} ON ${q(t.archive)} (status, created_at DESC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${q(t.keys)} (
   idempotency_key  TEXT PRIMARY KEY,
@@ -270,6 +274,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.haltsLive)} (
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsLive}_wf_idx`)} ON ${q(t.haltsLive)} (workflow_id, id);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsLive}_comp_idx`)} ON ${q(t.haltsLive)} (comp_id) WHERE comp_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ${q(t.haltsArchive)} (
   finished_at       TIMESTAMPTZ NOT NULL,
@@ -334,6 +339,9 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   deadline_at           TIMESTAMPTZ,
   escalation            JSONB
 ) WITH (fillfactor = 70);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_wf_idx`)} ON ${q(t.live)} (workflow_id) WHERE workflow_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_order_idx`)} ON ${q(t.live)} (priority DESC, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_deadline_idx`)} ON ${q(t.live)} (deadline_at) WHERE deadline_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
   finished_at           TIMESTAMPTZ NOT NULL,
@@ -357,6 +365,9 @@ CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
 );
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.archive)} (id);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON ${q(t.archive)} (finished_at);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_order_idx`)} ON ${q(t.archive)} (priority DESC, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_status_idx`)} ON ${q(t.archive)} (status, priority DESC, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_wf_idx`)} ON ${q(t.archive)} (workflow_id) WHERE workflow_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ${q(t.attemptsLive)} (
   request_id      TEXT NOT NULL,
@@ -413,6 +424,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.compLive)} (
   escalation            JSONB
 ) WITH (fillfactor = 70);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compLive}_wf_idx`)} ON ${q(t.compLive)} (workflow_id);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compLive}_c_idx`)} ON ${q(t.compLive)} (created_at DESC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${q(t.compArchive)} (
   finished_at           TIMESTAMPTZ NOT NULL,
@@ -437,6 +449,8 @@ CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_id_idx`)} ON ${
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_req_idx`)} ON ${q(t.compArchive)} (request_id);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_wf_idx`)} ON ${q(t.compArchive)} (workflow_id);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_finished_idx`)} ON ${q(t.compArchive)} (finished_at);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_c_idx`)} ON ${q(t.compArchive)} (created_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_st_idx`)} ON ${q(t.compArchive)} (status, created_at DESC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${q(t.compAttemptsLive)} (
   comp_id         TEXT NOT NULL,
@@ -502,6 +516,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   original_window_secs  DOUBLE PRECISION,
   created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 ) WITH (fillfactor = 70);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_exp_idx`)} ON ${q(t.live)} (expires_at) WHERE expires_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
   finished_at    TIMESTAMPTZ NOT NULL,
@@ -523,7 +538,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.deadLetters)} (
   dead_lettered_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at            TIMESTAMPTZ NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.deadLetters}_dl_at_idx`)} ON ${q(t.deadLetters)} (dead_lettered_at);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.deadLetters}_dl_at_idx`)} ON ${q(t.deadLetters)} (dead_lettered_at DESC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${q(t.attemptsLive)} (
   message_id      TEXT NOT NULL,
@@ -648,6 +663,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   next_tick_at      TIMESTAMPTZ,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 ) WITH (fillfactor = 70);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.base}_live_c_idx`)} ON ${q(t.live)} (created_at DESC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
   finished_at      TIMESTAMPTZ NOT NULL,
@@ -667,6 +683,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_idem_idx`)} ON ${q(t.archive)} (idempotency_key, finished_at DESC);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON ${q(t.archive)} (finished_at);
 CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.archive)} (id);
+CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.base}_arc_c_idx`)} ON ${q(t.archive)} (created_at DESC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${q(t.keys)} (
   idempotency_key  TEXT PRIMARY KEY,
