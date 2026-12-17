@@ -4,9 +4,11 @@ import { createPgTransport } from "./pg-transport";
 import { createSqlStorageDriver } from "./postgres-backend";
 import { createSyncedClock, type SyncedClock } from "./synced-clock";
 import type { TableNameOverrides } from "./table-names";
+import type { PgTopicCursor } from "./topics";
 
 export { CommitOutcomeUnknownError } from "./pg-transport";
 export { UnstorableValueError } from "./pg-storable";
+export type { PgTopicCursor } from "./topics";
 export {
   InvalidTableNameError,
   TableNaming,
@@ -52,7 +54,7 @@ export interface PostgresDriverConfig {
   readonly clock?: RuntimeClock;
 }
 
-export type PostgresStorageDriver = BackendStorageDriver<ClientBase>;
+export type PostgresStorageDriver = BackendStorageDriver<ClientBase, PgTopicCursor>;
 
 /**
  * Create a PostgreSQL storage driver.

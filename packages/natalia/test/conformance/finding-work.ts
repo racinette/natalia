@@ -21,7 +21,13 @@ function countedCalls(driver: ConformanceDriver) {
   const counted = new Proxy(backend, {
     get(target, property, receiver) {
       const value: unknown = Reflect.get(target, property, receiver);
-      if (typeof value !== "function" || property === "registerDefinitions") return value;
+      if (
+        typeof value !== "function" ||
+        property === "registerDefinitions" ||
+        property === "compareTopicCursors"
+      ) {
+        return value;
+      }
       return (...args: unknown[]) => {
         calls.push(String(property));
         return (value as (...a: unknown[]) => unknown).apply(target, args);

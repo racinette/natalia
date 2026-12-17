@@ -35,6 +35,7 @@ export {
   type BackendQuerySpec,
   type BackendSortSpec,
   type BackendStorageDriver,
+  type OpaqueTopicCursor,
   type StorageBackend,
   type StorageSchemaCatalog,
 } from "./internal/storage-backend";

@@ -33,13 +33,14 @@ import {
 // =============================================================================
 // TABLES (one set per topic; all timestamps are epoch milliseconds)
 //
-// `xid` stands in for PostgreSQL's `xid8`: a store-wide monotonic number,
-// exposed as a decimal string. Every stored record is committed, so there is
-// no snapshot-visibility filter; `(xid, id)` ordering equals append order.
+// Every stored record is committed immediately, so there is no
+// snapshot-visibility filter; `id` ordering equals append order.
 // =============================================================================
 
+/** In-memory topic cursor: the append-order record `id`. */
+export type MemoryTopicCursor = number;
+
 interface TopicRecordRow {
-  xid: number;
   id: number;
   record: unknown;
   metadata: unknown;
@@ -50,17 +51,13 @@ interface TopicConsumerRecord {
   name: string;
   lockId: number;
   status: TopicConsumerStatus;
-  lastXid: number;
   lastId: number;
-  haltedToXid: number | null;
   haltedToId: number | null;
   lastError: WorkflowErrorEnvelope | null;
   updatedAt: number;
-  /** The latest attempt, at the batch starting at `attempt.fromXid/fromId`. */
+  /** The latest attempt, at the batch starting at `attempt.fromId`. */
   attempt: {
-    fromXid: number;
     fromId: number;
-    toXid: number;
     toId: number;
     number: number;
     /** When the first attempt at this position started. */
@@ -73,9 +70,7 @@ interface TopicConsumerRecord {
 interface TopicAttemptRow {
   id: number;
   consumerName: string;
-  fromXid: number;
   fromId: number;
-  toXid: number;
   toId: number;
   attemptNumber: number;
   status: Exclude<AttemptStatus, "cancelled">;
@@ -93,7 +88,6 @@ interface TopicTables {
   consumers: Map<string, TopicConsumerRecord>;
   attempts: TopicAttemptRow[];
   /** `topic_<name>_meta`: high-water mark of records removed by the retention sweep. */
-  purgedXid: number;
   purgedId: number;
   /** Skips and deletes left for the holders of consumers, by consumer, in arrival order. */
   inbox: Map<string, ConsumerSignal[]>;
@@ -107,15 +101,9 @@ function topicTables(store: MemoryStore, topicName: string): TopicTables {
     records: [],
     consumers: new Map(),
     attempts: [],
-    purgedXid: 0,
     purgedId: 0,
     inbox: new Map(),
   }))();
-}
-
-/** Row-value comparison `(ax, ai) <=> (bx, bi)`. */
-function compareCursor(ax: number, ai: number, bx: number, bi: number): number {
-  return ax - bx || ai - bi;
 }
 
 // =============================================================================
@@ -139,13 +127,14 @@ function mappedConsumers(store: MemoryStore, topicName: string): TopicConsumerRo
   );
 }
 
-function mapConsumerState(row: TopicConsumerRecord): TopicConsumerState {
+function mapConsumerState(
+  row: TopicConsumerRecord,
+): TopicConsumerState<MemoryTopicCursor> {
   return {
     name: row.name,
     lockId: row.lockId,
     status: row.status,
-    lastXid: String(row.lastXid),
-    lastId: row.lastId,
+    cursor: row.lastId,
     updatedAt: new Date(row.updatedAt),
   };
 }
@@ -200,21 +189,19 @@ function latestAttemptRow(
   return t.attempts.find((row) => row.id === latest.rowId);
 }
 
-/** Skip a consumer past `(toXid, toId)`, or halt it there with `error`. */
+/** Skip a consumer past `toId`, or halt it there with `error`. */
 function applyTopicDisposition(
   consumer: TopicConsumerRecord,
   disposition: "retry" | "skip" | "halt",
-  toXid: number,
   toId: number,
   error: WorkflowErrorEnvelope,
   now: number,
 ): void {
   if (disposition === "skip") {
-    resetConsumerCursor(consumer, toXid, toId, now);
+    resetConsumerCursor(consumer, toId, now);
   } else if (disposition === "halt") {
     consumer.status = "halted";
     consumer.lastError = jsonClone(error);
-    consumer.haltedToXid = toXid;
     consumer.haltedToId = toId;
     consumer.updatedAt = now;
   }
@@ -241,7 +228,6 @@ type TopicPublishCommand = Extract<
 
 function publishTopicRecord(store: MemoryStore, cmd: TopicPublishCommand): void {
   topicTables(store, cmd.topicName).records.push({
-    xid: store.nextSeq("topic:xid"),
     id: store.nextSeq(`topic:${cmd.topicName}:record_id`),
     record: jsonClone(cmd.record),
     metadata: jsonClone(cmd.metadata),
@@ -251,20 +237,17 @@ function publishTopicRecord(store: MemoryStore, cmd: TopicPublishCommand): void 
 }
 
 /** Cursor positioned just before `record` (so that `record` is the next one read). */
-function cursorBefore(record: TopicRecordRow): { xid: number; id: number } {
-  return { xid: record.xid, id: Math.max(0, record.id - 1) };
+function cursorBefore(record: TopicRecordRow): MemoryTopicCursor {
+  return Math.max(0, record.id - 1);
 }
 
 function resetConsumerCursor(
   consumer: TopicConsumerRecord,
-  xid: number,
   id: number,
   now: number,
 ): void {
-  consumer.lastXid = xid;
   consumer.lastId = id;
   consumer.lastError = null;
-  consumer.haltedToXid = null;
   consumer.haltedToId = null;
   consumer.updatedAt = now;
 }
@@ -274,7 +257,8 @@ function resetConsumerCursor(
 // =============================================================================
 
 type TopicOps = Pick<
-  StorageBackend<MemoryTransaction>,
+  StorageBackend<MemoryTransaction, MemoryTopicCursor>,
+  | "compareTopicCursors"
   | "fetchTopicConsumerRow"
   | "findTopicConsumers"
   | "countTopicConsumers"
@@ -306,6 +290,9 @@ export function createTopicOps(store: MemoryStore): TopicOps {
   const heldLocks = new Set<number>();
 
   return {
+    compareTopicCursors(a, b) {
+      return a - b;
+    },
     // --- consumers (operator reads) -----------------------------------------
 
     async fetchTopicConsumerRow(raw, topicName, consumerName, fields) {
@@ -375,9 +362,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
           name: consumerName,
           lockId: deriveStableInt32(`memory:${topicName}:${consumerName}`),
           status: "active",
-          lastXid: 0,
           lastId: 0,
-          haltedToXid: null,
           haltedToId: null,
           lastError: null,
           updatedAt: store.nowMs(),
@@ -418,12 +403,11 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       const consumer = t.consumers.get(consumerName);
       if (!consumer) return null;
 
-      const { status, lastXid, lastId } = consumer;
+      const { status, lastId } = consumer;
       const unchanged = {
         expired: false,
         status,
-        lastXid: String(lastXid),
-        lastId,
+        cursor: lastId,
       };
       if (status !== "active" || lastId <= 0) return unchanged;
 
@@ -431,68 +415,61 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       const oldest = t.records[0];
 
       // The cursor sits behind the purged watermark: records it never read are gone.
-      const expired =
-        t.purgedId > 0 &&
-        compareCursor(lastXid, lastId, t.purgedXid, t.purgedId) < 0;
-      let target = { xid: t.purgedXid, id: t.purgedId };
+      const expired = t.purgedId > 0 && lastId < t.purgedId;
+      let target = t.purgedId;
 
       if (!expired) return unchanged;
 
       // Safe resume point: just before the oldest surviving record (or at `purged`).
       if (oldest) {
         const before = cursorBefore(oldest);
-        if (compareCursor(before.xid, before.id, target.xid, target.id) > 0) {
+        if (before > target) {
           target = before;
         }
       }
 
       if (policy === "skip") {
-        resetConsumerCursor(consumer, target.xid, target.id, now);
+        resetConsumerCursor(consumer, target, now);
         return {
           expired: true,
           status: "active",
-          lastXid: String(target.xid),
-          lastId: target.id,
+          cursor: target,
         };
       }
 
       consumer.status = "offset_expired";
       consumer.lastError = jsonClone<WorkflowErrorEnvelope>({
         type: "OffsetExpired",
-        message: `Topic "${topicName}" records after cursor (${lastXid}, ${lastId}) expired before consumer "${consumerName}" read them`,
-        details: { lastId, targetId: target.id },
+        message: `Topic "${topicName}" records after cursor ${lastId} expired before consumer "${consumerName}" read them`,
+        details: { lastId, targetId: target },
       });
-      consumer.haltedToXid = target.xid;
-      consumer.haltedToId = target.id;
+      consumer.haltedToId = target;
       consumer.updatedAt = now;
       return {
         expired: true,
         status: "offset_expired",
-        lastXid: String(lastXid),
-        lastId,
+        cursor: lastId,
       };
     },
 
     async fetchNextTopicRecords(input) {
       await store.enter();
-      const afterXid = Number(input.afterXid);
       const pending = topicTables(store, input.topicName).records.filter(
-        (r) => compareCursor(r.xid, r.id, afterXid, input.afterId) > 0,
+        (r) => r.id > input.afterCursor,
       );
       const ceiling = pending.at(-1);
       if (!ceiling) {
         // Every stored record is committed: none is ever held back.
         return {
           records: [],
-          ceilingXid: null,
-          ceilingId: null,
+          ceilingCursor: null,
           reachedCeiling: true,
           heldBack: false,
         };
       }
 
       // Fetch one row beyond the limit to learn whether more matches remain.
-      const matched: TopicFetchedRecord[] = [];
+      const matched: TopicFetchedRecord<MemoryTopicCursor>[] = [];
       const limitPlusOne = Math.max(1, input.limit) + 1;
       for (const r of pending) {
         if (matched.length >= limitPlusOne) break;
@@ -503,8 +480,9 @@ export function createTopicOps(store: MemoryStore): TopicOps {
           )
         ) {
           matched.push({
-            xid: String(r.xid),
             id: r.id,
+            cursor: r.id,
+            beforeCursor: cursorBefore(r),
             record: jsonClone(r.record),
             metadata: jsonClone(r.metadata),
           });
@@ -514,14 +492,13 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       const hasMore = matched.length > input.limit;
       return {
         records: hasMore ? matched.slice(0, input.limit) : matched,
-        ceilingXid: String(ceiling.xid),
-        ceilingId: ceiling.id,
+        ceilingCursor: ceiling.id,
         reachedCeiling: !hasMore,
         heldBack: false,
       };
     },
 
-    async commitTopicConsumerCursor(topicName, consumerName, xid, id, succeededAttempt) {
+    async commitTopicConsumerCursor(topicName, consumerName, cursor, succeededAttempt) {
       await store.enter();
       const t = topicTables(store, topicName);
       const consumer = t.consumers.get(consumerName);
@@ -532,16 +509,14 @@ export function createTopicOps(store: MemoryStore): TopicOps {
           store.nowMs(),
         );
       }
-      const nextXid = Number(xid);
       if (
         !consumer ||
         consumer.status !== "active" ||
-        compareCursor(nextXid, id, consumer.lastXid, consumer.lastId) < 0
+        cursor < consumer.lastId
       ) {
         return false;
       }
-      consumer.lastXid = nextXid;
-      consumer.lastId = id;
+      consumer.lastId = cursor;
       consumer.updatedAt = store.nowMs();
       return true;
     },
@@ -561,13 +536,9 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         now,
       );
 
-      const fromXid = Number(input.fromXid);
-      const toXid = Number(input.toXid);
       const previous = consumer.attempt;
       const samePosition =
-        previous !== null &&
-        previous.fromXid === fromXid &&
-        previous.fromId === input.fromId;
+        previous !== null && previous.fromId === input.fromCursor;
       const attemptsSoFar = previous && samePosition ? previous.number : 0;
       const firstStartedAt =
         previous && samePosition ? previous.firstStartedAt : now;
@@ -582,8 +553,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         applyTopicDisposition(
           consumer,
           input.onRetriesExhausted,
-          toXid,
-          input.toId,
+          input.toCursor,
           RETRY_LIMIT_ERROR,
           now,
         );
@@ -595,10 +565,8 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       t.attempts.push({
         id: rowId,
         consumerName: input.consumerName,
-        fromXid,
-        fromId: input.fromId,
-        toXid,
-        toId: input.toId,
+        fromId: input.fromCursor,
+        toId: input.toCursor,
         attemptNumber,
         status: "running",
         startedAt: now,
@@ -609,10 +577,8 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         interruption: null,
       });
       consumer.attempt = {
-        fromXid,
-        fromId: input.fromId,
-        toXid,
-        toId: input.toId,
+        fromId: input.fromCursor,
+        toId: input.toCursor,
         number: attemptNumber,
         firstStartedAt,
         rowId,
@@ -642,7 +608,6 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         applyTopicDisposition(
           consumer,
           input.disposition,
-          batch.toXid,
           batch.toId,
           input.ending.status === "failed"
             ? {
@@ -772,29 +737,27 @@ function skipConsumer(
   topicName: string,
   consumer: TopicConsumerRecord,
 ): void {
-  let next = { xid: consumer.lastXid, id: consumer.lastId };
-  if (consumer.haltedToXid !== null && consumer.haltedToId !== null) {
+  let next = consumer.lastId;
+  if (consumer.haltedToId !== null) {
     // Jump past the batch the consumer halted on.
-    next = { xid: consumer.haltedToXid, id: consumer.haltedToId };
+    next = consumer.haltedToId;
   } else if (consumer.status === "offset_expired") {
-    next = { xid: t.purgedXid, id: t.purgedId };
+    next = t.purgedId;
     const oldest = t.records[0];
     if (oldest) {
       const before = cursorBefore(oldest);
-      if (compareCursor(before.xid, before.id, next.xid, next.id) > 0) {
+      if (before > next) {
         next = before;
       }
     }
   } else {
     // Not halted: skip exactly the next record, if there is one.
-    const nextRecord = t.records.find(
-      (r) => compareCursor(r.xid, r.id, next.xid, next.id) > 0,
-    );
-    if (nextRecord) next = { xid: nextRecord.xid, id: nextRecord.id };
+    const nextRecord = t.records.find((r) => r.id > next);
+    if (nextRecord) next = nextRecord.id;
   }
 
   consumer.status = "active";
-  resetConsumerCursor(consumer, next.xid, next.id, store.nowMs());
+  resetConsumerCursor(consumer, next, store.nowMs());
   store.notify(MEMORY_CHANNELS.topic(topicName), `skipped:${consumer.name}`);
 }
 
@@ -822,13 +785,9 @@ export function sweepExpiredTopicRows(
     t.records = kept;
     total += removed.length;
 
-    // Advance the purged watermark to the highest removed `(xid, id)`.
+    // Advance the purged watermark to the highest removed record id.
     const maxRemoved = removed.at(-1);
-    if (
-      maxRemoved &&
-      compareCursor(maxRemoved.xid, maxRemoved.id, t.purgedXid, t.purgedId) > 0
-    ) {
-      t.purgedXid = maxRemoved.xid;
+    if (maxRemoved && maxRemoved.id > t.purgedId) {
       t.purgedId = maxRemoved.id;
     }
   }

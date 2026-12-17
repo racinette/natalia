@@ -6,8 +6,10 @@ import {
 } from "./sql-transport";
 import { createSqlStorageDriver } from "./postgres-backend";
 import type { TableNameOverrides } from "./table-names";
+import type { PgTopicCursor } from "./topics";
 
 export { UnstorableValueError } from "./pg-storable";
+export type { PgTopicCursor } from "./topics";
 export {
   InvalidTableNameError,
   TableNaming,
@@ -40,7 +42,7 @@ export interface PgliteDriverConfig<
 
 export type PgliteStorageDriver<
   TTx extends PgliteTransactionLike = PgliteTransactionLike,
-> = BackendStorageDriver<TTx>;
+> = BackendStorageDriver<TTx, PgTopicCursor>;
 
 /**
  * Create a PostgreSQL storage driver backed by an in-process `PGlite` instance.

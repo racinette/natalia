@@ -48,8 +48,7 @@ describe("Topic record order across transaction id lengths", () => {
       assert.deepEqual(outcome, { status: "skipped" });
 
       const state = await backend.fetchTopicConsumerState("events", "reader");
-      assert.equal(state?.lastXid, "998");
-      assert.equal(state?.lastId, 3);
+      assert.deepEqual(state?.cursor, { xid: "998", id: 3 });
     } finally {
       await driver.close();
       await db.close();
@@ -67,7 +66,12 @@ describe("Topic record order across transaction id lengths", () => {
       );
       assert.ok(release, "acquired topic consumer lock");
       try {
-        await backend.commitTopicConsumerCursor("events", "reader", "900", 1, null);
+        await backend.commitTopicConsumerCursor(
+          "events",
+          "reader",
+          { xid: "900", id: 1 },
+          null,
+        );
         await db.query(
           `UPDATE ${meta} SET purged_xid = '950'::xid8, purged_id = 2`,
         );
@@ -78,8 +82,7 @@ describe("Topic record order across transaction id lengths", () => {
           "skip",
         );
         assert.equal(result?.expired, true);
-        assert.equal(result?.lastXid, "998");
-        assert.equal(result?.lastId, 2);
+        assert.deepEqual(result?.cursor, { xid: "998", id: 2 });
       } finally {
         await release();
       }

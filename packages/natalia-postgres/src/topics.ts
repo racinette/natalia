@@ -95,6 +95,26 @@ function endLatestAttempt(
 // Consumer cursor
 // -----------------------------------------------------------------------------
 
+/** PostgreSQL topic cursor ordered by `(xid, id)`. */
+export interface PgTopicCursor {
+  readonly xid: string;
+  readonly id: number;
+}
+
+function comparePgTopicCursors(a: PgTopicCursor, b: PgTopicCursor): number {
+  const ax = BigInt(a.xid);
+  const bx = BigInt(b.xid);
+  if (ax < bx) return -1;
+  if (ax > bx) return 1;
+  if (a.id < b.id) return -1;
+  if (a.id > b.id) return 1;
+  return 0;
+}
+
+function pgCursorBefore(xid: string, id: number): PgTopicCursor {
+  return { xid, id: Math.max(0, id - 1) };
+}
+
 function consumerStateColumns(eb: ExpressionBuilder<TopicTables, "consumers">) {
   return [
     "name",
@@ -113,19 +133,19 @@ function toConsumerState(row: {
   last_xid: string;
   last_id: string | number | bigint;
   updated_at: Date;
-}): TopicConsumerState {
+}): TopicConsumerState<PgTopicCursor> {
   return {
     name: row.name,
     lockId: Number(row.lock_id),
     status: row.status as TopicConsumerStatus,
-    lastXid: row.last_xid,
-    lastId: Number(row.last_id),
+    cursor: { xid: row.last_xid, id: Number(row.last_id) },
     updatedAt: toDate(row.updated_at),
   };
 }
 
 type TopicMethods<TRaw> = Pick<
-  StorageBackend<TRaw>,
+  StorageBackend<TRaw, PgTopicCursor>,
+  | "compareTopicCursors"
   | "fetchTopicConsumerRow"
   | "findTopicConsumers"
   | "countTopicConsumers"
@@ -162,6 +182,8 @@ export function topicMethods<TRaw>(
 ): TopicMethods<TRaw> {
   return {
     ...topicQueryMethods(ctx),
+
+    compareTopicCursors: comparePgTopicCursors,
 
     /** Register a consumer if it is new, and return its current state. */
     async ensureTopicConsumer(topicName, consumerName) {
@@ -258,7 +280,11 @@ export function topicMethods<TRaw>(
         const lastXid = row.last_xid;
         const lastId = Number(row.last_id);
         if (!row.is_behind_purged) {
-          return { expired: false, status, lastXid, lastId };
+          return {
+            expired: false,
+            status,
+            cursor: { xid: lastXid, id: lastId },
+          };
         }
 
         let targetXid = row.purged_xid ?? "0";
@@ -283,8 +309,7 @@ export function topicMethods<TRaw>(
           return {
             expired: true,
             status: "active",
-            lastXid: targetXid,
-            lastId: targetId,
+            cursor: { xid: targetXid, id: targetId },
           };
         }
 
@@ -303,7 +328,11 @@ export function topicMethods<TRaw>(
             targetId,
           ),
         );
-        return { expired: true, status: "offset_expired", lastXid, lastId };
+        return {
+          expired: true,
+          status: "offset_expired",
+          cursor: { xid: lastXid, id: lastId },
+        };
       });
     },
 
@@ -314,7 +343,7 @@ export function topicMethods<TRaw>(
      * cursor. The ceiling is the last such record, matching or not.
      */
     async fetchNextTopicRecords(input) {
-      const after = position(input.afterXid, input.afterId);
+      const after = position(input.afterCursor.xid, input.afterCursor.id);
       // One extra row tells whether more matches remain below the ceiling.
       const limitPlusOne = Math.max(1, input.limit) + 1;
 
@@ -390,19 +419,20 @@ export function topicMethods<TRaw>(
       if (!first || first.ceiling_xid === null) {
         return {
           records: [],
-          ceilingXid: null,
-          ceilingId: null,
+          ceilingCursor: null,
           reachedCeiling: true,
           heldBack: Boolean(first?.held_back),
         };
       }
 
-      const matched: TopicFetchedRecord[] = [];
+      const matched: TopicFetchedRecord<PgTopicCursor>[] = [];
       for (const row of res.rows) {
         if (row.id === null || row.xid === null) continue;
+        const id = Number(row.id);
         matched.push({
-          xid: row.xid,
-          id: Number(row.id),
+          id,
+          cursor: { xid: row.xid, id },
+          beforeCursor: pgCursorBefore(row.xid, id),
           record: decodeJsonbValue(row.record, Boolean(row.record_is_null)),
           metadata: decodeJsonbValue(
             row.metadata,
@@ -414,15 +444,18 @@ export function topicMethods<TRaw>(
       const hasMore = matched.length > input.limit;
       return {
         records: hasMore ? matched.slice(0, input.limit) : matched,
-        ceilingXid: first.ceiling_xid,
-        ceilingId: Number(first.ceiling_id),
+        ceilingCursor: {
+          xid: first.ceiling_xid,
+          id: Number(first.ceiling_id),
+        },
         reachedCeiling: !hasMore,
         heldBack: hasMore ? false : Boolean(first.held_back),
       };
     },
 
     /** Advance an active consumer's cursor; it never moves backwards. */
-    async commitTopicConsumerCursor(topicName, consumerName, xid, id, succeededAttempt) {
+    async commitTopicConsumerCursor(topicName, consumerName, cursor, succeededAttempt) {
+      const { xid, id } = cursor;
       const db = topicDb(ctx, topicName);
       if (succeededAttempt === null) {
         const res = await run(
@@ -501,8 +534,8 @@ export function topicMethods<TRaw>(
                   "attempt_id",
                   eb
                     .and([
-                      eb("attempt_from_xid", "=", xid8(input.fromXid)),
-                      eb("attempt_from_id", "=", input.fromId),
+                      eb("attempt_from_xid", "=", xid8(input.fromCursor.xid)),
+                      eb("attempt_from_id", "=", input.fromCursor.id),
                     ])
                     .as("same_position"),
                   "attempt_number",
@@ -570,10 +603,10 @@ export function topicMethods<TRaw>(
                     .selectFrom("decision")
                     .select([
                       "name as consumer_name",
-                      xid8(input.fromXid).as("from_xid"),
-                      eb.val(input.fromId).as("from_id"),
-                      xid8(input.toXid).as("to_xid"),
-                      eb.val(input.toId).as("to_id"),
+                      xid8(input.fromCursor.xid).as("from_xid"),
+                      eb.val(input.fromCursor.id).as("from_id"),
+                      xid8(input.toCursor.xid).as("to_xid"),
+                      eb.val(input.toCursor.id).as("to_id"),
                       sql<number>`attempts_so_far + 1`.as("attempt_number"),
                       eb.val("running").as("status"),
                       now.as("started_at"),
@@ -587,10 +620,10 @@ export function topicMethods<TRaw>(
                 .updateTable("consumers as c")
                 .from(["decision as d", "inserted as i"])
                 .set((eb) => ({
-                  attempt_from_xid: xid8(input.fromXid),
-                  attempt_from_id: input.fromId,
-                  attempt_to_xid: xid8(input.toXid),
-                  attempt_to_id: input.toId,
+                  attempt_from_xid: xid8(input.fromCursor.xid),
+                  attempt_from_id: input.fromCursor.id,
+                  attempt_to_xid: xid8(input.toCursor.xid),
+                  attempt_to_id: input.toCursor.id,
                   attempt_number: eb.ref("i.attempt_number"),
                   first_attempt_at: sql<Date>`case when d.same_position then coalesce(c.first_attempt_at, now()) else now() end`,
                   attempt_id: eb.ref("i.id"),
@@ -615,15 +648,15 @@ export function topicMethods<TRaw>(
             input.onRetriesExhausted === "skip"
               ? db
                   .updateTable("consumers")
-                  .set(resumeAt(input.toXid, input.toId))
+                  .set(resumeAt(input.toCursor.xid, input.toCursor.id))
                   .where("name", "=", input.consumerName)
               : haltConsumer(
                   db,
                   input.consumerName,
                   "halted",
                   RETRY_LIMIT_ERROR,
-                  input.toXid,
-                  input.toId,
+                  input.toCursor.xid,
+                  input.toCursor.id,
                 ),
           );
           return { kind: "exhausted", disposition: input.onRetriesExhausted };

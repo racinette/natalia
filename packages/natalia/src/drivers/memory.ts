@@ -9,6 +9,7 @@ import type { OperatorSession, SessionCapabilities } from "../types";
 import { createMessagingOps, sweepExpiredMessagingRows } from "./memory/messaging";
 import { nextQueueDueAt } from "./memory/messaging-queues";
 import { nextScheduleDueAt } from "./memory/messaging-schedules";
+import type { MemoryTopicCursor } from "./memory/messaging-topics";
 import {
   createRequestOps,
   nextRequestDueAt,
@@ -21,6 +22,7 @@ import {
   sweepExpiredWorkflowRows,
 } from "./memory/workflows";
 
+export type { MemoryTopicCursor } from "./memory/messaging-topics";
 export type { MemoryTransaction } from "./memory/store";
 
 export interface MemoryDriverConfig {
@@ -32,7 +34,7 @@ export interface MemoryDriverConfig {
 }
 
 export interface MemoryStorageDriver
-  extends BackendStorageDriver<MemoryTransaction> {
+  extends BackendStorageDriver<MemoryTransaction, MemoryTopicCursor> {
   /**
    * Run `fn` atomically. The `tx` handle is accepted by
    * `client.adoptSession(tx)`; a throw rolls every change back.
@@ -49,7 +51,7 @@ const MEMORY_CAPABILITIES: SessionCapabilities = {
 
 export function createMemoryBackend(
   store: MemoryStore,
-): StorageBackend<MemoryTransaction> {
+): StorageBackend<MemoryTransaction, MemoryTopicCursor> {
   return {
     clock: store.clock,
 

@@ -59,28 +59,6 @@ export function buildTopicErrorFactories(
   );
 }
 
-function compareCursor(
-  aXid: string,
-  aId: number,
-  bXid: string,
-  bId: number,
-): number {
-  const ax = BigInt(aXid);
-  const bx = BigInt(bXid);
-  if (ax < bx) return -1;
-  if (ax > bx) return 1;
-  if (aId < bId) return -1;
-  if (aId > bId) return 1;
-  return 0;
-}
-
-function predecessorCursor(rec: {
-  readonly xid: string;
-  readonly id: number;
-}): { readonly xid: string; readonly id: number } {
-  return { xid: rec.xid, id: Math.max(0, rec.id - 1) };
-}
-
 function sleepAbortable(
   clock: RuntimeClock,
   ms: number,
@@ -121,11 +99,11 @@ type TopicWorkerEvent =
 
 /**
  * Start a singleton active-standby consumer loop for a registered topic
- * (single-record or batch delivery) with SQL-compiled `filter`, `xid8`
- * watermark visibility, and buffer-safe cursor leapfrog.
+ * (single-record or batch delivery) with backend-evaluated `filter` and
+ * buffer-safe cursor leapfrog.
  */
-export function startTopicConsumerWorker<TRaw>(params: {
-  readonly backend: StorageBackend<TRaw>;
+export function startTopicConsumerWorker<TRaw, TCursor>(params: {
+  readonly backend: StorageBackend<TRaw, TCursor>;
   readonly topicMeta: RegisteredTopicMeta;
   readonly consumerName: string;
   readonly mode: "single" | "batch";
@@ -182,21 +160,17 @@ export function startTopicConsumerWorker<TRaw>(params: {
     let releaseLock: (() => Promise<void>) | null = null;
     let leaseAbort: AbortController | null = null;
 
-    let committedXid = "0";
-    let committedId = 0;
-    let ghostXid = "0";
-    let ghostId = 0;
-    let buffer: TopicFetchedRecord[] = [];
+    let committedCursor: TCursor | null = null;
+    let ghostCursor: TCursor | null = null;
+    let buffer: TopicFetchedRecord<TCursor>[] = [];
     let bufferFirstAddedAtMs: number | null = null;
     let inboxDirty = true;
     let consumerStatus: "active" | "halted" | "offset_expired" = "active";
     let heldBackDelayMs = HELD_BACK_FIRST_RETRY_MS;
 
-    const resetCursors = (xid: string, id: number) => {
-      committedXid = xid;
-      committedId = id;
-      ghostXid = xid;
-      ghostId = id;
+    const resetCursors = (cursor: TCursor) => {
+      committedCursor = cursor;
+      ghostCursor = cursor;
       buffer = [];
       bufferFirstAddedAtMs = null;
     };
@@ -214,23 +188,20 @@ export function startTopicConsumerWorker<TRaw>(params: {
     };
 
     const persistSafeCursor = async (): Promise<boolean> => {
+      if (committedCursor === null || ghostCursor === null) return true;
       const target =
-        buffer.length === 0
-          ? { xid: ghostXid, id: ghostId }
-          : predecessorCursor(buffer[0]!);
-      if (compareCursor(target.xid, target.id, committedXid, committedId) <= 0) {
+        buffer.length === 0 ? ghostCursor : buffer[0]!.beforeCursor;
+      if (backend.compareTopicCursors(target, committedCursor) <= 0) {
         return true;
       }
       const ok = await backend.commitTopicConsumerCursor(
         topicMeta.name,
         consumerName,
-        target.xid,
-        target.id,
+        target,
         null,
       );
       if (ok) {
-        committedXid = target.xid;
-        committedId = target.id;
+        committedCursor = target;
       }
       return ok;
     };
@@ -258,7 +229,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
     };
 
     const deliverBatch = async (
-      batch: readonly TopicFetchedRecord[],
+      batch: readonly TopicFetchedRecord<TCursor>[],
       leaseSignal: AbortSignal,
     ): Promise<void> => {
       if (batch.length === 0) return;
@@ -308,8 +279,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         disposition: "retry" | "skip" | "halt",
       ): Promise<boolean> => {
         if (disposition === "skip") {
-          committedXid = last.xid;
-          committedId = last.id;
+          committedCursor = last.cursor;
           await persistSafeCursor();
           return false;
         }
@@ -383,10 +353,8 @@ export function startTopicConsumerWorker<TRaw>(params: {
         const started = await backend.startTopicConsumerAttempt({
           topicName: topicMeta.name,
           consumerName,
-          fromXid: first.xid,
-          fromId: first.id,
-          toXid: last.xid,
-          toId: last.id,
+          fromCursor: first.cursor,
+          toCursor: last.cursor,
           limits: {
             maxAttempts,
             totalTimeoutSeconds: policy.totalTimeoutSeconds ?? null,
@@ -460,23 +428,21 @@ export function startTopicConsumerWorker<TRaw>(params: {
           // Batch succeeded: advance committed cursor using buffer-safe formula.
           const target =
             buffer.length === 0
-              ? { xid: ghostXid, id: ghostId }
-              : predecessorCursor(buffer[0]!);
+              ? (ghostCursor ?? last.cursor)
+              : buffer[0]!.beforeCursor;
           const effectiveTarget =
-            compareCursor(target.xid, target.id, last.xid, last.id) >= 0
+            backend.compareTopicCursors(target, last.cursor) >= 0
               ? target
-              : { xid: last.xid, id: last.id };
+              : last.cursor;
 
           const committed = await backend.commitTopicConsumerCursor(
             topicMeta.name,
             consumerName,
-            effectiveTarget.xid,
-            effectiveTarget.id,
+            effectiveTarget,
             attemptNumber,
           );
           if (committed) {
-            committedXid = effectiveTarget.xid;
-            committedId = effectiveTarget.id;
+            committedCursor = effectiveTarget;
           }
           return;
         } catch (err) {
@@ -571,7 +537,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
               consumerName,
             );
             lockId = ensured.lockId;
-            resetCursors(ensured.lastXid, ensured.lastId);
+            resetCursors(ensured.cursor);
           }
 
           if (!releaseLock) {
@@ -604,7 +570,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
                 } else {
                   consumerStatus = fresh.status;
                   inboxDirty = false;
-                  resetCursors(fresh.lastXid, fresh.lastId);
+                  resetCursors(fresh.cursor);
                 }
               }
             }
@@ -634,14 +600,10 @@ export function startTopicConsumerWorker<TRaw>(params: {
               } else {
                 consumerStatus = state.status;
                 if (
-                  compareCursor(
-                    state.lastXid,
-                    state.lastId,
-                    committedXid,
-                    committedId,
-                  ) > 0
+                  committedCursor === null ||
+                  backend.compareTopicCursors(state.cursor, committedCursor) > 0
                 ) {
-                  resetCursors(state.lastXid, state.lastId);
+                  resetCursors(state.cursor);
                 }
               }
             }
@@ -676,20 +638,20 @@ export function startTopicConsumerWorker<TRaw>(params: {
                     bufferFirstAddedAtMs = null;
                   } else {
                     if (expCheck.expired && expCheck.status === "active") {
-                      resetCursors(expCheck.lastXid, expCheck.lastId);
+                      resetCursors(expCheck.cursor);
                     }
 
                     while (
                       !mailbox.closed &&
                       !deleted &&
                       !activeLease.signal.aborted &&
+                      ghostCursor !== null &&
                       buffer.length < fetchTarget
                     ) {
                       const need = fetchTarget - buffer.length;
                       const fetched = await backend.fetchNextTopicRecords({
                         topicName: topicMeta.name,
-                        afterXid: ghostXid,
-                        afterId: ghostId,
+                        afterCursor: ghostCursor,
                         filter: filterPredicate,
                         limit: need,
                       });
@@ -704,16 +666,13 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
                       if (
                         fetched.reachedCeiling &&
-                        fetched.ceilingXid !== null &&
-                        fetched.ceilingId !== null
+                        fetched.ceilingCursor !== null
                       ) {
-                        ghostXid = fetched.ceilingXid;
-                        ghostId = fetched.ceilingId;
+                        ghostCursor = fetched.ceilingCursor;
                       } else if (fetched.records.length > 0) {
                         const lastFetched =
                           fetched.records[fetched.records.length - 1]!;
-                        ghostXid = lastFetched.xid;
-                        ghostId = lastFetched.id;
+                        ghostCursor = lastFetched.cursor;
                       }
 
                       if (

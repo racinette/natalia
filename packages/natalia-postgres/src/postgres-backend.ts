@@ -47,7 +47,7 @@ import { stepCompensationQueryMethods } from "./step-compensation-queries";
 import { stepCompensationRuntimeMethods } from "./step-compensation-runtime";
 import { TableNaming, type TableNameOverrides } from "./table-names";
 import { onVirtualTime } from "./virtual-time";
-import { topicMethods } from "./topics";
+import { topicMethods, type PgTopicCursor } from "./topics";
 import {
   resolveWorkflowId,
   startWorkflowRecord,
@@ -61,7 +61,7 @@ const DEFAULT_GC_BATCH_SIZE = 1_000;
 function createBackend<TRaw>(
   ctx: BackendContext<TRaw>,
   clock: RuntimeClock,
-): StorageBackend<TRaw> {
+): StorageBackend<TRaw, PgTopicCursor> {
   // Outbound commands send channel messages, and delivering a channel message
   // can commit further outbound commands, so the two refer to each other.
   const outbound: OutboundCommandDeps = {
@@ -167,7 +167,7 @@ export function createSqlStorageDriver<TRaw>(
   schemaName = "workflows",
   tableNames: TableNameOverrides = {},
   clock: RuntimeClock = SYSTEM_CLOCK,
-): BackendStorageDriver<TRaw> {
+): BackendStorageDriver<TRaw, PgTopicCursor> {
   const channels = new ChannelNames(schemaName, new TableNaming(tableNames));
   const transport = clock.isVirtual
     ? onVirtualTime(baseTransport, clock, schemaName, (channel) =>

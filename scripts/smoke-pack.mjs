@@ -273,8 +273,8 @@ assert.equal(typeof createPgliteDriver, "function");
 import { WorkflowEngine, createWorkflowClient, defineStep, defineWorkflow, ensureClientSchema } from "natalia";
 import { and, eq } from "natalia/search";
 import { STORAGE_BACKEND_SYMBOL, SYSTEM_CLOCK, type StorageBackend } from "natalia/driver";
-import { createMemoryDriver, createTestHarness } from "natalia/testing";
-import { CommitOutcomeUnknownError, TableNaming, createPostgresDriver, type PostgresStorageDriver } from "natalia-postgres";
+import { createMemoryDriver, createTestHarness, type MemoryTopicCursor } from "natalia/testing";
+import { CommitOutcomeUnknownError, TableNaming, createPostgresDriver, type PgTopicCursor, type PostgresStorageDriver } from "natalia-postgres";
 import { createPgliteDriver, type PgliteDatabaseLike, type PgliteStorageDriver } from "natalia-postgres/pglite";
 
 const step = defineStep({
@@ -301,7 +301,8 @@ export async function verify(): Promise<void> {
   const mem = createMemoryDriver();
   const pg: PostgresStorageDriver = createPostgresDriver({ connection: "postgres://localhost/db" });
   const pglite: PgliteStorageDriver = createPgliteDriver({ db: {} as PgliteDatabaseLike });
-  const _backend: StorageBackend<unknown> = mem[STORAGE_BACKEND_SYMBOL];
+  const _backend: StorageBackend<unknown, MemoryTopicCursor> = mem[STORAGE_BACKEND_SYMBOL];
+  const _pgBackend: StorageBackend<unknown, PgTopicCursor> = pg[STORAGE_BACKEND_SYMBOL];
   const _now: number = SYSTEM_CLOCK.now();
   const _naming = new TableNaming();
   const _err = new CommitOutcomeUnknownError("x");
@@ -311,7 +312,7 @@ export async function verify(): Promise<void> {
   await client.workflows.wf.find((w) => and(eq(w.args.id, "1"), eq(w.metadata.env, "prod")));
   const h = createTestHarness(wf, { steps: { step: ({ args }) => ({ out: args.n }) } });
   await h.execute({ id: "t", n: 1 }, { metadata: { env: "test" } });
-  void engine; void _backend; void _now; void _naming; void _err;
+  void engine; void _backend; void _pgBackend; void _now; void _naming; void _err;
 }
 `,
   );

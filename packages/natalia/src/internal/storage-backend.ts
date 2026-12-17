@@ -76,6 +76,7 @@ import type {
   DeadLetterRetrySpec,
   FetchTopicRecordsInput,
   FetchTopicRecordsResult,
+  OpaqueTopicCursor,
   QueueAttemptEndInput,
   RequestAttemptEndInput,
   RequestCancelOutcome,
@@ -111,7 +112,7 @@ export const STORAGE_BACKEND_SYMBOL: unique symbol = Symbol.for(
  * A method that takes `raw` runs inside that open transaction; given
  * `undefined`, it is a transaction of its own.
  */
-export interface StorageBackend<TRaw> {
+export interface StorageBackend<TRaw, TCursor = OpaqueTopicCursor> {
   /** Storage-aligned clock owned by this backend. */
   readonly clock: RuntimeClock;
 
@@ -860,10 +861,13 @@ export interface StorageBackend<TRaw> {
   ): Promise<() => Promise<void>>;
 
   // --- Topics runtime & consumer operator actions ---
+  /** Total order over cursors produced by this backend (`< 0`, `0`, or `> 0`). */
+  compareTopicCursors(a: TCursor, b: TCursor): number;
+
   ensureTopicConsumer(
     topicName: string,
     consumerName: string,
-  ): Promise<TopicConsumerState>;
+  ): Promise<TopicConsumerState<TCursor>>;
 
   tryAcquireTopicConsumerLock(
     topicName: string,
@@ -874,7 +878,7 @@ export interface StorageBackend<TRaw> {
   fetchTopicConsumerState(
     topicName: string,
     consumerName: string,
-  ): Promise<TopicConsumerState | null>;
+  ): Promise<TopicConsumerState<TCursor> | null>;
 
   checkAndHandleTopicOffsetExpiry(
     topicName: string,
@@ -883,13 +887,12 @@ export interface StorageBackend<TRaw> {
   ): Promise<{
     readonly expired: boolean;
     readonly status: TopicConsumerStatus;
-    readonly lastXid: string;
-    readonly lastId: number;
+    readonly cursor: TCursor;
   } | null>;
 
   fetchNextTopicRecords(
-    input: FetchTopicRecordsInput,
-  ): Promise<FetchTopicRecordsResult>;
+    input: FetchTopicRecordsInput<TCursor>,
+  ): Promise<FetchTopicRecordsResult<TCursor>>;
 
   /**
    * Advance a consumer's cursor. `succeededAttempt` names the running
@@ -899,21 +902,20 @@ export interface StorageBackend<TRaw> {
   commitTopicConsumerCursor(
     topicName: string,
     consumerName: string,
-    xid: string,
-    id: number,
+    cursor: TCursor,
     succeededAttempt: number | null,
   ): Promise<boolean>;
 
   /**
    * Record that a consumer is about to run an attempt at a batch starting at
-   * `(fromXid, fromId)`, before its handler runs. Attempts at the same
+   * `fromCursor`, before its handler runs. Attempts at the same
    * position are numbered on from the last one, across workers. An attempt
    * still running at that position was abandoned by a worker that stopped
    * without recording an outcome; it is first ended as interrupted
    * (`worker_lost`). Resolves `null` if the consumer no longer exists.
    */
   startTopicConsumerAttempt(
-    input: TopicAttemptStartInput,
+    input: TopicAttemptStartInput<TCursor>,
   ): Promise<TopicAttemptStart | null>;
 
   /** End an attempt that did not succeed; see `startTopicConsumerAttempt`. */
@@ -949,7 +951,7 @@ export interface StorageBackend<TRaw> {
   applyTopicConsumerInbox(
     topicName: string,
     consumerName: string,
-  ): Promise<TopicConsumerState | null>;
+  ): Promise<TopicConsumerState<TCursor> | null>;
 
   /**
    * Whether nothing outsiders left for a consumer still waits in its inbox.
@@ -989,18 +991,27 @@ export interface StorageBackend<TRaw> {
  * Full runtime driver interface combining public operator sessions with a
  * concrete storage backend implementation.
  */
-export interface BackendStorageDriver<TRaw> extends StorageDriver<TRaw> {
-  readonly [STORAGE_BACKEND_SYMBOL]: StorageBackend<TRaw>;
+export interface BackendStorageDriver<
+  TRaw,
+  TCursor = OpaqueTopicCursor,
+> extends StorageDriver<TRaw> {
+  readonly [STORAGE_BACKEND_SYMBOL]: StorageBackend<TRaw, TCursor>;
   ensureSchema(catalog: StorageSchemaCatalog, session?: OperatorSession<TRaw>): Promise<void>;
   close(): Promise<void>;
 }
 
+export function getStorageBackend<TRaw, TCursor>(
+  driver: BackendStorageDriver<TRaw, TCursor>,
+): StorageBackend<TRaw, TCursor>;
 export function getStorageBackend<TRaw>(
   driver: StorageDriver<TRaw>,
-): StorageBackend<TRaw> {
+): StorageBackend<TRaw, OpaqueTopicCursor>;
+export function getStorageBackend<TRaw>(
+  driver: StorageDriver<TRaw>,
+): StorageBackend<TRaw, OpaqueTopicCursor> {
   const candidate = (
     driver as StorageDriver<TRaw> & {
-      readonly [STORAGE_BACKEND_SYMBOL]?: StorageBackend<TRaw>;
+      readonly [STORAGE_BACKEND_SYMBOL]?: StorageBackend<TRaw, OpaqueTopicCursor>;
     }
   )[STORAGE_BACKEND_SYMBOL];
   if (!candidate) {
@@ -1011,12 +1022,18 @@ export function getStorageBackend<TRaw>(
   return candidate;
 }
 
+export function tryGetStorageBackend<TRaw, TCursor>(
+  driver: BackendStorageDriver<TRaw, TCursor>,
+): StorageBackend<TRaw, TCursor> | undefined;
 export function tryGetStorageBackend<TRaw>(
   driver: StorageDriver<TRaw>,
-): StorageBackend<TRaw> | undefined {
+): StorageBackend<TRaw, OpaqueTopicCursor> | undefined;
+export function tryGetStorageBackend<TRaw>(
+  driver: StorageDriver<TRaw>,
+): StorageBackend<TRaw, OpaqueTopicCursor> | undefined {
   return (
     driver as StorageDriver<TRaw> & {
-      readonly [STORAGE_BACKEND_SYMBOL]?: StorageBackend<TRaw>;
+      readonly [STORAGE_BACKEND_SYMBOL]?: StorageBackend<TRaw, OpaqueTopicCursor>;
     }
   )[STORAGE_BACKEND_SYMBOL];
 }

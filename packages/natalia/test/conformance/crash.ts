@@ -73,7 +73,11 @@ export function crashable(driver: ConformanceDriver): {
   const severedBackend = new Proxy(backend, {
     get(target, property, receiver) {
       const value: unknown = Reflect.get(target, property, receiver);
-      if (typeof value !== "function" || property === "registerDefinitions") {
+      if (
+        typeof value !== "function" ||
+        property === "registerDefinitions" ||
+        property === "compareTopicCursors"
+      ) {
         return value;
       }
       const method = value as (...args: unknown[]) => unknown;

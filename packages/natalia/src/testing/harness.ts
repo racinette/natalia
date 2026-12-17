@@ -332,12 +332,12 @@ function buildMockedDefinition(
 }
 
 /** Wrap the backend so every committed event and outbound command is observed. */
-function spyOnBackend(
-  backend: StorageBackend<MemoryTransaction>,
+function spyOnBackend<TCursor>(
+  backend: StorageBackend<MemoryTransaction, TCursor>,
   def: RawRuntimeWorkflowDef,
   recorder: Recorder,
   control: RunControl,
-): StorageBackend<MemoryTransaction> {
+): StorageBackend<MemoryTransaction, TCursor> {
   const slotsByName = (
     defs: Readonly<Record<string, { readonly name: string }>> | undefined,
   ): Map<string, string[]> => {

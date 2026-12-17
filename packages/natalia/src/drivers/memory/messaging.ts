@@ -1,11 +1,15 @@
 import type { StorageBackend, StorageSchemaCatalog } from "../../internal/storage-backend";
 import { createQueueOps, sweepExpiredQueueRows } from "./messaging-queues";
 import { createScheduleOps, sweepExpiredScheduleRows } from "./messaging-schedules";
-import { createTopicOps, sweepExpiredTopicRows } from "./messaging-topics";
+import {
+  createTopicOps,
+  sweepExpiredTopicRows,
+  type MemoryTopicCursor,
+} from "./messaging-topics";
 import type { MemoryStore, MemoryTransaction } from "./store";
 
 type MessagingOps = Pick<
-  StorageBackend<MemoryTransaction>,
+  StorageBackend<MemoryTransaction, MemoryTopicCursor>,
   | keyof ReturnType<typeof createQueueOps>
   | keyof ReturnType<typeof createTopicOps>
   | keyof ReturnType<typeof createScheduleOps>

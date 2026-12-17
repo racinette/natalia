@@ -213,34 +213,44 @@ export interface DeadLetterRetrySpec {
   readonly expiresAt: Date | null;
 }
 
-export interface TopicConsumerState {
+declare const TOPIC_CURSOR_BRAND: unique symbol;
+
+/**
+ * Erased cursor view seen by cursor-agnostic callers (`WorkflowClient`,
+ * `WorkflowEngine`, `getStorageBackend` on a `StorageDriver`). Each backend
+ * supplies its own concrete `TCursor` type when implementing `StorageBackend`.
+ */
+export interface OpaqueTopicCursor {
+  readonly [TOPIC_CURSOR_BRAND]: typeof TOPIC_CURSOR_BRAND;
+}
+
+export interface TopicConsumerState<TCursor = OpaqueTopicCursor> {
   readonly name: string;
   readonly lockId: number;
   readonly status: TopicConsumerStatus;
-  readonly lastXid: string;
-  readonly lastId: number;
+  readonly cursor: TCursor;
   readonly updatedAt: Date;
 }
 
-export interface TopicFetchedRecord {
-  readonly xid: string;
+export interface TopicFetchedRecord<TCursor = OpaqueTopicCursor> {
   readonly id: number;
+  readonly cursor: TCursor;
+  /** Cursor positioned immediately before this record (for buffer-safe commits). */
+  readonly beforeCursor: TCursor;
   readonly record: unknown;
   readonly metadata: unknown;
 }
 
-export interface FetchTopicRecordsInput {
+export interface FetchTopicRecordsInput<TCursor = OpaqueTopicCursor> {
   readonly topicName: string;
-  readonly afterXid: string;
-  readonly afterId: number;
+  readonly afterCursor: TCursor;
   readonly filter?: Predicate | true;
   readonly limit: number;
 }
 
-export interface FetchTopicRecordsResult {
-  readonly records: readonly TopicFetchedRecord[];
-  readonly ceilingXid: string | null;
-  readonly ceilingId: number | null;
+export interface FetchTopicRecordsResult<TCursor = OpaqueTopicCursor> {
+  readonly records: readonly TopicFetchedRecord<TCursor>[];
+  readonly ceilingCursor: TCursor | null;
   readonly reachedCeiling: boolean;
   /**
    * Committed records past the cursor are held back: a transaction older
@@ -261,13 +271,11 @@ export interface TopicAttemptEndInput {
 }
 
 /** The batch a topic consumer is about to hand to its handler. */
-export interface TopicAttemptStartInput {
+export interface TopicAttemptStartInput<TCursor = OpaqueTopicCursor> {
   readonly topicName: string;
   readonly consumerName: string;
-  readonly fromXid: string;
-  readonly fromId: number;
-  readonly toXid: string;
-  readonly toId: number;
+  readonly fromCursor: TCursor;
+  readonly toCursor: TCursor;
   /** Measured from the first attempt at the batch. */
   readonly limits: AttemptLimits;
   /** What happens to the batch when the limits are already reached. */

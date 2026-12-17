@@ -41,6 +41,7 @@ export {
   createMemoryDriver,
   type MemoryDriverConfig,
   type MemoryStorageDriver,
+  type MemoryTopicCursor,
   type MemoryTransaction,
 } from "./drivers/memory";
 export { VirtualClock, type RuntimeClock } from "./internal/clock";
