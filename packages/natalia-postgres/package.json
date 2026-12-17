@@ -18,13 +18,29 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
     "test": "node --import tsx --import ../../scripts/test-exit-guard.ts --test --test-timeout=60000 \"test/**/*.test.ts\"",
     "test:pg": "node --import tsx --import ../../scripts/test-exit-guard.ts --test --test-timeout=60000 \"test/pg/**/*.pg.ts\"",
     "typecheck": "tsc --noEmit"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "natalia",
+    "postgresql",
+    "postgres",
+    "timescaledb",
+    "pglite",
+    "workflow",
+    "durable-execution"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/racinette/natalia.git",
+    "directory": "packages/natalia-postgres"
+  },
+  "homepage": "https://github.com/racinette/natalia#readme",
+  "bugs": {
+    "url": "https://github.com/racinette/natalia/issues"
+  },
   "license": "ISC",
   "peerDependencies": {
     "@electric-sql/pglite": "^0.6.3",

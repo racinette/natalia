@@ -134,26 +134,28 @@ Run `pnpm --filter natalia test` for unit and memory-conformance tests, and `pnp
     │                                      (`defineWorkflow`, `defineStep`,
     │                                      etc.)
     │
-    └─ test/                               Core unit tests and shared driver
-                                           conformance suite
-       │
-       ├─ conformance/                     Driver-agnostic conformance suite
-       │                                   shared across all storage drivers
-       │  │
-       │  ├─ harness.ts                    `ConformanceTarget` /
-       │  │                                `ConformanceDriver` protocol and
-       │  │                                shared test helpers
-       │  │
-       │  ├─ index.ts                      `runDriverConformance` entry point
-       │  │                                registering all scenario groups
-       │  │
-       │  └─ [scenario@kebab].ts 1+        a driver conformance scenario group
-       │                                   or fixture module
-       │
-       ├─ memory-conformance.test.ts       driver conformance test runner
-       │                                   exercising `createMemoryDriver`
-       │
-       └─ [suite@kebab].test.ts 1+         a core unit test suite
+    ├─ test/                               Core unit tests and shared driver
+    │                                      conformance suite
+    │  │
+    │  ├─ conformance/                     Driver-agnostic conformance suite
+    │  │                                   shared across all storage drivers
+    │  │  │
+    │  │  ├─ harness.ts                    `ConformanceTarget` /
+    │  │  │                                `ConformanceDriver` protocol and
+    │  │  │                                shared test helpers
+    │  │  │
+    │  │  ├─ index.ts                      `runDriverConformance` entry point
+    │  │  │                                registering all scenario groups
+    │  │  │
+    │  │  └─ [scenario@kebab].ts 1+        a driver conformance scenario group
+    │  │                                   or fixture module
+    │  │
+    │  ├─ memory-conformance.test.ts       driver conformance test runner
+    │  │                                   exercising `createMemoryDriver`
+    │  │
+    │  └─ [suite@kebab].test.ts 1+         a core unit test suite
+    │
+    └─ README.md                           npm package README for `natalia`
 
 A count after a pattern, such as `0+` or `1+`, is the fewest matching names that must exist.
 

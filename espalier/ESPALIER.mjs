@@ -17,6 +17,7 @@ export const guidance = `Natalia is a type-safe durable workflow engine implemen
 - \`pnpm espalier:lint\` — validate repository structure and rules
 - \`pnpm espalier:check\` — verify generated \`AGENTS.MD\` maps are up to date
 - \`pnpm espalier:test\` — run unit tests for custom espalier lint rules
+- \`pnpm smoke:pack\` — pack workspace tarballs and verify ESM, CJS, and strict TypeScript consumers
 
 ## Repository conventions
 

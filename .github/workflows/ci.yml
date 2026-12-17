@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks-and-unit:
+    name: Checks, build, unit & PGlite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Espalier maps, rules, and rule tests
+        run: |
+          pnpm espalier:check
+          pnpm espalier:lint
+          pnpm espalier:test
+
+      - name: Lint and typecheck
+        run: |
+          pnpm lint
+          pnpm typecheck
+
+      - name: Build and verify packed tarballs
+        run: |
+          pnpm build
+          pnpm smoke:pack
+
+      - name: Run core memory tests
+        run: timeout 300 pnpm --filter natalia test
+
+      - name: Run PGlite tests
+        run: timeout 300 pnpm --filter natalia-postgres test
+
+  postgres:
+    name: PostgreSQL 18 integration & conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run full PostgreSQL test suite
+        env:
+          NATALIA_TEST_PG_URL: postgres://postgres:test@127.0.0.1:5432/postgres
+        run: timeout 600 pnpm test:pg
+
+  timescaledb:
+    name: TimescaleDB hypertables, races & chaos
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      timescaledb:
+        image: timescale/timescaledb:latest-pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Ensure timescaledb extension is enabled
+        working-directory: packages/natalia-postgres
+        env:
+          NATALIA_TEST_PG_URL: postgres://postgres:test@127.0.0.1:5432/postgres
+        run: >-
+          node --input-type=module -e '
+            import pg from "pg";
+            const c = new pg.Client({ connectionString: process.env.NATALIA_TEST_PG_URL });
+            await c.connect();
+            await c.query("CREATE EXTENSION IF NOT EXISTS timescaledb");
+            await c.end();
+          '
+
+      - name: Run PostgreSQL integration, race, and chaos suites on TimescaleDB
+        working-directory: packages/natalia-postgres
+        env:
+          NATALIA_TEST_PG_URL: postgres://postgres:test@127.0.0.1:5432/postgres
+          NATALIA_EXPECT_TIMESCALE: "1"
+        run: >-
+          timeout 600 node --import tsx --import ../../scripts/test-exit-guard.ts --test --test-timeout=60000
+          test/pg/postgres-integration.pg.ts
+          test/pg/multi-engine-races.pg.ts
+          test/pg/chaos-recovery.pg.ts
+          test/pg/session-and-gc-races.pg.ts
+          test/pg/nested-and-ticks-chaos.pg.ts
+          test/pg/pg-transport.pg.ts
+          test/pg/worker-liveness.pg.ts

@@ -19,6 +19,7 @@ Natalia is a type-safe durable workflow engine implemented as a pnpm TypeScript 
 - `pnpm espalier:lint` — validate repository structure and rules
 - `pnpm espalier:check` — verify generated `AGENTS.MD` maps are up to date
 - `pnpm espalier:test` — run unit tests for custom espalier lint rules
+- `pnpm smoke:pack` — pack workspace tarballs and verify ESM, CJS, and strict TypeScript consumers
 
 ## Repository conventions
 
@@ -56,14 +57,20 @@ Natalia is a type-safe durable workflow engine implemented as a pnpm TypeScript 
     │  └─ natalia-postgres/           PostgreSQL and PGlite storage driver
     │                                 package (`natalia-postgres`)
     │
-    └─ scripts/                       Repository developer and test-runner
-                                      scripts
-       │
-       ├─ test-exit-guard.ts          test-runner preload hook that fails files
-       │                              with leaked handles
-       │
-       └─ type-lineage.ts             TypeScript type-lineage and
-                                      outcome-inheritance audit script
+    ├─ scripts/                       Repository developer and test-runner
+    │                                 scripts
+    │  │
+    │  ├─ smoke-pack.mjs              packs workspace tarballs and smoke-tests
+    │  │                              ESM, CJS, and strict TypeScript consumers
+    │  │
+    │  ├─ test-exit-guard.ts          test-runner preload hook that fails files
+    │  │                              with leaked handles
+    │  │
+    │  └─ type-lineage.ts             TypeScript type-lineage and
+    │                                 outcome-inheritance audit script
+    │
+    └─ README.md                      repository overview, quickstart, package
+                                      summary, and links to documentation
 
 A count after a pattern, such as `0+` or `1+`, is the fewest matching names that must exist.
 
@@ -118,6 +125,10 @@ Reference implementation: docs/primitives/steps.md
 
 ## `scripts/` — Repository developer and test-runner scripts
 
+### `smoke-pack.mjs` — packs workspace tarballs and smoke-tests ESM, CJS, and strict TypeScript consumers
+
+Invoked via `pnpm smoke:pack` (and in CI). Packs `natalia` and `natalia-postgres` into a temporary directory, verifies tarball contents and rewritten peer dependencies, and tests external ESM, CJS, strict `nodenext`/`bundler` TypeScript, and PGlite-only consumers.
+
 ### `test-exit-guard.ts` — test-runner preload hook that fails files with leaked handles
 
 Preloaded via `--import ../../scripts/test-exit-guard.ts` by package test scripts. Uses an unref'd post-suite timer so clean tests pay zero overhead while leaked pools, timers, or handles fail the file instead of hanging.
@@ -133,6 +144,7 @@ These paths are part of the repository but serve specific purposes outside the p
 | Paths | Purpose |
 | --- | --- |
 | `.git` | Version control metadata. Remove an entry to govern it explicitly. |
+| `.github/` | Continuous integration. |
 | `package.json`<br>`pnpm-workspace.yaml` | Manifests and lockfiles. |
 | `tsconfig.json`<br>`tsconfig.*.json`<br>`eslint.config.*`<br>`.npmrc` | Tool configuration. The tool decides the filename; the project only decides the contents. |
 | `.espalierignore`<br>`.gitignore`<br>`espalier`<br>`espalier.config.yaml` | Sources used to generate and check this repository guidance. |

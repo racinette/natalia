@@ -11,7 +11,8 @@
     "espalier:build": "espalier build",
     "espalier:check": "espalier build --check",
     "espalier:lint": "espalier lint",
-    "espalier:test": "node --test \"espalier/tests/**/*.test.mjs\""
+    "espalier:test": "node --test \"espalier/tests/**/*.test.mjs\"",
+    "smoke:pack": "node scripts/smoke-pack.mjs"
   },
   "packageManager": "pnpm@10.12.4",
   "devDependencies": {

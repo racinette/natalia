@@ -50,24 +50,27 @@ Run `pnpm --filter natalia-postgres test` for in-process PGlite tests and `pnpm 
     │  └─ [module@kebab].ts 1+           a SQL domain operation module backing
     │                                    `postgres-backend.ts`
     │
-    └─ test/                             In-process PGlite tests and real
-                                         PostgreSQL integration suites
-       │
-       ├─ pg/                            Real PostgreSQL integration and
-       │                                 conformance tests (run via `pnpm
-       │                                 test:pg`)
-       │  │
-       │  ├─ postgres-conformance.pg.ts  driver conformance test runner
-       │  │                              exercising `createPostgresDriver`
-       │  │                              against PostgreSQL
-       │  │
-       │  └─ [suite@kebab].pg.ts 1+      a real PostgreSQL integration test
-       │                                 suite
-       │
-       ├─ pglite-conformance.test.ts     driver conformance test runner
-       │                                 exercising `createPgliteDriver`
-       │
-       └─ [suite@kebab].test.ts 1+       an in-process PGlite test suite
+    ├─ test/                             In-process PGlite tests and real
+    │                                    PostgreSQL integration suites
+    │  │
+    │  ├─ pg/                            Real PostgreSQL integration and
+    │  │                                 conformance tests (run via `pnpm
+    │  │                                 test:pg`)
+    │  │  │
+    │  │  ├─ postgres-conformance.pg.ts  driver conformance test runner
+    │  │  │                              exercising `createPostgresDriver`
+    │  │  │                              against PostgreSQL
+    │  │  │
+    │  │  └─ [suite@kebab].pg.ts 1+      a real PostgreSQL integration test
+    │  │                                 suite
+    │  │
+    │  ├─ pglite-conformance.test.ts     driver conformance test runner
+    │  │                                 exercising `createPgliteDriver`
+    │  │
+    │  └─ [suite@kebab].test.ts 1+       an in-process PGlite test suite
+    │
+    └─ README.md                         npm package README for
+                                         `natalia-postgres`
 
 A count after a pattern, such as `0+` or `1+`, is the fewest matching names that must exist.
 
