@@ -1,13 +1,13 @@
 import type {
   AnyWorkflowHeader,
   ClientMode,
-  FetchRowOptions,
   TimeBoundary,
   TopLevelWorkflowHeader,
   WorkflowClientAccessor,
   WorkflowHandleExternal,
   WorkflowId,
   WorkflowRow,
+  WorkflowWhereTemplate,
 } from "../types";
 import { buildStorageSchemaCatalog } from "../internal/schema-catalog";
 import { decodeDeclaredErrorDetails } from "../internal/declared-errors";
@@ -20,11 +20,10 @@ import {
 } from "./primitive-plane";
 import { buildRequestCompNamespace } from "./requests";
 import {
-  attachPrefetchedRow,
   awaitWorkflowSettled,
+  buildFetchRow,
+  buildQueryableNamespace,
   decodeWorkflowRow,
-  parseCountArgument,
-  parseFindArguments,
   resolveStartTiming,
   runWatchLoop,
   type ClientRuntimeContext,
@@ -51,8 +50,18 @@ export function buildExternalLineageNamespace<TRaw, TMode extends ClientMode>(
   runTx: TxRunner<TRaw>,
   assertAvailable: () => void,
 ) {
-  return {
-    get: (identity: unknown) => {
+  return buildQueryableNamespace<
+    WorkflowHandleExternal<AnyWorkflowHeader, TMode>,
+    WorkflowWhereTemplate,
+    WorkflowRow,
+    unknown,
+    {
+      readonly id: WorkflowId;
+      readonly idempotencyKey: string;
+      readonly row: Partial<WorkflowRow>;
+    }
+  >({
+    get: (identity) => {
       assertAvailable();
       const decodedIdentity = targetMeta.identitySchema
         ? encodeAndDecodeSchema(
@@ -77,42 +86,19 @@ export function buildExternalLineageNamespace<TRaw, TMode extends ClientMode>(
         assertAvailable,
       );
     },
-    find: async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findExternalLineageWorkflows(
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findExternalLineageWorkflows(
           raw,
           callerDefinitionName,
           callerGrounding,
           slot,
           targetMeta.name,
           querySpec,
-        );
-        const out = [];
-        for (const item of items) {
-          const handle = buildWorkflowHandle(
-            ctx,
-            targetMeta,
-            rawTarget,
-            { id: item.id, idempotencyKey: item.idempotencyKey },
-            mode,
-            runTx,
-            assertAvailable,
-          );
-          const decodedRow = hasFieldsPrefetch
-            ? decodeWorkflowRow(targetMeta, item.row)
-            : undefined;
-          out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decodedRow));
-        }
-        return out;
-      });
-    },
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
+        ),
+      ),
+    count: (where) =>
+      runTx((backend, raw) =>
         backend.countExternalLineageWorkflows(
           raw,
           callerDefinitionName,
@@ -121,9 +107,19 @@ export function buildExternalLineageNamespace<TRaw, TMode extends ClientMode>(
           targetMeta.name,
           where,
         ),
-      );
-    },
-  };
+      ),
+    toHandle: (item) =>
+      buildWorkflowHandle(
+        ctx,
+        targetMeta,
+        rawTarget,
+        { id: item.id, idempotencyKey: item.idempotencyKey },
+        mode,
+        runTx,
+        assertAvailable,
+      ),
+    decodeRow: (row) => decodeWorkflowRow(targetMeta, row),
+  });
 }
 
 function decodeWaitSnapshot(
@@ -315,25 +311,24 @@ export function buildWorkflowHandle<TRaw, TMode extends ClientMode>(
       steps: compSteps,
       requests: compRequests,
     },
-    fetchRow: async (opts?: FetchRowOptions<WorkflowRow>) => {
-      return runTx(async (backend, raw) => {
+    fetchRow: buildFetchRow<WorkflowRow>((fields) =>
+      runTx(async (backend, raw) => {
         const row = grounding.id
           ? await backend.fetchWorkflowRowById(
               raw,
               wfMeta.name,
               grounding.id,
-              opts?.fields,
+              fields,
             )
           : await backend.fetchWorkflowRowByKey(
               raw,
               wfMeta.name,
               grounding.idempotencyKey,
-              opts?.fields,
+              fields,
             );
-        if (!row) return undefined;
-        return decodeWorkflowRow(wfMeta, row);
-      });
-    },
+        return row ? decodeWorkflowRow(wfMeta, row) : undefined;
+      }),
+    ),
     sigkill: async () => {
       const outcome = await runTx((backend, raw) =>
         backend.signalWorkflowTerminate(raw, wfMeta.name, grounding, "sigkill"),
@@ -462,32 +457,18 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
     };
   };
 
-  const accessor: Record<string, unknown> = {
-    start: async (args: unknown, options: Record<string, unknown>) => {
-      assertAvailable();
-      const startInput = deriveStartInput(args, options);
-      return runTx(async (backend, raw) => {
-        const started = await backend.startWorkflow(raw, startInput);
-        const handle = buildWorkflowHandle(
-          ctx,
-          wfMeta,
-          rawWf,
-          {
-            id: started.id,
-            idempotencyKey: started.idempotencyKey,
-          },
-          mode,
-          runTx,
-          assertAvailable,
-        );
-        return {
-          handle,
-          created: started.created,
-        };
-      });
-    },
-
-    get: (identity: unknown) => {
+  const queryable = buildQueryableNamespace<
+    WorkflowHandleExternal<AnyWorkflowHeader, TMode>,
+    WorkflowWhereTemplate,
+    WorkflowRow,
+    unknown,
+    {
+      readonly id: WorkflowId;
+      readonly idempotencyKey: string;
+      readonly row: Partial<WorkflowRow>;
+    }
+  >({
+    get: (identity) => {
       assertAvailable();
       const decodedIdentity = wfMeta.identitySchema
         ? encodeAndDecodeSchema(
@@ -512,40 +493,50 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
         assertAvailable,
       );
     },
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findWorkflows(raw, wfMeta.name, querySpec),
+      ),
+    count: (where) =>
+      runTx((backend, raw) => backend.countWorkflows(raw, wfMeta.name, where)),
+    toHandle: (item) =>
+      buildWorkflowHandle(
+        ctx,
+        wfMeta,
+        rawWf,
+        { id: item.id, idempotencyKey: item.idempotencyKey },
+        mode,
+        runTx,
+        assertAvailable,
+      ),
+    decodeRow: (row) => decodeWorkflowRow(wfMeta, row),
+  });
 
-    find: async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
+  const accessor: Record<string, unknown> = {
+    start: async (args: unknown, options: Record<string, unknown>) => {
+      assertAvailable();
+      const startInput = deriveStartInput(args, options);
       return runTx(async (backend, raw) => {
-        const items = await backend.findWorkflows(raw, wfMeta.name, querySpec);
-        const out = [];
-        for (const item of items) {
-          const handle = buildWorkflowHandle(
-            ctx,
-            wfMeta,
-            rawWf,
-            { id: item.id, idempotencyKey: item.idempotencyKey },
-            mode,
-            runTx,
-            assertAvailable,
-          );
-          const decodedRow = hasFieldsPrefetch
-            ? decodeWorkflowRow(wfMeta, item.row)
-            : undefined;
-          out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decodedRow));
-        }
-        return out;
+        const started = await backend.startWorkflow(raw, startInput);
+        const handle = buildWorkflowHandle(
+          ctx,
+          wfMeta,
+          rawWf,
+          {
+            id: started.id,
+            idempotencyKey: started.idempotencyKey,
+          },
+          mode,
+          runTx,
+          assertAvailable,
+        );
+        return {
+          handle,
+          created: started.created,
+        };
       });
     },
-
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
-        backend.countWorkflows(raw, wfMeta.name, where),
-      );
-    },
+    ...queryable,
   };
 
   if (mode === "unbound") {

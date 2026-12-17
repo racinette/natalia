@@ -5,11 +5,15 @@ import type {
   AttachedChildWorkflowNamespaceExternal,
   ClientMode,
   ErrorDefinitions,
-  FetchRowOptions,
   HaltHandle,
   HaltRecord,
+  HaltWhereTemplate,
   HaltsNamespaceExternal,
+  InferWorkflowArgsInput,
+  InferWorkflowMetadataInput,
+  InferWorkflowResultInput,
   WorkflowRow,
+  WorkflowWhereTemplate,
   ZodSchema,
 } from "../types";
 import { decodeSchema, encodeSchema, isZodSchema } from "../internal/zod-schema";
@@ -19,10 +23,9 @@ import type {
   StorageBackend,
 } from "../internal/storage-backend";
 import {
-  attachPrefetchedRow,
+  buildFetchRow,
+  buildQueryableNamespace,
   decodeWorkflowRow,
-  parseCountArgument,
-  parseFindArguments,
   runWatchLoop,
   type ClientRuntimeContext,
   type RawPrimitiveMapsLike,
@@ -264,52 +267,40 @@ export function buildHaltsNamespace<TRaw>(
 ): HaltsNamespaceExternal {
   const makeHandle = (haltId: number): HaltHandle => ({
     id: haltId,
-    fetchRow: (async (opts?: FetchRowOptions<HaltRecord>) => {
-      return runTx((backend, raw) =>
+    fetchRow: buildFetchRow<HaltRecord>((fields) =>
+      runTx((backend, raw) =>
         backend.fetchHaltRow(
           raw,
           workflowDefinitionName,
           owner,
           haltId,
-          opts?.fields,
+          fields,
         ),
-      );
-    }) as HaltHandle["fetchRow"],
+      ),
+    ),
   });
 
-  return {
-    get: (id: number) => {
+  return buildQueryableNamespace<
+    HaltHandle,
+    HaltWhereTemplate,
+    HaltRecord,
+    number,
+    { readonly id: number; readonly row: Partial<HaltRecord> }
+  >({
+    get: (id) => {
       assertAvailable();
       return makeHandle(id);
     },
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findHalts(
-          raw,
-          workflowDefinitionName,
-          owner,
-          querySpec,
-        );
-        return items.map((item) =>
-          attachPrefetchedRow(
-            makeHandle(item.id),
-            hasFieldsPrefetch,
-            item.row,
-          ),
-        );
-      });
-    }) as unknown as HaltsNamespaceExternal["find"],
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findHalts(raw, workflowDefinitionName, owner, querySpec),
+      ),
+    count: (where) =>
+      runTx((backend, raw) =>
         backend.countHalts(raw, workflowDefinitionName, owner, where),
-      );
-    },
-  };
+      ),
+    toHandle: (item) => makeHandle(item.id),
+  });
 }
 
 // =============================================================================
@@ -363,8 +354,8 @@ export function buildAttachedChildHandle<TRaw, TMode extends ClientMode>(
     streams: primitives.streams,
     events: primitives.events,
     channels: primitives.channels,
-    fetchRow: async (opts?: FetchRowOptions<WorkflowRow>) => {
-      return runTx(async (backend, raw) => {
+    fetchRow: buildFetchRow<WorkflowRow>((fields) =>
+      runTx(async (backend, raw) => {
         const parentId = await resolveParentId(backend, raw);
         if (!parentId) return undefined;
         const row = await backend.fetchChildWorkflowRow(
@@ -374,12 +365,11 @@ export function buildAttachedChildHandle<TRaw, TMode extends ClientMode>(
           parentRef.parentIsComp,
           childMeta.slot,
           childId,
-          opts?.fields,
+          fields,
         );
-        if (!row) return undefined;
-        return decodeWorkflowRow(childMeta, row);
-      });
-    },
+        return row ? decodeWorkflowRow(childMeta, row) : undefined;
+      }),
+    ),
     extend: (contract: unknown) => {
       assertAvailable();
       const c = contract as {
@@ -450,8 +440,18 @@ export function buildAttachedChildNamespace<TRaw, TMode extends ClientMode>(
     return wfRow?.id ?? null;
   };
 
-  return {
-    get: (childId: AttachedChildWorkflowId<AnyWorkflowHeader>) => {
+  return buildQueryableNamespace<
+    AttachedChildWorkflowExternalHandle<AnyWorkflowHeader, TMode>,
+    WorkflowWhereTemplate<
+      InferWorkflowArgsInput<AnyWorkflowHeader>,
+      InferWorkflowResultInput<AnyWorkflowHeader>,
+      InferWorkflowMetadataInput<AnyWorkflowHeader>
+    >,
+    WorkflowRow,
+    AttachedChildWorkflowId<AnyWorkflowHeader>,
+    { readonly id: string; readonly row: Partial<WorkflowRow> }
+  >({
+    get: (childId) => {
       assertAvailable();
       return buildAttachedChildHandle(
         ctx,
@@ -466,15 +466,11 @@ export function buildAttachedChildNamespace<TRaw, TMode extends ClientMode>(
         assertAvailable,
       );
     },
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
+    find: (querySpec) =>
+      runTx(async (backend, raw) => {
         const parentId = await resolveParentId(backend, raw);
         if (!parentId) return [];
-        const items = await backend.findChildWorkflows(
+        return backend.findChildWorkflows(
           raw,
           parentDefinitionName,
           parentId,
@@ -482,34 +478,9 @@ export function buildAttachedChildNamespace<TRaw, TMode extends ClientMode>(
           childMeta.slot,
           querySpec,
         );
-        const out = [];
-        for (const item of items) {
-          const handle = buildAttachedChildHandle(
-            ctx,
-            parentDefinitionName,
-            parentRef,
-            resolveParentId,
-            childMeta,
-            rawChild,
-            item.id,
-            mode,
-            runTx,
-            assertAvailable,
-          );
-          const decodedRow = hasFieldsPrefetch
-            ? decodeWorkflowRow(childMeta, item.row)
-            : undefined;
-          out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decodedRow));
-        }
-        return out;
-      });
-    }) as unknown as AttachedChildWorkflowNamespaceExternal<
-      AnyWorkflowHeader,
-      TMode
-    >["find"],
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx(async (backend, raw) => {
+      }),
+    count: (where) =>
+      runTx(async (backend, raw) => {
         const parentId = await resolveParentId(backend, raw);
         if (!parentId) return 0;
         return backend.countChildWorkflows(
@@ -520,7 +491,20 @@ export function buildAttachedChildNamespace<TRaw, TMode extends ClientMode>(
           childMeta.slot,
           where,
         );
-      });
-    },
-  };
+      }),
+    toHandle: (item) =>
+      buildAttachedChildHandle(
+        ctx,
+        parentDefinitionName,
+        parentRef,
+        resolveParentId,
+        childMeta,
+        rawChild,
+        item.id,
+        mode,
+        runTx,
+        assertAvailable,
+      ),
+    decodeRow: (row) => decodeWorkflowRow(childMeta, row),
+  });
 }

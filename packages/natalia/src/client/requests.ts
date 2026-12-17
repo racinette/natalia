@@ -1,18 +1,19 @@
 import type {
   AttemptHandle,
   ClientMode,
-  FetchRowOptions,
   OperatorAttemptsNamespaceExternal,
   RequestCompensationInstanceId,
   RequestCompensationNamespaceExternal,
   RequestCompensationRow,
   RequestCompensationUniqueHandleExternal,
+  RequestCompensationWhereTemplate,
   RequestHandlerAttempt,
   RequestHandlerAttemptWhereTemplate,
   RequestHandleExternal,
   RequestId,
   RequestNamespaceExternal,
   RequestRow,
+  RequestWhereTemplate,
 } from "../types";
 import {
   decodeAttemptErrorRow,
@@ -24,11 +25,10 @@ import {
 } from "../internal/request-worker";
 import { encodeSchema } from "../internal/zod-schema";
 import {
-  attachPrefetchedRow,
+  buildFetchRow,
   buildManualEscalationRecord,
+  buildQueryableNamespace,
   decodeFieldIfPresent,
-  parseCountArgument,
-  parseFindArguments,
   untilApplied,
   type ClientRuntimeContext,
   type TxRunner,
@@ -57,58 +57,44 @@ export function buildRequestAttemptsNamespace<TRaw>(
     attemptNumber: number,
   ): AttemptHandle<RequestHandlerAttempt> => ({
     id: attemptNumber,
-    fetchRow: (async (opts?: FetchRowOptions<RequestHandlerAttempt>) => {
-      return runTx(async (backend, raw) => {
+    fetchRow: buildFetchRow<RequestHandlerAttempt>((fields) =>
+      runTx(async (backend, raw) => {
         const row = await backend.fetchRequestAttemptRow(
           raw,
           requestName,
           owner,
           attemptNumber,
-          opts?.fields,
+          fields,
         );
-        return row ? decodeAttemptErrorRow(row, errorDefs, errorContextLabel) : undefined;
-      });
-    }) as AttemptHandle<RequestHandlerAttempt>["fetchRow"],
+        return row
+          ? decodeAttemptErrorRow(row, errorDefs, errorContextLabel)
+          : undefined;
+      }),
+    ),
   });
 
-  return {
-    get: (id: number) => {
+  return buildQueryableNamespace<
+    AttemptHandle<RequestHandlerAttempt>,
+    RequestHandlerAttemptWhereTemplate,
+    RequestHandlerAttempt,
+    number,
+    { readonly id: number; readonly row: Partial<RequestHandlerAttempt> }
+  >({
+    get: (id) => {
       assertAvailable();
       return makeAttemptHandle(id);
     },
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findRequestAttempts(
-          raw,
-          requestName,
-          owner,
-          querySpec,
-        );
-        return items.map((item) =>
-          attachPrefetchedRow(
-            makeAttemptHandle(item.id),
-            hasFieldsPrefetch,
-            hasFieldsPrefetch
-              ? decodeAttemptErrorRow(item.row, errorDefs, errorContextLabel)
-              : undefined,
-          ),
-        );
-      });
-    }) as unknown as OperatorAttemptsNamespaceExternal<
-      RequestHandlerAttempt,
-      RequestHandlerAttemptWhereTemplate
-    >["find"],
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findRequestAttempts(raw, requestName, owner, querySpec),
+      ),
+    count: (where) =>
+      runTx((backend, raw) =>
         backend.countRequestAttempts(raw, requestName, owner, where),
-      );
-    },
-  };
+      ),
+    toHandle: (item) => makeAttemptHandle(item.id),
+    decodeRow: (row) => decodeAttemptErrorRow(row, errorDefs, errorContextLabel),
+  });
 }
 
 // =============================================================================
@@ -176,18 +162,17 @@ export function buildRequestCompHandle<TRaw>(
       reqMeta?.compensationErrors,
       `${requestName}.compensation`,
     ),
-    fetchRow: (async (opts?: FetchRowOptions<RequestCompensationRow>) => {
-      return runTx(async (backend, raw) => {
+    fetchRow: buildFetchRow<RequestCompensationRow>((fields) =>
+      runTx(async (backend, raw) => {
         const found = await backend.fetchRequestCompensationRow(
           raw,
           requestName,
           lookup,
-          opts?.fields,
+          fields,
         );
-        if (!found) return undefined;
-        return decodeRow(found.row);
-      });
-    }) as RequestCompensationUniqueHandleExternal["fetchRow"],
+        return found ? decodeRow(found.row) : undefined;
+      }),
+    ),
     skip: async (...args: unknown[]) => {
       assertAvailable();
       let encodedResult: unknown = args.length > 0 ? args[0] : undefined;
@@ -278,8 +263,14 @@ export function buildRequestCompNamespace<TRaw>(
     return copy as Partial<RequestCompensationRow>;
   };
 
-  return {
-    get: (id: RequestCompensationInstanceId) => {
+  return buildQueryableNamespace<
+    RequestCompensationUniqueHandleExternal,
+    RequestCompensationWhereTemplate,
+    RequestCompensationRow,
+    RequestCompensationInstanceId,
+    { readonly id: string; readonly row: Partial<RequestCompensationRow> }
+  >({
+    get: (id) => {
       assertAvailable();
       return buildRequestCompHandle(
         ctx,
@@ -290,48 +281,35 @@ export function buildRequestCompNamespace<TRaw>(
         assertAvailable,
       );
     },
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findRequestCompensations(
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findRequestCompensations(
           raw,
           requestName,
           querySpec,
           parentFilter,
-        );
-        const out = [];
-        for (const item of items) {
-          const handle = buildRequestCompHandle(
-            ctx,
-            requestName,
-            { compId: item.id },
-            mode,
-            runTx,
-            assertAvailable,
-          );
-          const decoded = hasFieldsPrefetch
-            ? decodeRow(item.row)
-            : undefined;
-          out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
-        }
-        return out;
-      });
-    }) as unknown as RequestCompensationNamespaceExternal["find"],
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
+        ),
+      ),
+    count: (where) =>
+      runTx((backend, raw) =>
         backend.countRequestCompensations(
           raw,
           requestName,
           where,
           parentFilter,
         ),
-      );
-    },
-  };
+      ),
+    toHandle: (item) =>
+      buildRequestCompHandle(
+        ctx,
+        requestName,
+        { compId: item.id },
+        mode,
+        runTx,
+        assertAvailable,
+      ),
+    decodeRow,
+  });
 }
 
 // =============================================================================
@@ -379,18 +357,17 @@ export function buildRequestNamespace<TRaw>(
         reqMeta?.errors,
         requestName,
       ),
-      fetchRow: async (opts?: FetchRowOptions<RequestRow>) => {
-        return runTx(async (backend, raw) => {
+      fetchRow: buildFetchRow<RequestRow>((fields) =>
+        runTx(async (backend, raw) => {
           const found = await backend.fetchRequestRow(
             raw,
             requestName,
             requestId,
-            opts?.fields,
+            fields,
           );
-          if (!found) return undefined;
-          return decodeRow(found);
-        });
-      },
+          return found ? decodeRow(found) : undefined;
+        }),
+      ),
       resolve: async (response: unknown) => {
         assertAvailable();
         const encodedResponse = reqMeta?.responseSchema
@@ -456,40 +433,28 @@ export function buildRequestNamespace<TRaw>(
     return handle as unknown as RequestHandleExternal;
   };
 
-  const ns: Record<string, unknown> = {
-    get: (id: RequestId) => {
+  const queryable = buildQueryableNamespace<
+    RequestHandleExternal,
+    RequestWhereTemplate,
+    RequestRow,
+    RequestId,
+    { readonly id: string; readonly row: Partial<RequestRow> }
+  >({
+    get: (id) => {
       assertAvailable();
       return makeHandle(id);
     },
-    find: async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findRequests(
-          raw,
-          requestName,
-          querySpec,
-        );
-        const out = [];
-        for (const item of items) {
-          const handle = makeHandle(item.id);
-          const decoded = hasFieldsPrefetch
-            ? decodeRow(item.row)
-            : undefined;
-          out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
-        }
-        return out;
-      });
-    },
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
-        backend.countRequests(raw, requestName, where),
-      );
-    },
-  };
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findRequests(raw, requestName, querySpec),
+      ),
+    count: (where) =>
+      runTx((backend, raw) => backend.countRequests(raw, requestName, where)),
+    toHandle: (item) => makeHandle(item.id),
+    decodeRow,
+  });
+
+  const ns: Record<string, unknown> = { ...queryable };
 
   if (mode === "unbound") {
     ns.registerHandler = (

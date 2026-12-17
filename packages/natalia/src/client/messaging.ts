@@ -7,8 +7,10 @@ import type {
   DeadLetterNamespaceExternal,
   DeadLetterRetryOptions,
   DeadLetterRow,
-  FetchRowOptions,
+  DeadLetterWhereTemplate,
   GroundedScheduleHandleExternal,
+  InferScheduleMetadataInput,
+  InferScheduleParamsInput,
   OperatorAttemptsNamespaceExternal,
   QueueHandlerAttempt,
   QueueHandlerAttemptWhereTemplate,
@@ -18,9 +20,12 @@ import type {
   ScheduleHandleExternal,
   ScheduleId,
   ScheduleRow,
+  ScheduleWhereTemplate,
   TopicConsumerAttempt,
+  TopicConsumerAttemptWhereTemplate,
   TopicConsumerHandleExternal,
   TopicConsumerRow,
+  TopicConsumerWhereTemplate,
   TopicConsumersNamespaceExternal,
   TopicNamespaceExternal,
 } from "../types";
@@ -36,12 +41,11 @@ import {
   type TopicWorkerRegistrationOptions,
 } from "../internal/topic-worker";
 import {
-  attachPrefetchedRow,
   awaitTopicConsumerInbox,
+  buildFetchRow,
+  buildQueryableNamespace,
   decodeFieldIfPresent,
   isSignalled,
-  parseCountArgument,
-  parseFindArguments,
   type ClientRuntimeContext,
   type TxRunner,
 } from "./shared";
@@ -64,58 +68,42 @@ function buildQueueAttemptsNamespace<TRaw>(
     attemptNumber: number,
   ): AttemptHandle<QueueHandlerAttempt> => ({
     id: attemptNumber,
-    fetchRow: (async (opts?: FetchRowOptions<QueueHandlerAttempt>) => {
-      return runTx(async (backend, raw) => {
+    fetchRow: buildFetchRow<QueueHandlerAttempt>((fields) =>
+      runTx(async (backend, raw) => {
         const row = await backend.fetchQueueAttemptRow(
           raw,
           queueName,
           messageId,
           attemptNumber,
-          opts?.fields,
+          fields,
         );
         return row ? decodeAttemptErrorRow(row, errorDefs, queueName) : undefined;
-      });
-    }) as AttemptHandle<QueueHandlerAttempt>["fetchRow"],
+      }),
+    ),
   });
 
-  return {
-    get: (id: number) => {
+  return buildQueryableNamespace<
+    AttemptHandle<QueueHandlerAttempt>,
+    QueueHandlerAttemptWhereTemplate,
+    QueueHandlerAttempt,
+    number,
+    { readonly id: number; readonly row: Partial<QueueHandlerAttempt> }
+  >({
+    get: (id) => {
       assertAvailable();
       return makeAttemptHandle(id);
     },
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findQueueAttempts(
-          raw,
-          queueName,
-          messageId,
-          querySpec,
-        );
-        return items.map((item) =>
-          attachPrefetchedRow(
-            makeAttemptHandle(item.id),
-            hasFieldsPrefetch,
-            hasFieldsPrefetch
-              ? decodeAttemptErrorRow(item.row, errorDefs, queueName)
-              : undefined,
-          ),
-        );
-      });
-    }) as unknown as OperatorAttemptsNamespaceExternal<
-      QueueHandlerAttempt,
-      QueueHandlerAttemptWhereTemplate
-    >["find"],
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findQueueAttempts(raw, queueName, messageId, querySpec),
+      ),
+    count: (where) =>
+      runTx((backend, raw) =>
         backend.countQueueAttempts(raw, queueName, messageId, where),
-      );
-    },
-  };
+      ),
+    toHandle: (item) => makeAttemptHandle(item.id),
+    decodeRow: (row) => decodeAttemptErrorRow(row, errorDefs, queueName),
+  });
 }
 
 export function buildQueueNamespace<TRaw>(
@@ -149,18 +137,17 @@ export function buildQueueNamespace<TRaw>(
       assertAvailable,
       queueMeta?.errors,
     ),
-    fetchRow: (async (opts?: FetchRowOptions<DeadLetterRow>) => {
-      return runTx(async (backend, raw) => {
+    fetchRow: buildFetchRow<DeadLetterRow>((fields) =>
+      runTx(async (backend, raw) => {
         const row = await backend.fetchDeadLetterRow(
           raw,
           queueName,
           id,
-          opts?.fields,
+          fields,
         );
-        if (!row) return undefined;
-        return decodeDeadLetter(row);
-      });
-    }) as DeadLetterHandleExternal["fetchRow"],
+        return row ? decodeDeadLetter(row) : undefined;
+      }),
+    ),
     retry: async (opts?: DeadLetterRetryOptions) => {
       const ttlSpecified = Boolean(
         opts && "ttl" in opts && opts.ttl !== undefined,
@@ -184,36 +171,26 @@ export function buildQueueNamespace<TRaw>(
     },
   });
 
-  const deadLetters: DeadLetterNamespaceExternal = {
-    get: (id: DeadLetterId) => {
+  const deadLetters: DeadLetterNamespaceExternal = buildQueryableNamespace<
+    DeadLetterHandleExternal,
+    DeadLetterWhereTemplate,
+    DeadLetterRow,
+    DeadLetterId,
+    { readonly id: string; readonly row: Partial<DeadLetterRow> }
+  >({
+    get: (id) => {
       assertAvailable();
       return makeDeadLetterHandle(id);
     },
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findDeadLetters(raw, queueName, querySpec);
-        const out = [];
-        for (const item of items) {
-          const handle = makeDeadLetterHandle(item.id);
-          const decoded = hasFieldsPrefetch
-            ? decodeDeadLetter(item.row)
-            : undefined;
-          out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
-        }
-        return out;
-      });
-    }) as unknown as DeadLetterNamespaceExternal["find"],
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
-        backend.countDeadLetters(raw, queueName, where),
-      );
-    },
-  };
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findDeadLetters(raw, queueName, querySpec),
+      ),
+    count: (where) =>
+      runTx((backend, raw) => backend.countDeadLetters(raw, queueName, where)),
+    toHandle: (item) => makeDeadLetterHandle(item.id),
+    decodeRow: decodeDeadLetter,
+  });
 
   const ns: Record<string, unknown> = { deadLetters };
   if (mode === "unbound") {
@@ -258,52 +235,40 @@ function buildTopicAttemptsNamespace<TRaw>(
     attemptId: number,
   ): AttemptHandle<TopicConsumerAttempt> => ({
     id: attemptId,
-    fetchRow: (async (opts?: FetchRowOptions<TopicConsumerAttempt>) => {
-      return runTx((backend, raw) =>
+    fetchRow: buildFetchRow<TopicConsumerAttempt>((fields) =>
+      runTx((backend, raw) =>
         backend.fetchTopicAttemptRow(
           raw,
           topicName,
           consumerName,
           attemptId,
-          opts?.fields,
+          fields,
         ),
-      );
-    }) as AttemptHandle<TopicConsumerAttempt>["fetchRow"],
+      ),
+    ),
   });
 
-  return {
-    get: (id: number) => {
+  return buildQueryableNamespace<
+    AttemptHandle<TopicConsumerAttempt>,
+    TopicConsumerAttemptWhereTemplate,
+    TopicConsumerAttempt,
+    number,
+    { readonly id: number; readonly row: Partial<TopicConsumerAttempt> }
+  >({
+    get: (id) => {
       assertAvailable();
       return makeHandle(id);
     },
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findTopicAttempts(
-          raw,
-          topicName,
-          consumerName,
-          querySpec,
-        );
-        return items.map((item) =>
-          attachPrefetchedRow(
-            makeHandle(item.id),
-            hasFieldsPrefetch,
-            item.row,
-          ),
-        );
-      });
-    }) as unknown as OperatorAttemptsNamespaceExternal<TopicConsumerAttempt>["find"],
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findTopicAttempts(raw, topicName, consumerName, querySpec),
+      ),
+    count: (where) =>
+      runTx((backend, raw) =>
         backend.countTopicAttempts(raw, topicName, consumerName, where),
-      );
-    },
-  };
+      ),
+    toHandle: (item) => makeHandle(item.id),
+  });
 }
 
 export function buildTopicNamespace<TRaw>(
@@ -321,11 +286,11 @@ export function buildTopicNamespace<TRaw>(
       runTx,
       assertAvailable,
     ),
-    fetchRow: (async (opts?: FetchRowOptions<TopicConsumerRow>) => {
-      return runTx((backend, raw) =>
-        backend.fetchTopicConsumerRow(raw, topicName, name, opts?.fields),
-      );
-    }) as TopicConsumerHandleExternal["fetchRow"],
+    fetchRow: buildFetchRow<TopicConsumerRow>((fields) =>
+      runTx((backend, raw) =>
+        backend.fetchTopicConsumerRow(raw, topicName, name, fields),
+      ),
+    ),
     skip: async () => {
       const outcome = await runTx((backend, raw) =>
         backend.skipTopicConsumer(raw, topicName, name),
@@ -348,38 +313,27 @@ export function buildTopicNamespace<TRaw>(
     },
   });
 
-  const consumers: TopicConsumersNamespaceExternal = {
-    get: (name: string) => {
+  const consumers: TopicConsumersNamespaceExternal = buildQueryableNamespace<
+    TopicConsumerHandleExternal,
+    TopicConsumerWhereTemplate,
+    TopicConsumerRow,
+    string,
+    { readonly name: string; readonly row: Partial<TopicConsumerRow> }
+  >({
+    get: (name) => {
       assertAvailable();
       return makeConsumerHandle(name);
     },
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findTopicConsumers(
-          raw,
-          topicName,
-          querySpec,
-        );
-        return items.map((item) =>
-          attachPrefetchedRow(
-            makeConsumerHandle(item.name),
-            hasFieldsPrefetch,
-            item.row,
-          ),
-        );
-      });
-    }) as unknown as TopicConsumersNamespaceExternal["find"],
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findTopicConsumers(raw, topicName, querySpec),
+      ),
+    count: (where) =>
+      runTx((backend, raw) =>
         backend.countTopicConsumers(raw, topicName, where),
-      );
-    },
-  };
+      ),
+    toHandle: (item) => makeConsumerHandle(item.name),
+  });
 
   const topicMeta = ctx.schemaCatalog.topicsByName.get(topicName);
   const ns: Record<string, unknown> = { consumers };
@@ -475,18 +429,17 @@ export function buildScheduleAccessor<TRaw>(
     idempotencyKey: string,
   ): GroundedScheduleHandleExternal<AnyScheduleDefinition> => ({
     idempotencyKey,
-    fetchRow: (async (opts?: FetchRowOptions<ScheduleRow>) => {
-      return runTx(async (backend, raw) => {
+    fetchRow: buildFetchRow<ScheduleRow>((fields) =>
+      runTx(async (backend, raw) => {
         const row = await backend.fetchScheduleRowByKey(
           raw,
           scheduleName,
           idempotencyKey,
-          opts?.fields,
+          fields,
         );
-        if (!row) return undefined;
-        return decodeRow(row);
-      });
-    }) as ScheduleHandleExternal<AnyScheduleDefinition>["fetchRow"],
+        return row ? decodeRow(row) : undefined;
+      }),
+    ),
     pause: () =>
       runTx((backend, raw) =>
         backend.pauseSchedule(raw, scheduleName, idempotencyKey),
@@ -506,6 +459,51 @@ export function buildScheduleAccessor<TRaw>(
   ): ScheduleHandleExternal<AnyScheduleDefinition> => ({
     ...makeGroundedHandle(idempotencyKey),
     id: id as ScheduleId,
+  });
+
+  const queryable = buildQueryableNamespace<
+    ScheduleHandleExternal<AnyScheduleDefinition>,
+    ScheduleWhereTemplate<
+      string,
+      InferScheduleParamsInput<AnyScheduleDefinition>,
+      InferScheduleMetadataInput<AnyScheduleDefinition>
+    >,
+    ScheduleRow,
+    unknown,
+    {
+      readonly id: string;
+      readonly idempotencyKey: string;
+      readonly row: Partial<ScheduleRow>;
+    },
+    GroundedScheduleHandleExternal<AnyScheduleDefinition>
+  >({
+    get: (identity) => {
+      assertAvailable();
+      const decodedIdentity = schedMeta?.identitySchema
+        ? encodeAndDecodeSchema(
+            schedMeta.identitySchema,
+            identity,
+            `${scheduleName}.identity`,
+          ).decoded
+        : identity;
+      if (!schedMeta?.deriveIdempotencyKey) {
+        throw new Error(
+          `Schedule "${scheduleName}" is missing identity.deriveIdempotencyKey`,
+        );
+      }
+      const idempotencyKey = schedMeta.deriveIdempotencyKey(decodedIdentity);
+      return makeGroundedHandle(idempotencyKey);
+    },
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findSchedules(raw, scheduleName, querySpec),
+      ),
+    count: (where) =>
+      runTx((backend, raw) =>
+        backend.countSchedules(raw, scheduleName, where),
+      ),
+    toHandle: (item) => makeHandle(item.idempotencyKey, item.id),
+    decodeRow,
   });
 
   return {
@@ -577,49 +575,6 @@ export function buildScheduleAccessor<TRaw>(
         };
       });
     },
-
-    get: (identity: unknown) => {
-      assertAvailable();
-      const decodedIdentity = schedMeta?.identitySchema
-        ? encodeAndDecodeSchema(
-            schedMeta.identitySchema,
-            identity,
-            `${scheduleName}.identity`,
-          ).decoded
-        : identity;
-      if (!schedMeta?.deriveIdempotencyKey) {
-        throw new Error(
-          `Schedule "${scheduleName}" is missing identity.deriveIdempotencyKey`,
-        );
-      }
-      const idempotencyKey = schedMeta.deriveIdempotencyKey(decodedIdentity);
-      return makeGroundedHandle(idempotencyKey);
-    },
-
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findSchedules(raw, scheduleName, querySpec);
-        const out = [];
-        for (const item of items) {
-          const handle = makeHandle(item.idempotencyKey, item.id);
-          const decoded = hasFieldsPrefetch
-            ? decodeRow(item.row)
-            : undefined;
-          out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
-        }
-        return out;
-      });
-    }) as unknown as ScheduleClientAccessor<AnyScheduleDefinition>["find"],
-
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
-        backend.countSchedules(raw, scheduleName, where),
-      );
-    },
+    ...queryable,
   } as ScheduleClientAccessor<AnyScheduleDefinition>;
 }

@@ -3,8 +3,8 @@ import type {
   CompensationBlockNamespaceExternal,
   CompensationBlockRow,
   CompensationBlockUniqueHandleExternal,
+  CompensationBlockWhereTemplate,
   CompensationId,
-  FetchRowOptions,
 } from "../types";
 import { encodeSchema } from "../internal/zod-schema";
 import {
@@ -13,10 +13,9 @@ import {
   buildPrimitivePlane,
 } from "./primitive-plane";
 import {
-  attachPrefetchedRow,
+  buildFetchRow,
+  buildQueryableNamespace,
   decodeFieldIfPresent,
-  parseCountArgument,
-  parseFindArguments,
   type ClientRuntimeContext,
   type TxRunner,
 } from "./shared";
@@ -120,27 +119,19 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
         runTx,
         assertAvailable,
       ),
-      fetchRow: (async (
-        opts?: FetchRowOptions<CompensationBlockRow<unknown>>,
-      ) => {
-        return runTx(async (backend, raw) => {
+      fetchRow: buildFetchRow<CompensationBlockRow<unknown>>((fields) =>
+        runTx(async (backend, raw) => {
           const found = await backend.fetchStepCompensationRow(
             raw,
             knownWfDefName ? [knownWfDefName] : workflowDefinitionNames,
             stepName,
             compId,
             parentFilter,
-            opts?.fields,
+            fields,
           );
-          if (!found) return undefined;
-          return decodeCompRow(found.row);
-        });
-      }) as CompensationBlockUniqueHandleExternal<
-        unknown,
-        unknown,
-        unknown,
-        TMode
-      >["fetchRow"],
+          return found ? decodeCompRow(found.row) : undefined;
+        }),
+      ),
       skip: async (...args: unknown[]) => {
         assertAvailable();
         let encodedResult: unknown = args.length > 0 ? args[0] : undefined;
@@ -165,43 +156,33 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
     };
   };
 
-  return {
-    get: (id: CompensationId<unknown>) => {
+  return buildQueryableNamespace<
+    CompensationBlockUniqueHandleExternal<unknown, unknown, unknown, TMode>,
+    CompensationBlockWhereTemplate<unknown>,
+    CompensationBlockRow<unknown>,
+    CompensationId<unknown>,
+    {
+      readonly id: string;
+      readonly workflowDefinitionName: string;
+      readonly row: Partial<CompensationBlockRow<unknown>>;
+    }
+  >({
+    get: (id) => {
       assertAvailable();
       return makeHandle(id);
     },
-    find: (async (arg0?: unknown, arg1?: unknown) => {
-      const { querySpec, hasFieldsPrefetch } = parseFindArguments(
-        arg0 as never,
-        arg1 as never,
-      );
-      return runTx(async (backend, raw) => {
-        const items = await backend.findStepCompensations(
+    find: (querySpec) =>
+      runTx((backend, raw) =>
+        backend.findStepCompensations(
           raw,
           workflowDefinitionNames,
           stepName,
           querySpec,
           parentFilter,
-        );
-        const out = [];
-        for (const item of items) {
-          const handle = makeHandle(item.id, item.workflowDefinitionName);
-          const decoded = hasFieldsPrefetch
-            ? decodeCompRow(item.row)
-            : undefined;
-          out.push(attachPrefetchedRow(handle, hasFieldsPrefetch, decoded));
-        }
-        return out;
-      });
-    }) as unknown as CompensationBlockNamespaceExternal<
-      unknown,
-      unknown,
-      unknown,
-      TMode
-    >["find"],
-    count: async (arg0?: unknown) => {
-      const where = parseCountArgument(arg0 as never);
-      return runTx((backend, raw) =>
+        ),
+      ),
+    count: (where) =>
+      runTx((backend, raw) =>
         backend.countStepCompensations(
           raw,
           workflowDefinitionNames,
@@ -209,7 +190,8 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
           where,
           parentFilter,
         ),
-      );
-    },
-  };
+      ),
+    toHandle: (item) => makeHandle(item.id, item.workflowDefinitionName),
+    decodeRow: decodeCompRow,
+  });
 }

@@ -1,8 +1,10 @@
 import type {
   ClientMode,
-  FindOptions,
+  FetchableHandle,
+  FetchRowOptions,
   Predicate,
-  QueryPredicate,
+  QueryableNamespace,
+  SearchSortOption,
   SigkillOutcome,
   StorageDriver,
   WhereTemplateRecord,
@@ -71,33 +73,29 @@ export interface ClientRuntimeContext<TRaw> {
 // PURE QUERY, TIMING, AND DECODING HELPERS
 // =============================================================================
 
-export function parseFindArguments<TWhere extends WhereTemplateRecord>(
-  arg0?:
-    | QueryPredicate<TWhere>
-    | (FindOptions<TWhere> & {
-        readonly fields?: Readonly<Record<string, true | undefined>>;
-      }),
-  arg1?: FindOptions<TWhere> & {
-    readonly fields?: Readonly<Record<string, true | undefined>>;
-  },
+export function parseFindArguments(
+  arg0?: unknown,
+  arg1?: unknown,
 ): {
   readonly querySpec: BackendQuerySpec;
   readonly hasFieldsPrefetch: boolean;
 } {
   let where: Predicate | true | undefined;
   let opts:
-    | (FindOptions<TWhere> & {
+    | {
+        readonly sort?: SearchSortOption<WhereTemplateRecord>;
+        readonly limit?: number;
         readonly fields?: Readonly<Record<string, true | undefined>>;
-      })
+      }
     | undefined;
 
   if (typeof arg0 === "function") {
     const scope = createWhereScopeProxy("");
     where = (arg0 as (s: unknown) => Predicate | true)(scope);
-    opts = arg1;
+    opts = arg1 as typeof opts;
   } else {
     where = undefined;
-    opts = arg0;
+    opts = arg0 as typeof opts;
   }
 
   const hasFieldsPrefetch = Boolean(opts && opts.fields !== undefined);
@@ -112,8 +110,8 @@ export function parseFindArguments<TWhere extends WhereTemplateRecord>(
   };
 }
 
-export function parseCountArgument<TWhere extends WhereTemplateRecord>(
-  arg0?: QueryPredicate<TWhere> | Record<string, never>,
+export function parseCountArgument(
+  arg0?: unknown,
 ): Predicate | true | undefined {
   if (typeof arg0 === "function") {
     const scope = createWhereScopeProxy("");
@@ -136,6 +134,60 @@ export function attachPrefetchedRow<THandle extends object>(
     });
   }
   return handle;
+}
+
+export function buildFetchRow<TRow>(
+  load: (
+    fields: Readonly<Record<string, true | undefined>> | undefined,
+  ) => Promise<Partial<TRow> | undefined>,
+): FetchableHandle<TRow>["fetchRow"] {
+  return (async (opts?: FetchRowOptions<TRow>) => {
+    return load(
+      opts?.fields as Readonly<Record<string, true | undefined>> | undefined,
+    );
+  }) as FetchableHandle<TRow>["fetchRow"];
+}
+
+export function buildQueryableNamespace<
+  THandle extends object,
+  TWhere extends WhereTemplateRecord,
+  TRow,
+  TId,
+  TItem extends { readonly row: Partial<TRow> },
+  TGetHandle extends object = THandle,
+>(spec: {
+  readonly get: (id: TId) => TGetHandle;
+  readonly find: (querySpec: BackendQuerySpec) => Promise<readonly TItem[]>;
+  readonly count: (where: Predicate | true | undefined) => Promise<number>;
+  readonly toHandle: (item: TItem) => THandle;
+  readonly decodeRow?: (row: Partial<TRow>) => Partial<TRow>;
+}): Omit<QueryableNamespace<THandle, TWhere, TRow, TId>, "get"> & {
+  get(id: TId): TGetHandle;
+} {
+  const find = (async (arg0?: unknown, arg1?: unknown) => {
+    const { querySpec, hasFieldsPrefetch } = parseFindArguments(arg0, arg1);
+    const items = await spec.find(querySpec);
+    return items.map((item) => {
+      const handle = spec.toHandle(item);
+      const row = hasFieldsPrefetch
+        ? spec.decodeRow
+          ? spec.decodeRow(item.row)
+          : item.row
+        : undefined;
+      return attachPrefetchedRow(handle, hasFieldsPrefetch, row);
+    });
+  }) as QueryableNamespace<THandle, TWhere, TRow, TId>["find"];
+
+  const count = (async (arg0?: unknown) => {
+    const where = parseCountArgument(arg0);
+    return spec.count(where);
+  }) as QueryableNamespace<THandle, TWhere, TRow, TId>["count"];
+
+  return {
+    get: spec.get,
+    find,
+    count,
+  };
 }
 
 export function decodeFieldIfPresent(
