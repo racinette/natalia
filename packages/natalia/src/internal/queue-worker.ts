@@ -7,7 +7,7 @@ import { raceWithAttemptAbort } from "./attempt-abort";
 import { MS_PER_SECOND, type ClockTimerHandle } from "./clock";
 import { compileDeclaredErrors } from "./declared-errors";
 import {
-  createEventMailbox,
+  createWakeSignal,
   DEFAULT_FALLBACK_INTERVAL_MS,
   dueTargetMonotonicMs,
   remainingDelayMs,
@@ -45,10 +45,6 @@ export interface RunningQueueWorker {
   readonly stop: () => Promise<void>;
 }
 
-type QueueWorkerEvent =
-  | { readonly kind: "wake" }
-  | { readonly kind: "task_done"; readonly id: string };
-
 /**
  * Start a competing background worker loop for a registered queue handler.
  */
@@ -76,7 +72,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
     },
   );
 
-  const mailbox = createEventMailbox<QueueWorkerEvent>();
+  const wake = createWakeSignal();
   const stopAbort = new AbortController();
 
   // A claim abandoned at shutdown goes back to the queue at once, with its
@@ -280,23 +276,13 @@ export function startQueueHandlerWorker<TRaw>(params: {
     const active = new Map<string, Promise<void>>();
     let unlisten: (() => Promise<void>) | null = null;
 
-    const applyEvents = (events: readonly QueueWorkerEvent[]) => {
-      for (const ev of events) {
-        if (ev.kind === "task_done") {
-          active.delete(ev.id);
-        }
-      }
-    };
-
     try {
       unlisten = await backend
-        .subscribeQueueNotify(queueMeta.name, () => mailbox.push({ kind: "wake" }))
+        .subscribeQueueNotify(queueMeta.name, () => wake.notify())
         .catch(() => null);
 
-      while (!mailbox.closed) {
-        applyEvents(mailbox.drainNow());
-        let recheck = false;
-
+      while (!wake.closed) {
+        const beforePass = wake.version;
         let nextDueTargetMs: number | null = null;
         try {
           await clock.ready();
@@ -311,13 +297,8 @@ export function startQueueHandlerWorker<TRaw>(params: {
           nextDueTargetMs = dueTargetMonotonicMs([due], dueReadAt);
           await backend.expireOverdueQueueMessages(queueMeta.name);
 
-          const midEvents = mailbox.drainNow();
-          if (midEvents.length > 0) {
-            applyEvents(midEvents);
-            recheck = true;
-          }
           const available = maxConcurrent - active.size;
-          if (available > 0 && !mailbox.closed) {
+          if (available > 0 && !wake.closed) {
             const claimed = await backend.claimEligibleQueueMessages(
               queueMeta.name,
               worker.workerId,
@@ -328,14 +309,15 @@ export function startQueueHandlerWorker<TRaw>(params: {
               },
             );
             for (const [index, task] of claimed.entries()) {
-              if (mailbox.closed) {
+              if (wake.closed) {
                 await Promise.all(claimed.slice(index).map(releaseClaim));
                 break;
               }
               const promise = executeTask(task, worker)
                 .catch(() => undefined)
                 .finally(() => {
-                  mailbox.push({ kind: "task_done", id: task.id });
+                  active.delete(task.id);
+                  wake.notify();
                 });
               active.set(task.id, promise);
             }
@@ -344,16 +326,12 @@ export function startQueueHandlerWorker<TRaw>(params: {
           // The fallback wake retries.
         }
 
-        if (mailbox.closed) break;
-        if (recheck) continue;
-
-        const wait = await mailbox.wait({
+        if (wake.closed) break;
+        await wake.waitSince(beforePass, {
           delayMs: remainingDelayMs(nextDueTargetMs, clock),
           fallbackMs,
           clock,
         });
-        if (wait.kind === "closed") break;
-        if (wait.kind === "events") applyEvents(wait.events);
       }
     } finally {
       if (unlisten) await unlisten().catch(() => undefined);
@@ -365,7 +343,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
 
   const stop = (): Promise<void> => {
     stopAbort.abort();
-    mailbox.close();
+    wake.close();
     return loopPromise;
   };
 

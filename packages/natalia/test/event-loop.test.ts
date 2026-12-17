@@ -1,91 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { z } from "zod";
-import { SYSTEM_CLOCK, VirtualClock } from "../src/internal/clock";
+import { WorkflowEngine, defineWorkflow } from "../src";
+import { VirtualClock } from "../src/internal/clock";
 import { compileDeclaredErrors } from "../src/internal/declared-errors";
 import {
-  createEventMailbox,
   createWakeSignal,
   dueTargetMonotonicMs,
   earliestDate,
   remainingDelayMs,
 } from "../src/internal/event-loop";
+import { createMemoryDriver } from "../src/testing";
 import { QueueHandlerDeclaredError } from "../src/types/results";
-
-describe("EventMailbox", () => {
-  it("buffers pushed events and delivers them in FIFO order on wait()", async () => {
-    const mailbox = createEventMailbox<string>();
-    mailbox.push("a");
-    mailbox.push("b");
-    assert.deepEqual(await mailbox.wait({ clock: SYSTEM_CLOCK }), {
-      kind: "events",
-      events: ["a", "b"],
-    });
-    assert.deepEqual(mailbox.drainNow(), []);
-    mailbox.close();
-  });
-
-  it("wakes a pending wait() when an event is pushed or when closed", async () => {
-    const mailbox = createEventMailbox<number>();
-    const pendingEvent = mailbox.wait({ clock: SYSTEM_CLOCK });
-    mailbox.push(42);
-    assert.deepEqual(await pendingEvent, { kind: "events", events: [42] });
-
-    const pendingClose = mailbox.wait({ clock: SYSTEM_CLOCK });
-    mailbox.close();
-    assert.deepEqual(await pendingClose, { kind: "closed" });
-    mailbox.push(99);
-    assert.deepEqual(await mailbox.wait({ clock: SYSTEM_CLOCK }), {
-      kind: "closed",
-    });
-  });
-
-  it("wakes at exact virtual-clock due timestamps and ignores fallbackMs under VirtualClock", async () => {
-    const clock = new VirtualClock(1_000);
-    const mailbox = createEventMailbox<string>();
-    const waiting = mailbox.wait({
-      until: new Date(6_000),
-      fallbackMs: 50,
-      clock,
-    });
-    assert.equal(clock.nextTimerAtMs(), 6_000);
-    await clock.advanceTo(6_000);
-    assert.deepEqual(await waiting, { kind: "due" });
-    mailbox.close();
-  });
-
-  it("computes skew-free relative due delays from NextDueResult snapshots", async () => {
-    const clock = new VirtualClock(1_000);
-    // Remote storage clock is 60s ahead of local clock, with a due time 2.5s after remote now.
-    const targetMs = dueTargetMonotonicMs(
-      [
-        { dueAt: null, now: new Date(61_000) },
-        { dueAt: new Date(63_500), now: new Date(61_000) },
-      ],
-      clock.monotonicNow(),
-    );
-    assert.equal(targetMs, 3_500);
-    assert.equal(remainingDelayMs(targetMs, clock), 2_500);
-
-    const mailbox = createEventMailbox<string>();
-    const waiting = mailbox.wait({
-      delayMs: remainingDelayMs(targetMs, clock),
-      fallbackMs: 50,
-      clock,
-    });
-    assert.equal(clock.nextTimerAtMs(), 3_500);
-    await clock.advanceTo(3_500);
-    assert.deepEqual(await waiting, { kind: "due" });
-    mailbox.close();
-  });
-
-  it("earliestDate returns the earliest non-null Date", () => {
-    const a = new Date(2000);
-    const b = new Date(1000);
-    assert.equal(earliestDate([null, a, b, null]), b);
-    assert.equal(earliestDate([null, null]), null);
-  });
-});
 
 describe("WakeSignal", () => {
   it("resolves immediately if notified after checkpoint and blocks only when version is unchanged", async () => {
@@ -106,6 +32,52 @@ describe("WakeSignal", () => {
     wake.notify();
     assert.equal(await pending, "notified");
     assert.equal(clock.pendingTimerCount(), 0);
+  });
+
+  it("wakes at exact virtual-clock due timestamps and ignores fallbackMs under VirtualClock", async () => {
+    const clock = new VirtualClock(1_000);
+    const wake = createWakeSignal();
+    const waiting = wake.waitSince(wake.version, {
+      until: new Date(6_000),
+      fallbackMs: 50,
+      clock,
+    });
+    assert.equal(clock.nextTimerAtMs(), 6_000);
+    await clock.advanceTo(6_000);
+    assert.equal(await waiting, "due");
+    wake.close();
+  });
+
+  it("computes skew-free relative due delays from NextDueResult snapshots", async () => {
+    const clock = new VirtualClock(1_000);
+    // Remote storage clock is 60s ahead of local clock, with a due time 2.5s after remote now.
+    const targetMs = dueTargetMonotonicMs(
+      [
+        { dueAt: null, now: new Date(61_000) },
+        { dueAt: new Date(63_500), now: new Date(61_000) },
+      ],
+      clock.monotonicNow(),
+    );
+    assert.equal(targetMs, 3_500);
+    assert.equal(remainingDelayMs(targetMs, clock), 2_500);
+
+    const wake = createWakeSignal();
+    const waiting = wake.waitSince(wake.version, {
+      delayMs: remainingDelayMs(targetMs, clock),
+      fallbackMs: 50,
+      clock,
+    });
+    assert.equal(clock.nextTimerAtMs(), 3_500);
+    await clock.advanceTo(3_500);
+    assert.equal(await waiting, "due");
+    wake.close();
+  });
+
+  it("earliestDate returns the earliest non-null Date", () => {
+    const a = new Date(2000);
+    const b = new Date(1000);
+    assert.equal(earliestDate([null, a, b, null]), b);
+    assert.equal(earliestDate([null, null]), null);
   });
 
   it("wakes on AbortSignal, timer due, and close", async () => {
@@ -133,6 +105,54 @@ describe("WakeSignal", () => {
     wake.close();
     assert.equal(await closeWait, "closed");
     assert.equal(await wake.waitSince(0, { clock }), "closed");
+  });
+
+  it("schedules automatic engine GC on the backend clock (VirtualClock)", async () => {
+    const clock = new VirtualClock(10_000);
+    const driver = createMemoryDriver({ clock });
+    const wf = defineWorkflow({
+      name: "gc-virtual-clock",
+      args: z.object({ id: z.string() }),
+      metadata: z.undefined(),
+      result: z.object({ ok: z.boolean() }),
+      retention: 30,
+      identity: {
+        schema: z.object({ id: z.string() }),
+        deriveIdentity: ({ args }) => ({ id: args.id }),
+        deriveIdempotencyKey: ({ id }) => id,
+      },
+      async execute() {
+        return { ok: true };
+      },
+    });
+    const engine = new WorkflowEngine({
+      driver,
+      workflows: { wf },
+      gcIntervalSeconds: 60,
+    });
+    await engine.start();
+    try {
+      const res = await engine.workflows.wf.execute(
+        { id: "k1" },
+        { metadata: undefined },
+      );
+      assert.equal(res.ok, true);
+      assert.ok(await engine.workflows.wf.get({ id: "k1" }).fetchRow());
+
+      // Advance past retention (30s) and GC interval (60s): procedural GC sweeps the archived row.
+      await clock.advance(60);
+      for (let i = 0; i < 20; i++) {
+        if (!(await engine.workflows.wf.get({ id: "k1" }).fetchRow())) break;
+        await new Promise((r) => setImmediate(r));
+      }
+      assert.equal(
+        await engine.workflows.wf.get({ id: "k1" }).fetchRow(),
+        undefined,
+      );
+    } finally {
+      await engine.shutdown();
+      await driver.close();
+    }
   });
 });
 

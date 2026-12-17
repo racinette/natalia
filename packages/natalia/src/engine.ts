@@ -9,11 +9,12 @@ import { AbstractWorkflowClient } from "./client";
 import { MS_PER_SECOND } from "./internal/clock";
 import { EngineShutdownError } from "./internal/errors";
 import {
-  createEventMailbox,
+  createWakeSignal,
   DEFAULT_FALLBACK_INTERVAL_MS,
   dueTargetMonotonicMs,
+  earliestNumber,
   remainingDelayMs,
-  type EventMailbox,
+  type WakeSignal,
 } from "./internal/event-loop";
 import {
   startScheduleDispatcher,
@@ -23,7 +24,6 @@ import { ScopeRuntimeRegistry } from "./internal/scope-runtime-registry";
 import {
   tryGetStorageBackend,
   type StorageBackend,
-  type WorkflowInboxSignal,
 } from "./internal/storage-backend";
 import { whenLost } from "./internal/worker-session";
 import { runClaimedWorkflow } from "./internal/workflow-runner";
@@ -124,17 +124,6 @@ export interface WorkflowEngineConfig<
   };
 }
 
-type EngineEvent =
-  | { readonly kind: "notify"; readonly payload: string }
-  | { readonly kind: "run_done"; readonly workflowId: string }
-  | {
-      readonly kind: "inbox_signals";
-      readonly workflowId: string;
-      readonly signals: readonly WorkflowInboxSignal[];
-    }
-  | { readonly kind: "wake" }
-  | { readonly kind: "gc" };
-
 interface ActiveRun {
   readonly definitionName: string;
   readonly leaseEpoch: number;
@@ -186,7 +175,7 @@ export class WorkflowEngine<
     TopLevelWorkflowDefinition
   >();
   private readonly stopAbort = new AbortController();
-  private mailbox: EventMailbox<EngineEvent> | null = null;
+  private wake: WakeSignal | null = null;
   private loopPromise: Promise<void> = Promise.resolve();
   private scheduleDispatcher: RunningScheduleDispatcher | null = null;
   private currentWorkerId: string | null = null;
@@ -240,12 +229,63 @@ export class WorkflowEngine<
         await backend.requeueHaltedWorkflows(wfName);
       }
 
-      const mailbox = createEventMailbox<EngineEvent>();
+      const wake = createWakeSignal();
+      const activeRuns = new Map<string, ActiveRun>();
+      // Workflows whose inbox was announced while this engine was not yet
+      // tracking them: applied once the run registers.
+      const inboxBeforeRun = new Map<string, number>();
+      const inFlightInboxes = new Set<Promise<void>>();
+
+      const spawnApplyInbox = (workflowId: string): void => {
+        const run = activeRuns.get(workflowId);
+        if (!run) return;
+        const p = backend
+          .applyWorkflowInbox(run.definitionName, workflowId, run.leaseEpoch)
+          .then((signals) => {
+            const current = activeRuns.get(workflowId);
+            if (!current) return;
+            for (const signal of signals) {
+              if (signal.kind === "sigterm") current.sigtermAbort.abort();
+              else if (signal.kind === "sigkill") current.abort.abort();
+              else current.compSkipAborts.get(signal.compId)?.abort();
+            }
+          })
+          .catch((err) => {
+            if (!this.isShutdown) {
+              this.config.logger?.error("Applying a workflow inbox failed", {
+                workflowId,
+                error: err,
+              });
+            }
+          })
+          .finally(() => {
+            inFlightInboxes.delete(p);
+            // Its row lock can cause a concurrent claim to skip a newly freed
+            // workflow; wake the loop to look again.
+            wake.notify();
+          });
+        inFlightInboxes.add(p);
+      };
+
       const unlistenWakeup = await backend.subscribeEngineWakeup((payload) => {
-        mailbox.push({ kind: "notify", payload });
+        if (payload.startsWith("abort:")) {
+          const wfId = payload.slice(payload.lastIndexOf(":") + 1);
+          if (wfId) activeRuns.get(wfId)?.abort.abort();
+        } else if (payload.startsWith("sigterm:")) {
+          const wfId = payload.slice(payload.lastIndexOf(":") + 1);
+          if (wfId) activeRuns.get(wfId)?.sigtermAbort.abort();
+        } else if (payload.startsWith("inbox:")) {
+          const wfId = payload.slice(payload.lastIndexOf(":") + 1);
+          if (wfId && activeRuns.has(wfId)) {
+            spawnApplyInbox(wfId);
+          } else if (wfId) {
+            inboxBeforeRun.set(wfId, backend.clock.monotonicNow());
+          }
+        }
+        wake.notify();
       });
 
-      this.mailbox = mailbox;
+      this.wake = wake;
       this.scheduleDispatcher = startScheduleDispatcher({
         backend,
         schemaCatalog: this.schemaCatalog,
@@ -256,7 +296,11 @@ export class WorkflowEngine<
 
       this.loopPromise = this.runEngineLoop(
         backend,
-        mailbox,
+        wake,
+        activeRuns,
+        inboxBeforeRun,
+        inFlightInboxes,
+        spawnApplyInbox,
         unlistenWakeup,
         gcSecs && gcSecs > 0 ? gcSecs : null,
       );
@@ -287,7 +331,7 @@ export class WorkflowEngine<
     this.isShutdown = true;
 
     this.stopAbort.abort(new EngineShutdownError());
-    this.mailbox?.close();
+    this.wake?.close();
 
     const drain = Promise.allSettled([
       this.loopPromise,
@@ -326,7 +370,11 @@ export class WorkflowEngine<
 
   private async runEngineLoop(
     backend: StorageBackend<unknown>,
-    mailbox: EventMailbox<EngineEvent>,
+    wake: WakeSignal,
+    activeRuns: Map<string, ActiveRun>,
+    inboxBeforeRun: Map<string, number>,
+    inFlightInboxes: Set<Promise<void>>,
+    spawnApplyInbox: (workflowId: string) => void,
     unlistenWakeup: () => Promise<void>,
     gcIntervalSeconds: number | null,
   ): Promise<void> {
@@ -335,112 +383,43 @@ export class WorkflowEngine<
     const fallbackMs = this.fallbackIntervalMs();
     const { clock } = backend;
 
-    const activeRuns = new Map<string, ActiveRun>();
-    // Workflows whose inbox was announced while this engine was not yet
-    // tracking them: applied once the run registers.
-    const inboxBeforeRun = new Map<string, number>();
-    const inFlightInboxes = new Set<Promise<void>>();
+    const gcIntervalMs =
+      gcIntervalSeconds !== null ? gcIntervalSeconds * MS_PER_SECOND : null;
+    let nextGcAtMs: number | null =
+      gcIntervalMs !== null ? clock.monotonicNow() + gcIntervalMs : null;
     let gcInFlight: Promise<void> | null = null;
 
-    const gcTimer =
-      gcIntervalSeconds !== null
-        ? setInterval(
-            () => mailbox.push({ kind: "gc" }),
-            gcIntervalSeconds * MS_PER_SECOND,
-          )
-        : null;
-    gcTimer?.unref();
-
-    const spawnApplyInbox = (workflowId: string): void => {
-      const run = activeRuns.get(workflowId);
-      if (!run) return;
-      const p = backend
-        .applyWorkflowInbox(run.definitionName, workflowId, run.leaseEpoch)
-        .then((signals) => {
-          if (signals.length > 0) {
-            mailbox.push({ kind: "inbox_signals", workflowId, signals });
-          }
-        })
-        .catch((err) => {
-          if (!this.isShutdown) {
-            this.config.logger?.error("Applying a workflow inbox failed", {
-              workflowId,
-              error: err,
-            });
-          }
-        })
-        .finally(() => {
-          inFlightInboxes.delete(p);
-          // Its row lock can cause a concurrent claim to skip a newly freed
-          // workflow; wake the loop to look again.
-          mailbox.push({ kind: "wake" });
-        });
-      inFlightInboxes.add(p);
-    };
-
-    const applyEvents = (events: readonly EngineEvent[]): void => {
-      for (const ev of events) {
-        switch (ev.kind) {
-          case "run_done":
-            activeRuns.delete(ev.workflowId);
-            break;
-          case "notify": {
-            const payload = ev.payload;
-            if (payload.startsWith("abort:")) {
-              const wfId = payload.slice(payload.lastIndexOf(":") + 1);
-              if (wfId) activeRuns.get(wfId)?.abort.abort();
-            } else if (payload.startsWith("sigterm:")) {
-              const wfId = payload.slice(payload.lastIndexOf(":") + 1);
-              if (wfId) activeRuns.get(wfId)?.sigtermAbort.abort();
-            } else if (payload.startsWith("inbox:")) {
-              const wfId = payload.slice(payload.lastIndexOf(":") + 1);
-              if (wfId && activeRuns.has(wfId)) {
-                spawnApplyInbox(wfId);
-              } else if (wfId) {
-                inboxBeforeRun.set(wfId, clock.monotonicNow());
-              }
-            }
-            break;
-          }
-          case "inbox_signals": {
-            const run = activeRuns.get(ev.workflowId);
-            if (!run) break;
-            for (const signal of ev.signals) {
-              if (signal.kind === "sigterm") run.sigtermAbort.abort();
-              else if (signal.kind === "sigkill") run.abort.abort();
-              else run.compSkipAborts.get(signal.compId)?.abort();
-            }
-            break;
-          }
-          case "gc":
-            if (!gcInFlight && !this.isShutdown) {
-              gcInFlight = backend
-                .runGarbageCollection(this.schemaCatalog, DEFAULT_GC_BATCH_SIZE)
-                .then(() => undefined)
-                .catch((err) => {
-                  this.config.logger?.error("Garbage collection failed", {
-                    error: err,
-                  });
-                })
-                .finally(() => {
-                  gcInFlight = null;
-                });
-            }
-            break;
-          case "wake":
-            break;
-        }
-      }
-    };
-
     try {
-      while (!mailbox.closed) {
-        applyEvents(mailbox.drainNow());
-        let recheck = false;
+      while (!wake.closed) {
+        const beforePass = wake.version;
 
         const staleBefore = clock.monotonicNow() - fallbackMs;
         for (const [wfId, at] of inboxBeforeRun) {
           if (at < staleBefore) inboxBeforeRun.delete(wfId);
+        }
+
+        if (
+          nextGcAtMs !== null &&
+          gcIntervalMs !== null &&
+          !gcInFlight &&
+          !this.isShutdown &&
+          clock.monotonicNow() >= nextGcAtMs
+        ) {
+          nextGcAtMs = clock.monotonicNow() + gcIntervalMs;
+          gcInFlight = backend
+            .runGarbageCollection(this.schemaCatalog, DEFAULT_GC_BATCH_SIZE)
+            .then(() => undefined)
+            .catch((err) => {
+              this.config.logger?.error("Garbage collection failed", {
+                error: err,
+              });
+            })
+            .finally(() => {
+              gcInFlight = null;
+              if (nextGcAtMs !== null && clock.monotonicNow() >= nextGcAtMs) {
+                wake.notify();
+              }
+            });
         }
 
         let nextDueTargetMs: number | null = null;
@@ -461,12 +440,7 @@ export class WorkflowEngine<
           nextDueTargetMs = dueTargetMonotonicMs(dues, dueReadAt);
 
           for (const [wfName, wfDef] of this.definitionsByName.entries()) {
-            if (mailbox.closed) break;
-            const midEvents = mailbox.drainNow();
-            if (midEvents.length > 0) {
-              applyEvents(midEvents);
-              recheck = true;
-            }
+            if (wake.closed) break;
 
             const expiredIds = await backend.expireOverdueWorkflows(wfName);
             for (const expId of expiredIds) {
@@ -482,7 +456,7 @@ export class WorkflowEngine<
               availableSlots,
             );
 
-            if (mailbox.closed) {
+            if (wake.closed) {
               // Claimed as the engine began shutting down: hand them back so
               // another engine can take them at once.
               await Promise.all(
@@ -542,7 +516,8 @@ export class WorkflowEngine<
                     "abort",
                     onEngineStop,
                   );
-                  mailbox.push({ kind: "run_done", workflowId: snapshot.id });
+                  activeRuns.delete(snapshot.id);
+                  wake.notify();
                 });
 
               activeRuns.set(snapshot.id, {
@@ -559,26 +534,26 @@ export class WorkflowEngine<
             }
           }
         } catch (err) {
-          if (!mailbox.closed) {
+          if (!wake.closed) {
             this.config.logger?.error("WorkflowEngine pump failed", {
               error: err,
             });
           }
         }
 
-        if (mailbox.closed) break;
-        if (recheck) continue;
+        if (wake.closed) break;
 
-        const wait = await mailbox.wait({
-          delayMs: remainingDelayMs(nextDueTargetMs, clock),
+        const nextTargetMs = earliestNumber([
+          nextDueTargetMs,
+          gcInFlight ? null : nextGcAtMs,
+        ]);
+        await wake.waitSince(beforePass, {
+          delayMs: remainingDelayMs(nextTargetMs, clock),
           fallbackMs,
           clock,
         });
-        if (wait.kind === "closed") break;
-        if (wait.kind === "events") applyEvents(wait.events);
       }
     } finally {
-      if (gcTimer) clearInterval(gcTimer);
       await unlistenWakeup().catch(() => undefined);
       for (const active of activeRuns.values()) {
         active.abort.abort(new EngineShutdownError());

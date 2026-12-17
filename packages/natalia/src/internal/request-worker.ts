@@ -21,7 +21,6 @@ import {
   type DeclaredErrorRegistry,
 } from "./declared-errors";
 import {
-  createEventMailbox,
   createWakeSignal,
   DEFAULT_FALLBACK_INTERVAL_MS,
   dueTargetMonotonicMs,
@@ -263,13 +262,6 @@ interface ActiveClaim {
   promise: Promise<void>;
 }
 
-type RequestWorkerEvent =
-  | { readonly kind: "wake" }
-  | { readonly kind: "forward_abort"; readonly id: string }
-  | { readonly kind: "comp_abort"; readonly id: string }
-  | { readonly kind: "forward_done"; readonly id: string }
-  | { readonly kind: "comp_done"; readonly id: string };
-
 /**
  * Start a procedural background worker loop for a registered request handler
  * (and its optional nested request compensation handler).
@@ -304,7 +296,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
   const compErrorFactories =
     compErrorRegistry.buildFactories(createRequestError);
 
-  const mailbox = createEventMailbox<RequestWorkerEvent>();
+  const wake = createWakeSignal();
   const stopAbort = new AbortController();
 
   /**
@@ -661,31 +653,11 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const activeComp = new Map<string, ActiveClaim>();
     const unlisteners: (() => Promise<void>)[] = [];
 
-    const applyEvents = (events: readonly RequestWorkerEvent[]) => {
-      for (const ev of events) {
-        switch (ev.kind) {
-          case "forward_abort": {
-            const claim = activeForward.get(ev.id);
-            claim?.externalAbort.abort();
-            claim?.abortWake.notify();
-            break;
-          }
-          case "comp_abort": {
-            const claim = activeComp.get(ev.id);
-            claim?.externalAbort.abort();
-            claim?.abortWake.notify();
-            break;
-          }
-          case "forward_done":
-            activeForward.delete(ev.id);
-            break;
-          case "comp_done":
-            activeComp.delete(ev.id);
-            break;
-          case "wake":
-            break;
-        }
-      }
+    const abortClaim = (claims: Map<string, ActiveClaim>, id: string): void => {
+      const claim = claims.get(id);
+      claim?.externalAbort.abort();
+      claim?.abortWake.notify();
+      wake.notify();
     };
 
     try {
@@ -694,45 +666,40 @@ export function startRequestHandlerWorker<TRaw>(params: {
         if (unlisten) unlisteners.push(unlisten);
       };
       await sub(() =>
-        backend.subscribeRequestNotify(requestMeta.name, () =>
-          mailbox.push({ kind: "wake" }),
-        ),
+        backend.subscribeRequestNotify(requestMeta.name, () => wake.notify()),
       );
       await sub(() =>
         backend.subscribeRequestAbort(requestMeta.name, (reqId) =>
-          mailbox.push({ kind: "forward_abort", id: reqId }),
+          abortClaim(activeForward, reqId),
         ),
       );
       if (compHandler) {
         await sub(() =>
           backend.subscribeRequestCompNotify(requestMeta.name, () =>
-            mailbox.push({ kind: "wake" }),
+            wake.notify(),
           ),
         );
         await sub(() =>
           backend.subscribeRequestCompAbort(requestMeta.name, (compId) =>
-            mailbox.push({ kind: "comp_abort", id: compId }),
+            abortClaim(activeComp, compId),
           ),
         );
       }
 
-      while (!mailbox.closed) {
-        applyEvents(mailbox.drainNow());
-        let recheck = false;
-
+      while (!wake.closed) {
+        const beforePass = wake.version;
         let nextDueTargetMs: number | null = null;
         try {
           await clock.ready();
           const worker = await session.acquire();
           await session.reapLostPeers(clock.monotonicNow());
-          applyEvents(mailbox.drainNow());
 
           const forwardSlots = maxConcurrent - activeForward.size;
           const compSlots = compHandler
             ? compMaxConcurrent - activeComp.size
             : 0;
 
-          if ((forwardSlots > 0 || compSlots > 0) && !mailbox.closed) {
+          if ((forwardSlots > 0 || compSlots > 0) && !wake.closed) {
             // Read before claiming so retries coming due during claiming are not missed.
             const dueReadAt = clock.monotonicNow();
             const due = await backend.nextDueAt({
@@ -742,7 +709,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
             nextDueTargetMs = dueTargetMonotonicMs([due], dueReadAt);
           }
 
-          if (forwardSlots > 0 && !mailbox.closed) {
+          if (forwardSlots > 0 && !wake.closed) {
             const policy = options?.retryPolicy;
             const claimed = await backend.claimEligibleRequests(
               requestMeta.name,
@@ -754,7 +721,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
               },
             );
             for (const [index, task] of claimed.entries()) {
-              if (mailbox.closed) {
+              if (wake.closed) {
                 await Promise.all(
                   claimed.slice(index).map(releaseForwardClaim),
                 );
@@ -770,18 +737,13 @@ export function startRequestHandlerWorker<TRaw>(params: {
                 .catch(() => undefined)
                 .finally(() => {
                   claim.abortWake.close();
-                  mailbox.push({ kind: "forward_done", id: task.id });
+                  activeForward.delete(task.id);
+                  wake.notify();
                 });
             }
           }
 
-          const midEvents = mailbox.drainNow();
-          if (midEvents.length > 0) {
-            applyEvents(midEvents);
-            recheck = true;
-          }
-
-          if (compHandler && compSlots > 0 && !mailbox.closed) {
+          if (compHandler && compSlots > 0 && !wake.closed) {
             const policy = options?.compensation?.retryPolicy;
             const claimed = await backend.claimEligibleRequestComps(
               requestMeta.name,
@@ -793,7 +755,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
               },
             );
             for (const [index, task] of claimed.entries()) {
-              if (mailbox.closed) {
+              if (wake.closed) {
                 await Promise.all(claimed.slice(index).map(releaseCompClaim));
                 break;
               }
@@ -807,7 +769,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
                 .catch(() => undefined)
                 .finally(() => {
                   claim.abortWake.close();
-                  mailbox.push({ kind: "comp_done", id: task.id });
+                  activeComp.delete(task.id);
+                  wake.notify();
                 });
             }
           }
@@ -815,16 +778,12 @@ export function startRequestHandlerWorker<TRaw>(params: {
           // The fallback wake retries.
         }
 
-        if (mailbox.closed) break;
-        if (recheck) continue;
-
-        const wait = await mailbox.wait({
+        if (wake.closed) break;
+        await wake.waitSince(beforePass, {
           delayMs: remainingDelayMs(nextDueTargetMs, clock),
           fallbackMs: fallbackIntervalMs,
           clock,
         });
-        if (wait.kind === "closed") break;
-        if (wait.kind === "events") applyEvents(wait.events);
       }
     } finally {
       for (const unlisten of unlisteners) {
@@ -844,7 +803,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
 
   const stop = (): Promise<void> => {
     stopAbort.abort();
-    mailbox.close();
+    wake.close();
     return loopPromise;
   };
 

@@ -13,7 +13,7 @@ import { raceWithAttemptAbort } from "./attempt-abort";
 import { MS_PER_SECOND, type ClockTimerHandle, type RuntimeClock } from "./clock";
 import { compileDeclaredErrors } from "./declared-errors";
 import {
-  createEventMailbox,
+  createWakeSignal,
   DEFAULT_FALLBACK_INTERVAL_MS,
   earliestNumber,
   remainingDelayMs,
@@ -93,10 +93,6 @@ export interface RunningTopicWorker {
   readonly stop: () => Promise<void>;
 }
 
-type TopicWorkerEvent =
-  | { readonly kind: "notify"; readonly payload: string }
-  | { readonly kind: "lock_lost"; readonly lease: AbortController };
-
 /**
  * Start a singleton active-standby consumer loop for a registered topic
  * (single-record or batch delivery) with backend-evaluated `filter` and
@@ -149,7 +145,7 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
   );
   const errorFactories = errorRegistry.buildFactories(createTopicError);
 
-  const mailbox = createEventMailbox<TopicWorkerEvent>();
+  const wake = createWakeSignal();
   const stopAbort = new AbortController();
   const deletedAbort = new AbortController();
 
@@ -206,25 +202,13 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
       return ok;
     };
 
-    const applyEvents = (events: readonly TopicWorkerEvent[]) => {
-      for (const ev of events) {
-        if (ev.kind === "lock_lost") {
-          if (leaseAbort === ev.lease) {
-            releaseLock = null;
-            leaseAbort = null;
-            buffer = [];
-            bufferFirstAddedAtMs = null;
-            inboxDirty = true;
-          }
-        } else if (ev.kind === "notify") {
-          if (
-            ev.payload === "" ||
-            ev.payload === `inbox:${consumerName}` ||
-            ev.payload === `skipped:${consumerName}`
-          ) {
-            inboxDirty = true;
-          }
-        }
+    const clearLostLease = () => {
+      if (leaseAbort?.signal.aborted) {
+        releaseLock = null;
+        leaseAbort = null;
+        buffer = [];
+        bufferFirstAddedAtMs = null;
+        inboxDirty = true;
       }
     };
 
@@ -511,21 +495,31 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
 
     try {
       const deletedPayload = `deleted:${consumerName}`;
+      const inboxPayload = `inbox:${consumerName}`;
+      const skippedPayload = `skipped:${consumerName}`;
       unlisten = await backend
         .subscribeTopicNotify(topicMeta.name, (payload) => {
           if (payload === deletedPayload) {
             deletedAbort.abort();
-            mailbox.close();
+            wake.close();
             return;
           }
-          mailbox.push({ kind: "notify", payload });
+          if (
+            payload === "" ||
+            payload === inboxPayload ||
+            payload === skippedPayload
+          ) {
+            inboxDirty = true;
+          }
+          wake.notify();
         })
         .catch(() => null);
 
       const subscribed = unlisten !== null;
 
-      while (!mailbox.closed && !deleted) {
-        applyEvents(mailbox.drainNow());
+      while (!wake.closed && !deleted) {
+        const beforePass = wake.version;
+        clearLostLease();
 
         let nextWakeTargetMs: number | null = null;
         let continueImmediately = false;
@@ -549,11 +543,11 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
               lockId,
               () => {
                 lease.abort();
-                mailbox.push({ kind: "lock_lost", lease });
+                wake.notify();
               },
             );
             if (acquired) {
-              if (mailbox.closed || deleted || lease.signal.aborted) {
+              if (wake.closed || deleted || lease.signal.aborted) {
                 await acquired().catch(() => undefined);
               } else {
                 releaseLock = acquired;
@@ -578,13 +572,13 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
             }
           }
 
-          applyEvents(mailbox.drainNow());
+          clearLostLease();
           const activeLease = leaseAbort;
 
           if (
             activeLease &&
             !activeLease.signal.aborted &&
-            !mailbox.closed &&
+            !wake.closed &&
             !deleted
           ) {
             // 2. Apply operator `skip()` / `delete()` inbox commands when signalled.
@@ -644,7 +638,7 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
                     }
 
                     while (
-                      !mailbox.closed &&
+                      !wake.closed &&
                       !deleted &&
                       !activeLease.signal.aborted &&
                       ghostCursor !== null &&
@@ -702,7 +696,7 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
               }
 
               if (
-                !mailbox.closed &&
+                !wake.closed &&
                 !deleted &&
                 !activeLease.signal.aborted &&
                 consumerStatus === "active"
@@ -738,7 +732,7 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
                       buffer.length > 0 ? clock.monotonicNow() : null;
                     await deliverBatch(batchToDeliver, activeLease.signal);
                     if (
-                      !mailbox.closed &&
+                      !wake.closed &&
                       !deleted &&
                       !activeLease.signal.aborted
                     ) {
@@ -753,17 +747,16 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
           // The fallback wake retries.
         }
 
-        if (mailbox.closed || deleted) break;
+        if (wake.closed || deleted) break;
         if (continueImmediately) continue;
 
-        const wait = await mailbox.wait({
+        const wait = await wake.waitSince(beforePass, {
           delayMs: remainingDelayMs(nextWakeTargetMs, clock),
           fallbackMs,
           clock,
         });
-        if (wait.kind === "closed") break;
-        if (wait.kind === "fallback") inboxDirty = true;
-        if (wait.kind === "events") applyEvents(wait.events);
+        if (wait === "closed") break;
+        if (wait === "fallback") inboxDirty = true;
       }
     } finally {
       if (unlisten) await unlisten().catch(() => undefined);
@@ -775,7 +768,7 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
 
   const stop = (): Promise<void> => {
     stopAbort.abort();
-    mailbox.close();
+    wake.close();
     return loopPromise;
   };
 
