@@ -397,10 +397,9 @@ export function createScheduleOps(store: MemoryStore): ScheduleOps {
 
     async subscribeScheduleNotify(scheduleName, callback) {
       await store.enter();
-      return store.subscribe(
+      return store.subscribeWake(
         MEMORY_CHANNELS.schedule(scheduleName),
         callback,
-        undefined,
       );
     },
   };

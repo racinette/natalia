@@ -517,11 +517,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
 
     async subscribeQueueNotify(queueName, callback) {
       await store.enter();
-      return store.subscribe(
-        MEMORY_CHANNELS.queue(queueName),
-        callback,
-        undefined,
-      );
+      return store.subscribeWake(MEMORY_CHANNELS.queue(queueName), callback);
     },
   };
 }

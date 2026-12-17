@@ -493,22 +493,15 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
         try {
           unlisten ??= await backend.subscribeTopicNotify(
             topicMeta.name,
+            consumerName,
             (event) => {
               switch (event.kind) {
                 case "deleted":
-                  if (event.consumerName === consumerName) {
-                    deletedAbort.abort();
-                    wake.close();
-                    return;
-                  }
-                  break;
+                  deletedAbort.abort();
+                  wake.close();
+                  return;
                 case "inbox":
                 case "skipped":
-                  if (event.consumerName === consumerName) {
-                    inboxDirty = true;
-                  }
-                  break;
-                case "resync":
                   inboxDirty = true;
                   break;
                 case "wake":

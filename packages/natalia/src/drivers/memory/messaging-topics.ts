@@ -24,12 +24,14 @@ import {
   countRows,
   jsonClone,
   MEMORY_CHANNELS,
-  MEMORY_EVENTS,
   projectRow,
   queryRows,
   type MemoryStore,
+  type MemoryTopicChannelEvent,
   type MemoryTransaction,
 } from "./store";
+
+const TOPIC_WAKE_EVENT: MemoryTopicChannelEvent = { kind: "wake" };
 
 // =============================================================================
 // TABLES (one set per topic; all timestamps are epoch milliseconds)
@@ -234,7 +236,7 @@ function publishTopicRecord(store: MemoryStore, cmd: TopicPublishCommand): void 
     metadata: jsonClone(cmd.metadata),
     createdAt: store.nowMs(),
   });
-  store.notify(MEMORY_CHANNELS.topic(cmd.topicName), MEMORY_EVENTS.topicWake);
+  store.notify(MEMORY_CHANNELS.topic(cmd.topicName), TOPIC_WAKE_EVENT);
 }
 
 /** Cursor positioned just before `record` (so that `record` is the next one read). */
@@ -384,7 +386,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
         released = true;
         heldLocks.delete(lockId);
         // A standby instance of the consumer can take over now.
-        store.notify(MEMORY_CHANNELS.topic(topicName), MEMORY_EVENTS.topicWake);
+        store.notify(MEMORY_CHANNELS.topic(topicName), TOPIC_WAKE_EVENT);
       };
     },
 
@@ -668,12 +670,18 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       return true;
     },
 
-    async subscribeTopicNotify(topicName, callback) {
+    async subscribeTopicNotify(topicName, consumerName, callback) {
       await store.enter();
       return store.subscribe(
         MEMORY_CHANNELS.topic(topicName),
-        callback,
-        MEMORY_EVENTS.topicResync,
+        (event) => {
+          if (event.kind === "wake") {
+            callback({ kind: "wake" });
+          } else if (event.consumerName === consumerName) {
+            callback({ kind: event.kind });
+          }
+        },
+        () => callback({ kind: "wake" }),
       );
     },
   };

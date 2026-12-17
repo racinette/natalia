@@ -255,21 +255,18 @@ export interface FetchTopicRecordsResult<TCursor = OpaqueTopicCursor> {
 }
 
 /**
- * Event delivered to a topic consumer or operator waiting on a topic.
+ * Event delivered to a specific topic consumer or operator watching it.
  *
  * - `wake`: new records may be readable or a consumer lock became available.
- * - `resync`: events may have been missed (or the backend polls); re-check
- *   consumer inbox and readable records.
- * - `inbox`: an operator left a skip or delete command for `consumerName`.
- * - `skipped`: `consumerName` was skipped.
- * - `deleted`: `consumerName` was deleted.
+ * - `inbox`: an operator left a skip or delete command for this consumer.
+ * - `skipped`: this consumer was skipped.
+ * - `deleted`: this consumer was deleted.
  */
 export type TopicEvent =
   | { readonly kind: "wake" }
-  | { readonly kind: "resync" }
-  | { readonly kind: "inbox"; readonly consumerName: string }
-  | { readonly kind: "skipped"; readonly consumerName: string }
-  | { readonly kind: "deleted"; readonly consumerName: string };
+  | { readonly kind: "inbox" }
+  | { readonly kind: "skipped" }
+  | { readonly kind: "deleted" };
 
 export interface TopicAttemptEndInput {
   readonly topicName: string;

@@ -311,10 +311,7 @@ export function createWorkflowContext(store: MemoryStore) {
     store.notify(MEMORY_CHANNELS.engine, event);
   };
   const notifyWatch = (rootDefinitionName: string, instanceId: string): void => {
-    store.notify(
-      MEMORY_CHANNELS.workflowWatch(rootDefinitionName),
-      MEMORY_EVENTS.target(instanceId),
-    );
+    store.notify(MEMORY_CHANNELS.workflowWatch(rootDefinitionName), instanceId);
   };
   /** Wake the engine once a parked root's `wake_at` is reached (virtual clocks only). */
   const scheduleWake = (wakeAt: Date | null): void => {
@@ -678,7 +675,7 @@ export function createWorkflowContext(store: MemoryStore) {
     }
     store.notify(
       MEMORY_CHANNELS.workflowChannel(resolved.rootDefinitionName),
-      MEMORY_EVENTS.target(resolved.instanceId),
+      resolved.instanceId,
     );
     return { ok: true, status: "sent" };
   }
@@ -738,7 +735,7 @@ export function createWorkflowContext(store: MemoryStore) {
             );
             store.notify(
               MEMORY_CHANNELS.workflowChannel(cmd.rootDefinitionName),
-              MEMORY_EVENTS.target(cmd.childId),
+              cmd.childId,
             );
           }
           break;
@@ -825,7 +822,7 @@ export function createWorkflowContext(store: MemoryStore) {
     archiveWorkflowSubtree(definitionName, row.id, finishedAt, true);
     store.notify(
       MEMORY_CHANNELS.workflowSettlement(definitionName),
-      MEMORY_EVENTS.target(row.idempotencyKey),
+      row.idempotencyKey,
     );
     notifyEngine({ kind: "abort", workflowId: row.id });
   }

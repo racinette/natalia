@@ -34,7 +34,6 @@ import type {
   StepCompensationHaltInput,
   StepCompensationUpsertInput,
   StorageSchemaCatalog,
-  TargetEvent,
   TryPopChannelAndCommitInput,
   TryPopChannelAndCommitResult,
   WorkerRegistration,
@@ -237,7 +236,7 @@ export interface StorageBackend<
   // --- Workflow runtime execution, signals & watch notifications ---
   /**
    * Subscribe to workflow work and signal events. The driver owns event
-   * delivery (push notifications, reconnect resync, or driver-level polling).
+   * delivery and state reconciliation across disconnects or polling intervals.
    */
   subscribeEngineWakeup(
     callback: (event: EngineWakeupEvent) => void,
@@ -245,7 +244,8 @@ export interface StorageBackend<
 
   subscribeWorkflowSettlement(
     definitionName: string,
-    callback: (event: TargetEvent) => void,
+    idempotencyKey: string,
+    callback: () => void,
   ): Promise<() => Promise<void>>;
 
   requeueHaltedWorkflows(definitionName: string): Promise<number>;
@@ -369,12 +369,14 @@ export interface StorageBackend<
 
   subscribePrimitiveWatch(
     rootDefinitionName: string,
-    callback: (event: TargetEvent) => void,
+    targetId: string | undefined,
+    callback: () => void,
   ): Promise<() => Promise<void>>;
 
   subscribeWorkflowChannel(
     rootDefinitionName: string,
-    callback: (event: TargetEvent) => void,
+    instanceId: string,
+    callback: () => void,
   ): Promise<() => Promise<void>>;
 
   tryPopChannelAndCommitBatch(

@@ -271,11 +271,6 @@ export class WorkflowEngine<
               inboxBeforeRun.set(event.workflowId, backend.clock.monotonicNow());
             }
             break;
-          case "resync":
-            for (const wfId of activeRuns.keys()) {
-              spawnApplyInbox(wfId);
-            }
-            break;
           case "wake":
             break;
         }

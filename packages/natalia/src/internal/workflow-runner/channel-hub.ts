@@ -8,36 +8,15 @@ export class ChannelNotificationHub<TRaw> {
   private readonly listeners = new Map<string, Set<() => void>>();
   /** Notifications received per watched instance, so none is missed. */
   private readonly counts = new Map<string, number>();
-  private unlisten: (() => Promise<void>) | null = null;
-  private subscribePromise: Promise<void> | null = null;
+  private readonly subscriptions = new Map<
+    string,
+    Promise<() => Promise<void>>
+  >();
 
   constructor(
     private readonly backend: StorageBackend<TRaw>,
     private readonly rootDefinitionName: string,
   ) {}
-
-  private ensureSubscribed(): Promise<void> {
-    this.subscribePromise ??= this.backend
-      .subscribeWorkflowChannel(this.rootDefinitionName, (event) => {
-        const targets =
-          event.kind === "resync" ? [...this.counts.keys()] : [event.id];
-        for (const id of targets) {
-          const count = this.counts.get(id);
-          if (count !== undefined) this.counts.set(id, count + 1);
-        }
-        const sets =
-          event.kind === "resync"
-            ? [...this.listeners.values()]
-            : [this.listeners.get(event.id)];
-        for (const set of sets) {
-          if (set) for (const fn of [...set]) fn();
-        }
-      })
-      .then((unsub) => {
-        this.unlisten = unsub;
-      });
-    return this.subscribePromise;
-  }
 
   /**
    * Start counting the notifications for `instanceId`. A waiter reads
@@ -45,8 +24,22 @@ export class ChannelNotificationHub<TRaw> {
    * arrived since: one landing in between is not lost.
    */
   async watch(instanceId: string): Promise<void> {
-    await this.ensureSubscribed();
     if (!this.counts.has(instanceId)) this.counts.set(instanceId, 0);
+    let sub = this.subscriptions.get(instanceId);
+    if (!sub) {
+      sub = this.backend.subscribeWorkflowChannel(
+        this.rootDefinitionName,
+        instanceId,
+        () => {
+          const count = this.counts.get(instanceId);
+          if (count !== undefined) this.counts.set(instanceId, count + 1);
+          const set = this.listeners.get(instanceId);
+          if (set) for (const fn of [...set]) fn();
+        },
+      );
+      this.subscriptions.set(instanceId, sub);
+    }
+    await sub;
   }
 
   seq(instanceId: string): number {
@@ -73,17 +66,13 @@ export class ChannelNotificationHub<TRaw> {
 
   async close(): Promise<void> {
     this.listeners.clear();
-    if (this.subscribePromise) {
-      try {
-        await this.subscribePromise;
-      } catch {
-        // Ignore subscribe errors on close.
-      }
-    }
-    if (this.unlisten) {
-      const fn = this.unlisten;
-      this.unlisten = null;
-      await fn();
-    }
+    const pending = [...this.subscriptions.values()];
+    this.subscriptions.clear();
+    await Promise.allSettled(
+      pending.map(async (p) => {
+        const unlisten = await p;
+        await unlisten();
+      }),
+    );
   }
 }

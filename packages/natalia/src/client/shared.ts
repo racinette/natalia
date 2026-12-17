@@ -410,11 +410,11 @@ export async function awaitWorkflowSettled<TRaw>(
   const backend = ctx.getBackend();
   return runWatchLoop({
     subscribe: (triggerWake) =>
-      backend.subscribeWorkflowSettlement(definitionName, (event) => {
-        if (event.kind === "resync" || event.id === target.idempotencyKey) {
-          triggerWake();
-        }
-      }),
+      backend.subscribeWorkflowSettlement(
+        definitionName,
+        target.idempotencyKey,
+        triggerWake,
+      ),
     checkOnce: async () => {
       const snap = await backend.fetchWorkflowWaitSnapshot(
         undefined,
@@ -489,15 +489,9 @@ export async function awaitTopicConsumerInbox<TRaw>(
   const backend = ctx.getBackend();
   await runWatchLoop({
     subscribe: (triggerWake) =>
-      backend.subscribeTopicNotify(topicName, (event) => {
-        if (
-          event.kind === "resync" ||
-          event.kind === "wake" ||
-          event.consumerName === consumerName
-        ) {
-          triggerWake();
-        }
-      }),
+      backend.subscribeTopicNotify(topicName, consumerName, () =>
+        triggerWake(),
+      ),
     checkOnce: async () =>
       (await backend.settleTopicConsumerInbox(topicName, consumerName))
         ? true

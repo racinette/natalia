@@ -14,8 +14,6 @@ import type {
   ScheduleCreateRecordInput,
   ScheduleCreateRecordResult,
   StorageSchemaCatalog,
-  TargetEvent,
-  TopicEvent,
   WorkflowOutboundCommand,
   WorkflowStartRecordInput,
   WorkflowStartRecordResult,
@@ -36,12 +34,12 @@ export interface MemoryTransaction {
 }
 
 type PendingNotification =
-  | { readonly channel: string; readonly resync: false; readonly event: unknown }
-  | { readonly channel: string; readonly resync: true };
+  | { readonly channel: string; readonly workerFreed: false; readonly event: unknown }
+  | { readonly channel: string; readonly workerFreed: true };
 
 interface SubscriptionEntry {
   readonly deliver: (event: unknown) => void;
-  readonly resync: () => void;
+  readonly onWorkerFreed?: () => void;
 }
 
 interface OpenTransaction {
@@ -225,7 +223,7 @@ export class MemoryStore {
       const result = await fn(tx.handle);
       this.openTx = null;
       for (const n of tx.pendingNotifications) {
-        if (n.resync) this.deliverResync(n.channel);
+        if (n.workerFreed) this.deliverWorkerFreed(n.channel);
         else this.deliver(n.channel, n.event);
       }
       return result;
@@ -281,7 +279,7 @@ export class MemoryStore {
   }
 
   releaseWorker(id: string): void {
-    if (this.workers.delete(id)) this.resyncAll();
+    if (this.workers.delete(id)) this.wakeOnWorkerFreed();
   }
 
   /** Remove the workers that are gone; returns how many. */
@@ -292,17 +290,17 @@ export class MemoryStore {
       this.workers.delete(id);
       reaped++;
     }
-    if (reaped > 0) this.resyncAll();
+    if (reaped > 0) this.wakeOnWorkerFreed();
     return reaped;
   }
 
-  /** Tell every subscriber to look again after a worker release or reap. */
-  private resyncAll(): void {
+  /** Wake subscribers whose work or watches may be affected when a worker releases or is reaped. */
+  private wakeOnWorkerFreed(): void {
     for (const channel of [...this.subscribers.keys()]) {
       if (this.openTx) {
-        this.openTx.pendingNotifications.push({ channel, resync: true });
+        this.openTx.pendingNotifications.push({ channel, workerFreed: true });
       } else {
-        this.deliverResync(channel);
+        this.deliverWorkerFreed(channel);
       }
     }
   }
@@ -310,9 +308,9 @@ export class MemoryStore {
   // --- notifications ---------------------------------------------------------
 
   async subscribe<TEvent>(
-    channel: string,
+    channel: MemoryChannel<TEvent>,
     callback: (event: TEvent) => void,
-    resyncEvent: TEvent,
+    onWorkerFreed?: () => void,
   ): Promise<() => Promise<void>> {
     let subs = this.subscribers.get(channel);
     if (!subs) {
@@ -321,7 +319,7 @@ export class MemoryStore {
     }
     const entry: SubscriptionEntry = {
       deliver: (event) => callback(event as TEvent),
-      resync: () => callback(resyncEvent),
+      onWorkerFreed,
     };
     subs.add(entry);
     return async () => {
@@ -329,9 +327,34 @@ export class MemoryStore {
     };
   }
 
-  notify(channel: string, event: unknown): void {
+  subscribeWake(
+    channel: MemoryChannel<undefined>,
+    callback: () => void,
+  ): Promise<() => Promise<void>> {
+    return this.subscribe(channel, () => callback(), callback);
+  }
+
+  subscribeTarget(
+    channel: MemoryChannel<string>,
+    targetId: string | undefined,
+    callback: () => void,
+  ): Promise<() => Promise<void>> {
+    return this.subscribe(
+      channel,
+      (id) => {
+        if (targetId === undefined || id === targetId) callback();
+      },
+      callback,
+    );
+  }
+
+  notify<TEvent>(channel: MemoryChannel<TEvent>, event: TEvent): void {
     if (this.openTx) {
-      this.openTx.pendingNotifications.push({ channel, resync: false, event });
+      this.openTx.pendingNotifications.push({
+        channel,
+        workerFreed: false,
+        event,
+      });
       return;
     }
     this.deliver(channel, event);
@@ -344,10 +367,10 @@ export class MemoryStore {
    * Only virtual clocks get a timer here; under the system clock workers
    * schedule their own due timers from `nextDueAt`.
    */
-  notifyAt(
+  notifyAt<TEvent>(
     when: Date | null | undefined,
-    channel: string,
-    event: unknown,
+    channel: MemoryChannel<TEvent>,
+    event: TEvent,
   ): void {
     if (!when || !this.clock.isVirtual) return;
     const atMs = when.getTime();
@@ -373,7 +396,7 @@ export class MemoryStore {
     });
   }
 
-  private deliverResync(channel: string): void {
+  private deliverWorkerFreed(channel: string): void {
     this.activity += 1;
     queueMicrotask(() => {
       if (this.closed) return;
@@ -381,7 +404,7 @@ export class MemoryStore {
       const subs = this.subscribers.get(channel);
       if (!subs) return;
       for (const entry of [...subs]) {
-        entry.resync();
+        entry.onWorkerFreed?.();
       }
     });
   }
@@ -396,30 +419,48 @@ export class MemoryStore {
 // SHARED HELPERS FOR DOMAIN MODULES
 // =============================================================================
 
+export type MemoryTopicChannelEvent =
+  | { readonly kind: "wake" }
+  | {
+      readonly kind: "inbox" | "skipped" | "deleted";
+      readonly consumerName: string;
+    };
+
+/** Channel name branded with the event type carried by `store.notify` / `store.subscribe`. */
+export type MemoryChannel<TEvent> = string & {
+  readonly __memoryChannelEvent?: TEvent;
+};
+
 export const MEMORY_EVENTS = {
   engineWake: { kind: "wake" } as EngineWakeupEvent,
-  engineResync: { kind: "resync" } as EngineWakeupEvent,
-  topicWake: { kind: "wake" } as TopicEvent,
-  topicResync: { kind: "resync" } as TopicEvent,
-  targetResync: { kind: "resync" } as TargetEvent,
-  target: (id: string): TargetEvent => ({ kind: "target", id }),
 } as const;
 
 /** Notification channel names shared across domain modules. */
 export const MEMORY_CHANNELS = {
-  engine: "engine",
-  workflowSettlement: (definitionName: string) => `wf_settled:${definitionName}`,
-  workflowWatch: (rootDefinitionName: string) => `wf_watch:${rootDefinitionName}`,
-  workflowChannel: (rootDefinitionName: string) => `wf_channel:${rootDefinitionName}`,
-  request: (requestName: string) => `req:${requestName}`,
-  requestSettlement: (requestName: string) => `req_settled:${requestName}`,
-  requestAbort: (requestName: string) => `req_abort:${requestName}`,
-  requestComp: (requestName: string) => `req_comp:${requestName}`,
-  requestCompSettlement: (requestName: string) => `req_comp_settled:${requestName}`,
-  requestCompAbort: (requestName: string) => `req_comp_abort:${requestName}`,
-  queue: (queueName: string) => `queue:${queueName}`,
-  topic: (topicName: string) => `topic:${topicName}`,
-  schedule: (scheduleName: string) => `schedule:${scheduleName}`,
+  engine: "engine" as MemoryChannel<EngineWakeupEvent>,
+  workflowSettlement: (definitionName: string) =>
+    `wf_settled:${definitionName}` as MemoryChannel<string>,
+  workflowWatch: (rootDefinitionName: string) =>
+    `wf_watch:${rootDefinitionName}` as MemoryChannel<string>,
+  workflowChannel: (rootDefinitionName: string) =>
+    `wf_channel:${rootDefinitionName}` as MemoryChannel<string>,
+  request: (requestName: string) =>
+    `req:${requestName}` as MemoryChannel<undefined>,
+  requestSettlement: (requestName: string) =>
+    `req_settled:${requestName}` as MemoryChannel<string>,
+  requestAbort: (requestName: string) =>
+    `req_abort:${requestName}` as MemoryChannel<string>,
+  requestComp: (requestName: string) =>
+    `req_comp:${requestName}` as MemoryChannel<undefined>,
+  requestCompSettlement: (requestName: string) =>
+    `req_comp_settled:${requestName}` as MemoryChannel<string>,
+  requestCompAbort: (requestName: string) =>
+    `req_comp_abort:${requestName}` as MemoryChannel<string>,
+  queue: (queueName: string) => `queue:${queueName}` as MemoryChannel<undefined>,
+  topic: (topicName: string) =>
+    `topic:${topicName}` as MemoryChannel<MemoryTopicChannelEvent>,
+  schedule: (scheduleName: string) =>
+    `schedule:${scheduleName}` as MemoryChannel<undefined>,
 } as const;
 
 /**

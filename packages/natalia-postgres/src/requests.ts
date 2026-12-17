@@ -10,7 +10,8 @@ import {
   toDate,
   toDateOrNull,
 } from "./codec";
-import { decodeTargetEvent, type BackendContext } from "./context";
+import type { BackendContext } from "./context";
+import type { PostgresEventHub } from "./event-hub";
 import {
   faultJsonb,
   jsonb,
@@ -98,6 +99,7 @@ const REQUEST_STATE_SELECT = [
 /** Request records, their attempts, and their handling by workers and operators. */
 export function requestMethods<TRaw>(
   ctx: BackendContext<TRaw>,
+  events: PostgresEventHub,
 ): RequestMethods<TRaw> {
   return {
     ...requestQueryMethods(ctx),
@@ -850,18 +852,16 @@ export function requestMethods<TRaw>(
       );
     },
 
-    subscribeRequestSettlement(requestName, callback) {
-      return ctx.transport.listen(
+    subscribeRequestSettlement(requestName, requestId, callback) {
+      return events.subscribeTarget(
         ctx.channels.request("ntrs", requestName),
-        (payload) => callback(decodeTargetEvent(payload)),
+        requestId,
+        callback,
       );
     },
 
     subscribeRequestAbort(requestName, callback) {
-      return ctx.transport.listen(
-        ctx.channels.request("ntra", requestName),
-        (payload) => callback(decodeTargetEvent(payload)),
-      );
+      return events.subscribeRequestAbort(requestName, "request", callback);
     },
   };
 }

@@ -367,11 +367,11 @@ export function buildWorkflowHandle<TRaw, TMode extends ClientMode>(
       const backend = ctx.getBackend();
       return runWatchLoop({
         subscribe: (triggerWake) =>
-          backend.subscribeWorkflowSettlement(wfMeta.name, (event) => {
-            if (event.kind === "resync" || event.id === grounding.idempotencyKey) {
-              triggerWake();
-            }
-          }),
+          backend.subscribeWorkflowSettlement(
+            wfMeta.name,
+            grounding.idempotencyKey,
+            triggerWake,
+          ),
         checkOnce: async () => {
           const snap = await runTx((b, raw) =>
             b.fetchWorkflowWaitSnapshot(raw, wfMeta.name, grounding),
@@ -562,11 +562,11 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
       // before startWorkflow resolves.
       return runWatchLoop({
         subscribe: (triggerWake) =>
-          backend.subscribeWorkflowSettlement(wfMeta.name, (event) => {
-            if (event.kind === "resync" || event.id === startInput.idempotencyKey) {
-              triggerWake();
-            }
-          }),
+          backend.subscribeWorkflowSettlement(
+            wfMeta.name,
+            startInput.idempotencyKey,
+            triggerWake,
+          ),
         onSubscribed: async () => {
           const started = await runTx((b, raw) =>
             b.startWorkflow(raw, startInput),

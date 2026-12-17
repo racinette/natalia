@@ -84,15 +84,7 @@ export function buildPrimitivePlane<TRaw>(params: {
   let cachedInstanceId = initialTargetInstanceId(target);
 
   const subscribeTargetedWatch = (wake: () => void) =>
-    getBackend().subscribePrimitiveWatch(rootDefName, (event) => {
-      if (
-        event.kind === "resync" ||
-        !cachedInstanceId ||
-        event.id === cachedInstanceId
-      ) {
-        wake();
-      }
-    });
+    getBackend().subscribePrimitiveWatch(rootDefName, cachedInstanceId, wake);
 
   if (decl?.channels) {
     for (const [chName, rawSchema] of Object.entries(decl.channels)) {

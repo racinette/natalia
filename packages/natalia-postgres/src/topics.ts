@@ -18,7 +18,8 @@ import {
   type TopicFetchedRecord,
 } from "natalia/driver";
 import { decodeJsonbValue, toDate } from "./codec";
-import { decodeTopicEvent, type BackendContext } from "./context";
+import type { BackendContext } from "./context";
+import type { PostgresEventHub } from "./event-hub";
 import { faultJsonb, notify, now, run } from "./kysely";
 import { sanitizePgTextOrNull } from "./pg-storable";
 import {
@@ -184,8 +185,8 @@ function holdsConsumerLock(lockColumn: string) {
 /** Record delivery to topic consumers, and the operator's view of them. */
 export function topicMethods<TRaw>(
   ctx: BackendContext<TRaw>,
+  events: PostgresEventHub,
 ): TopicMethods<TRaw> {
-  const localWakeSubscribers = new Map<string, Set<() => void>>();
   const heldBackStates = new Map<
     string,
     { delayMs: number; timer: ClockTimerHandle | null }
@@ -210,9 +211,7 @@ export function topicMethods<TRaw>(
       clearHeldBack(topicName, true);
       return;
     }
-    if (closed) return;
-    const subs = localWakeSubscribers.get(topicName);
-    if (!subs || subs.size === 0) return;
+    if (closed || !events.hasTopicSubscribers(topicName)) return;
     let state = heldBackStates.get(topicName);
     if (!state) {
       state = { delayMs: HELD_BACK_FIRST_RETRY_MS, timer: null };
@@ -227,9 +226,7 @@ export function topicMethods<TRaw>(
     state.timer = ctx.clock.setTimeout(() => {
       state.timer = null;
       if (closed) return;
-      const currentSubs = localWakeSubscribers.get(topicName);
-      if (!currentSubs) return;
-      for (const wake of [...currentSubs]) wake();
+      events.notifyTopicLocalWake(topicName);
     }, waitMs);
     state.timer.unref();
   };
@@ -240,7 +237,6 @@ export function topicMethods<TRaw>(
       clearHeldBack(topicName, true);
     }
     heldBackStates.clear();
-    localWakeSubscribers.clear();
   });
 
   return {
@@ -910,35 +906,18 @@ export function topicMethods<TRaw>(
       });
     },
 
-    async subscribeTopicNotify(topicName, callback) {
-      const localWake = () => callback({ kind: "wake" });
-      let subs = localWakeSubscribers.get(topicName);
-      if (!subs) {
-        subs = new Set();
-        localWakeSubscribers.set(topicName, subs);
-      }
-      subs.add(localWake);
-      try {
-        const unlisten = await ctx.transport.listen(
-          ctx.channels.topic(topicName),
-          (payload) => callback(decodeTopicEvent(payload)),
-        );
-        return async () => {
-          subs.delete(localWake);
-          if (subs.size === 0) {
-            localWakeSubscribers.delete(topicName);
-            clearHeldBack(topicName, true);
-          }
-          await unlisten();
-        };
-      } catch (err) {
-        subs.delete(localWake);
-        if (subs.size === 0) {
-          localWakeSubscribers.delete(topicName);
+    async subscribeTopicNotify(topicName, consumerName, callback) {
+      const unlisten = await events.subscribeTopicNotify(
+        topicName,
+        consumerName,
+        callback,
+      );
+      return async () => {
+        await unlisten();
+        if (!events.hasTopicSubscribers(topicName)) {
           clearHeldBack(topicName, true);
         }
-        throw err;
-      }
+      };
     },
   };
 }

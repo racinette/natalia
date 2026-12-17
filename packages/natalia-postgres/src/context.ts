@@ -1,20 +1,10 @@
 import { createHash } from "node:crypto";
-import type {
-  EngineWakeupEvent,
-  RuntimeClock,
-  TargetEvent,
-  TopicEvent,
-} from "natalia/driver";
+import type { RuntimeClock } from "natalia/driver";
 import type { SqlExecutor, SqlTransport } from "./sql-transport";
 import { TableNaming, type TableNameOverrides } from "./table-names";
 
 const ENGINE_CHANNEL_HASH_LENGTH = 8;
 const SCHEMA_TAG_HASH_LENGTH = 6;
-const ABORT_PREFIX = "abort:";
-const SIGTERM_PREFIX = "sigterm:";
-const INBOX_PREFIX = "inbox:";
-const DELETED_PREFIX = "deleted:";
-const SKIPPED_PREFIX = "skipped:";
 
 export type RequestChannelPrefix =
   | "ntr"
@@ -23,45 +13,6 @@ export type RequestChannelPrefix =
   | "ntrc"
   | "ntrcs"
   | "ntrca";
-
-/** Decode a PostgreSQL engine-channel `NOTIFY` payload into a typed backend event. */
-export function decodeEngineWakeup(payload: string): EngineWakeupEvent {
-  if (payload === "") return { kind: "resync" };
-  if (payload.startsWith(ABORT_PREFIX)) {
-    const workflowId = payload.slice(payload.lastIndexOf(":") + 1);
-    if (workflowId) return { kind: "abort", workflowId };
-  } else if (payload.startsWith(SIGTERM_PREFIX)) {
-    const workflowId = payload.slice(payload.lastIndexOf(":") + 1);
-    if (workflowId) return { kind: "sigterm", workflowId };
-  } else if (payload.startsWith(INBOX_PREFIX)) {
-    const workflowId = payload.slice(payload.lastIndexOf(":") + 1);
-    if (workflowId) return { kind: "inbox", workflowId };
-  }
-  return { kind: "wake" };
-}
-
-/** Decode a PostgreSQL entity-targeted `NOTIFY` payload into a typed `TargetEvent`. */
-export function decodeTargetEvent(payload: string): TargetEvent {
-  return payload === ""
-    ? { kind: "resync" }
-    : { kind: "target", id: payload };
-}
-
-/** Decode a PostgreSQL topic-channel `NOTIFY` payload into a typed `TopicEvent`. */
-export function decodeTopicEvent(payload: string): TopicEvent {
-  if (payload === "") return { kind: "resync" };
-  if (payload.startsWith(DELETED_PREFIX)) {
-    const consumerName = payload.slice(DELETED_PREFIX.length);
-    if (consumerName) return { kind: "deleted", consumerName };
-  } else if (payload.startsWith(INBOX_PREFIX)) {
-    const consumerName = payload.slice(INBOX_PREFIX.length);
-    if (consumerName) return { kind: "inbox", consumerName };
-  } else if (payload.startsWith(SKIPPED_PREFIX)) {
-    const consumerName = payload.slice(SKIPPED_PREFIX.length);
-    if (consumerName) return { kind: "skipped", consumerName };
-  }
-  return { kind: "wake" };
-}
 
 /** LISTEN/NOTIFY channel names, unique to one schema. */
 export class ChannelNames {
@@ -132,6 +83,8 @@ export interface BackendContext<TRaw> {
   readonly schemaName: string;
   readonly naming: TableNaming;
   readonly channels: ChannelNames;
+  /** Workflow definitions registered by the clients and engines of this backend. */
+  readonly workflowNames: Set<string>;
   /** Request definitions registered by the clients and engines of this backend. */
   readonly requestNames: Set<string>;
   /** Cleanup callbacks invoked when the driver closes. */
@@ -179,6 +132,7 @@ export function createBackendContext<TRaw>(
     schemaName,
     naming,
     channels,
+    workflowNames: new Set(),
     requestNames: new Set(),
     onCloseCallbacks,
     execFor: (raw) =>

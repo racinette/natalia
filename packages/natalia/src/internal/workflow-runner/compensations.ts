@@ -369,11 +369,8 @@ export function createCompensationRunners<TRaw>(
     const wake = createWakeSignal();
     const unsub = await backend.subscribeRequestCompSettlement(
       entry.reqDef.name,
-      (event) => {
-        if (event.kind === "resync" || event.id === initial.id) {
-          wake.notify();
-        }
-      },
+      initial.id,
+      () => wake.notify(),
     );
 
     try {

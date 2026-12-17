@@ -259,11 +259,9 @@ export function buildRequestsAccessors<TRaw>(
               : combined;
 
             const subscribeSettlement = () =>
-              backend.subscribeRequestSettlement(reqDef.name, (event) => {
-                if (event.kind === "resync" || event.id === requestId) {
-                  settledWake.notify();
-                }
-              });
+              backend.subscribeRequestSettlement(reqDef.name, requestId, () =>
+                settledWake.notify(),
+              );
 
             // On fresh dispatch, subscribe before upserting so we can reuse
             // the state returned by upsertRequest on iteration 0 without a

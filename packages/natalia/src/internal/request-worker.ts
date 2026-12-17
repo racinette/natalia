@@ -301,7 +301,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
    * Something other than this worker stopped an attempt: an outsider's
    * cancel, resolve, skip or escalation in the claim's inbox, or the request's
    * deadline after which its workflow cancels it. Keep holding the claim until
-   * `apply` clears it through its inbox, waking on each abort/resync event;
+   * `apply` clears it through its inbox, waking on each abort event;
    * hand it back if the worker stops first.
    */
   const settleThroughInbox = async (
@@ -679,16 +679,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
           );
           unlistenAbort ??= await backend.subscribeRequestAbort(
             requestMeta.name,
-            (event) => {
-              if (event.kind === "resync") {
-                for (const claim of activeForward.values()) {
-                  claim.abortWake.notify();
-                }
-                wake.notify();
-              } else {
-                abortClaim(activeForward, event.id);
-              }
-            },
+            (reqId) => abortClaim(activeForward, reqId),
           );
           if (compHandler) {
             unlistenCompNotify ??= await backend.subscribeRequestCompNotify(
@@ -697,16 +688,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
             );
             unlistenCompAbort ??= await backend.subscribeRequestCompAbort(
               requestMeta.name,
-              (event) => {
-                if (event.kind === "resync") {
-                  for (const claim of activeComp.values()) {
-                    claim.abortWake.notify();
-                  }
-                  wake.notify();
-                } else {
-                  abortClaim(activeComp, event.id);
-                }
-              },
+              (compId) => abortClaim(activeComp, compId),
             );
           }
 

@@ -49,7 +49,7 @@ export interface PostgresDriverConfig {
   readonly lockTimeoutMs?: number;
   /**
    * How often the driver reconciles with PostgreSQL in the background:
-   * reaps crashed peer worker registrations and emits a resync event to active
+   * reaps crashed peer worker registrations and reconciles active
    * subscribers (catching missed notifications, peer crashes, or out-of-band
    * writes to Natalia's tables).
    *

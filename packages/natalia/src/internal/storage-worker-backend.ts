@@ -26,7 +26,6 @@ import type {
   ScheduleCreateRecordInput,
   ScheduleCreateRecordResult,
   SignalledOutcome,
-  TargetEvent,
 } from "./storage-workflow-types";
 import type {
   AttemptLimits,
@@ -343,12 +342,13 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
 
   subscribeRequestSettlement(
     requestName: string,
-    callback: (event: TargetEvent) => void,
+    requestId: string,
+    callback: () => void,
   ): Promise<() => Promise<void>>;
 
   subscribeRequestAbort(
     requestName: string,
-    callback: (event: TargetEvent) => void,
+    callback: (requestId: string) => void,
   ): Promise<() => Promise<void>>;
 
   // --- Request compensation runtime & operator actions ---
@@ -414,12 +414,13 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
 
   subscribeRequestCompSettlement(
     requestName: string,
-    callback: (event: TargetEvent) => void,
+    compId: string | undefined,
+    callback: () => void,
   ): Promise<() => Promise<void>>;
 
   subscribeRequestCompAbort(
     requestName: string,
-    callback: (event: TargetEvent) => void,
+    callback: (compId: string) => void,
   ): Promise<() => Promise<void>>;
 
   // --- Queues runtime & dead-letter operator actions ---
@@ -526,8 +527,8 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
    * `tryAcquireTopicConsumerLock`) is moved at once, after anything a lost
    * holder left behind; otherwise the skip goes to the consumer's inbox for
    * its holder to apply (see `applyTopicConsumerInbox`), the holder is told
-   * with `{ kind: "inbox", consumerName }`, and the outcome is
-   * `signalled`. Nothing more is left while a skip already waits there.
+   * with `{ kind: "inbox" }`, and the outcome is `signalled`. Nothing more is
+   * left while a skip already waits there.
    */
   skipTopicConsumer(
     raw: TRaw | undefined,
@@ -546,8 +547,7 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
    * Apply, as the worker holding a consumer's lock, the skips and deletes
    * outsiders left in its inbox, in arrival order, and resolve the
    * consumer's state afterwards: `null` once it is deleted. Applying a skip
-   * announces `{ kind: "skipped", consumerName }`, a delete
-   * `{ kind: "deleted", consumerName }`.
+   * announces `{ kind: "skipped" }`, a delete `{ kind: "deleted" }`.
    */
   applyTopicConsumerInbox(
     topicName: string,
@@ -562,6 +562,7 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
 
   subscribeTopicNotify(
     topicName: string,
+    consumerName: string,
     callback: (event: TopicEvent) => void,
   ): Promise<() => Promise<void>>;
 

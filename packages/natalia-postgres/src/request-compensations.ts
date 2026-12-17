@@ -6,7 +6,8 @@ import {
 } from "natalia/driver";
 import { attemptEndingColumns } from "./attempts";
 import { decodeJsonbValue, toDate } from "./codec";
-import { decodeTargetEvent, type BackendContext } from "./context";
+import type { BackendContext } from "./context";
+import type { PostgresEventHub } from "./event-hub";
 import {
   faultJsonb,
   jsonb,
@@ -77,6 +78,7 @@ interface CompleteCompAttemptTables extends RequestTables {
 export function requestCompensationMethods<TRaw>(
   ctx: BackendContext<TRaw>,
   deps: RequestCompensationDeps,
+  events: PostgresEventHub,
 ): RequestCompensationMethods<TRaw> {
   return {
     ...requestCompensationQueryMethods(ctx, deps),
@@ -766,18 +768,16 @@ export function requestCompensationMethods<TRaw>(
       );
     },
 
-    subscribeRequestCompSettlement(requestName, callback) {
-      return ctx.transport.listen(
+    subscribeRequestCompSettlement(requestName, compId, callback) {
+      return events.subscribeTarget(
         ctx.channels.request("ntrcs", requestName),
-        (payload) => callback(decodeTargetEvent(payload)),
+        compId,
+        callback,
       );
     },
 
     subscribeRequestCompAbort(requestName, callback) {
-      return ctx.transport.listen(
-        ctx.channels.request("ntrca", requestName),
-        (payload) => callback(decodeTargetEvent(payload)),
-      );
+      return events.subscribeRequestAbort(requestName, "comp", callback);
     },
   };
 }

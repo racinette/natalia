@@ -26,28 +26,27 @@ const EAGER_PEER_RECONCILE_MS = 50;
 
 /**
  * Wrap `driver` with a periodic reconciliation loop (reaping lost workers and
- * emitting resync events to its active subscribers) to stand in for a polling
- * peer driver.
+ * waking its active subscribers) to stand in for a polling peer driver.
  */
 function reconcilingPeerDriver(
   driver: ConformanceDriver,
   intervalMs: number,
 ): ConformanceDriver {
   const backend = getStorageBackend(driver);
-  const resyncCallbacks = new Set<() => void>();
+  const wakeCallbacks = new Set<() => void>();
   let timer: ReturnType<typeof setInterval> | null = null;
 
   const ensureTimer = () => {
-    if (timer !== null || resyncCallbacks.size === 0) return;
+    if (timer !== null || wakeCallbacks.size === 0) return;
     timer = setInterval(() => {
       void backend.reapLostWorkers().catch(() => undefined);
-      for (const resync of [...resyncCallbacks]) resync();
+      for (const wake of [...wakeCallbacks]) wake();
     }, intervalMs);
     timer.unref();
   };
 
   const maybeStopTimer = () => {
-    if (resyncCallbacks.size > 0 || timer === null) return;
+    if (wakeCallbacks.size > 0 || timer === null) return;
     clearInterval(timer);
     timer = null;
   };
@@ -67,17 +66,19 @@ function reconcilingPeerDriver(
           | ((event?: unknown) => void)
           | undefined;
         if (!cb) return unlisten;
-        const isVoidWake =
-          name === "subscribeQueueNotify" ||
-          name === "subscribeRequestNotify" ||
-          name === "subscribeRequestCompNotify" ||
-          name === "subscribeScheduleNotify";
-        const resync = () =>
-          isVoidWake ? cb() : cb({ kind: "resync" });
-        resyncCallbacks.add(resync);
+        const isTypedWake =
+          name === "subscribeEngineWakeup" ||
+          name === "subscribeTopicNotify";
+        const isAbortStream =
+          name === "subscribeRequestAbort" ||
+          name === "subscribeRequestCompAbort";
+        if (isAbortStream) return unlisten;
+        const wake = () =>
+          isTypedWake ? cb({ kind: "wake" }) : cb();
+        wakeCallbacks.add(wake);
         ensureTimer();
         return async () => {
-          resyncCallbacks.delete(resync);
+          wakeCallbacks.delete(wake);
           maybeStopTimer();
           await unlisten();
         };
@@ -90,7 +91,7 @@ function reconcilingPeerDriver(
       if (property === STORAGE_BACKEND_SYMBOL) return pollingBackend;
       if (property === "close") {
         return async () => {
-          resyncCallbacks.clear();
+          wakeCallbacks.clear();
           maybeStopTimer();
         };
       }

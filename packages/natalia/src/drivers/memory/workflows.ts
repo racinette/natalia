@@ -92,34 +92,32 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
     // that subscribes from inside it.
 
     subscribeEngineWakeup(callback) {
-      return store.subscribe(
-        MEMORY_CHANNELS.engine,
-        callback,
-        MEMORY_EVENTS.engineResync,
+      return store.subscribe(MEMORY_CHANNELS.engine, callback, () =>
+        callback(MEMORY_EVENTS.engineWake),
       );
     },
 
-    subscribeWorkflowSettlement(definitionName, callback) {
-      return store.subscribe(
+    subscribeWorkflowSettlement(definitionName, idempotencyKey, callback) {
+      return store.subscribeTarget(
         MEMORY_CHANNELS.workflowSettlement(definitionName),
+        idempotencyKey,
         callback,
-        MEMORY_EVENTS.targetResync,
       );
     },
 
-    subscribePrimitiveWatch(rootDefinitionName, callback) {
-      return store.subscribe(
+    subscribePrimitiveWatch(rootDefinitionName, targetId, callback) {
+      return store.subscribeTarget(
         MEMORY_CHANNELS.workflowWatch(rootDefinitionName),
+        targetId,
         callback,
-        MEMORY_EVENTS.targetResync,
       );
     },
 
-    subscribeWorkflowChannel(rootDefinitionName, callback) {
-      return store.subscribe(
+    subscribeWorkflowChannel(rootDefinitionName, instanceId, callback) {
+      return store.subscribeTarget(
         MEMORY_CHANNELS.workflowChannel(rootDefinitionName),
+        instanceId,
         callback,
-        MEMORY_EVENTS.targetResync,
       );
     },
 
@@ -192,7 +190,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         archiveWorkflowSubtree(definitionName, row.id, finishedAt, true);
         store.notify(
           MEMORY_CHANNELS.workflowSettlement(definitionName),
-          MEMORY_EVENTS.target(row.idempotencyKey),
+          row.idempotencyKey,
         );
       }
       return overdue.map((row) => row.id);
@@ -361,7 +359,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
       );
       store.notify(
         MEMORY_CHANNELS.workflowSettlement(input.definitionName),
-        MEMORY_EVENTS.target(input.idempotencyKey),
+        input.idempotencyKey,
       );
       return true;
     },

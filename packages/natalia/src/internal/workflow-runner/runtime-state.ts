@@ -392,9 +392,8 @@ export function createInstanceRuntime<TRaw>(
       const wake = createWakeSignal();
       const unsub = await backend.subscribeRequestSettlement(
         requestName,
-        (event) => {
-          if (event.kind === "resync" || event.id === requestId) wake.notify();
-        },
+        requestId,
+        () => wake.notify(),
       );
       try {
         for (;;) {

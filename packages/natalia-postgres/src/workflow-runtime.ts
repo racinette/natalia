@@ -11,11 +11,8 @@ import {
   toDate,
   toDateOrNull,
 } from "./codec";
-import {
-  decodeEngineWakeup,
-  decodeTargetEvent,
-  type BackendContext,
-} from "./context";
+import type { BackendContext } from "./context";
+import type { PostgresEventHub } from "./event-hub";
 import { recordPendingHalt } from "./halts";
 import {
   anyOf,
@@ -85,18 +82,18 @@ function targetFilter(target: {
 export function workflowRuntimeMethods<TRaw>(
   ctx: BackendContext<TRaw>,
   deps: OutboundCommandDeps,
+  events: PostgresEventHub,
 ): WorkflowRuntimeMethods<TRaw> {
   return {
     subscribeEngineWakeup(callback) {
-      return ctx.transport.listen(ctx.channels.engine, (payload) =>
-        callback(decodeEngineWakeup(payload)),
-      );
+      return events.subscribeEngineWakeup(callback);
     },
 
-    subscribeWorkflowSettlement(definitionName, callback) {
-      return ctx.transport.listen(
+    subscribeWorkflowSettlement(definitionName, idempotencyKey, callback) {
+      return events.subscribeTarget(
         ctx.channels.workflowSettlement(definitionName),
-        (payload) => callback(decodeTargetEvent(payload)),
+        idempotencyKey,
+        callback,
       );
     },
 

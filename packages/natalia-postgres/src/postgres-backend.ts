@@ -17,6 +17,7 @@ import {
   type BackendContext,
 } from "./context";
 import { ensurePostgresCatalogSchema } from "./ddl";
+import { createPostgresEventHub } from "./event-hub";
 import { sweepPostgresExpiredRows } from "./retention-sweep";
 import { haltMethods } from "./halts";
 import { advisoryXactLock } from "./kysely";
@@ -84,10 +85,15 @@ function createBackend<TRaw>(
     hasWatchRelevantEvents,
   };
 
+  const events = createPostgresEventHub(ctx);
+
   return {
     clock,
 
     registerDefinitions(catalog) {
+      for (const workflowName of catalog.workflowsByName.keys()) {
+        ctx.workflowNames.add(workflowName);
+      }
       for (const requestName of catalog.requestsByName.keys()) {
         ctx.requestNames.add(requestName);
       }
@@ -132,14 +138,14 @@ function createBackend<TRaw>(
     ...workflowQueryMethods(ctx),
     ...haltMethods(ctx),
     ...stepCompensationQueryMethods(ctx),
-    ...workflowRuntimeMethods(ctx, outbound),
-    ...primitiveMethods(ctx, instance),
+    ...workflowRuntimeMethods(ctx, outbound, events),
+    ...primitiveMethods(ctx, instance, events),
     ...childWorkflowRuntimeMethods(ctx, instance),
     ...stepCompensationRuntimeMethods(ctx, instance),
-    ...requestMethods(ctx),
-    ...requestCompensationMethods(ctx, instance),
+    ...requestMethods(ctx, events),
+    ...requestCompensationMethods(ctx, instance, events),
     ...queueMethods(ctx),
-    ...topicMethods(ctx),
+    ...topicMethods(ctx, events),
     ...scheduleMethods(ctx, outbound),
   };
 }

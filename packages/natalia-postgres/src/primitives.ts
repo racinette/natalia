@@ -8,7 +8,8 @@ import type {
 } from "natalia/driver";
 import type { ChannelSendResult } from "natalia";
 import { decodeJsonbValue, toDate } from "./codec";
-import { decodeTargetEvent, type BackendContext } from "./context";
+import type { BackendContext } from "./context";
+import type { PostgresEventHub } from "./event-hub";
 import { jsonb, notify, now, run, timestamptz } from "./kysely";
 import { eventColumns, eventRows } from "./outbound-commands";
 import { workflowDb, type WorkflowTables } from "./schema";
@@ -575,6 +576,7 @@ async function commitPopBatch<TRaw>(
 export function primitiveMethods<TRaw>(
   ctx: BackendContext<TRaw>,
   deps: PrimitiveDeps,
+  events: PostgresEventHub,
 ): PrimitiveMethods<TRaw> {
   return {
     async sendChannelMessage(raw, target, channel, payload) {
@@ -693,17 +695,19 @@ export function primitiveMethods<TRaw>(
       return { ok: false, status: "not_set", instanceId: resolved.instanceId };
     },
 
-    async subscribePrimitiveWatch(rootDefinitionName, callback) {
-      return ctx.transport.listen(
+    subscribePrimitiveWatch(rootDefinitionName, targetId, callback) {
+      return events.subscribeTarget(
         ctx.channels.workflowWatch(rootDefinitionName),
-        (payload) => callback(decodeTargetEvent(payload)),
+        targetId,
+        callback,
       );
     },
 
-    async subscribeWorkflowChannel(rootDefinitionName, callback) {
-      return ctx.transport.listen(
+    subscribeWorkflowChannel(rootDefinitionName, instanceId, callback) {
+      return events.subscribeTarget(
         ctx.channels.workflowChannelMessage(rootDefinitionName),
-        (payload) => callback(decodeTargetEvent(payload)),
+        instanceId,
+        callback,
       );
     },
 

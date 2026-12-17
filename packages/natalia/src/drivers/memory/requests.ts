@@ -46,7 +46,6 @@ import {
 } from "./request-tables";
 import {
   MEMORY_CHANNELS,
-  MEMORY_EVENTS,
   countRows,
   jsonClone,
   projectRow,
@@ -121,8 +120,8 @@ function settleRequest(
   if (outcome.status === "resolved") {
     wakeOwningWorkflow(store, r.workflowDefinition, r.workflowId);
   }
-  store.notify(MEMORY_CHANNELS.requestAbort(requestName), MEMORY_EVENTS.target(r.id));
-  store.notify(MEMORY_CHANNELS.requestSettlement(requestName), MEMORY_EVENTS.target(r.id));
+  store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
+  store.notify(MEMORY_CHANNELS.requestSettlement(requestName), r.id);
 }
 
 /** Hand a live request to manual handling; an already-manual one keeps its escalation. */
@@ -141,8 +140,8 @@ function escalateRequest(
   r.manualAt ??= now;
   r.escalation = jsonClone(escalation);
   endRunningAttempt(t.attemptsLive, r.id, { status: "cancelled", cancelReason: "escalated" }, now);
-  store.notify(MEMORY_CHANNELS.requestAbort(requestName), MEMORY_EVENTS.target(r.id));
-  store.notify(MEMORY_CHANNELS.requestSettlement(requestName), MEMORY_EVENTS.target(r.id));
+  store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
+  store.notify(MEMORY_CHANNELS.requestSettlement(requestName), r.id);
 }
 
 /** Apply `signals` to a live request in order; returns whether one settled it. */
@@ -208,7 +207,7 @@ export function createRequestOps(
         if (r.workflowId !== workflowId) continue;
         if (requestHeld(store, r)) {
           queueSignal(t.inbox, r.id, { kind: "cancel", reason: "workflow_ended" });
-          store.notify(MEMORY_CHANNELS.requestAbort(requestName), MEMORY_EVENTS.target(r.id));
+          store.notify(MEMORY_CHANNELS.requestAbort(requestName), r.id);
           continue;
         }
         if (applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, r.id))) {
@@ -410,10 +409,7 @@ export function createRequestOps(
         { status: "succeeded" },
       );
       wakeOwningWorkflow(store, r.workflowDefinition, r.workflowId);
-      store.notify(
-        MEMORY_CHANNELS.requestSettlement(requestName),
-        MEMORY_EVENTS.target(requestId),
-      );
+      store.notify(MEMORY_CHANNELS.requestSettlement(requestName), requestId);
       return true;
     },
 
@@ -472,10 +468,7 @@ export function createRequestOps(
       if (r) {
         if (requestHeld(store, r)) {
           queueSignal(t.inbox, requestId, { kind: "cancel", reason });
-          store.notify(
-            MEMORY_CHANNELS.requestAbort(requestName),
-            MEMORY_EVENTS.target(requestId),
-          );
+          store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
           return { status: "signalled" };
         }
         if (!applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, requestId))) {
@@ -503,10 +496,7 @@ export function createRequestOps(
       if (r) {
         if (requestHeld(store, r)) {
           queueSignal(t.inbox, requestId, { kind: "resolve", response, responseDefined });
-          store.notify(
-            MEMORY_CHANNELS.requestAbort(requestName),
-            MEMORY_EVENTS.target(requestId),
-          );
+          store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
           return { status: "signalled" };
         }
         if (!applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, requestId))) {
@@ -536,10 +526,7 @@ export function createRequestOps(
             kind: "escalate",
             escalation: operatorEscalation(escalation),
           });
-          store.notify(
-            MEMORY_CHANNELS.requestAbort(requestName),
-            MEMORY_EVENTS.target(requestId),
-          );
+          store.notify(MEMORY_CHANNELS.requestAbort(requestName), requestId);
           return { status: "signalled" };
         }
         if (!applyRequestSignals(store, requestName, t, r, takeSignals(t.inbox, requestId))) {
@@ -556,27 +543,19 @@ export function createRequestOps(
     },
 
     subscribeRequestNotify(requestName, callback) {
-      return store.subscribe(
-        MEMORY_CHANNELS.request(requestName),
-        callback,
-        undefined,
-      );
+      return store.subscribeWake(MEMORY_CHANNELS.request(requestName), callback);
     },
 
-    subscribeRequestSettlement(requestName, callback) {
-      return store.subscribe(
+    subscribeRequestSettlement(requestName, requestId, callback) {
+      return store.subscribeTarget(
         MEMORY_CHANNELS.requestSettlement(requestName),
+        requestId,
         callback,
-        MEMORY_EVENTS.targetResync,
       );
     },
 
     subscribeRequestAbort(requestName, callback) {
-      return store.subscribe(
-        MEMORY_CHANNELS.requestAbort(requestName),
-        callback,
-        MEMORY_EVENTS.targetResync,
-      );
+      return store.subscribe(MEMORY_CHANNELS.requestAbort(requestName), callback);
     },
   };
 }
