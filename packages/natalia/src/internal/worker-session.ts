@@ -57,10 +57,10 @@ export class WorkerSession {
    * Remove the registrations of peers that are gone, unless that was done
    * less than a reap interval ago. Failures are left for the next call.
    */
-  async reapLostPeers(now: number = Date.now()): Promise<void> {
+  async reapLostPeers(nowMonotonicMs: number): Promise<void> {
     if (this.reaping) return this.reaping;
-    if (now - this.lastReapMs < this.reapIntervalMs) return;
-    this.lastReapMs = now;
+    if (nowMonotonicMs - this.lastReapMs < this.reapIntervalMs) return;
+    this.lastReapMs = nowMonotonicMs;
     this.reaping = this.backend
       .reapLostWorkers()
       .then(() => undefined, () => undefined)

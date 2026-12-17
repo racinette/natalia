@@ -396,6 +396,7 @@ export function createRequestCompOps(
           payload: jsonClone(c.payload),
           forwardInfo: jsonClone(c.forwardInfo),
           createdAt: new Date(c.createdAt),
+          elapsedMs: Math.max(0, now - c.createdAt),
         });
       }
       return tasks;
@@ -443,7 +444,10 @@ export function createRequestCompOps(
       const manual = input.escalation !== null;
       c.status = manual ? "manual" : "pending";
       c.leaseOwner = null;
-      c.eligibleAt = input.nextEligibleAt ? input.nextEligibleAt.getTime() : now;
+      c.eligibleAt =
+        input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
+          ? now + input.retryAfterSeconds * 1000
+          : now;
       if (manual) {
         c.manualAt ??= now;
         c.escalation = jsonClone(input.escalation);

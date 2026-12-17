@@ -447,12 +447,16 @@ export function queueMethods<TRaw>(
 
     /**
      * End an attempt that did not succeed, then either dead-letter the message
-     * or release it for redelivery at `nextEligibleAt`. Returns `false` if the
-     * message is no longer on that attempt.
+     * or release it for redelivery after `retryAfterSeconds`. Returns `false`
+     * if the message is no longer on that attempt.
      */
     async endQueueAttempt(input) {
       const db = queueDb(ctx, input.queueName);
       const deadLetter = input.deadLetterReason !== null;
+      const delaySecs =
+        input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
+          ? input.retryAfterSeconds
+          : null;
 
       const endAttempt = db
         .updateTable("attempts_live")
@@ -483,14 +487,12 @@ export function queueMethods<TRaw>(
             .updateTable("live")
             .set({
               lease_owner: null,
-              eligible_at: input.nextEligibleAt
-                ? timestamptz(input.nextEligibleAt)
-                : now,
+              eligible_at: delaySecs !== null ? secondsFromNow(delaySecs) : now,
             })
             .where("id", "=", input.messageId),
         );
         // Eligible at once: tell the workers rather than leave it to a poll.
-        if (input.nextEligibleAt === null) {
+        if (delaySecs === null) {
           await notify(tx, ctx.channels.queue(input.queueName), input.messageId);
         }
         return true;

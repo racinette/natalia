@@ -4,11 +4,13 @@ import type {
 } from "../types";
 import { QueueHandlerDeclaredError } from "../types/results";
 import { raceWithAttemptAbort } from "./attempt-abort";
-import { SYSTEM_CLOCK, type ClockTimerHandle } from "./clock";
+import type { ClockTimerHandle } from "./clock";
 import { compileDeclaredErrors } from "./declared-errors";
 import {
   createEventMailbox,
   DEFAULT_FALLBACK_INTERVAL_MS,
+  dueTargetMonotonicMs,
+  remainingDelayMs,
 } from "./event-loop";
 import { validateStandardSchema } from "./standard-schema";
 import type {
@@ -55,7 +57,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
   readonly session: WorkerSession;
 }): RunningQueueWorker {
   const { backend, queueMeta, handler, options, session } = params;
-  const clock = backend.clock ?? SYSTEM_CLOCK;
+  const { clock } = backend;
   const maxConcurrent = options.maxConcurrent ?? 10;
   const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
   const errorRegistry = compileDeclaredErrors(queueMeta.name, queueMeta.errors);
@@ -83,7 +85,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
         attemptNumber: task.attemptNumber,
         ending: { status: "interrupted", interruption: "worker_shutdown" },
         deadLetterReason: null,
-        nextEligibleAt: null,
+        retryAfterSeconds: null,
       })
       .then(
         () => undefined,
@@ -163,7 +165,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
             details: { status: "unspecified" as const },
           },
           deadLetterReason: "invalid_payload",
-          nextEligibleAt: null,
+          retryAfterSeconds: null,
         });
         return;
       }
@@ -205,7 +207,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
             details: { status: "unspecified" as const },
           },
           deadLetterReason: "ttl_expired",
-          nextEligibleAt: null,
+          retryAfterSeconds: null,
         });
         return;
       }
@@ -248,9 +250,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
         maxIntervalSeconds,
         intervalSeconds * Math.pow(backoffRate, task.cycleAttemptNumber - 1),
       );
-      const nextEligibleAt = deadLetter
-        ? null
-        : new Date(clock.now() + Math.max(0, backoffSecs) * 1000);
+      const retryAfterSeconds = deadLetter ? null : Math.max(0, backoffSecs);
 
       await backend.endQueueAttempt({
         queueName: queueMeta.name,
@@ -264,7 +264,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
           details: classified.details,
         },
         deadLetterReason,
-        nextEligibleAt,
+        retryAfterSeconds,
       });
     } finally {
       for (const t of timers) t.cancel();
@@ -292,15 +292,18 @@ export function startQueueHandlerWorker<TRaw>(params: {
         applyEvents(mailbox.drainNow());
         let recheck = false;
 
-        let nextDue: Date | null = null;
+        let nextDueTargetMs: number | null = null;
         try {
+          await clock.ready();
           const worker = await session.acquire();
-          await session.reapLostPeers(clock.now());
+          await session.reapLostPeers(clock.monotonicNow());
           // Read before claiming so work coming due during the claim is not missed.
-          nextDue = await backend.nextDueAt({
+          const dueReadAt = clock.monotonicNow();
+          const due = await backend.nextDueAt({
             kind: "queue",
             name: queueMeta.name,
           });
+          nextDueTargetMs = dueTargetMonotonicMs([due], dueReadAt);
           await backend.expireOverdueQueueMessages(queueMeta.name);
 
           const midEvents = mailbox.drainNow();
@@ -340,7 +343,7 @@ export function startQueueHandlerWorker<TRaw>(params: {
         if (recheck) continue;
 
         const wait = await mailbox.wait({
-          until: nextDue,
+          delayMs: remainingDelayMs(nextDueTargetMs, clock),
           fallbackMs,
           clock,
         });

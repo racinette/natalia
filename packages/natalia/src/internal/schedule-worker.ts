@@ -1,32 +1,24 @@
 import type { ScheduleTick, TimeBoundary } from "../types";
-import { SYSTEM_CLOCK, type RuntimeClock } from "./clock";
 import { getNextCronTick } from "./cron";
 import {
   createEventMailbox,
   DEFAULT_FALLBACK_INTERVAL_MS,
-  earliestDate,
+  dueTargetMonotonicMs,
+  earliestNumber,
+  remainingDelayMs,
 } from "./event-loop";
 import { validateStandardSchema } from "./standard-schema";
-import type {
-  RegisteredScheduleMeta,
-  RegisteredWorkflowMeta,
-  StorageBackend,
-  StorageSchemaCatalog,
-  WorkflowStartRecordInput,
+import {
+  resolveStartTiming,
+  type RegisteredScheduleMeta,
+  type RegisteredWorkflowMeta,
+  type StorageBackend,
+  type StorageSchemaCatalog,
+  type WorkflowStartRecordInput,
 } from "./storage-backend";
 import type { WorkerSession } from "./worker-session";
 
-function resolveTimeBoundaryFromAnchor(
-  boundary: TimeBoundary | undefined,
-  anchorMs: number,
-): Date | null {
-  if (boundary === undefined) return null;
-  if (boundary instanceof Date) return boundary;
-  return new Date(anchorMs + Math.max(0, boundary) * 1000);
-}
-
 async function buildTargetWorkflowStartInput(
-  clock: RuntimeClock,
   wfMeta: RegisteredWorkflowMeta,
   startPayload: Record<string, unknown>,
 ): Promise<WorkflowStartRecordInput> {
@@ -68,15 +60,9 @@ async function buildTargetWorkflowStartInput(
   }
   const idempotencyKey = wfMeta.deriveIdempotencyKey(decodedIdentity);
 
-  const nowMs = clock.now();
-  const scheduledAt = resolveTimeBoundaryFromAnchor(
+  const { scheduledAt, deadlineAt } = resolveStartTiming(
     startPayload.delay as TimeBoundary | undefined,
-    nowMs,
-  );
-  const eligibilityAnchor = scheduledAt ? scheduledAt.getTime() : nowMs;
-  const deadlineAt = resolveTimeBoundaryFromAnchor(
     startPayload.deadline as TimeBoundary | undefined,
-    eligibilityAnchor,
   );
   const seed =
     typeof startPayload.seed === "string" ? startPayload.seed : null;
@@ -114,7 +100,7 @@ export function startScheduleDispatcher<TRaw>(params: {
   };
 }): RunningScheduleDispatcher {
   const { backend, schemaCatalog, session, logger } = params;
-  const clock = backend.clock ?? SYSTEM_CLOCK;
+  const { clock } = backend;
   const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
 
   const runnableSchedules: RegisteredScheduleMeta[] = [];
@@ -148,20 +134,23 @@ export function startScheduleDispatcher<TRaw>(params: {
       while (!mailbox.closed) {
         mailbox.drainNow();
 
-        let nextDue: Date | null = null;
+        let nextDueTargetMs: number | null = null;
         let catchupRemaining = false;
 
         try {
+          await clock.ready();
           const executorId = (await session.acquire()).workerId;
           let anyTickCompleted = false;
           const claimLimit = 10;
 
           // Read before claiming so ticks coming due during the claim are not missed.
+          const dueReadAt = clock.monotonicNow();
           const dues = await Promise.all(
             runnableSchedules.map((schedMeta) =>
               backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
             ),
           );
+          const beforeClaimDueMs = dueTargetMonotonicMs(dues, dueReadAt);
 
           for (const schedMeta of runnableSchedules) {
             if (mailbox.closed) break;
@@ -240,7 +229,6 @@ export function startScheduleDispatcher<TRaw>(params: {
                   });
 
                   const targetWorkflowStart = await buildTargetWorkflowStartInput(
-                    clock,
                     targetWfMeta,
                     startPayload,
                   );
@@ -277,14 +265,18 @@ export function startScheduleDispatcher<TRaw>(params: {
 
           // Completing a tick wrote the schedule's next one: read again for it.
           if (anyTickCompleted) {
+            const afterReadAt = clock.monotonicNow();
             const nextTicks = await Promise.all(
               runnableSchedules.map((schedMeta) =>
                 backend.nextDueAt({ kind: "schedule", name: schedMeta.name }),
               ),
             );
-            nextDue = earliestDate([...dues, ...nextTicks]);
+            nextDueTargetMs = earliestNumber([
+              beforeClaimDueMs,
+              dueTargetMonotonicMs(nextTicks, afterReadAt),
+            ]);
           } else {
-            nextDue = earliestDate(dues);
+            nextDueTargetMs = beforeClaimDueMs;
           }
         } catch (err) {
           if (!mailbox.closed) {
@@ -295,7 +287,7 @@ export function startScheduleDispatcher<TRaw>(params: {
         if (mailbox.closed) break;
 
         const wait = await mailbox.wait({
-          until: nextDue,
+          delayMs: remainingDelayMs(nextDueTargetMs, clock),
           fallbackMs,
           clock,
         });

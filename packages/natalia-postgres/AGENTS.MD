@@ -26,8 +26,9 @@ Run `pnpm --filter natalia-postgres test` for in-process PGlite tests and `pnpm 
     │  │                                 lock helpers, and SQL utilities
     │  │
     │  ├─ pg-transport.ts                `pg` transport: dedicated worker
-    │  │                                 connection, liveness heartbeat,
-    │  │                                 operator pool, and `LISTEN`/`NOTIFY`
+    │  │                                 connection, liveness heartbeat, clock
+    │  │                                 sampling, operator pool, and
+    │  │                                 `LISTEN`/`NOTIFY`
     │  │
     │  ├─ pglite.ts                      public `natalia-postgres/pglite` entry
     │  │                                 point exporting `createPgliteDriver`
@@ -40,6 +41,9 @@ Run `pnpm --filter natalia-postgres test` for in-process PGlite tests and `pnpm 
     │  │
     │  ├─ sql-transport.ts               `SqlExecutor` / `SqlTransport`
     │  │                                 abstraction and PGlite adapter
+    │  │
+    │  ├─ synced-clock.ts                monotonic-anchored remote database
+    │  │                                 clock (`SyncedClock`)
     │  │
     │  ├─ table-names.ts                 `TableNaming` mapping definition names
     │  │                                 to PostgreSQL table identifiers
@@ -80,9 +84,13 @@ A count after a pattern, such as `0+` or `1+`, is the fewest matching names that
 
 Import core engine contracts from `"natalia"` or `"natalia/driver"` rather than relative paths into `packages/natalia/src/`. Route all SQL database timestamps through `now()` so `src/virtual-time.ts` can substitute `VirtualClock` cleanly.
 
-### `pg-transport.ts` — `pg` transport: dedicated worker connection, liveness heartbeat, operator pool, and `LISTEN`/`NOTIFY`
+### `pg-transport.ts` — `pg` transport: dedicated worker connection, liveness heartbeat, clock sampling, operator pool, and `LISTEN`/`NOTIFY`
 
-Keeps one dedicated session connection for engine mutations, advisory liveness locks, and notifications, plus a lazy read-only operator pool for client queries and sessions.
+Keeps one dedicated session connection for engine mutations, advisory liveness locks, remote clock probes (`clock_timestamp()`), and notifications, plus a lazy read-only operator pool for client queries and sessions.
+
+### `synced-clock.ts` — monotonic-anchored remote database clock (`SyncedClock`)
+
+Calibrates a `RuntimeClock` offset against PostgreSQL `clock_timestamp()` samples using Cristian's midpoint estimator, failing fast if read before `ready()`.
 
 ### `virtual-time.ts` — virtual-clock SQL rewriting (`now()` substitution) and clock guard
 

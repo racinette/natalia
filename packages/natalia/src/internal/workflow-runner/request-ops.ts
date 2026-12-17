@@ -280,7 +280,7 @@ export function buildRequestsAccessors<TRaw>(
                 return settleResolved(state.response, state.responseDefined);
               }
 
-              const waitStartedAtMs = clock.now();
+              const waitStartedAtMs = clock.monotonicNow();
               if (!unsub) {
                 unsub = await subscribeSettlement();
               }
@@ -361,7 +361,7 @@ export function buildRequestsAccessors<TRaw>(
                   runtime.activeScopeDepth === 0 &&
                   effectiveEvictAfter !== undefined &&
                   effectiveEvictAfter !== null &&
-                  clock.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+                  clock.monotonicNow() - waitStartedAtMs >= effectiveEvictAfter * 1000
                 ) {
                   const parkWakeAt =
                     deadlineMs !== null

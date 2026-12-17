@@ -6,6 +6,7 @@ import {
   type SqlQueryResult,
   type SqlTransport,
 } from "./sql-transport";
+import type { ClockSample } from "./synced-clock";
 
 /** Default for `PgTransportOptions.livenessTimeoutMs`. */
 export const DEFAULT_LIVENESS_TIMEOUT_MS = 30_000;
@@ -15,6 +16,14 @@ export const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 
 /** Default `statement_timeout` of operator reads. */
 export const DEFAULT_OPERATOR_STATEMENT_TIMEOUT_MS = 60_000;
+
+/** Default interval between clock-offset refresh samples under load. */
+export const DEFAULT_CLOCK_SYNC_INTERVAL_MS = 30_000;
+
+export interface PgTransport extends SqlTransport<ClientBase> {
+  /** Sample the remote PostgreSQL clock directly over the transport connection. */
+  sampleClock(): Promise<ClockSample>;
+}
 
 export interface PgTransportOptions {
   /** The connection the driver does its own work over. */
@@ -35,6 +44,13 @@ export interface PgTransportOptions {
   readonly livenessTimeoutMs?: number;
   /** How long a statement on the connection waits for a lock (`lock_timeout`). */
   readonly lockTimeoutMs?: number;
+  /**
+   * Callback invoked whenever the transport probes `clock_timestamp()` (on
+   * connect/reconnect, idle heartbeats, and periodic busy refreshes).
+   */
+  readonly onClockSample?: (sample: ClockSample) => void;
+  /** How often to refresh the remote clock offset when the connection is busy. */
+  readonly clockSyncIntervalMs?: number;
 }
 
 /** Backoff for reconnecting a lost connection that has listeners. */
@@ -224,7 +240,7 @@ const runningOperation = new AsyncLocalStorage<true>();
  * their own, opened on first use: a slow read cannot hold up the driver's
  * work, and a session runs the caller's code.
  */
-export function createPgTransport(options: PgTransportOptions): SqlTransport<ClientBase> {
+export function createPgTransport(options: PgTransportOptions): PgTransport {
   const connectionConfig: ClientConfig =
     typeof options.connection === "string"
       ? { connectionString: options.connection }
@@ -257,6 +273,31 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
   const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
   const heartbeatMs = Math.floor(livenessTimeoutMs / 3);
   const fenceAfterMs = livenessTimeoutMs - Math.floor(livenessTimeoutMs / 6);
+  const clockSyncIntervalMs =
+    options.clockSyncIntervalMs ?? DEFAULT_CLOCK_SYNC_INTERVAL_MS;
+  let lastClockSampleAt = Number.NEGATIVE_INFINITY;
+
+  const sampleClockOnClient = async (target: ClientBase): Promise<ClockSample> => {
+    const sentAtMonotonicMs = performance.now();
+    const res = await target.query<{ now: Date | string }>(
+      "SELECT clock_timestamp() AS now",
+    );
+    const receivedAtMonotonicMs = performance.now();
+    const row = res.rows[0];
+    if (!row) {
+      throw new Error("PostgreSQL clock_timestamp() returned no rows");
+    }
+    const remoteTimeMs =
+      row.now instanceof Date ? row.now.getTime() : new Date(row.now).getTime();
+    const sample: ClockSample = {
+      sentAtMonotonicMs,
+      receivedAtMonotonicMs,
+      remoteTimeMs,
+    };
+    lastClockSampleAt = receivedAtMonotonicMs;
+    options.onClockSample?.(sample);
+    return sample;
+  };
 
   /** Held locks, with what to call if the connection is lost. */
   const heldLocks = new Map<string, (() => void) | undefined>();
@@ -320,7 +361,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
       let endPromise: Promise<void> | null = null;
       let heartbeat: NodeJS.Timeout | undefined = undefined;
       let fence: NodeJS.Timeout | undefined = undefined;
-      let lastActivityAt = Date.now();
+      let lastActivityAt = performance.now();
 
       // Ends the connection for good, and its locks with it.
       const end = (_err?: Error): Promise<void> => {
@@ -358,7 +399,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         clearTimeout(fence);
         fence = setTimeout(
           () => end(new Error("The connection went without a reply for too long")),
-          Math.max(0, sentAt + fenceAfterMs - Date.now()),
+          Math.max(0, sentAt + fenceAfterMs - performance.now()),
         );
         fence.unref();
       };
@@ -370,7 +411,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         text: string | QueryConfig,
         values?: unknown[],
       ) => {
-        const sentAt = Date.now();
+        const sentAt = performance.now();
         lastActivityAt = sentAt;
         const res = await originalQuery(text, values);
         answered(sentAt);
@@ -380,6 +421,10 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
 
       try {
         await client.query(sessionSettings(livenessTimeoutMs, lockTimeoutMs));
+        if (options.onClockSample) {
+          await sampleClockOnClient(client);
+          await sampleClockOnClient(client);
+        }
         for (const channel of channelSubscribers.keys()) {
           await client.query(`LISTEN ${quoteChannel(channel)}`);
         }
@@ -394,11 +439,23 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
 
       connection = { client, prepared, end };
       reconnectDelayMs = RECONNECT_MIN_MS;
-      // Only a quiet connection needs a heartbeat: any statement is one.
+      // Quiet connections send a liveness heartbeat; when clock sync is
+      // enabled, the heartbeat also probes `clock_timestamp()` and refreshes
+      // periodically even under sustained load.
       heartbeat = setInterval(() => {
-        if (Date.now() - lastActivityAt < heartbeatMs) return;
-        lastActivityAt = Date.now();
-        enqueue(false, (c) => c.query("SELECT 1")).catch(() => undefined);
+        const nowMono = performance.now();
+        const idleDue = nowMono - lastActivityAt >= heartbeatMs;
+        const syncDue =
+          Boolean(options.onClockSample) &&
+          nowMono - lastClockSampleAt >= clockSyncIntervalMs;
+        if (!idleDue && !syncDue) return;
+        lastActivityAt = nowMono;
+        if (options.onClockSample) {
+          lastClockSampleAt = nowMono;
+          enqueue(false, (c) => sampleClockOnClient(c)).catch(() => undefined);
+        } else {
+          enqueue(false, (c) => c.query("SELECT 1")).catch(() => undefined);
+        }
       }, Math.max(250, Math.floor(heartbeatMs / 4)));
       heartbeat.unref();
       if (lostWhileListening) {
@@ -539,7 +596,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
    * a batch whose outcome cannot be told fails rather than run twice.
    */
   const resolveInDoubt = async (client: ClientBase): Promise<void> => {
-    const deadline = Date.now() + XACT_STATUS_WAIT_MS;
+    const deadline = performance.now() + XACT_STATUS_WAIT_MS;
     while (inDoubt.length > 0) {
       const batch = inDoubt[0]!;
       const res = await client.query<{ status: string | null }>(
@@ -547,7 +604,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         [batch.xid],
       );
       const status = res.rows[0]?.status;
-      if (status === "in progress" && Date.now() < deadline) {
+      if (status === "in progress" && performance.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 50));
         continue;
       }
@@ -623,6 +680,10 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
   };
 
   return {
+    sampleClock(): Promise<ClockSample> {
+      return enqueue(false, (client) => sampleClockOnClient(client));
+    },
+
     query<TRow = Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
       return enqueue(true, (_client, exec) => exec.query<TRow>(sql, params));
     },

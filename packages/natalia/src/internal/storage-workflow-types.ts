@@ -158,6 +158,38 @@ export type WorkflowInboxSignal =
  */
 export type WorkflowStartTime = Date | { readonly secondsFromNow: number };
 
+/**
+ * The start delay and deadline of a new workflow. Relative values are left
+ * for the backend to anchor when it records the start; a numeric deadline
+ * counts from the end of the delay.
+ */
+export function resolveStartTiming(
+  delay: TimeBoundary | undefined,
+  deadline: TimeBoundary | undefined,
+): {
+  readonly scheduledAt: WorkflowStartTime | null;
+  readonly deadlineAt: WorkflowStartTime | null;
+} {
+  const scheduledAt =
+    delay === undefined
+      ? null
+      : delay instanceof Date
+        ? delay
+        : { secondsFromNow: delay };
+  if (deadline === undefined) return { scheduledAt, deadlineAt: null };
+  if (deadline instanceof Date) return { scheduledAt, deadlineAt: deadline };
+  if (delay instanceof Date) {
+    return {
+      scheduledAt,
+      deadlineAt: new Date(delay.getTime() + deadline * 1000),
+    };
+  }
+  return {
+    scheduledAt,
+    deadlineAt: { secondsFromNow: (delay ?? 0) + deadline },
+  };
+}
+
 export interface WorkflowStartRecordInput {
   readonly definitionName: string;
   readonly idempotencyKey: string;
@@ -364,6 +396,16 @@ export interface WorkerRegistration {
 export interface DueTarget {
   readonly kind: "workflow" | "queue" | "request" | "schedule";
   readonly name: string;
+}
+
+/**
+ * Earliest future due timestamp reported by `nextDueAt`, paired with the
+ * storage clock reading from the same evaluation so workers can compute exact
+ * relative sleep delays independent of host clock skew.
+ */
+export interface NextDueResult {
+  readonly dueAt: Date | null;
+  readonly now: Date;
 }
 
 export interface WorkflowHaltInput {

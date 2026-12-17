@@ -5,23 +5,46 @@ export interface ClockTimerHandle {
 }
 
 /**
- * Injectable time and timer interface used by the workflow runner and
- * in-memory test driver. Production code defaults to `SYSTEM_CLOCK`.
+ * Injectable time and timer interface owned by each `StorageBackend`.
+ *
+ * Local and in-process drivers (such as `MemoryDriver` and `PgliteDriver`) use
+ * `SYSTEM_CLOCK` unless a `VirtualClock` is supplied for tests; remote drivers
+ * (such as `PostgresDriver`) provide a clock synchronized with storage.
  */
 export interface RuntimeClock {
   readonly isVirtual: boolean;
+  /**
+   * Ensure the clock is initialized and synchronized with storage before
+   * reading `now()` or `date()`. Resolves immediately for local and virtual
+   * clocks; remote backends fetch their initial clock offset on first call.
+   */
+  ready(): Promise<void>;
+  /** Current storage-aligned wall-clock timestamp in epoch milliseconds. */
   now(): number;
+  /** Current storage-aligned wall-clock timestamp as a `Date`. */
   date(): Date;
+  /**
+   * Monotonic millisecond counter for measuring local elapsed durations
+   * (attempt timeouts, eviction timers, batch intervals, peer-reap throttling).
+   * Never moves backwards on NTP steps or clock re-sync.
+   */
+  monotonicNow(): number;
   setTimeout(callback: () => void, delayMs: number): ClockTimerHandle;
 }
 
 export const SYSTEM_CLOCK: RuntimeClock = {
   isVirtual: false,
+  ready(): Promise<void> {
+    return Promise.resolve();
+  },
   now(): number {
     return Date.now();
   },
   date(): Date {
     return new Date();
+  },
+  monotonicNow(): number {
+    return performance.now();
   },
   setTimeout(callback: () => void, delayMs: number): ClockTimerHandle {
     const timer = globalThis.setTimeout(callback, Math.max(0, delayMs));
@@ -62,12 +85,20 @@ export class VirtualClock implements RuntimeClock {
       initialTime instanceof Date ? initialTime.getTime() : initialTime;
   }
 
+  ready(): Promise<void> {
+    return Promise.resolve();
+  }
+
   now(): number {
     return this.currentMs;
   }
 
   date(): Date {
     return new Date(this.currentMs);
+  }
+
+  monotonicNow(): number {
+    return this.currentMs;
   }
 
   setTimeout(callback: () => void, delayMs: number): ClockTimerHandle {

@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { z } from "zod";
-import { VirtualClock } from "../src/internal/clock";
+import { SYSTEM_CLOCK, VirtualClock } from "../src/internal/clock";
 import { compileDeclaredErrors } from "../src/internal/declared-errors";
-import { createEventMailbox, earliestDate } from "../src/internal/event-loop";
+import {
+  createEventMailbox,
+  dueTargetMonotonicMs,
+  earliestDate,
+  remainingDelayMs,
+} from "../src/internal/event-loop";
 import { QueueHandlerDeclaredError } from "../src/types/results";
 
 describe("EventMailbox", () => {
@@ -11,7 +16,7 @@ describe("EventMailbox", () => {
     const mailbox = createEventMailbox<string>();
     mailbox.push("a");
     mailbox.push("b");
-    assert.deepEqual(await mailbox.wait(), {
+    assert.deepEqual(await mailbox.wait({ clock: SYSTEM_CLOCK }), {
       kind: "events",
       events: ["a", "b"],
     });
@@ -21,15 +26,17 @@ describe("EventMailbox", () => {
 
   it("wakes a pending wait() when an event is pushed or when closed", async () => {
     const mailbox = createEventMailbox<number>();
-    const pendingEvent = mailbox.wait();
+    const pendingEvent = mailbox.wait({ clock: SYSTEM_CLOCK });
     mailbox.push(42);
     assert.deepEqual(await pendingEvent, { kind: "events", events: [42] });
 
-    const pendingClose = mailbox.wait();
+    const pendingClose = mailbox.wait({ clock: SYSTEM_CLOCK });
     mailbox.close();
     assert.deepEqual(await pendingClose, { kind: "closed" });
     mailbox.push(99);
-    assert.deepEqual(await mailbox.wait(), { kind: "closed" });
+    assert.deepEqual(await mailbox.wait({ clock: SYSTEM_CLOCK }), {
+      kind: "closed",
+    });
   });
 
   it("wakes at exact virtual-clock due timestamps and ignores fallbackMs under VirtualClock", async () => {
@@ -42,6 +49,31 @@ describe("EventMailbox", () => {
     });
     assert.equal(clock.nextTimerAtMs(), 6_000);
     await clock.advanceTo(6_000);
+    assert.deepEqual(await waiting, { kind: "due" });
+    mailbox.close();
+  });
+
+  it("computes skew-free relative due delays from NextDueResult snapshots", async () => {
+    const clock = new VirtualClock(1_000);
+    // Remote storage clock is 60s ahead of local clock, with a due time 2.5s after remote now.
+    const targetMs = dueTargetMonotonicMs(
+      [
+        { dueAt: null, now: new Date(61_000) },
+        { dueAt: new Date(63_500), now: new Date(61_000) },
+      ],
+      clock.monotonicNow(),
+    );
+    assert.equal(targetMs, 3_500);
+    assert.equal(remainingDelayMs(targetMs, clock), 2_500);
+
+    const mailbox = createEventMailbox<string>();
+    const waiting = mailbox.wait({
+      delayMs: remainingDelayMs(targetMs, clock),
+      fallbackMs: 50,
+      clock,
+    });
+    assert.equal(clock.nextTimerAtMs(), 3_500);
+    await clock.advanceTo(3_500);
     assert.deepEqual(await waiting, { kind: "due" });
     mailbox.close();
   });

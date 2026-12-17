@@ -390,6 +390,7 @@ export function buildWorkflowHandle<TRaw, TMode extends ClientMode>(
           );
           return decodeWaitSnapshot(wfMeta, rawWf, snap);
         },
+        clock: backend.clock,
         pollMs: ctx.getFallbackIntervalMs(),
         signal: options?.signal,
         assertAvailable,
@@ -603,6 +604,7 @@ export function buildWorkflowAccessor<TRaw, TMode extends ClientMode>(
           );
           return decodeWaitSnapshot(wfMeta, rawWf, snap);
         },
+        clock: backend.clock,
         pollMs: ctx.getFallbackIntervalMs(),
         signal,
         assertAvailable,

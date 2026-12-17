@@ -18,6 +18,7 @@ import {
   now,
   queryBuilder,
   run,
+  secondsFromNow,
   timestampOrNull,
   timestamptz,
 } from "./kysely";
@@ -454,16 +455,20 @@ export function requestMethods<TRaw>(
           ),
         );
 
-        return started.map((row) => ({
-          id: row.id,
-          requestName,
-          workflowId: row.workflow_id ?? null,
-          workflowDefinitionName: row.workflow_definition ?? null,
-          attemptNumber: Number(row.attempt_count),
-          payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
-          createdAt: toDate(row.created_at),
-          deadlineAt: toDateOrNull(row.deadline_at),
-        }));
+        return started.map((row) => {
+          const createdAt = toDate(row.created_at);
+          return {
+            id: row.id,
+            requestName,
+            workflowId: row.workflow_id ?? null,
+            workflowDefinitionName: row.workflow_definition ?? null,
+            attemptNumber: Number(row.attempt_count),
+            payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
+            createdAt,
+            elapsedMs: Math.max(0, toDate(row.now).getTime() - createdAt.getTime()),
+            deadlineAt: toDateOrNull(row.deadline_at),
+          };
+        });
       });
     },
 
@@ -681,21 +686,23 @@ export function requestMethods<TRaw>(
 
     /**
      * End an attempt that did not succeed and release the request, either for
-     * redelivery at `nextEligibleAt` or to manual handling. Returns `false` if
-     * the request is no longer claimed on that attempt.
+     * redelivery after `retryAfterSeconds` or to manual handling. Returns
+     * `false` if the request is no longer claimed on that attempt.
      */
     async endRequestAttempt(input) {
       const db = requestDb(ctx, input.requestName);
       const manual = input.escalation !== null;
+      const delaySecs =
+        !manual && input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
+          ? input.retryAfterSeconds
+          : null;
 
       const release = db
         .updateTable("live")
         .set((eb) => ({
           status: manual ? "manual" : "pending",
           lease_owner: null,
-          eligible_at: input.nextEligibleAt
-            ? timestamptz(input.nextEligibleAt)
-            : now,
+          eligible_at: delaySecs !== null ? secondsFromNow(delaySecs) : now,
           ...(manual && {
             manual_at: eb.fn.coalesce("manual_at", now),
             escalation: faultJsonb(input.escalation),
@@ -737,7 +744,7 @@ export function requestMethods<TRaw>(
         if (released.rowCount === 0) return false;
         await run(tx, endAttempt);
         // Eligible at once: tell the workers rather than leave it to a poll.
-        if (!manual && input.nextEligibleAt === null) {
+        if (!manual && delaySecs === null) {
           await notify(
             tx,
             ctx.channels.request("ntr", input.requestName),

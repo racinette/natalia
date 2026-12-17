@@ -453,7 +453,10 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       }
 
       msg.leaseOwner = null;
-      msg.eligibleAt = input.nextEligibleAt ? input.nextEligibleAt.getTime() : now;
+      msg.eligibleAt =
+        input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
+          ? now + input.retryAfterSeconds * 1000
+          : now;
       wakeAt(store, MEMORY_CHANNELS.queue(input.queueName), msg.id, msg.eligibleAt);
       return true;
     },

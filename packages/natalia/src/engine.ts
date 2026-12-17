@@ -6,12 +6,12 @@ import type {
   TopLevelWorkflowDefinition,
 } from "./types";
 import { AbstractWorkflowClient } from "./client";
-import { SYSTEM_CLOCK } from "./internal/clock";
 import { EngineShutdownError } from "./internal/errors";
 import {
   createEventMailbox,
   DEFAULT_FALLBACK_INTERVAL_MS,
-  earliestDate,
+  dueTargetMonotonicMs,
+  remainingDelayMs,
   type EventMailbox,
 } from "./internal/event-loop";
 import {
@@ -228,6 +228,7 @@ export class WorkflowEngine<
 
     const backend = tryGetStorageBackend(this.driver);
     if (backend) {
+      await backend.clock.ready();
       await backend.ensureSchema(this.schemaCatalog);
 
       for (const wfName of this.definitionsByName.keys()) {
@@ -326,7 +327,7 @@ export class WorkflowEngine<
   ): Promise<void> {
     const maxConcurrent = this.config.maxConcurrentExecutions ?? 10;
     const fallbackMs = this.fallbackIntervalMs();
-    const clock = backend.clock ?? SYSTEM_CLOCK;
+    const { clock } = backend;
 
     const activeRuns = new Map<string, ActiveRun>();
     // Workflows whose inbox was announced while this engine was not yet
@@ -387,7 +388,7 @@ export class WorkflowEngine<
               if (wfId && activeRuns.has(wfId)) {
                 spawnApplyInbox(wfId);
               } else if (wfId) {
-                inboxBeforeRun.set(wfId, Date.now());
+                inboxBeforeRun.set(wfId, clock.monotonicNow());
               }
             }
             break;
@@ -428,25 +429,27 @@ export class WorkflowEngine<
         applyEvents(mailbox.drainNow());
         let recheck = false;
 
-        const staleBefore = Date.now() - fallbackMs;
+        const staleBefore = clock.monotonicNow() - fallbackMs;
         for (const [wfId, at] of inboxBeforeRun) {
           if (at < staleBefore) inboxBeforeRun.delete(wfId);
         }
 
-        let nextDue: Date | null = null;
+        let nextDueTargetMs: number | null = null;
         try {
+          await clock.ready();
           const session = this.workerSession();
           const worker = await session.acquire();
           this.currentWorkerId = worker.workerId;
-          await session.reapLostPeers(clock.now());
+          await session.reapLostPeers(clock.monotonicNow());
 
           // Read before claiming so work coming due during claiming is not missed.
+          const dueReadAt = clock.monotonicNow();
           const dues = await Promise.all(
             [...this.definitionsByName.keys()].map((name) =>
               backend.nextDueAt({ kind: "workflow", name }),
             ),
           );
-          nextDue = earliestDate(dues);
+          nextDueTargetMs = dueTargetMonotonicMs(dues, dueReadAt);
 
           for (const [wfName, wfDef] of this.definitionsByName.entries()) {
             if (mailbox.closed) break;
@@ -558,7 +561,7 @@ export class WorkflowEngine<
         if (recheck) continue;
 
         const wait = await mailbox.wait({
-          until: nextDue,
+          delayMs: remainingDelayMs(nextDueTargetMs, clock),
           fallbackMs,
           clock,
         });

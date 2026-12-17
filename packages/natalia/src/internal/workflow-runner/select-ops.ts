@@ -410,7 +410,7 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
         }
 
         runtime.isLive = true;
-        const waitStartedAtMs = clock.now();
+        const waitStartedAtMs = clock.monotonicNow();
         if (channelBranches.length > 0) {
           await channelHub.watch(adapter.instanceId);
         }
@@ -557,7 +557,7 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
             activeChannels.length > 0 &&
             effectiveEvictAfter !== undefined &&
             effectiveEvictAfter !== null &&
-            clock.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+            clock.monotonicNow() - waitStartedAtMs >= effectiveEvictAfter * 1000
           ) {
             const earliestDeadline = activeChannels.reduce<number>(
               (min, b) =>
@@ -660,20 +660,17 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
           );
           const wfDeadlineMs =
             adapter.deadlineAt?.getTime() ?? Number.POSITIVE_INFINITY;
-          const pollStopMs = clock.isVirtual
+          const pollWaitMs = clock.isVirtual
             ? Number.POSITIVE_INFINITY
             : activeChannels.length > 0
-              ? clock.now() + Math.max(20, fallbackIntervalMs)
-              : clock.now() + Math.max(250, fallbackIntervalMs);
-          const targetStopMs = Math.min(
-            earliestDeadline,
-            wfDeadlineMs,
-            pollStopMs,
-          );
-          const waitMs =
+              ? Math.max(20, fallbackIntervalMs)
+              : Math.max(250, fallbackIntervalMs);
+          const targetStopMs = Math.min(earliestDeadline, wfDeadlineMs);
+          const deadlineWaitMs =
             targetStopMs === Number.POSITIVE_INFINITY
               ? Number.POSITIVE_INFINITY
               : Math.max(0, targetStopMs - clock.now());
+          const waitMs = Math.min(deadlineWaitMs, pollWaitMs);
 
           await new Promise<void>((resolve, reject) => {
             let done = false;

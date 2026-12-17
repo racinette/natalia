@@ -5,24 +5,26 @@ import type {
   QueryPredicate,
   SigkillOutcome,
   StorageDriver,
-  TimeBoundary,
   WhereTemplateRecord,
   WorkflowId,
   WorkflowRow,
 } from "../types";
 import type { StandardSchemaV1 } from "../types/standard-schema";
 import { createWhereScopeProxy, resolveSortOption } from "../types/search-query";
+import type { RuntimeClock } from "../internal/clock";
 import { validateStandardSchema } from "../internal/standard-schema";
 import { createEventMailbox } from "../internal/event-loop";
-import type {
-  BackendQuerySpec,
-  RequestManualEscalationRecord,
-  SignalledOutcome,
-  StorageBackend,
-  StorageSchemaCatalog,
-  WorkflowStartTime,
+import {
+  resolveStartTiming,
+  type BackendQuerySpec,
+  type RequestManualEscalationRecord,
+  type SignalledOutcome,
+  type StorageBackend,
+  type StorageSchemaCatalog,
 } from "../internal/storage-backend";
 import type { WorkerSession } from "../internal/worker-session";
+
+export { resolveStartTiming };
 
 // =============================================================================
 // SHARED CLIENT RUNTIME CONTEXT & HELPER TYPES
@@ -67,38 +69,6 @@ export interface ClientRuntimeContext<TRaw> {
 // =============================================================================
 // PURE QUERY, TIMING, AND DECODING HELPERS
 // =============================================================================
-
-/**
- * The start delay and deadline of a new workflow. Relative values are left
- * for the backend to anchor when it records the start; a numeric deadline
- * counts from the end of the delay.
- */
-export function resolveStartTiming(
-  delay: TimeBoundary | undefined,
-  deadline: TimeBoundary | undefined,
-): {
-  readonly scheduledAt: WorkflowStartTime | null;
-  readonly deadlineAt: WorkflowStartTime | null;
-} {
-  const scheduledAt =
-    delay === undefined
-      ? null
-      : delay instanceof Date
-        ? delay
-        : { secondsFromNow: delay };
-  if (deadline === undefined) return { scheduledAt, deadlineAt: null };
-  if (deadline instanceof Date) return { scheduledAt, deadlineAt: deadline };
-  if (delay instanceof Date) {
-    return {
-      scheduledAt,
-      deadlineAt: new Date(delay.getTime() + deadline * 1000),
-    };
-  }
-  return {
-    scheduledAt,
-    deadlineAt: { secondsFromNow: (delay ?? 0) + deadline },
-  };
-}
 
 export function parseFindArguments<TWhere extends WhereTemplateRecord>(
   arg0?:
@@ -294,6 +264,7 @@ export async function runWatchLoop<TResult>(params: {
     { readonly skipInitialCheck?: boolean } | void
   >;
   readonly checkOnce: () => Promise<TResult | null>;
+  readonly clock: RuntimeClock;
   readonly pollMs: number;
   readonly signal?: AbortSignal;
   readonly assertAvailable: () => void;
@@ -302,6 +273,7 @@ export async function runWatchLoop<TResult>(params: {
     subscribe,
     onSubscribed,
     checkOnce,
+    clock,
     pollMs,
     signal,
     assertAvailable,
@@ -335,7 +307,11 @@ export async function runWatchLoop<TResult>(params: {
         }
       }
 
-      const wait = await wake.wait({ fallbackMs: pollMs, unref: false });
+      const wait = await wake.wait({
+        fallbackMs: pollMs,
+        clock,
+        unref: false,
+      });
       if (wait.kind === "closed") {
         throwIfAborted(signal);
       }
@@ -377,6 +353,7 @@ export async function awaitWorkflowSettled<TRaw>(
         ? ({ status: "terminated" } as const)
         : ({ status: "already_terminal", current: snap.status } as const);
     },
+    clock: backend.clock,
     pollMs: ctx.getFallbackIntervalMs(),
     assertAvailable,
   });
@@ -421,6 +398,7 @@ export async function untilApplied<
       const outcome = await params.runTx(params.act);
       return isSignalled(outcome) ? null : params.reported(outcome);
     },
+    clock: backend.clock,
     pollMs: ctx.getFallbackIntervalMs(),
     assertAvailable: params.assertAvailable,
   });
@@ -444,6 +422,7 @@ export async function awaitTopicConsumerInbox<TRaw>(
       (await backend.settleTopicConsumerInbox(topicName, consumerName))
         ? true
         : null,
+    clock: backend.clock,
     pollMs: ctx.getFallbackIntervalMs(),
     assertAvailable,
   });

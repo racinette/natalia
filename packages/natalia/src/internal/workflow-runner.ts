@@ -1,5 +1,5 @@
 import type { TopLevelWorkflowDefinition, WorkflowLogger } from "../types";
-import { SYSTEM_CLOCK, type RuntimeClock } from "./clock";
+import type { RuntimeClock } from "./clock";
 import { DEFAULT_FALLBACK_INTERVAL_MS } from "./event-loop";
 import {
   buildWorkflowDefinitionLookup,
@@ -36,7 +36,7 @@ export async function runClaimedWorkflow<TRaw>(
 ): Promise<void> {
   const wfDef = opts.definition as unknown as RawRuntimeWorkflowDef;
   const { backend, snapshot } = opts;
-  const clock = opts.clock ?? backend.clock ?? SYSTEM_CLOCK;
+  const clock = opts.clock ?? backend.clock;
   const channelHub = new ChannelNotificationHub(backend, wfDef.name);
   const definitionLookup = buildWorkflowDefinitionLookup(wfDef);
 

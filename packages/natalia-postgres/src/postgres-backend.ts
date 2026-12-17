@@ -83,8 +83,7 @@ function createBackend<TRaw>(
   };
 
   return {
-    // Only a virtual clock is passed on: the engine's default is system time.
-    ...(clock.isVirtual ? { clock } : {}),
+    clock,
 
     registerDefinitions(catalog) {
       for (const requestName of catalog.requestsByName.keys()) {

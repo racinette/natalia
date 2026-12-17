@@ -329,7 +329,7 @@ export function buildChannelsAccessors<TRaw>(
         );
       }
 
-      const waitStartedAtMs = clock.now();
+      const waitStartedAtMs = clock.monotonicNow();
       let persistedWaitMarker = Boolean(existingWait);
       await channelHub.watch(adapter.instanceId);
 
@@ -414,7 +414,7 @@ export function buildChannelsAccessors<TRaw>(
         if (
           effectiveEvictAfter !== undefined &&
           effectiveEvictAfter !== null &&
-          clock.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+          clock.monotonicNow() - waitStartedAtMs >= effectiveEvictAfter * 1000
         ) {
           const parkWakeAt =
             deadlineMs !== null ? new Date(deadlineMs) : FAR_FUTURE_WAKE_AT;

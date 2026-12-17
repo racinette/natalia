@@ -47,6 +47,8 @@ export interface ClaimedRequestTask {
   readonly attemptNumber: number;
   readonly payload: unknown;
   readonly createdAt: Date;
+  /** Time since `createdAt` on the storage clock when this attempt was claimed. */
+  readonly elapsedMs: number;
   readonly deadlineAt: Date | null;
 }
 
@@ -104,7 +106,8 @@ export interface RequestAttemptEndInput {
   readonly ending: AttemptEnding;
   /** Set to move the request to manual, recording why. */
   readonly escalation: RequestEscalation | null;
-  readonly nextEligibleAt: Date | null;
+  /** Seconds on the storage clock before retrying; `null` makes it eligible immediately. */
+  readonly retryAfterSeconds: number | null;
 }
 
 export type RequestCancelResult =
@@ -163,6 +166,8 @@ export interface ClaimedRequestCompTask {
     | { readonly status: "completed"; readonly response: unknown; readonly responseDefined: boolean }
     | { readonly status: "cancelled"; readonly reason: RequestCancellationReason };
   readonly createdAt: Date;
+  /** Time since `createdAt` on the storage clock when this attempt was claimed. */
+  readonly elapsedMs: number;
 }
 
 export interface RequestCompAttemptEndInput {
@@ -172,7 +177,8 @@ export interface RequestCompAttemptEndInput {
   readonly ending: AttemptEnding;
   /** Set to move the compensation to manual, recording why. */
   readonly escalation: RequestEscalation | null;
-  readonly nextEligibleAt: Date | null;
+  /** Seconds on the storage clock before retrying; `null` makes it eligible immediately. */
+  readonly retryAfterSeconds: number | null;
 }
 
 // =============================================================================
@@ -197,7 +203,8 @@ export interface QueueAttemptEndInput {
   readonly ending: AttemptEnding;
   /** Set to move the message to the dead letters, for this reason. */
   readonly deadLetterReason: DeadLetterReason | null;
-  readonly nextEligibleAt: Date | null;
+  /** Seconds on the storage clock before redelivery; `null` makes it eligible immediately. */
+  readonly retryAfterSeconds: number | null;
 }
 
 export interface DeadLetterRetrySpec {

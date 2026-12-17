@@ -10,16 +10,13 @@ import type {
 import { TopicHandlerDeclaredError } from "../types/results";
 import { createWhereScopeProxy } from "../types/search-query";
 import { raceWithAttemptAbort } from "./attempt-abort";
-import {
-  SYSTEM_CLOCK,
-  type ClockTimerHandle,
-  type RuntimeClock,
-} from "./clock";
+import type { ClockTimerHandle, RuntimeClock } from "./clock";
 import { compileDeclaredErrors } from "./declared-errors";
 import {
   createEventMailbox,
   DEFAULT_FALLBACK_INTERVAL_MS,
-  earliestDate,
+  earliestNumber,
+  remainingDelayMs,
 } from "./event-loop";
 import { validateStandardSchema } from "./standard-schema";
 import type {
@@ -135,7 +132,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
   readonly fallbackIntervalMs?: number;
 }): RunningTopicWorker {
   const { backend, topicMeta, consumerName, mode, handler, options } = params;
-  const clock = backend.clock ?? SYSTEM_CLOCK;
+  const { clock } = backend;
   const fallbackMs = params.fallbackIntervalMs ?? DEFAULT_FALLBACK_INTERVAL_MS;
   const deliverMax =
     mode === "batch" ? Math.max(1, options.batch?.maxRecords ?? 100) : 1;
@@ -392,9 +389,10 @@ export function startTopicConsumerWorker<TRaw>(params: {
           return;
         }
         const { attemptNumber } = started;
-        const startedLocallyAtMs = clock.now();
+        const startedLocallyAtMs = clock.monotonicNow();
         const elapsedMs = () =>
-          started.elapsedMs + (clock.now() - startedLocallyAtMs);
+          started.elapsedMs +
+          Math.max(0, clock.monotonicNow() - startedLocallyAtMs);
         const limitReached = (attempts: number, elapsed: number) =>
           (maxAttempts !== null && attempts >= maxAttempts) ||
           (totalTimeoutMs !== null && elapsed >= totalTimeoutMs);
@@ -547,10 +545,11 @@ export function startTopicConsumerWorker<TRaw>(params: {
       while (!mailbox.closed && !deleted) {
         applyEvents(mailbox.drainNow());
 
-        let nextWakeAt: Date | null = null;
+        let nextWakeTargetMs: number | null = null;
         let continueImmediately = false;
 
         try {
+          await clock.ready();
           // 1. Ensure durable consumer row & singleton advisory lock.
           if (lockId === null) {
             const ensured = await backend.ensureTopicConsumer(
@@ -684,7 +683,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
                       heldBack = fetched.heldBack;
                       if (fetched.records.length > 0) {
                         if (buffer.length === 0) {
-                          bufferFirstAddedAtMs = clock.now();
+                          bufferFirstAddedAtMs = clock.monotonicNow();
                         }
                         buffer.push(...fetched.records);
                       }
@@ -716,9 +715,9 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
               // Records held back by an older open transaction become
               // deliverable when it ends (which nothing announces): back off.
-              let heldBackWakeAt: Date | null = null;
+              let heldBackTargetMs: number | null = null;
               if (heldBack) {
-                heldBackWakeAt = new Date(clock.now() + heldBackDelayMs);
+                heldBackTargetMs = clock.monotonicNow() + heldBackDelayMs;
                 heldBackDelayMs = Math.min(
                   heldBackDelayMs * 2,
                   HELD_BACK_MAX_RETRY_MS,
@@ -735,11 +734,11 @@ export function startTopicConsumerWorker<TRaw>(params: {
               ) {
                 if (buffer.length === 0) {
                   await persistSafeCursor();
-                  nextWakeAt = heldBackWakeAt;
+                  nextWakeTargetMs = heldBackTargetMs;
                 } else {
                   const elapsedMs =
                     bufferFirstAddedAtMs !== null
-                      ? clock.now() - bufferFirstAddedAtMs
+                      ? Math.max(0, clock.monotonicNow() - bufferFirstAddedAtMs)
                       : 0;
                   const shouldFlush =
                     mode === "single" ||
@@ -752,12 +751,16 @@ export function startTopicConsumerWorker<TRaw>(params: {
                       5,
                       batchIntervalMs - elapsedMs,
                     );
-                    const batchFlushAt = new Date(clock.now() + remainingMs);
-                    nextWakeAt = earliestDate([heldBackWakeAt, batchFlushAt]);
+                    const batchFlushTargetMs =
+                      clock.monotonicNow() + remainingMs;
+                    nextWakeTargetMs = earliestNumber([
+                      heldBackTargetMs,
+                      batchFlushTargetMs,
+                    ]);
                   } else {
                     const batchToDeliver = buffer.splice(0, deliverMax);
                     bufferFirstAddedAtMs =
-                      buffer.length > 0 ? clock.now() : null;
+                      buffer.length > 0 ? clock.monotonicNow() : null;
                     await deliverBatch(batchToDeliver, activeLease.signal);
                     if (
                       !mailbox.closed &&
@@ -779,7 +782,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         if (continueImmediately) continue;
 
         const wait = await mailbox.wait({
-          until: nextWakeAt,
+          delayMs: remainingDelayMs(nextWakeTargetMs, clock),
           fallbackMs,
           clock,
         });

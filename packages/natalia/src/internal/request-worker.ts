@@ -14,7 +14,7 @@ import {
   resolveSortOption,
 } from "../types/search-query";
 import { raceWithAttemptAbort } from "./attempt-abort";
-import { SYSTEM_CLOCK, type ClockTimerHandle } from "./clock";
+import type { ClockTimerHandle } from "./clock";
 import {
   compileDeclaredErrors,
   type DeclaredErrorRegistry,
@@ -22,6 +22,8 @@ import {
 import {
   createEventMailbox,
   DEFAULT_FALLBACK_INTERVAL_MS,
+  dueTargetMonotonicMs,
+  remainingDelayMs,
   type EventMailbox,
 } from "./event-loop";
 import { validateStandardSchema } from "./standard-schema";
@@ -60,8 +62,7 @@ function resolveRequestFailure(params: {
   readonly err: unknown;
   readonly registry: DeclaredErrorRegistry;
   readonly attemptNumber: number;
-  readonly createdAt: Date;
-  readonly nowMs: number;
+  readonly totalElapsedMs: number;
   readonly policy: {
     readonly intervalSeconds?: number;
     readonly backoffRate?: number;
@@ -81,9 +82,9 @@ function resolveRequestFailure(params: {
       | { readonly status: "unspecified" };
   };
   readonly escalation: RequestEscalation | null;
-  readonly nextEligibleAt: Date | null;
+  readonly retryAfterSeconds: number | null;
 } {
-  const { err, registry, attemptNumber, createdAt, nowMs, policy } = params;
+  const { err, registry, attemptNumber, totalElapsedMs, policy } = params;
   const intervalSeconds = policy.intervalSeconds ?? 1;
   const backoffRate = policy.backoffRate ?? 2;
   const maxIntervalSeconds = policy.maxIntervalSeconds ?? 300;
@@ -100,7 +101,7 @@ function resolveRequestFailure(params: {
     maxAttempts !== null && attemptNumber >= maxAttempts;
   const exceededTotalTimeout =
     totalTimeoutSeconds !== undefined &&
-    nowMs - createdAt.getTime() >= totalTimeoutSeconds * 1000;
+    totalElapsedMs >= totalTimeoutSeconds * 1000;
   const failure = {
     code: classified.code,
     type: classified.errorType,
@@ -117,10 +118,8 @@ function resolveRequestFailure(params: {
     maxIntervalSeconds,
     intervalSeconds * Math.pow(backoffRate, attemptNumber - 1),
   );
-  const nextEligibleAt =
-    escalation !== null
-      ? null
-      : new Date(nowMs + Math.max(0, backoffSecs) * 1000);
+  const retryAfterSeconds =
+    escalation !== null ? null : Math.max(0, backoffSecs);
 
   return {
     ending: {
@@ -131,7 +130,7 @@ function resolveRequestFailure(params: {
       details: classified.details,
     },
     escalation,
-    nextEligibleAt,
+    retryAfterSeconds,
   };
 }
 
@@ -272,7 +271,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
   readonly session: WorkerSession;
 }): RunningRequestWorker {
   const { backend, requestMeta, forwardHandler, options, session } = params;
-  const clock = backend.clock ?? SYSTEM_CLOCK;
+  const { clock } = backend;
   const maxConcurrent = options?.maxConcurrent ?? 10;
   const compHandler = options?.compensation?.handler;
   const compMaxConcurrent = options?.compensation?.maxConcurrent ?? 10;
@@ -317,9 +316,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         const held = await apply().catch(() => true);
         if (!held) return;
         const wait = await claim.inbox.wait({
-          until: clock.isVirtual
-            ? new Date(clock.now() + fallbackIntervalMs)
-            : null,
+          delayMs: clock.isVirtual ? fallbackIntervalMs : null,
           fallbackMs: fallbackIntervalMs,
           clock,
         });
@@ -342,7 +339,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         attemptNumber: task.attemptNumber,
         ending: { status: "interrupted", interruption: "worker_shutdown" },
         escalation: null,
-        nextEligibleAt: null,
+        retryAfterSeconds: null,
       })
       .then(
         () => undefined,
@@ -357,7 +354,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         attemptNumber: task.attemptNumber,
         ending: { status: "interrupted", interruption: "worker_shutdown" },
         escalation: null,
-        nextEligibleAt: null,
+        retryAfterSeconds: null,
       })
       .then(
         () => undefined,
@@ -414,6 +411,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const policy = options?.retryPolicy ?? {};
     const timeoutSeconds = policy.timeoutSeconds;
 
+    const startedAtMonotonic = clock.monotonicNow();
     const localAbort = new AbortController();
     const signal = AbortSignal.any([
       stopAbort.signal,
@@ -498,8 +496,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
         err,
         registry: forwardErrorRegistry,
         attemptNumber: task.attemptNumber,
-        createdAt: task.createdAt,
-        nowMs: clock.now(),
+        totalElapsedMs:
+          task.elapsedMs + Math.max(0, clock.monotonicNow() - startedAtMonotonic),
         policy,
       });
 
@@ -509,7 +507,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         attemptNumber: task.attemptNumber,
         ending: outcome.ending,
         escalation: outcome.escalation,
-        nextEligibleAt: outcome.nextEligibleAt,
+        retryAfterSeconds: outcome.retryAfterSeconds,
       });
     } finally {
       for (const t of timers) t.cancel();
@@ -525,6 +523,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
     const policy = options?.compensation?.retryPolicy ?? {};
     const timeoutSeconds = policy.timeoutSeconds;
 
+    const startedAtMonotonic = clock.monotonicNow();
     const localAbort = new AbortController();
     const signal = AbortSignal.any([
       stopAbort.signal,
@@ -631,8 +630,8 @@ export function startRequestHandlerWorker<TRaw>(params: {
         err,
         registry: compErrorRegistry,
         attemptNumber: task.attemptNumber,
-        createdAt: task.createdAt,
-        nowMs: clock.now(),
+        totalElapsedMs:
+          task.elapsedMs + Math.max(0, clock.monotonicNow() - startedAtMonotonic),
         policy,
       });
 
@@ -642,7 +641,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         attemptNumber: task.attemptNumber,
         ending: outcome.ending,
         escalation: outcome.escalation,
-        nextEligibleAt: outcome.nextEligibleAt,
+        retryAfterSeconds: outcome.retryAfterSeconds,
       });
     } finally {
       for (const t of timers) t.cancel();
@@ -713,10 +712,11 @@ export function startRequestHandlerWorker<TRaw>(params: {
         applyEvents(mailbox.drainNow());
         let recheck = false;
 
-        let nextDue: Date | null = null;
+        let nextDueTargetMs: number | null = null;
         try {
+          await clock.ready();
           const worker = await session.acquire();
-          await session.reapLostPeers(clock.now());
+          await session.reapLostPeers(clock.monotonicNow());
           applyEvents(mailbox.drainNow());
 
           const forwardSlots = maxConcurrent - activeForward.size;
@@ -726,10 +726,12 @@ export function startRequestHandlerWorker<TRaw>(params: {
 
           if ((forwardSlots > 0 || compSlots > 0) && !mailbox.closed) {
             // Read before claiming so retries coming due during claiming are not missed.
-            nextDue = await backend.nextDueAt({
+            const dueReadAt = clock.monotonicNow();
+            const due = await backend.nextDueAt({
               kind: "request",
               name: requestMeta.name,
             });
+            nextDueTargetMs = dueTargetMonotonicMs([due], dueReadAt);
           }
 
           if (forwardSlots > 0 && !mailbox.closed) {
@@ -809,7 +811,7 @@ export function startRequestHandlerWorker<TRaw>(params: {
         if (recheck) continue;
 
         const wait = await mailbox.wait({
-          until: nextDue,
+          delayMs: remainingDelayMs(nextDueTargetMs, clock),
           fallbackMs: fallbackIntervalMs,
           clock,
         });

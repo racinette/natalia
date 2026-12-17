@@ -44,6 +44,7 @@ import type {
   ClaimedStepCompensationSnapshot,
   ClaimedWorkflowSnapshot,
   DueTarget,
+  NextDueResult,
   PrimitivePlaneTarget,
   ScheduleCreateRecordInput,
   ScheduleCreateRecordResult,
@@ -111,8 +112,8 @@ export const STORAGE_BACKEND_SYMBOL: unique symbol = Symbol.for(
  * `undefined`, it is a transaction of its own.
  */
 export interface StorageBackend<TRaw> {
-  /** Optional clock override (set by `createMemoryDriver({ clock })` for virtual time). */
-  readonly clock?: RuntimeClock;
+  /** Storage-aligned clock owned by this backend. */
+  readonly clock: RuntimeClock;
 
   /**
    * Record the definitions of a client or engine using this backend, so that
@@ -492,14 +493,14 @@ export interface StorageBackend<TRaw> {
 
   expireOverdueWorkflows(definitionName: string): Promise<readonly string[]>;
 
-/**
+  /**
    * The earliest time after now at which work of `target` becomes due with no
    * write to announce it: a workflow's wake time or deadline, a message's
-   * eligibility or TTL, a request's retry or a schedule's next tick. Workers
-   * set one timer for it instead of polling. `null` when nothing of `target`
-   * waits on time.
+   * eligibility or TTL, a request's retry or a schedule's next tick. Returned
+   * alongside the storage clock reading from the same evaluation so workers
+   * compute exact relative sleep delays independent of host clock skew.
    */
-  nextDueAt(target: DueTarget): Promise<Date | null>;
+  nextDueAt(target: DueTarget): Promise<NextDueResult>;
 
   /** Register a worker; see `WorkerRegistration`. */
   registerWorker(): Promise<WorkerRegistration>;

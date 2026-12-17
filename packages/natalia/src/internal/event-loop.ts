@@ -1,4 +1,5 @@
-import { SYSTEM_CLOCK, type ClockTimerHandle, type RuntimeClock } from "./clock";
+import type { ClockTimerHandle, RuntimeClock } from "./clock";
+import type { NextDueResult } from "./storage-workflow-types";
 
 /**
  * How often an idle worker re-reads storage in case a notification was lost
@@ -21,15 +22,20 @@ export type MailboxWaitResult<TEvent> =
   | { readonly kind: "fallback" };
 
 export interface MailboxWaitOptions {
-  /** Wake when `clock` reaches this timestamp. */
+  /** Wake when `clock` reaches this storage timestamp. */
   readonly until?: Date | null;
+  /**
+   * Wake after this many milliseconds on `clock` (relative delay).
+   * If both `until` and `delayMs` are provided, the earlier one wins.
+   */
+  readonly delayMs?: number | null;
   /**
    * Wake after this many real-time milliseconds if idle and no event arrives.
    * Ignored under a virtual clock or when `<= 0`.
    */
   readonly fallbackMs?: number;
-  /** Clock used to schedule `until` (defaults to `SYSTEM_CLOCK`). */
-  readonly clock?: RuntimeClock;
+  /** Clock driving timers and virtual-time detection. */
+  readonly clock: RuntimeClock;
   /** Let the Node process exit while waiting (defaults to `true`). */
   readonly unref?: boolean;
 }
@@ -50,9 +56,9 @@ export interface EventMailbox<TEvent> {
   drainNow(): TEvent[];
   /**
    * Wait until at least one event is buffered, the mailbox closes, `until`
-   * arrives on `clock`, or `fallbackMs` elapses.
+   * or `delayMs` elapses on `clock`, or `fallbackMs` elapses.
    */
-  wait(options?: MailboxWaitOptions): Promise<MailboxWaitResult<TEvent>>;
+  wait(options: MailboxWaitOptions): Promise<MailboxWaitResult<TEvent>>;
   /** Close the mailbox, waking any pending `wait()` with `{ kind: "closed" }`. */
   close(): void;
 }
@@ -84,7 +90,7 @@ export function createEventMailbox<TEvent>(): EventMailbox<TEvent> {
       return takeAll();
     },
 
-    wait(options?: MailboxWaitOptions): Promise<MailboxWaitResult<TEvent>> {
+    wait(options: MailboxWaitOptions): Promise<MailboxWaitResult<TEvent>> {
       if (isClosed) {
         return Promise.resolve({ kind: "closed" });
       }
@@ -92,10 +98,23 @@ export function createEventMailbox<TEvent>(): EventMailbox<TEvent> {
         return Promise.resolve({ kind: "events", events: takeAll() });
       }
 
-      const clock = options?.clock ?? SYSTEM_CLOCK;
-      const until = options?.until ?? null;
-      const fallbackMs = options?.fallbackMs ?? 0;
-      const unref = options?.unref ?? true;
+      const { clock } = options;
+      const until = options.until ?? null;
+      const explicitDelayMs = options.delayMs ?? null;
+      const fallbackMs = options.fallbackMs ?? 0;
+      const unref = options.unref ?? true;
+
+      let effectiveDelayMs: number | null = null;
+      if (until !== null) {
+        effectiveDelayMs = Math.max(0, until.getTime() - clock.now());
+      }
+      if (explicitDelayMs !== null) {
+        const clamped = Math.max(0, explicitDelayMs);
+        effectiveDelayMs =
+          effectiveDelayMs === null
+            ? clamped
+            : Math.min(effectiveDelayMs, clamped);
+      }
 
       return new Promise<MailboxWaitResult<TEvent>>((resolve) => {
         let settled = false;
@@ -126,12 +145,12 @@ export function createEventMailbox<TEvent>(): EventMailbox<TEvent> {
 
         wakeWaiter = onWake;
 
-        if (until !== null) {
-          const delayMs = Math.max(0, until.getTime() - clock.now());
-          if (delayMs <= MAX_TIMER_DELAY_MS) {
-            dueTimer = clock.setTimeout(() => finish({ kind: "due" }), delayMs);
-            if (unref) dueTimer.unref();
-          }
+        if (effectiveDelayMs !== null && effectiveDelayMs <= MAX_TIMER_DELAY_MS) {
+          dueTimer = clock.setTimeout(
+            () => finish({ kind: "due" }),
+            effectiveDelayMs,
+          );
+          if (unref) dueTimer.unref();
         }
 
         if (!clock.isVirtual && fallbackMs > 0) {
@@ -164,4 +183,49 @@ export function earliestDate(dates: Iterable<Date | null>): Date | null {
     if (at !== null && (found === null || at < found)) found = at;
   }
   return found;
+}
+
+/** The smallest of `values`, ignoring `null`. */
+export function earliestNumber(
+  values: Iterable<number | null>,
+): number | null {
+  let found: number | null = null;
+  for (const v of values) {
+    if (v !== null && (found === null || v < found)) found = v;
+  }
+  return found;
+}
+
+/**
+ * Convert `nextDueAt` results into a target on `clock.monotonicNow()`.
+ * Measuring `dueAt - now` on storage's own clock avoids host/DB clock skew,
+ * and anchoring to `readAtMonotonic` accounts for work done between reading
+ * `nextDueAt` and entering `mailbox.wait()`.
+ */
+export function dueTargetMonotonicMs(
+  results: Iterable<NextDueResult>,
+  readAtMonotonic: number,
+): number | null {
+  let minDelay: number | null = null;
+  for (const res of results) {
+    if (res.dueAt === null) continue;
+    const rem = Math.max(0, res.dueAt.getTime() - res.now.getTime());
+    if (minDelay === null || rem < minDelay) minDelay = rem;
+  }
+  return minDelay === null ? null : readAtMonotonic + minDelay;
+}
+
+/**
+ * Remaining delay in milliseconds until `targetMonotonicMs`, or `null` if none.
+ * Under real time, rounds up sub-millisecond remainders to 1 ms so a due time
+ * fractionally ahead of storage `now()` does not busy-spin.
+ */
+export function remainingDelayMs(
+  targetMonotonicMs: number | null,
+  clock: RuntimeClock,
+): number | null {
+  if (targetMonotonicMs === null) return null;
+  const rem = targetMonotonicMs - clock.monotonicNow();
+  if (clock.isVirtual) return Math.max(0, rem);
+  return rem <= 0 ? 1 : Math.ceil(rem);
 }

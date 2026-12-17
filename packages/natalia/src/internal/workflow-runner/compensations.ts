@@ -366,7 +366,7 @@ export function createCompensationRunners<TRaw>(
       return;
     }
 
-    const waitStartedAtMs = clock.now();
+    const waitStartedAtMs = clock.monotonicNow();
     const wake = createEventMailbox<void>();
     const onAbort = () => wake.close();
     abortSignal.addEventListener("abort", onAbort, { once: true });
@@ -407,7 +407,7 @@ export function createCompensationRunners<TRaw>(
         if (
           effectiveEvictAfter !== undefined &&
           effectiveEvictAfter !== null &&
-          clock.now() - waitStartedAtMs >= effectiveEvictAfter * 1000
+          clock.monotonicNow() - waitStartedAtMs >= effectiveEvictAfter * 1000
         ) {
           if (isRoot) {
             await runtime.flushBatch({

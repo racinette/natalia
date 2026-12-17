@@ -152,6 +152,7 @@ export function buildPrimitivePlane<TRaw>(params: {
               const snap = await readRaw(offset);
               return snap.status === "not_set" ? null : snap;
             },
+            clock: getBackend().clock,
             pollMs: getPollMs(),
             signal: opts?.signal,
             assertAvailable,
@@ -183,6 +184,7 @@ export function buildPrimitivePlane<TRaw>(params: {
               const snap = await isSet();
               return snap.status === "not_set" ? null : snap;
             },
+            clock: getBackend().clock,
             pollMs: getPollMs(),
             signal: opts?.signal,
             assertAvailable,
@@ -233,6 +235,7 @@ export function buildPrimitivePlane<TRaw>(params: {
               const snap = await fetchAttr(opts?.afterVersion);
               return snap.status === "not_set" ? null : snap;
             },
+            clock: getBackend().clock,
             pollMs: getPollMs(),
             signal: opts?.signal,
             assertAvailable,

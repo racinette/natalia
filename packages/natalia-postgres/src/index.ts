@@ -2,6 +2,7 @@ import type { ClientBase, ClientConfig, PoolConfig } from "pg";
 import type { BackendStorageDriver, RuntimeClock } from "natalia/driver";
 import { createPgTransport } from "./pg-transport";
 import { createSqlStorageDriver } from "./postgres-backend";
+import { createSyncedClock, type SyncedClock } from "./synced-clock";
 import type { TableNameOverrides } from "./table-names";
 
 export { CommitOutcomeUnknownError } from "./pg-transport";
@@ -62,16 +63,37 @@ export type PostgresStorageDriver = BackendStorageDriver<ClientBase>;
 export function createPostgresDriver(
   config: PostgresDriverConfig,
 ): PostgresStorageDriver {
+  if (config.clock !== undefined) {
+    const transport = createPgTransport({
+      connection: config.connection,
+      operator: config.operator,
+      livenessTimeoutMs: config.liveness?.timeoutMs,
+      lockTimeoutMs: config.lockTimeoutMs,
+    });
+    return createSqlStorageDriver(
+      transport,
+      config.schemaName ?? "workflows",
+      config.tableNames,
+      config.clock,
+    );
+  }
+
+  let syncedClock: SyncedClock | null = null;
   const transport = createPgTransport({
     connection: config.connection,
     operator: config.operator,
     livenessTimeoutMs: config.liveness?.timeoutMs,
     lockTimeoutMs: config.lockTimeoutMs,
+    onClockSample: (sample) => syncedClock?.recordSample(sample),
   });
+  const clock = createSyncedClock({
+    fetchSample: () => transport.sampleClock(),
+  });
+  syncedClock = clock;
   return createSqlStorageDriver(
     transport,
     config.schemaName ?? "workflows",
     config.tableNames,
-    config.clock,
+    clock,
   );
 }

@@ -24,9 +24,7 @@ import type {
   TopicConsumersNamespaceExternal,
   TopicNamespaceExternal,
 } from "../types";
-import { SYSTEM_CLOCK } from "../internal/clock";
 import {
-  getNextCronTick,
   parseCronExpression,
   validateTimezone,
 } from "../internal/cron";
@@ -35,7 +33,6 @@ import {
   validateStandardSchema,
   validateStandardSchemaSync,
 } from "../internal/standard-schema";
-import { tryGetStorageBackend } from "../internal/storage-backend";
 import {
   startTopicConsumerWorker,
   type TopicWorkerRegistrationOptions,
@@ -558,13 +555,8 @@ export function buildScheduleAccessor<TRaw>(
           ? tzSource({ params: decodedParams, metadata: decodedMetadata })
           : (tzSource ?? "UTC");
 
-      const parsedExpr = parseCronExpression(expression);
+      parseCronExpression(expression);
       validateTimezone(timezone);
-      const nextTickAt = getNextCronTick(
-        parsedExpr,
-        timezone,
-        (tryGetStorageBackend(ctx.driver)?.clock ?? SYSTEM_CLOCK).date(),
-      );
 
       return runTx(async (backend, raw) => {
         const created = await backend.createSchedule(raw, {
@@ -574,7 +566,7 @@ export function buildScheduleAccessor<TRaw>(
           metadata: decodedMetadata,
           expression,
           timezone,
-          nextTickAt,
+          nextTickAt: null,
         });
         return {
           handle: makeHandle(created.idempotencyKey, created.id),

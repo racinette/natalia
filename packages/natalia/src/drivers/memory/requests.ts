@@ -757,6 +757,7 @@ export function createRequestOps(
           attemptNumber: r.attemptCount,
           payload: jsonClone(r.payload),
           createdAt: new Date(r.createdAt),
+          elapsedMs: Math.max(0, now - r.createdAt),
           deadlineAt: dateOrNull(r.deadlineAt),
         });
       }
@@ -809,7 +810,10 @@ export function createRequestOps(
       const manual = input.escalation !== null;
       r.status = manual ? "manual" : "pending";
       r.leaseOwner = null;
-      r.eligibleAt = input.nextEligibleAt ? input.nextEligibleAt.getTime() : now;
+      r.eligibleAt =
+        input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
+          ? now + input.retryAfterSeconds * 1000
+          : now;
       if (manual) {
         r.manualAt ??= now;
         r.escalation = jsonClone(input.escalation);

@@ -325,7 +325,7 @@ The holder applies its inbox when acquiring leadership, whenever notified (`inbo
 
 A driver listens on its connection. A write that makes work available sends `pg_notify` in its transaction, so the notification is delivered when the write commits. If the connection is lost (a network fault, a server restart, `pg_terminate_backend`) while channels are listened on, the driver reconnects with a backoff from 100 ms to 5 s, issues `LISTEN` for every channel again, and then calls every subscriber with an empty payload: notifications sent while it was disconnected are gone, and subscribers look again at what they wait on.
 
-Work that becomes due by time alone is found with `nextDueAt`: the earliest future time, over a definition's live rows, at which a row becomes claimable or expires, using the claim's own conditions. Rows a registered worker holds are left out; when a worker is reaped, the worker channel announces what it held:
+Work that becomes due by time alone is found with `nextDueAt`: the earliest future time, over a definition's live rows, at which a row becomes claimable or expires, using the claim's own conditions, paired with the same statement's `now()` so workers sleep for an exact relative duration independent of host clock skew. Rows a registered worker holds are left out; when a worker is reaped, the worker channel announces what it held:
 
 | Definition | Due times read |
 | --- | --- |
@@ -335,6 +335,14 @@ Work that becomes due by time alone is found with `nextDueAt`: the earliest futu
 | Schedule | `next_tick_at` of `active` rows |
 
 The session advisory lock that keeps a topic consumer single-instance ends with its connection. A clean release sends `pg_notify` on the topic's channel so a standby takes over at once; a holder that dies releases it unannounced, and standbys find out on their fallback wake.
+
+## Clock Synchronization
+
+When `createPostgresDriver` is constructed without an explicit `clock` override, the backend provides a monotonic-anchored remote clock (`SyncedClock`) synchronized to PostgreSQL:
+
+- **Initialization.** `clock.ready()` samples `SELECT clock_timestamp() AS now` over the transport connection and anchors an offset against `performance.now()` using Cristian's midpoint estimator (`remoteTime - (t0 + t1) / 2`), selecting the lowest-RTT calibration probe. Reading `clock.now()` or `clock.date()` before initialization completes throws instead of falling back to the host wall clock; engines and worker loops await `clock.ready()` on startup.
+- **Ongoing calibration.** The transport refreshes the offset on reconnect, on its idle liveness heartbeat, and periodically under sustained load, filtering isolated high-RTT spikes while snapping to confirmed large clock steps. Local elapsed durations (handler timeouts, eviction windows, batch intervals, heartbeats, peer-reap throttling) use `clock.monotonicNow()` so clock re-syncs never distort them.
+- **SQL-anchored boundaries.** Relative start delays/deadlines, retry backoffs, schedule creation/resumption, and `nextDueAt` evaluate against PostgreSQL `now()` directly in SQL, so even stateless operator sessions (`adoptSession`) need no driver-side clock sync.
 
 ## Virtual Time (tests)
 

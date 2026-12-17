@@ -76,16 +76,23 @@ export function createMemoryBackend(
 
     async nextDueAt(target) {
       await store.enter();
+      const now = store.now();
+      let dueAt: Date | null;
       switch (target.kind) {
         case "workflow":
-          return nextWorkflowDueAt(store, target.name);
+          dueAt = nextWorkflowDueAt(store, target.name);
+          break;
         case "queue":
-          return nextQueueDueAt(store, target.name);
+          dueAt = nextQueueDueAt(store, target.name);
+          break;
         case "request":
-          return nextRequestDueAt(store, target.name);
+          dueAt = nextRequestDueAt(store, target.name);
+          break;
         case "schedule":
-          return nextScheduleDueAt(store, target.name);
+          dueAt = nextScheduleDueAt(store, target.name);
+          break;
       }
+      return { dueAt, now };
     },
 
     async registerWorker() {

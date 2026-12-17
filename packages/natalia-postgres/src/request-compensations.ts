@@ -14,8 +14,8 @@ import {
   now,
   queryBuilder,
   run,
+  secondsFromNow,
   timestampOrNull,
-  timestamptz,
 } from "./kysely";
 import {
   actOnComp,
@@ -430,17 +430,21 @@ export function requestCompensationMethods<TRaw>(
           ),
         );
 
-        return started.map((row) => ({
-          id: row.id,
-          requestId: row.request_id,
-          requestName,
-          workflowId: row.workflow_id ?? null,
-          workflowDefinitionName: row.workflow_definition ?? null,
-          attemptNumber: Number(row.attempt_count),
-          payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
-          forwardInfo: row.forward_info as ClaimedRequestCompTask["forwardInfo"],
-          createdAt: toDate(row.created_at),
-        }));
+        return started.map((row) => {
+          const createdAt = toDate(row.created_at);
+          return {
+            id: row.id,
+            requestId: row.request_id,
+            requestName,
+            workflowId: row.workflow_id ?? null,
+            workflowDefinitionName: row.workflow_definition ?? null,
+            attemptNumber: Number(row.attempt_count),
+            payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
+            forwardInfo: row.forward_info as ClaimedRequestCompTask["forwardInfo"],
+            createdAt,
+            elapsedMs: Math.max(0, toDate(row.now).getTime() - createdAt.getTime()),
+          };
+        });
       });
     },
 
@@ -653,22 +657,24 @@ export function requestCompensationMethods<TRaw>(
 
     /**
      * End an attempt that did not succeed and release the compensation,
-     * either for redelivery at `nextEligibleAt` or to manual handling.
+     * either for redelivery after `retryAfterSeconds` or to manual handling.
      * Returns `false` if the compensation is no longer running on that
      * attempt.
      */
     async endRequestCompAttempt(input) {
       const db = requestDb(ctx, input.requestName);
       const manual = input.escalation !== null;
+      const delaySecs =
+        !manual && input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
+          ? input.retryAfterSeconds
+          : null;
 
       const release = db
         .updateTable("comp_live")
         .set((eb) => ({
           status: manual ? "manual" : "pending",
           lease_owner: null,
-          eligible_at: input.nextEligibleAt
-            ? timestamptz(input.nextEligibleAt)
-            : now,
+          eligible_at: delaySecs !== null ? secondsFromNow(delaySecs) : now,
           ...(manual && {
             manual_at: eb.fn.coalesce("manual_at", now),
             escalation: faultJsonb(input.escalation),
@@ -697,7 +703,7 @@ export function requestCompensationMethods<TRaw>(
         if (released.rowCount === 0) return false;
         await run(tx, endAttempt);
         // Eligible at once: tell the workers rather than leave it to a poll.
-        if (!manual && input.nextEligibleAt === null) {
+        if (!manual && delaySecs === null) {
           await notify(tx, ctx.channels.request("ntrc", input.requestName), input.compId);
         }
         return true;

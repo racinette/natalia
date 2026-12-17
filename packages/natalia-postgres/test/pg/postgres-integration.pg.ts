@@ -13,6 +13,7 @@ import {
   defineTopic,
   defineWorkflow,
 } from "natalia";
+import { getStorageBackend } from "natalia/driver";
 import {
   TableNaming,
   UnstorableValueError,
@@ -805,6 +806,39 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       assert.deepEqual(
         halts.map((h) => h.row),
         [{ errorType: "Error", errorMessage: "halt\uFFFDmsg" }],
+      );
+    } finally {
+      await engine.shutdown();
+      await driver.close();
+      await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
+      await pool.end();
+    }
+  });
+
+  it("8. Syncs driver clock with PostgreSQL clock_timestamp() on initialization and fails fast before ready()", async () => {
+    const schemaName = uniqueSchema("clock");
+    const pool = new Pool({ connectionString: CONNECTION_STRING });
+    const driver = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const backend = getStorageBackend(driver);
+
+    assert.throws(() => backend.clock.now(), /not initialized/);
+
+    const engine = new WorkflowEngine({
+      driver,
+      workflows: {},
+      gcIntervalSeconds: null,
+      polling: { fallbackIntervalMs: 60_000 },
+    });
+    await engine.start();
+    try {
+      const dbRes = await pool.query<{ now: Date }>(
+        "SELECT clock_timestamp() AS now",
+      );
+      const dbNowMs = dbRes.rows[0]!.now.getTime();
+      const clockNowMs = backend.clock.now();
+      assert.ok(
+        Math.abs(clockNowMs - dbNowMs) < 2_000,
+        `expected synced clock (${clockNowMs}) within 2s of Postgres clock_timestamp() (${dbNowMs})`,
       );
     } finally {
       await engine.shutdown();

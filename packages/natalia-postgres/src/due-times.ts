@@ -1,8 +1,8 @@
 import { sql, type RawBuilder } from "kysely";
-import type { DueTarget, StorageBackend } from "natalia/driver";
-import { toDateOrNull } from "./codec";
+import type { DueTarget, NextDueResult, StorageBackend } from "natalia/driver";
+import { toDate, toDateOrNull } from "./codec";
 import type { BackendContext } from "./context";
-import { run } from "./kysely";
+import { now, run } from "./kysely";
 import { queueDb, requestDb, scheduleDb, workflowDb } from "./schema";
 import { freeOfWorkers } from "./workers";
 
@@ -20,43 +20,51 @@ function earliestAfterNow(...times: RawBuilder<unknown>[]): RawBuilder<Date | nu
  * When work of a definition that no registered worker holds next becomes due
  * with no write announcing it, read with the conditions its claim uses: a
  * workflow's wake time or deadline, a message's eligibility or TTL, a
- * request's retry, a schedule's tick. Work a lost worker held is announced
- * when the worker is reaped.
+ * request's retry, a schedule's tick. Paired with `now()` from the same
+ * statement so workers compute skew-free sleep delays.
  */
 export function dueTimeMethods<TRaw>(
   ctx: BackendContext<TRaw>,
 ): Pick<StorageBackend<TRaw>, "nextDueAt"> {
   const free = freeOfWorkers(ctx, "lease_owner");
 
-  const workflowDue = async (name: string): Promise<Date | null> => {
+  const workflowDue = async (name: string): Promise<NextDueResult> => {
     const res = await run(
       ctx.transport,
       workflowDb(ctx, name)
         .selectFrom("live")
-        .select(earliestAfterNow(sql.ref("wake_at"), sql.ref("deadline_at")).as("due"))
+        .select([
+          earliestAfterNow(sql.ref("wake_at"), sql.ref("deadline_at")).as("due"),
+          now.as("db_now"),
+        ])
         .where("status", "in", ["pending", "running"])
         .where(free),
     );
-    return toDateOrNull(res.rows[0]?.due);
+    const row = res.rows[0]!;
+    return { dueAt: toDateOrNull(row.due), now: toDate(row.db_now) };
   };
 
-  const queueDue = async (name: string): Promise<Date | null> => {
+  const queueDue = async (name: string): Promise<NextDueResult> => {
     const res = await run(
       ctx.transport,
       queueDb(ctx, name)
         .selectFrom("live")
-        .select(earliestAfterNow(sql.ref("eligible_at"), sql.ref("expires_at")).as("due"))
+        .select([
+          earliestAfterNow(sql.ref("eligible_at"), sql.ref("expires_at")).as("due"),
+          now.as("db_now"),
+        ])
         .where(free),
     );
-    return toDateOrNull(res.rows[0]?.due);
+    const row = res.rows[0]!;
+    return { dueAt: toDateOrNull(row.due), now: toDate(row.db_now) };
   };
 
-  const requestDue = async (name: string): Promise<Date | null> => {
+  const requestDue = async (name: string): Promise<NextDueResult> => {
     const db = requestDb(ctx, name);
     const due = earliestAfterNow(sql.ref("eligible_at")).as("due");
     const res = await run(
       ctx.transport,
-      db.selectNoFrom((eb) =>
+      db.selectNoFrom((eb) => [
         sql<Date | null>`least(${eb
           .selectFrom("live")
           .select(due)
@@ -64,21 +72,27 @@ export function dueTimeMethods<TRaw>(
           .selectFrom("comp_live")
           .select(due)
           .where("status", "=", "pending")})`.as("due"),
-      ),
+        now.as("db_now"),
+      ]),
     );
-    return toDateOrNull(res.rows[0]?.due);
+    const row = res.rows[0]!;
+    return { dueAt: toDateOrNull(row.due), now: toDate(row.db_now) };
   };
 
-  const scheduleDue = async (name: string): Promise<Date | null> => {
+  const scheduleDue = async (name: string): Promise<NextDueResult> => {
     const res = await run(
       ctx.transport,
       scheduleDb(ctx, name)
         .selectFrom("live")
-        .select(earliestAfterNow(sql.ref("next_tick_at")).as("due"))
+        .select([
+          earliestAfterNow(sql.ref("next_tick_at")).as("due"),
+          now.as("db_now"),
+        ])
         .where("status", "=", "active")
         .where(free),
     );
-    return toDateOrNull(res.rows[0]?.due);
+    const row = res.rows[0]!;
+    return { dueAt: toDateOrNull(row.due), now: toDate(row.db_now) };
   };
 
   return {

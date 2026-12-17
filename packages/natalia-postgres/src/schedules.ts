@@ -225,118 +225,120 @@ export async function createSchedule<TRaw>(
   const id = randomUUID();
   const channel = ctx.channels.schedule(input.scheduleName);
 
-  // Common path in one statement when nextTickAt is known up front: claim the
-  // key, insert the active schedule and notify the schedule worker; otherwise
-  // read the already-committed key and whether its schedule is still kept.
-  if (input.nextTickAt !== null) {
-    const attempt = await run(
-      exec,
-      db
-        .with("inserted_key", (qb) =>
-          qb
-            .insertInto("keys")
-            .values({ idempotency_key: input.idempotencyKey, id })
-            .onConflict((oc) => oc.column("idempotency_key").doNothing())
-            .returning("id"),
-        )
-        .with("inserted_live", (qb) =>
-          qb
-            .insertInto("live")
-            .columns([
-              "created_at",
-              "id",
-              "idempotency_key",
-              "status",
-              "params",
-              "metadata",
-              "expression",
-              "timezone",
-              "next_tick_at",
-            ])
-            .expression((eb) =>
-              eb
-                .selectFrom("inserted_key")
-                .select([
-                  now.as("created_at"),
-                  "inserted_key.id",
-                  eb
-                    .cast<string>(eb.val(input.idempotencyKey), "text")
-                    .as("idempotency_key"),
-                  eb.cast<string>(eb.val("active"), "text").as("status"),
-                  jsonb(input.params).as("params"),
-                  jsonb(input.metadata).as("metadata"),
-                  eb
-                    .cast<string>(eb.val(input.expression), "text")
-                    .as("expression"),
-                  eb.cast<string>(eb.val(input.timezone), "text").as("timezone"),
-                  timestamptz(input.nextTickAt).as("next_tick_at"),
-                ]),
-            )
-            .returning("id"),
-        )
-        .with("outcome", (qb) =>
-          qb
-            .selectFrom("inserted_live")
-            .select([
-              "id",
-              sql<boolean>`true`.as("created"),
-              sql<SqlBool>`true`.as("kept"),
-            ])
-            .unionAll(
-              qb
-                .selectFrom("keys as k")
-                .select((eb) => [
-                  "k.id",
-                  sql<boolean>`false`.as("created"),
-                  eb
-                    .or([
-                      eb.exists(
-                        eb
-                          .selectFrom("live as l")
-                          .select(eb.lit(1).as("one"))
-                          .whereRef("l.id", "=", "k.id"),
-                      ),
-                      eb.exists(
-                        eb
-                          .selectFrom("archive as a")
-                          .select(eb.lit(1).as("one"))
-                          .whereRef("a.id", "=", "k.id"),
-                      ),
-                    ])
-                    .as("kept"),
-                ])
-                .where("k.idempotency_key", "=", input.idempotencyKey)
-                .where((eb) =>
-                  eb.not(
+  // Anchor null nextTickAt on the database clock so schedule creation matches
+  // the transaction's `now()`, then claim the key, insert, and notify in one
+  // statement on the common path.
+  const resolvedNextTickAt =
+    input.nextTickAt ??
+    getNextCronTick(input.expression, input.timezone, await databaseNow(exec));
+
+  const attempt = await run(
+    exec,
+    db
+      .with("inserted_key", (qb) =>
+        qb
+          .insertInto("keys")
+          .values({ idempotency_key: input.idempotencyKey, id })
+          .onConflict((oc) => oc.column("idempotency_key").doNothing())
+          .returning("id"),
+      )
+      .with("inserted_live", (qb) =>
+        qb
+          .insertInto("live")
+          .columns([
+            "created_at",
+            "id",
+            "idempotency_key",
+            "status",
+            "params",
+            "metadata",
+            "expression",
+            "timezone",
+            "next_tick_at",
+          ])
+          .expression((eb) =>
+            eb
+              .selectFrom("inserted_key")
+              .select([
+                now.as("created_at"),
+                "inserted_key.id",
+                eb
+                  .cast<string>(eb.val(input.idempotencyKey), "text")
+                  .as("idempotency_key"),
+                eb.cast<string>(eb.val("active"), "text").as("status"),
+                jsonb(input.params).as("params"),
+                jsonb(input.metadata).as("metadata"),
+                eb
+                  .cast<string>(eb.val(input.expression), "text")
+                  .as("expression"),
+                eb.cast<string>(eb.val(input.timezone), "text").as("timezone"),
+                timestamptz(resolvedNextTickAt).as("next_tick_at"),
+              ]),
+          )
+          .returning("id"),
+      )
+      .with("outcome", (qb) =>
+        qb
+          .selectFrom("inserted_live")
+          .select([
+            "id",
+            sql<boolean>`true`.as("created"),
+            sql<SqlBool>`true`.as("kept"),
+          ])
+          .unionAll(
+            qb
+              .selectFrom("keys as k")
+              .select((eb) => [
+                "k.id",
+                sql<boolean>`false`.as("created"),
+                eb
+                  .or([
                     eb.exists(
-                      eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
+                      eb
+                        .selectFrom("live as l")
+                        .select(eb.lit(1).as("one"))
+                        .whereRef("l.id", "=", "k.id"),
                     ),
+                    eb.exists(
+                      eb
+                        .selectFrom("archive as a")
+                        .select(eb.lit(1).as("one"))
+                        .whereRef("a.id", "=", "k.id"),
+                    ),
+                  ])
+                  .as("kept"),
+              ])
+              .where("k.idempotency_key", "=", input.idempotencyKey)
+              .where((eb) =>
+                eb.not(
+                  eb.exists(
+                    eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
                   ),
                 ),
-            ),
-        )
-        .selectFrom("outcome")
-        .select([
-          "id",
-          "created",
-          "kept",
-          sql<void>`case when created then pg_notify(${channel}::text, ${id}::text) end`.as(
-            "notified",
+              ),
           ),
-        ]),
-    );
+      )
+      .selectFrom("outcome")
+      .select([
+        "id",
+        "created",
+        "kept",
+        sql<void>`case when created then pg_notify(${channel}::text, ${id}::text) end`.as(
+          "notified",
+        ),
+      ]),
+  );
 
-    const row = attempt.rows[0];
-    if (row?.created) {
-      return { id, idempotencyKey: input.idempotencyKey, created: true };
-    }
-    if (row && Boolean(row.kept)) {
-      return {
-        id: row.id,
-        idempotencyKey: input.idempotencyKey,
-        created: false,
-      };
-    }
+  const row = attempt.rows[0];
+  if (row?.created) {
+    return { id, idempotencyKey: input.idempotencyKey, created: true };
+  }
+  if (row && Boolean(row.kept)) {
+    return {
+      id: row.id,
+      idempotencyKey: input.idempotencyKey,
+      created: false,
+    };
   }
 
   const key = await takeIdempotencyKey(
@@ -351,10 +353,6 @@ export async function createSchedule<TRaw>(
   if (!key.taken) {
     return { id: key.id, idempotencyKey: input.idempotencyKey, created: false };
   }
-
-  const nextTickAt =
-    input.nextTickAt ??
-    getNextCronTick(input.expression, input.timezone, await databaseNow(exec));
 
   await run(
     exec,
@@ -371,7 +369,7 @@ export async function createSchedule<TRaw>(
             metadata: jsonb(input.metadata),
             expression: input.expression,
             timezone: input.timezone,
-            next_tick_at: timestamptz(nextTickAt),
+            next_tick_at: timestamptz(resolvedNextTickAt),
           })
           .returning("id"),
       )
