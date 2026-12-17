@@ -60,8 +60,6 @@ const MIN_LIVENESS_TIMEOUT_MS = 3_000;
 /** Fractions of `livenessTimeoutMs` for connection checks, heartbeats, and local fencing. */
 const LIVENESS_HEARTBEAT_DIVISOR = 3;
 const LIVENESS_FENCE_MARGIN_DIVISOR = 6;
-const HEARTBEAT_POLL_DIVISOR = 4;
-const MIN_HEARTBEAT_POLL_MS = 250;
 const MIN_CONNECTION_CHECK_INTERVAL_MS = MS_PER_SECOND;
 
 /** Backoff for reconnecting a lost connection that has listeners. */
@@ -330,6 +328,7 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
   let batchLimit = MAX_BATCH;
   let draining = false;
   let closed = false;
+  const closeAbort = new AbortController();
 
   let connection: {
     client: ClientBase;
@@ -342,24 +341,46 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
   }> | null = null;
   /** The connection was lost with listeners on it: notifications may be gone. */
   let lostWhileListening = false;
-  let reconnectTimer: NodeJS.Timeout | null = null;
-  let reconnectDelayMs = RECONNECT_MIN_MS;
+  let reconnectLoop: Promise<void> | null = null;
 
   const quoteChannel = (channel: string) => `"${channel.replaceAll('"', '""')}"`;
 
-  const scheduleReconnect = () => {
-    if (reconnectTimer || closed || channelSubscribers.size === 0) return;
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      connect().catch(() => {
-        reconnectDelayMs = Math.min(
-          reconnectDelayMs * RECONNECT_BACKOFF_MULTIPLIER,
-          RECONNECT_MAX_MS,
-        );
-        scheduleReconnect();
-      });
-    }, reconnectDelayMs);
-    reconnectTimer.unref();
+  const ensureReconnecting = (): void => {
+    if (
+      reconnectLoop ||
+      closeAbort.signal.aborted ||
+      channelSubscribers.size === 0
+    ) {
+      return;
+    }
+    reconnectLoop = (async () => {
+      let delayMs = RECONNECT_MIN_MS;
+      while (
+        !closeAbort.signal.aborted &&
+        !connection &&
+        channelSubscribers.size > 0
+      ) {
+        if (!(await sleepAbortable(delayMs, closeAbort.signal))) return;
+        if (
+          closeAbort.signal.aborted ||
+          connection ||
+          channelSubscribers.size === 0
+        ) {
+          return;
+        }
+        try {
+          await connect();
+          return;
+        } catch {
+          delayMs = Math.min(
+            delayMs * RECONNECT_BACKOFF_MULTIPLIER,
+            RECONNECT_MAX_MS,
+          );
+        }
+      }
+    })().finally(() => {
+      reconnectLoop = null;
+    });
   };
 
   const connect = (): Promise<{
@@ -383,7 +404,7 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
       });
       let ended = false;
       let endPromise: Promise<void> | null = null;
-      let heartbeat: NodeJS.Timeout | undefined = undefined;
+      const connAbort = new AbortController();
       let fence: NodeJS.Timeout | undefined = undefined;
       let lastActivityAt = performance.now();
 
@@ -391,7 +412,7 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
       const end = (_err?: Error): Promise<void> => {
         if (ended) return endPromise ?? Promise.resolve();
         ended = true;
-        clearInterval(heartbeat);
+        connAbort.abort();
         clearTimeout(fence);
         endPromise = client.end().catch(() => undefined);
         if (connection?.client !== client) return endPromise;
@@ -401,7 +422,7 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
         for (const onLost of lost) onLost?.();
         if (channelSubscribers.size > 0 && !closed) {
           lostWhileListening = true;
-          scheduleReconnect();
+          ensureReconnecting();
         }
         return endPromise;
       };
@@ -462,26 +483,35 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
       }
 
       connection = { client, prepared, end };
-      reconnectDelayMs = RECONNECT_MIN_MS;
       // Quiet connections send a liveness heartbeat; when clock sync is
-      // enabled, the heartbeat also probes `clock_timestamp()` and refreshes
-      // periodically even under sustained load.
-      heartbeat = setInterval(() => {
-        const nowMono = performance.now();
-        const idleDue = nowMono - lastActivityAt >= heartbeatMs;
-        const syncDue =
-          Boolean(options.onClockSample) &&
-          nowMono - lastClockSampleAt >= clockSyncIntervalMs;
-        if (!idleDue && !syncDue) return;
-        lastActivityAt = nowMono;
-        if (options.onClockSample) {
-          lastClockSampleAt = nowMono;
-          enqueue(false, (c) => sampleClockOnClient(c)).catch(() => undefined);
-        } else {
-          enqueue(false, (c) => c.query("SELECT 1")).catch(() => undefined);
+      // enabled, the loop also probes `clock_timestamp()` periodically under
+      // sustained load. Sleeps directly to the next due instant instead of polling.
+      void (async () => {
+        while (!connAbort.signal.aborted && !closeAbort.signal.aborted) {
+          const nowMono = performance.now();
+          const idleDueAt = lastActivityAt + heartbeatMs;
+          const syncDueAt = options.onClockSample
+            ? lastClockSampleAt + clockSyncIntervalMs
+            : Number.POSITIVE_INFINITY;
+          const waitMs = Math.min(idleDueAt, syncDueAt) - nowMono;
+          if (waitMs > 0) {
+            if (!(await sleepAbortable(waitMs, connAbort.signal))) return;
+            continue;
+          }
+          const probeAt = performance.now();
+          lastActivityAt = probeAt;
+          if (options.onClockSample) {
+            lastClockSampleAt = probeAt;
+            await enqueue(false, (c) => sampleClockOnClient(c)).catch(
+              () => undefined,
+            );
+          } else {
+            await enqueue(false, (c) => c.query("SELECT 1")).catch(
+              () => undefined,
+            );
+          }
         }
-      }, Math.max(MIN_HEARTBEAT_POLL_MS, Math.floor(heartbeatMs / HEARTBEAT_POLL_DIVISOR)));
-      heartbeat.unref();
+      })();
       if (lostWhileListening) {
         lostWhileListening = false;
         for (const subs of channelSubscribers.values()) {
@@ -635,7 +665,9 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
       );
       const status = res.rows[0]?.status;
       if (status === "in progress" && performance.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, XACT_STATUS_POLL_MS));
+        if (!(await sleepAbortable(XACT_STATUS_POLL_MS, closeAbort.signal))) {
+          break;
+        }
         continue;
       }
       inDoubt.shift();
@@ -824,10 +856,7 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
     },
 
     async close(): Promise<void> {
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
+      closeAbort.abort();
       channelSubscribers.clear();
       channelListenPromises.clear();
       if (connection) {
@@ -844,6 +873,23 @@ export function createPgTransport(options: PgTransportOptions): PgTransport {
       await pool?.end();
     },
   };
+}
+
+/** Sleep `ms` unless `signal` aborts first; returns whether the timer elapsed. */
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, Math.max(0, ms));
+    timer.unref();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /** Remove and return the leading elements of `items` that satisfy `test`, at most `max`. */
