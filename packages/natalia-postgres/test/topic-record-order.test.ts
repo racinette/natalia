@@ -60,19 +60,29 @@ describe("Topic record order across transaction id lengths", () => {
     const { db, driver, backend, meta } =
       await topicAcrossDigitBoundary("order_expiry");
     try {
-      await backend.commitTopicConsumerCursor("events", "reader", "900", 1, null);
-      await db.query(
-        `UPDATE ${meta} SET purged_xid = '950'::xid8, purged_id = 2`,
-      );
-
-      const result = await backend.checkAndHandleTopicOffsetExpiry(
+      const state = await backend.ensureTopicConsumer("events", "reader");
+      const release = await backend.tryAcquireTopicConsumerLock(
         "events",
-        "reader",
-        "skip",
+        state.lockId,
       );
-      assert.equal(result?.expired, true);
-      assert.equal(result?.lastXid, "998");
-      assert.equal(result?.lastId, 2);
+      assert.ok(release, "acquired topic consumer lock");
+      try {
+        await backend.commitTopicConsumerCursor("events", "reader", "900", 1, null);
+        await db.query(
+          `UPDATE ${meta} SET purged_xid = '950'::xid8, purged_id = 2`,
+        );
+
+        const result = await backend.checkAndHandleTopicOffsetExpiry(
+          "events",
+          "reader",
+          "skip",
+        );
+        assert.equal(result?.expired, true);
+        assert.equal(result?.lastXid, "998");
+        assert.equal(result?.lastId, 2);
+      } finally {
+        await release();
+      }
     } finally {
       await driver.close();
       await db.close();

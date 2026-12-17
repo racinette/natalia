@@ -191,6 +191,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
   let deleted = false;
   let lockId: number | null = null;
   let releaseLock: (() => Promise<void>) | null = null;
+  let leaseAbort: AbortController | null = null;
 
   let committedXid = "0";
   let committedId = 0;
@@ -248,6 +249,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
   const deliverBatch = async (
     batch: readonly TopicFetchedRecord[],
+    leaseSignal: AbortSignal,
   ): Promise<void> => {
     if (batch.length === 0) return;
 
@@ -317,6 +319,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         disposition: failure.disposition,
       });
       if (!recorded) {
+        if (leaseSignal.aborted) return false;
         // Consumer row was deleted externally.
         deleted = true;
         return false;
@@ -361,8 +364,10 @@ export function startTopicConsumerWorker<TRaw>(params: {
               () => undefined,
             );
 
+    const stopSignal = AbortSignal.any([workerAbort.signal, leaseSignal]);
+
     for (;;) {
-      if (stopped || deleted || workerAbort.signal.aborted) {
+      if (stopped || deleted || stopSignal.aborted) {
         return;
       }
 
@@ -385,6 +390,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         onRetriesExhausted,
       });
       if (!started) {
+        if (leaseSignal.aborted) return;
         deleted = true;
         return;
       }
@@ -401,12 +407,12 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
       const attemptAbort = new AbortController();
       let timedOut = false;
-      const onWorkerAbort = () => attemptAbort.abort();
-      workerAbort.signal.addEventListener("abort", onWorkerAbort, {
+      const onStopAbort = () => attemptAbort.abort();
+      stopSignal.addEventListener("abort", onStopAbort, {
         once: true,
       });
       // An abort that came before the listeners were added fires no event.
-      if (workerAbort.signal.aborted) onWorkerAbort();
+      if (stopSignal.aborted) onStopAbort();
 
       let timeoutTimer: ClockTimerHandle | null = null;
       if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
@@ -445,7 +451,9 @@ export function startTopicConsumerWorker<TRaw>(params: {
         );
 
         if (stopped || deleted || (attemptAbort.signal.aborted && !timedOut)) {
-          await concludeShutdown(attemptNumber);
+          if (stopped && !leaseSignal.aborted) {
+            await concludeShutdown(attemptNumber);
+          }
           return;
         }
 
@@ -472,8 +480,10 @@ export function startTopicConsumerWorker<TRaw>(params: {
         }
         return;
       } catch (err) {
-        if (stopped || deleted || (workerAbort.signal.aborted && !timedOut)) {
-          await concludeShutdown(attemptNumber);
+        if (stopped || deleted || (stopSignal.aborted && !timedOut)) {
+          if (stopped && !leaseSignal.aborted) {
+            await concludeShutdown(attemptNumber);
+          }
           return;
         }
 
@@ -524,11 +534,11 @@ export function startTopicConsumerWorker<TRaw>(params: {
         await sleepAbortable(
           clock,
           Math.max(0, backoffSecs) * 1000,
-          workerAbort.signal,
+          stopSignal,
         );
       } finally {
         if (timeoutTimer) timeoutTimer.cancel();
-        workerAbort.signal.removeEventListener("abort", onWorkerAbort);
+        stopSignal.removeEventListener("abort", onStopAbort);
       }
     }
   };
@@ -566,18 +576,34 @@ export function startTopicConsumerWorker<TRaw>(params: {
     }
 
     if (!releaseLock) {
+      const lease = new AbortController();
       const acquired = await backend.tryAcquireTopicConsumerLock(
         topicMeta.name,
         lockId,
+        () => {
+          // The connection holding the advisory lock ended: drop leadership at
+          // once, abort any running attempt, and clear buffered state so this
+          // worker cannot commit without the lock after reconnecting.
+          if (leaseAbort === lease) {
+            releaseLock = null;
+            leaseAbort = null;
+          }
+          buffer = [];
+          bufferFirstAddedAtMs = null;
+          clearBatchTimer();
+          inboxDirty = true;
+          lease.abort();
+        },
       );
       if (!acquired) {
         return; // Standby: another worker holds the singleton lock.
       }
-      if (stopped || deleted) {
-        await acquired();
+      if (stopped || deleted || lease.signal.aborted) {
+        await acquired().catch(() => undefined);
         return;
       }
       releaseLock = acquired;
+      leaseAbort = lease;
       // Reload fresh state after taking leadership (failover case!), first
       // applying what outsiders left for the last holder.
       const fresh = await backend.applyTopicConsumerInbox(
@@ -585,16 +611,21 @@ export function startTopicConsumerWorker<TRaw>(params: {
         consumerName,
       );
       if (!fresh) {
+        if (lease.signal.aborted) return;
         deleted = true;
         const rel = releaseLock;
         releaseLock = null;
-        await rel();
+        leaseAbort = null;
+        if (rel) await rel();
         return;
       }
       consumerStatus = fresh.status;
       inboxDirty = !subscribed;
       resetCursors(fresh.lastXid, fresh.lastId);
     }
+
+    const activeLease = leaseAbort;
+    if (!activeLease || activeLease.signal.aborted) return;
 
     // 2. Apply an operator's `skip()` or `delete()` left in the consumer's
     // inbox whenever signalled, before subscription settles, or on fallback.
@@ -605,11 +636,13 @@ export function startTopicConsumerWorker<TRaw>(params: {
         consumerName,
       );
       if (!state) {
+        if (activeLease.signal.aborted) return;
         deleted = true;
         buffer = [];
         clearBatchTimer();
         const rel = releaseLock;
         releaseLock = null;
+        leaseAbort = null;
         if (rel) await rel();
         return;
       }
@@ -639,6 +672,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
         onOffsetExpired,
       );
       if (!expCheck) {
+        if (activeLease.signal.aborted) return;
         deleted = true;
         return;
       }
@@ -692,8 +726,8 @@ export function startTopicConsumerWorker<TRaw>(params: {
 
     retryHeldBack(heldBack);
 
-    if (stopped || deleted || buffer.length === 0) {
-      if (!stopped && !deleted) {
+    if (stopped || deleted || activeLease.signal.aborted || buffer.length === 0) {
+      if (!stopped && !deleted && !activeLease.signal.aborted) {
         await persistSafeCursor();
       }
       return;
@@ -725,10 +759,10 @@ export function startTopicConsumerWorker<TRaw>(params: {
     const batchToDeliver = buffer.splice(0, deliverMax);
     bufferFirstAddedAtMs = buffer.length > 0 ? clock.now() : null;
 
-    await deliverBatch(batchToDeliver);
+    await deliverBatch(batchToDeliver, activeLease.signal);
 
     // If more rows remain in buffer or behind watermark, immediately pump again!
-    if (!stopped && !deleted) {
+    if (!stopped && !deleted && !activeLease.signal.aborted) {
       tickQueued = true;
     }
   };
@@ -812,6 +846,7 @@ export function startTopicConsumerWorker<TRaw>(params: {
       if (releaseLock) {
         const rel = releaseLock;
         releaseLock = null;
+        leaseAbort = null;
         await rel().catch(() => undefined);
       }
     })();

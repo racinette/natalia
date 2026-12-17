@@ -111,7 +111,7 @@ Only one client process may actively run a named consumer for a topic at a time,
 SELECT pg_try_advisory_lock(2, $lock_id);
 ```
 
-If another worker holds the lock, registration retries lock acquisition in the background.
+If another worker holds the lock, registration retries lock acquisition in the background. When the session holding the lock drops, the worker immediately relinquishes leadership, aborts any in-flight handler attempt, and clears its in-memory buffer; cursor commits, attempt updates, offset-expiry checks, and inbox drains also fence on `pg_locks` (`pid = pg_backend_pid()`) so a retried write on a reconnected session cannot mutate state after another instance has taken over.
 
 ---
 

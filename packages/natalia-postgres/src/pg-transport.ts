@@ -261,8 +261,11 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
   /** Held locks, with what to call if the connection is lost. */
   const heldLocks = new Map<string, (() => void) | undefined>();
   const channelSubscribers = new Map<string, Set<(payload: string) => void>>();
+  /** In-flight or completed `LISTEN` for each subscribed channel. */
+  const channelListenPromises = new Map<string, Promise<void>>();
   const queue: Operation[] = [];
   const inDoubt: InDoubt[] = [];
+  let batchLimit = MAX_BATCH;
   let draining = false;
   let closed = false;
 
@@ -426,6 +429,11 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
     const code = (err as { code?: unknown } | null)?.code;
     if (typeof code === "string" && CONTENTION.has(code) && failed.retries < MAX_CONTENTION_RETRIES) {
       failed.retries += 1;
+      if (batch.length > 1) {
+        // Shrink group-commit batches under lock contention to break multi-key
+        // deadlock cycles across competing connections.
+        batchLimit = Math.max(1, Math.floor(batch.length / 4));
+      }
     } else if (others.length > 0) {
       failed.alone = true;
     } else {
@@ -437,6 +445,9 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
 
   /** Release each operation's result, once its batch has committed. */
   const settle = (batch: Operation[], values: unknown[]) => {
+    if (batchLimit < MAX_BATCH) {
+      batchLimit = Math.min(MAX_BATCH, batchLimit * 2);
+    }
     batch.forEach((op, i) => op.resolve(values[i]));
   };
 
@@ -578,7 +589,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         const head = queue[0]!;
         const batch =
           head.transactional && !head.alone
-            ? takeWhile(queue, (op) => op.transactional && !op.alone, MAX_BATCH)
+            ? takeWhile(queue, (op) => op.transactional && !op.alone, batchLimit)
             : queue.splice(0, 1);
         await runBatch(client, prepared, batch);
       }
@@ -654,25 +665,33 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
 
     async listen(channel, callback) {
       let subs = channelSubscribers.get(channel);
-      const isFirst = !subs;
+      let ready = channelListenPromises.get(channel);
       if (!subs) {
         subs = new Set();
         channelSubscribers.set(channel, subs);
+        ready = enqueue(false, (client) =>
+          client.query(`LISTEN ${quoteChannel(channel)}`),
+        ).then(() => undefined);
+        channelListenPromises.set(channel, ready);
       }
       subs.add(callback);
-      if (isFirst) {
-        try {
-          await enqueue(false, (client) => client.query(`LISTEN ${quoteChannel(channel)}`));
-        } catch (err) {
-          subs.delete(callback);
-          if (subs.size === 0) channelSubscribers.delete(channel);
-          throw err;
+      try {
+        await ready;
+      } catch (err) {
+        subs.delete(callback);
+        if (subs.size === 0 && channelSubscribers.get(channel) === subs) {
+          channelSubscribers.delete(channel);
+          if (channelListenPromises.get(channel) === ready) {
+            channelListenPromises.delete(channel);
+          }
         }
+        throw err;
       }
       return async () => {
         const current = channelSubscribers.get(channel);
         if (!current?.delete(callback) || current.size > 0) return;
         channelSubscribers.delete(channel);
+        channelListenPromises.delete(channel);
         if (connection) {
           await enqueue(false, (client) =>
             client.query(`UNLISTEN ${quoteChannel(channel)}`),
@@ -719,6 +738,7 @@ export function createPgTransport(options: PgTransportOptions): SqlTransport<Cli
         reconnectTimer = null;
       }
       channelSubscribers.clear();
+      channelListenPromises.clear();
       if (connection) {
         await enqueue(false, (client) => client.query("SELECT pg_advisory_unlock_all()")).catch(
           () => undefined,

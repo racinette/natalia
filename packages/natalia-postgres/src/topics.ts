@@ -143,6 +143,15 @@ type TopicMethods<TRaw> = Pick<
   | "subscribeTopicNotify"
 >;
 
+/**
+ * Whether this session holds the topic consumer's session advisory lock.
+ * Prevents a reconnected driver session that lost leadership from applying an
+ * in-flight retried write after a standby may have taken over.
+ */
+function holdsConsumerLock(lockColumn: string) {
+  return sql<boolean>`exists (select 1 from pg_locks l where l.locktype = 'advisory' and l.granted and l.classid = 2::oid and l.objid = ${sql.ref(lockColumn)}::oid and l.objsubid = 2 and l.pid = pg_backend_pid())`;
+}
+
 /** Record delivery to topic consumers, and the operator's view of them. */
 export function topicMethods<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -172,8 +181,8 @@ export function topicMethods<TRaw>(
     },
 
     /** Session advisory lock (namespace 2) that keeps a consumer single-instance. */
-    async tryAcquireTopicConsumerLock(topicName, lockId) {
-      const release = await ctx.transport.acquireAdvisoryLock(2, lockId);
+    async tryAcquireTopicConsumerLock(topicName, lockId, onLost) {
+      const release = await ctx.transport.acquireAdvisoryLock(2, lockId, onLost);
       if (!release) return null;
       return async () => {
         await release();
@@ -231,6 +240,7 @@ export function topicMethods<TRaw>(
                 .as("is_behind_purged"),
             ])
             .where("c.name", "=", consumerName)
+            .where(holdsConsumerLock("c.lock_id"))
             .forUpdate("c"),
         );
         const row = checked.rows[0];
@@ -414,6 +424,7 @@ export function topicMethods<TRaw>(
             .set({ last_xid: xid8(xid), last_id: id, updated_at: now })
             .where("name", "=", consumerName)
             .where("status", "=", "active")
+            .where(holdsConsumerLock("lock_id"))
             .where((eb) =>
               eb(position(xid, id), ">=", eb.refTuple("last_xid", "last_id")),
             )
@@ -431,6 +442,7 @@ export function topicMethods<TRaw>(
               .set({ last_xid: xid8(xid), last_id: id, updated_at: now })
               .where("name", "=", consumerName)
               .where("status", "=", "active")
+              .where(holdsConsumerLock("lock_id"))
               .where((eb) =>
                 eb(position(xid, id), ">=", eb.refTuple("last_xid", "last_id")),
               )
@@ -492,6 +504,7 @@ export function topicMethods<TRaw>(
                   ),
                 ])
                 .where("name", "=", input.consumerName)
+                .where(holdsConsumerLock("lock_id"))
                 .forUpdate(),
             )
             .with("decision", (qb) =>
@@ -634,6 +647,7 @@ export function topicMethods<TRaw>(
               "attempt_to_id",
             ])
             .where("name", "=", input.consumerName)
+            .where(holdsConsumerLock("lock_id"))
             .forUpdate(),
         );
         const consumer = found.rows[0];
@@ -726,6 +740,7 @@ export function topicMethods<TRaw>(
                 .selectFrom("consumers")
                 .select(consumerStateColumns)
                 .where("name", "=", consumerName)
+                .where(holdsConsumerLock("lock_id"))
                 .forUpdate(),
             )
             .with("taken", (qb) =>

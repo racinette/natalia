@@ -867,6 +867,7 @@ export interface StorageBackend<TRaw> {
   tryAcquireTopicConsumerLock(
     topicName: string,
     lockId: number,
+    onLost?: () => void,
   ): Promise<(() => Promise<void>) | null>;
 
   fetchTopicConsumerState(
