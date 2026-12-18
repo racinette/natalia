@@ -141,8 +141,8 @@ describe("PostgreSQL NOTIFY boundary event decoding & hub synthesis", () => {
       if (sqlText.includes("_inbox") && sqlText.includes("workflow_id")) {
         return { rows: [{ workflow_id: "wf-missed-1" }], rowCount: 1 };
       }
-      if (sqlText.includes("_inbox") && sqlText.includes("target_id")) {
-        return { rows: [{ target_id: "req-missed-1" }], rowCount: 1 };
+      if (sqlText.includes("_inbox") && sqlText.includes("request_id")) {
+        return { rows: [{ request_id: "req-missed-1" }], rowCount: 1 };
       }
       if (sqlText.includes("_inbox") && sqlText.includes("consumer_name")) {
         return { rows: [{ consumer_name: "c1" }], rowCount: 1 };

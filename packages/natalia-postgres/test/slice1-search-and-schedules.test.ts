@@ -503,19 +503,18 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflows_live}"
-       (id, kind, definition_name, root_id, root_definition_name, parent_id, parent_is_comp, child_slot, status, args)
-       VALUES ('child-1', 'child', 'pack-shipment', $1, 'fulfill-order', $1, FALSE, 'pack', 'running', $2::jsonb)`,
+       (id, kind, definition_name, root_id, root_definition_name, parent_id, child_slot, status, args)
+       VALUES ('child-1', 'child', 'pack-shipment', $1, 'fulfill-order', $1, 'pack', 'running', $2::jsonb)`,
       [parentOrder.id, JSON.stringify({ boxCount: 3 })],
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflow_events_live}"
-       (workflow_id, seq, kind, payload)
-       VALUES ($1, 1, 'outbound_command', $2::jsonb)`,
+       (workflow_id, seq, kind, slot, payload)
+       VALUES ($1, 1, 'outbound_command', 'billing', $2::jsonb)`,
       [
         parentOrder.id,
         JSON.stringify({
           cmdKind: "start_external",
-          slot: "billing",
           targetDefinitionName: "billing-invoice",
           targetIdempotencyKey: targetBilling.idempotencyKey,
           targetWorkflowId: targetBilling.id,
@@ -530,7 +529,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.requests_live}"
-       (id, kind, definition_name, workflow_id, workflow_definition, status, priority, payload)
+       (id, kind, definition_name, workflow_id, workflow_definition_name, status, priority, payload)
        VALUES ('req-1', 'request', 'approveHighValue', $1, 'fulfill-order', 'manual', 15, $2::jsonb)`,
       [
         parentOrder.id,
@@ -539,8 +538,8 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.request_attempts_live}"
-       (target_id, request_id, kind, attempt_number, status, ended_at, manual, code, message, details)
-       VALUES ('req-1', 'req-1', 'request', 1, 'failed', NOW(), TRUE, 'ReviewerOffline', 'escalated', $1::jsonb)`,
+       (request_id, attempt_number, status, ended_at, manual, error_code, error_message, error_details)
+       VALUES ('req-1', 1, 'failed', NOW(), TRUE, 'ReviewerOffline', 'escalated', $1::jsonb)`,
       [
         JSON.stringify({
           ok: true,
@@ -551,7 +550,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.requests_live}"
-       (id, kind, definition_name, request_id, workflow_id, workflow_definition, status, payload)
+       (id, kind, definition_name, forward_request_id, workflow_id, workflow_definition_name, status, payload)
        VALUES ('req-comp-1', 'compensation', 'approveHighValue', 'req-1', $1, 'fulfill-order', 'pending', $2::jsonb)`,
       [
         parentOrder.id,
@@ -566,7 +565,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_attempts_archive}"
-       (finished_at, message_id, queue_name, attempt_number, status, ended_at, dead_letter, code, message, started_at)
+       (finished_at, message_id, queue_name, attempt_number, status, ended_at, dead_letter, error_code, error_message, started_at)
        VALUES (NOW(), 'dl-1', 'emailDispatch', 1, 'failed', NOW(), FALSE, NULL, 'socket hang up', NOW())`,
     );
     await db.query(

@@ -95,7 +95,7 @@ describe("PostgreSQL live-table foreign key integrity", () => {
           ["nonexistent-wf"],
         ],
         [
-          `INSERT INTO "${schemaName}"."${NATALIA_TABLES.request_inbox}" (definition_name, target, target_id, kind, payload) VALUES ('req', 'request', $1, 'cancel', '{}'::jsonb)`,
+          `INSERT INTO "${schemaName}"."${NATALIA_TABLES.request_inbox}" (request_id, kind, payload) VALUES ($1, 'cancel', '{}'::jsonb)`,
           ["nonexistent-req"],
         ],
       ] as const) {

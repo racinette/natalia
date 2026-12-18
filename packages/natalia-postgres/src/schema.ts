@@ -59,7 +59,6 @@ interface WorkflowCommonColumns extends InstanceStateColumns {
   root_id: string;
   root_definition_name: string;
   parent_id: Nullable<string>;
-  parent_is_comp: Defaulted<boolean>;
   child_slot: Nullable<string>;
   idempotency_key: Nullable<string>;
   status: string;
@@ -140,7 +139,6 @@ export interface ChannelMessageTable {
   target_id: string;
   channel: string;
   payload: Jsonb;
-  consumed: Defaulted<boolean>;
   created_at: TimestampDefaultNow;
 }
 
@@ -172,25 +170,24 @@ export interface IdempotencyKeyTable {
 
 export type RequestRowKind = "request" | "compensation";
 
-interface AttemptColumns {
+interface AttemptCommonColumns {
   attempt_number: number;
-  code: Nullable<string>;
-  message: Nullable<string>;
+  error_code: Nullable<string>;
+  error_message: Nullable<string>;
   error_type: Nullable<string>;
-  details: Jsonb;
+  error_details: Jsonb;
   status: Defaulted<string>;
   ended_at: NullableTimestamp;
   interruption: Nullable<string>;
-  cancel_reason: Nullable<string>;
 }
 
 interface RequestCommonColumns {
   id: string;
   kind: RequestRowKind;
   definition_name: string;
-  request_id: Nullable<string>;
+  forward_request_id: Nullable<string>;
   workflow_id: Nullable<string>;
-  workflow_definition: Nullable<string>;
+  workflow_definition_name: Nullable<string>;
   status: string;
   priority: Defaulted<number>;
   attempt_count: Defaulted<number>;
@@ -218,28 +215,24 @@ export interface RequestsArchiveTable extends RequestCommonColumns {
   created_at: Timestamp;
 }
 
-export interface RequestAttemptLiveTable extends AttemptColumns {
-  target_id: string;
+interface RequestAttemptCommonColumns extends AttemptCommonColumns {
   request_id: string;
-  kind: RequestRowKind;
   manual: Defaulted<boolean>;
+  cancel_reason: Nullable<string>;
+}
+
+export interface RequestAttemptLiveTable extends RequestAttemptCommonColumns {
   started_at: TimestampDefaultNow;
 }
 
-export interface RequestAttemptArchiveTable extends AttemptColumns {
+export interface RequestAttemptArchiveTable extends RequestAttemptCommonColumns {
   finished_at: Timestamp;
-  target_id: string;
-  request_id: string;
-  kind: RequestRowKind;
-  manual: Defaulted<boolean>;
   started_at: Timestamp;
 }
 
 export interface RequestInboxTable {
   seq: BigIntColumn;
-  definition_name: string;
-  target: "request" | "comp";
-  target_id: string;
+  request_id: string;
   kind: string;
   payload: Jsonb;
 }
@@ -284,14 +277,14 @@ export interface QueueDeadLetterTable {
   created_at: Timestamp;
 }
 
-export interface QueueAttemptLiveTable extends AttemptColumns {
+export interface QueueAttemptLiveTable extends AttemptCommonColumns {
   message_id: string;
   queue_name: string;
   dead_letter: Defaulted<boolean>;
   started_at: TimestampDefaultNow;
 }
 
-export interface QueueAttemptArchiveTable extends AttemptColumns {
+export interface QueueAttemptArchiveTable extends AttemptCommonColumns {
   finished_at: Timestamp;
   message_id: string;
   queue_name: string;
@@ -389,7 +382,6 @@ export interface ScheduleLiveTable extends ScheduleCommonColumns {
 export interface ScheduleArchiveTable extends ScheduleCommonColumns {
   finished_at: Timestamp;
   created_at: Timestamp;
-  deleted_at: Timestamp;
 }
 
 // -----------------------------------------------------------------------------

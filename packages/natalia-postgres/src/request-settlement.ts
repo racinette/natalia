@@ -10,7 +10,10 @@ import {
   type RequestManualEscalationRecord,
   type RequestStateSnapshot,
 } from "natalia/driver";
-import { ATTEMPT_ROW_COLUMNS, attemptEndingColumns } from "./attempts";
+import {
+  REQUEST_ATTEMPT_ROW_COLUMNS,
+  requestAttemptEndingColumns,
+} from "./attempts";
 import { decodeSettledResult, toDate } from "./codec";
 import type { BackendContext } from "./context";
 import { faultJsonb, jsonb, notify, now, run, timestampOrNull } from "./kysely";
@@ -32,11 +35,9 @@ export function boolean(value: boolean) {
 
 /** The stored columns of a request/compensation attempt, as moved to the archive. */
 export const REQUEST_ATTEMPT_ROW = [
-  "target_id",
   "request_id",
-  "kind",
   "manual",
-  ...ATTEMPT_ROW_COLUMNS,
+  ...REQUEST_ATTEMPT_ROW_COLUMNS,
 ] as const;
 
 export const REQUEST_ARCHIVE_COLUMNS = [
@@ -44,9 +45,9 @@ export const REQUEST_ARCHIVE_COLUMNS = [
   "id",
   "kind",
   "definition_name",
-  "request_id",
+  "forward_request_id",
   "workflow_id",
-  "workflow_definition",
+  "workflow_definition_name",
   "status",
   "priority",
   "attempt_count",
@@ -231,9 +232,9 @@ export async function settleRequest<TRaw>(
                 "id",
                 "kind",
                 "definition_name",
-                "request_id",
+                "forward_request_id",
                 "workflow_id",
-                "workflow_definition",
+                "workflow_definition_name",
                 text(outcome.status).as("status"),
                 "priority",
                 "attempt_count",
@@ -251,12 +252,12 @@ export async function settleRequest<TRaw>(
                 "escalation",
               ]),
           )
-          .returning(["id", "workflow_id", "workflow_definition", "attempt_count"]),
+          .returning(["id", "workflow_id", "workflow_definition_name", "attempt_count"]),
       )
       .with("moved_attempts", (qb) =>
         qb
           .deleteFrom("request_attempts_live")
-          .where("target_id", "in", (eb) =>
+          .where("request_id", "in", (eb) =>
             eb.selectFrom("archived_req").select("id"),
           )
           .returningAll(),
@@ -268,9 +269,7 @@ export async function settleRequest<TRaw>(
           .expression((eb) =>
             eb.selectFrom("moved_attempts").select([
               finishedAt.as("finished_at"),
-              "target_id",
               "request_id",
-              "kind",
               "manual",
               "attempt_number",
               sql<string>`case when status = 'running' then 'cancelled' else status end`.as(
@@ -280,10 +279,10 @@ export async function settleRequest<TRaw>(
               sql<Date | null>`case when status = 'running' then ${finishedAt} else ended_at end`.as(
                 "ended_at",
               ),
-              "code",
-              "message",
+              "error_code",
+              "error_message",
               "error_type",
-              "details",
+              "error_details",
               sql<string | null>`case when status = 'running' then null else interruption end`.as(
                 "interruption",
               ),
@@ -297,7 +296,7 @@ export async function settleRequest<TRaw>(
       .select([
         "id",
         "workflow_id",
-        "workflow_definition",
+        "workflow_definition_name",
         "attempt_count",
         sql<void>`pg_notify(${ntra}::text, ${requestId}::text)`.as("notified_abort"),
         sql<void>`pg_notify(${ntrs}::text, ${requestId}::text)`.as("notified_settled"),
@@ -310,7 +309,7 @@ export async function settleRequest<TRaw>(
     await wakeOwningWorkflowForRequest(
       ctx,
       exec,
-      request.workflow_definition,
+      request.workflow_definition_name,
       request.workflow_id,
     );
   }
@@ -350,8 +349,8 @@ async function escalateRequest<TRaw>(
     exec,
     db
       .updateTable("request_attempts_live")
-      .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
-      .where("target_id", "=", requestId)
+      .set(requestAttemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
+      .where("request_id", "=", requestId)
       .where("status", "=", "running"),
   );
   await notify(exec, ctx.channels.request("ntra", requestName), requestId);
@@ -407,8 +406,8 @@ async function endAbandonedRequestAttempt(
     exec,
     db
       .updateTable("request_attempts_live")
-      .set(attemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
-      .where("target_id", "=", requestId)
+      .set(requestAttemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
+      .where("request_id", "=", requestId)
       .where("status", "=", "running"),
   );
 }
@@ -438,7 +437,7 @@ export async function actOnRequest<TRaw>(
     return { status: "signalled" };
   }
   await endAbandonedRequestAttempt(exec, db, requestId);
-  const leftBehind = await takeSignals<RequestSignal>(exec, db, "request", requestId);
+  const leftBehind = await takeSignals<RequestSignal>(exec, db, requestId);
   if (await applyRequestSignals(ctx, exec, requestName, requestId, leftBehind)) {
     return { status: "settled" };
   }
@@ -470,8 +469,7 @@ export async function applyStrandedRequestSignals<TRaw>(
         exists(
           selectFrom("request_inbox")
             .select("seq")
-            .where("request_inbox.target", "=", "request")
-            .whereRef("request_inbox.target_id", "=", "requests_live.id"),
+            .whereRef("request_inbox.request_id", "=", "requests_live.id"),
         ),
       )
       .limit(limit)
@@ -485,7 +483,7 @@ export async function applyStrandedRequestSignals<TRaw>(
       exec,
       requestName,
       id,
-      await takeSignals<RequestSignal>(exec, db, "request", id),
+      await takeSignals<RequestSignal>(exec, db, id),
     );
   }
 }
@@ -540,7 +538,7 @@ export async function cancelRequestsOwnedBy<TRaw>(
       tx,
       requestName,
       id,
-      [...(await takeSignals<RequestSignal>(tx, db, "request", id)), cancel],
+      [...(await takeSignals<RequestSignal>(tx, db, id)), cancel],
       finishedAt,
     );
   }

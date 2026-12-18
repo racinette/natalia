@@ -299,8 +299,6 @@ export function buildAttachedChildHandle<TRaw, TMode extends ClientMode>(
   parentRef: {
     readonly workflowId?: string;
     readonly idempotencyKey?: string;
-    readonly compId?: string;
-    readonly parentIsComp: boolean;
   },
   resolveParentId: (
     backend: StorageBackend<TRaw>,
@@ -318,13 +316,8 @@ export function buildAttachedChildHandle<TRaw, TMode extends ClientMode>(
     target: {
       kind: "child",
       parentDefinitionName,
-      parentId: parentRef.parentIsComp
-        ? parentRef.compId
-        : parentRef.workflowId,
-      parentIdempotencyKey: parentRef.parentIsComp
-        ? undefined
-        : parentRef.idempotencyKey,
-      parentIsComp: parentRef.parentIsComp,
+      parentId: parentRef.workflowId,
+      parentIdempotencyKey: parentRef.idempotencyKey,
       childSlot: childMeta.slot,
       childId,
     },
@@ -347,7 +340,6 @@ export function buildAttachedChildHandle<TRaw, TMode extends ClientMode>(
           raw,
           parentDefinitionName,
           parentId,
-          parentRef.parentIsComp,
           childMeta.slot,
           childId,
           fields,
@@ -398,8 +390,6 @@ export function buildAttachedChildNamespace<TRaw, TMode extends ClientMode>(
   parentRef: {
     readonly workflowId?: string;
     readonly idempotencyKey?: string;
-    readonly compId?: string;
-    readonly parentIsComp: boolean;
   },
   childMeta: RegisteredChildWorkflowMeta,
   rawChild: RawPrimitiveMapsLike | undefined,
@@ -411,9 +401,6 @@ export function buildAttachedChildNamespace<TRaw, TMode extends ClientMode>(
     backend: StorageBackend<TRaw>,
     raw: TRaw | undefined,
   ): Promise<string | null> => {
-    if (parentRef.parentIsComp) {
-      return parentRef.compId ?? null;
-    }
     if (parentRef.workflowId) return parentRef.workflowId;
     if (!parentRef.idempotencyKey) return null;
     const wfRow = await backend.fetchWorkflowRowByKey(
@@ -459,7 +446,6 @@ export function buildAttachedChildNamespace<TRaw, TMode extends ClientMode>(
           raw,
           parentDefinitionName,
           parentId,
-          parentRef.parentIsComp,
           childMeta.slot,
           querySpec,
         );
@@ -472,7 +458,6 @@ export function buildAttachedChildNamespace<TRaw, TMode extends ClientMode>(
           raw,
           parentDefinitionName,
           parentId,
-          parentRef.parentIsComp,
           childMeta.slot,
           where,
         );

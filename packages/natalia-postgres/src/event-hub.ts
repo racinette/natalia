@@ -382,18 +382,20 @@ export function createPostgresEventHub<TRaw>(
         if (closed || !active) return;
         try {
           const db = nataliaDb(ctx);
+          const reqKind = target === "request" ? "request" : "compensation";
           const res = await run(
             ctx.transport,
             db
-              .selectFrom("request_inbox")
-              .select("target_id")
+              .selectFrom("request_inbox as i")
+              .innerJoin("requests_live as r", "r.id", "i.request_id")
+              .select("i.request_id")
               .distinct()
-              .where("definition_name", "=", requestName)
-              .where("target", "=", target),
+              .where("r.definition_name", "=", requestName)
+              .where("r.kind", "=", reqKind),
           );
           if (closed || !active) return;
           for (const row of res.rows) {
-            callback(row.target_id);
+            callback(row.request_id);
           }
         } catch {
           // Schema may not be provisioned yet or transport may still be recovering.

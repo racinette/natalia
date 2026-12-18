@@ -123,6 +123,29 @@ export async function sweepPostgresExpiredRows(
       [retention.topics, batchSize],
     );
     totalDeleted += Number(res.rows[0]?.cnt ?? 0);
+
+    // Sweep settled topic consumer attempts past retention, keeping any row
+    // still referenced as a consumer's current attempt (e.g. retrying/halted).
+    const qTopicAttempts = qualifiedTable(schemaName, NATALIA_TABLES.topic_attempts);
+    const qConsumers = qualifiedTable(schemaName, NATALIA_TABLES.topic_consumers);
+    const attRes = await exec.query(
+      `DELETE FROM ${qTopicAttempts}
+       WHERE ctid IN (
+         SELECT a.ctid FROM ${qTopicAttempts} a
+         WHERE a.status != 'running'
+           AND a.ended_at IS NOT NULL
+           AND a.ended_at < NOW() - make_interval(secs => $1::double precision)
+           AND NOT EXISTS (
+             SELECT 1 FROM ${qConsumers} c
+             WHERE c.topic_name = a.topic_name
+               AND c.name = a.consumer_name
+               AND c.attempt_id = a.id
+           )
+         LIMIT $2::int
+       )`,
+      [retention.topics, batchSize],
+    );
+    totalDeleted += attRes.rowCount;
   }
 
   // `queue_dead_letters` carries a primary key (`id`) and sweeps via `retention.deadLetters`.

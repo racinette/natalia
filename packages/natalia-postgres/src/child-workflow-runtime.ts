@@ -160,7 +160,6 @@ export function childWorkflowRuntimeMethods<TRaw>(
                   "root_id",
                   "root_definition_name",
                   "parent_id",
-                  "parent_is_comp",
                   "child_slot",
                   "status",
                   "seed",
@@ -189,9 +188,6 @@ export function childWorkflowRuntimeMethods<TRaw>(
                       eb
                         .cast<string>(eb.val(input.parentId), "text")
                         .as("parent_id"),
-                      eb
-                        .cast<boolean>(eb.val(input.parentIsComp), "boolean")
-                        .as("parent_is_comp"),
                       eb
                         .cast<string>(eb.val(input.childSlot), "text")
                         .as("child_slot"),

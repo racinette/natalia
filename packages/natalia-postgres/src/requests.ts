@@ -3,7 +3,7 @@ import {
   RETRY_LIMIT_ESCALATION,
   type StorageBackend,
 } from "natalia/driver";
-import { attemptEndingColumns } from "./attempts";
+import { requestAttemptEndingColumns } from "./attempts";
 import {
   decodeJsonbValue,
   decodeSettledResult,
@@ -121,7 +121,7 @@ export function requestMethods<TRaw>(
               "kind",
               "definition_name",
               "workflow_id",
-              "workflow_definition",
+              "workflow_definition_name",
               "status",
               "priority",
               "payload",
@@ -145,7 +145,7 @@ export function requestMethods<TRaw>(
                       eb.val(input.workflowDefinitionName),
                       "text",
                     )
-                    .as("workflow_definition"),
+                    .as("workflow_definition_name"),
                   eb.cast<string>(eb.val("pending"), "text").as("status"),
                   eb.cast<number>(eb.val(input.priority), "integer").as("priority"),
                   jsonb(input.payload).as("payload"),
@@ -383,7 +383,7 @@ export function requestMethods<TRaw>(
         .returning((eb) => [
           "r.id",
           "r.workflow_id",
-          "r.workflow_definition",
+          "r.workflow_definition_name",
           "r.attempt_count",
           "r.payload",
           eb("r.payload", "is", null).as("payload_is_null"),
@@ -406,12 +406,12 @@ export function requestMethods<TRaw>(
             db
               .updateTable("request_attempts_live")
               .set(
-                attemptEndingColumns({
+                requestAttemptEndingColumns({
                   status: "interrupted",
                   interruption: "worker_lost",
                 }),
               )
-              .where("target_id", "in", retriedIds)
+              .where("request_id", "in", retriedIds)
               .where("status", "=", "running"),
           );
         }
@@ -446,9 +446,7 @@ export function requestMethods<TRaw>(
           tx,
           db.insertInto("request_attempts_live").values(
             started.map((row) => ({
-              target_id: row.id,
               request_id: row.id,
-              kind: "request" as const,
               attempt_number: Number(row.attempt_count),
               manual: false,
               started_at: now,
@@ -462,7 +460,7 @@ export function requestMethods<TRaw>(
             id: row.id,
             requestName,
             workflowId: row.workflow_id ?? null,
-            workflowDefinitionName: row.workflow_definition ?? null,
+            workflowDefinitionName: row.workflow_definition_name ?? null,
             attemptNumber: Number(row.attempt_count),
             payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
             createdAt,
@@ -493,7 +491,7 @@ export function requestMethods<TRaw>(
           tx,
           db
             .selectFrom("requests_live")
-            .select(["id", "workflow_id", "workflow_definition"])
+            .select(["id", "workflow_id", "workflow_definition_name"])
             .where("id", "=", requestId)
             .where("kind", "=", "request")
             .where("status", "=", "claimed")
@@ -503,7 +501,7 @@ export function requestMethods<TRaw>(
         const held = locked.rows[0];
         if (!held) return false;
 
-        const wfDef = held.workflow_definition;
+        const wfDef = held.workflow_definition_name;
         const wfId = held.workflow_id;
         const finishedAt = now;
 
@@ -511,8 +509,7 @@ export function requestMethods<TRaw>(
           .with("taken_inbox", (qb) =>
             qb
               .deleteFrom("request_inbox")
-              .where("target", "=", "request")
-              .where("target_id", "=", requestId)
+              .where("request_id", "=", requestId)
               .returning(["seq", "payload"]),
           )
           .with("inbox_list", (qb) =>
@@ -552,9 +549,9 @@ export function requestMethods<TRaw>(
                     "id",
                     "kind",
                     "definition_name",
-                    "request_id",
+                    "forward_request_id",
                     "workflow_id",
-                    "workflow_definition",
+                    "workflow_definition_name",
                     text("resolved").as("status"),
                     "priority",
                     "attempt_count",
@@ -577,7 +574,7 @@ export function requestMethods<TRaw>(
           .with("moved_attempts", (qb) =>
             qb
               .deleteFrom("request_attempts_live")
-              .where("target_id", "in", (eb) =>
+              .where("request_id", "in", (eb) =>
                 eb.selectFrom("archived_req").select("id"),
               )
               .returningAll(),
@@ -589,9 +586,7 @@ export function requestMethods<TRaw>(
               .expression((eb) =>
                 eb.selectFrom("moved_attempts").select([
                   finishedAt.as("finished_at"),
-                  "target_id",
                   "request_id",
-                  "kind",
                   "manual",
                   "attempt_number",
                   sql<string>`case when status = 'running' then 'succeeded' else status end`.as(
@@ -601,10 +596,10 @@ export function requestMethods<TRaw>(
                   sql<Date | null>`case when status = 'running' then ${finishedAt} else ended_at end`.as(
                     "ended_at",
                   ),
-                  "code",
-                  "message",
+                  "error_code",
+                  "error_message",
                   "error_type",
-                  "details",
+                  "error_details",
                   sql<string | null>`case when status = 'running' then null else interruption end`.as(
                     "interruption",
                   ),
@@ -709,8 +704,8 @@ export function requestMethods<TRaw>(
 
       const endAttempt = db
         .updateTable("request_attempts_live")
-        .set({ ...attemptEndingColumns(input.ending), manual })
-        .where("target_id", "=", input.requestId)
+        .set({ ...requestAttemptEndingColumns(input.ending), manual })
+        .where("request_id", "=", input.requestId)
         .where("attempt_number", "=", input.attemptNumber)
         .where("status", "=", "running");
 
@@ -718,12 +713,7 @@ export function requestMethods<TRaw>(
         if (!(await lockHeldRequest(tx, db, input.requestId, input.attemptNumber))) {
           return false;
         }
-        const left = await takeSignals<RequestSignal>(
-          tx,
-          db,
-          "request",
-          input.requestId,
-        );
+        const left = await takeSignals<RequestSignal>(tx, db, input.requestId);
         if (left.length > 0) {
           await applyRequestSignals(
             ctx,
@@ -752,7 +742,7 @@ export function requestMethods<TRaw>(
       const db = nataliaDb(ctx);
       return ctx.transport.transaction(async (_raw, tx) => {
         if (!(await lockHeldRequest(tx, db, requestId, attemptNumber))) return false;
-        const left = await takeSignals<RequestSignal>(tx, db, "request", requestId);
+        const left = await takeSignals<RequestSignal>(tx, db, requestId);
         if (left.length === 0) return true;
         await applyRequestSignals(ctx, tx, requestName, requestId, left);
         return false;

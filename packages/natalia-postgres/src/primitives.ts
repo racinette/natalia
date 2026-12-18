@@ -179,11 +179,9 @@ async function resolvePrimitiveTarget<TRaw>(
     if (parentId !== null) {
       liveQuery = liveQuery
         .where("parent_id", "=", parentId)
-        .where("parent_is_comp", "=", target.parentIsComp)
         .where("child_slot", "=", target.childSlot);
       archiveQuery = archiveQuery
         .where("parent_id", "=", parentId)
-        .where("parent_is_comp", "=", target.parentIsComp)
         .where("child_slot", "=", target.childSlot);
     }
 
@@ -783,7 +781,6 @@ export function primitiveMethods<TRaw>(
                       eb.fn.any(sql<string[]>`${[...input.channels]}::text[]`),
                     ),
                   )
-                  .where("consumed", "=", false)
                   .orderBy("seq", "asc")
                   .limit(1)
                   .forUpdate(),

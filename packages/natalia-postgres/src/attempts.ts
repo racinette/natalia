@@ -13,49 +13,71 @@ import type { TableColumnMap } from "./predicate-compiler";
 
 /**
  * Handler attempt rows (queue messages, requests, request compensations)
- * share these columns: `status`, `started_at`, `ended_at`, the error columns
- * set when the attempt failed, and `interruption` and `cancel_reason`.
+ * share `status`, `started_at`, `ended_at`, the `error_*` columns set when
+ * the attempt failed, and `interruption`; request attempts also record
+ * `cancel_reason`.
  */
 
-/** Any way a stored handler attempt ends. */
-export type StoredAttemptEnding =
+/** Any way a stored queue attempt ends. */
+export type QueueStoredAttemptEnding =
   | AttemptEnding
   | { readonly status: "succeeded" }
-  | { readonly status: "interrupted"; readonly interruption: AttemptInterruption }
+  | { readonly status: "interrupted"; readonly interruption: AttemptInterruption };
+
+/** Any way a stored request or request-compensation attempt ends. */
+export type StoredAttemptEnding =
+  | QueueStoredAttemptEnding
   | {
       readonly status: "cancelled";
       readonly cancelReason: RequestAttemptCancelReason;
     };
 
-/** The columns an attempt's ending sets, for an `UPDATE ... SET`. */
-export function attemptEndingColumns(ending: StoredAttemptEnding) {
+/** The columns a queue attempt's ending sets, for an `UPDATE ... SET`. */
+export function queueAttemptEndingColumns(ending: QueueStoredAttemptEnding) {
   return {
     status: ending.status,
     ended_at: now,
     ...(ending.status === "failed"
       ? {
-          code: ending.code,
-          message: sanitizePgTextOrNull(ending.message),
+          error_code: ending.code,
+          error_message: sanitizePgTextOrNull(ending.message),
           error_type: sanitizePgTextOrNull(ending.errorType),
-          details: faultJsonb(ending.details),
+          error_details: faultJsonb(ending.details),
         }
       : {}),
     interruption: ending.status === "interrupted" ? ending.interruption : null,
+  };
+}
+
+/** The columns a request attempt's ending sets, for an `UPDATE ... SET`. */
+export function requestAttemptEndingColumns(ending: StoredAttemptEnding) {
+  return {
+    ...queueAttemptEndingColumns(
+      ending.status === "cancelled"
+        ? { status: "succeeded" }
+        : ending,
+    ),
+    status: ending.status,
     cancel_reason: ending.status === "cancelled" ? ending.cancelReason : null,
   };
 }
 
-/** The attempt columns an attempt row query selects. */
-export const ATTEMPT_ROW_COLUMNS = [
+/** The attempt columns shared by queue and request attempt queries. */
+export const QUEUE_ATTEMPT_ROW_COLUMNS = [
   "attempt_number",
   "status",
   "started_at",
   "ended_at",
-  "code",
-  "message",
+  "error_code",
+  "error_message",
   "error_type",
-  "details",
+  "error_details",
   "interruption",
+] as const;
+
+/** The attempt columns a request/compensation attempt row query selects. */
+export const REQUEST_ATTEMPT_ROW_COLUMNS = [
+  ...QUEUE_ATTEMPT_ROW_COLUMNS,
   "cancel_reason",
 ] as const;
 
@@ -63,7 +85,7 @@ export const ATTEMPT_ROW_COLUMNS = [
  * The error of a failed attempt as one JSONB value, so predicates and sorts
  * on `error.code`, `error.type`, ... address it as attempt rows report it.
  */
-export const ATTEMPT_ERROR_JSONB: RawBuilder<unknown> = sql`CASE WHEN status = 'failed' THEN jsonb_build_object('code', code, 'type', error_type, 'message', message, 'details', details) END`;
+export const ATTEMPT_ERROR_JSONB: RawBuilder<unknown> = sql`CASE WHEN status = 'failed' THEN jsonb_build_object('code', error_code, 'type', error_type, 'message', error_message, 'details', error_details) END`;
 
 /** Query columns shared by every handler attempt table, over subquery `r`. */
 export const ATTEMPT_QUERY_COLUMNS: TableColumnMap = {
@@ -80,11 +102,11 @@ interface StoredAttemptRow {
   readonly status: string;
   readonly started_at: Date;
   readonly ended_at: Date | null;
-  readonly code: string | null;
-  readonly message: string | null;
+  readonly error_code: string | null;
+  readonly error_message: string | null;
   readonly error_type: string | null;
-  readonly details: unknown;
-  readonly details_is_null: unknown;
+  readonly error_details: unknown;
+  readonly error_details_is_null: unknown;
   readonly interruption: string | null;
 }
 
@@ -94,18 +116,21 @@ export function attemptRowBase(row: StoredAttemptRow) {
   const error: AttemptErrorWhereTemplate | null =
     status !== "failed"
       ? null
-      : row.code === null
+      : row.error_code === null
         ? {
             code: null,
             type: row.error_type,
-            message: row.message,
+            message: row.error_message,
             details: { status: "unspecified" },
           }
         : {
-            code: row.code,
+            code: row.error_code,
             type: null,
-            message: row.message ?? "",
-            details: decodeJsonbValue(row.details, Boolean(row.details_is_null)),
+            message: row.error_message ?? "",
+            details: decodeJsonbValue(
+              row.error_details,
+              Boolean(row.error_details_is_null),
+            ),
           };
   return {
     attemptNumber: Number(row.attempt_number),

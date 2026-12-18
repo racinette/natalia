@@ -15,7 +15,7 @@ import type { StorageBackend } from "natalia/driver";
 import {
   ATTEMPT_ERROR_JSONB,
   ATTEMPT_QUERY_COLUMNS,
-  ATTEMPT_ROW_COLUMNS,
+  REQUEST_ATTEMPT_ROW_COLUMNS,
   attemptRowBase,
 } from "./attempts";
 import {
@@ -127,7 +127,7 @@ function requestRows(
         "id",
         "definition_name as request_name",
         "workflow_id",
-        "workflow_definition",
+        "workflow_definition_name",
         "status",
         "priority",
         "payload",
@@ -186,51 +186,57 @@ interface RequestAttemptOwner {
   readonly compByRequestId?: string;
 }
 
+/** Resolve the owning `requests_live` / `requests_archive` id for an attempt query. */
+async function resolveAttemptOwnerId(
+  exec: SqlExecutor,
+  db: NataliaDb,
+  owner: RequestAttemptOwner,
+): Promise<string | null> {
+  if (owner.requestId !== undefined) return owner.requestId;
+  if (owner.compId !== undefined) return owner.compId;
+  if (owner.compByRequestId === undefined) return null;
+  const forwardId = owner.compByRequestId;
+  const res = await run(
+    exec,
+    db
+      .selectFrom("requests_live")
+      .select("id")
+      .where("kind", "=", "compensation")
+      .where("forward_request_id", "=", forwardId)
+      .unionAll(
+        db
+          .selectFrom("requests_archive")
+          .select("id")
+          .where("kind", "=", "compensation")
+          .where("forward_request_id", "=", forwardId),
+      )
+      .limit(1),
+  );
+  return res.rows[0]?.id ?? null;
+}
+
 /**
- * Live and archived attempts as subquery `r`: those of a request, or those of
- * a request compensation given by its id or by the request it compensates.
+ * Live and archived attempts of one request or request compensation instance
+ * (`ownerId`), as subquery `r`.
  */
-function requestAttemptRows(db: NataliaDb, owner: RequestAttemptOwner) {
+function requestAttemptRows(db: NataliaDb, ownerId: string) {
   const columns = [
     "request_id",
     "manual",
-    ...ATTEMPT_ROW_COLUMNS,
-    isNull("details").as("details_is_null"),
+    ...REQUEST_ATTEMPT_ROW_COLUMNS,
+    isNull("error_details").as("error_details_is_null"),
     ATTEMPT_ERROR_JSONB.as("error"),
   ] as const;
 
-  if (owner.requestId !== undefined) {
-    const requestId = owner.requestId;
-    return db
-      .selectFrom("request_attempts_live")
-      .select(columns)
-      .where("target_id", "=", requestId)
-      .where("kind", "=", "request")
-      .unionAll(
-        db
-          .selectFrom("request_attempts_archive")
-          .select(columns)
-          .where("target_id", "=", requestId)
-          .where("kind", "=", "request"),
-      )
-      .as("r");
-  }
-
-  const [ownerColumn, ownerId] =
-    owner.compId !== undefined
-      ? (["target_id", owner.compId] as const)
-      : (["request_id", owner.compByRequestId ?? ""] as const);
   return db
     .selectFrom("request_attempts_live")
     .select(columns)
-    .where(ownerColumn, "=", ownerId)
-    .where("kind", "=", "compensation")
+    .where("request_id", "=", ownerId)
     .unionAll(
       db
         .selectFrom("request_attempts_archive")
         .select(columns)
-        .where(ownerColumn, "=", ownerId)
-        .where("kind", "=", "compensation"),
+        .where("request_id", "=", ownerId),
     )
     .as("r");
 }
@@ -328,11 +334,14 @@ export function requestQueryMethods<TRaw>(
       attemptNumber,
       fields,
     ) {
+      const exec = ctx.readFor(raw);
       const db = nataliaDb(ctx);
+      const ownerId = await resolveAttemptOwnerId(exec, db, owner);
+      if (!ownerId) return undefined;
       const res = await run(
-        ctx.readFor(raw),
+        exec,
         db
-          .selectFrom(requestAttemptRows(db, owner))
+          .selectFrom(requestAttemptRows(db, ownerId))
           .selectAll()
           .where("r.attempt_number", "=", attemptNumber)
           .limit(1),
@@ -341,11 +350,14 @@ export function requestQueryMethods<TRaw>(
     },
 
     async findRequestAttempts(raw, _requestName, owner, query) {
+      const exec = ctx.readFor(raw);
       const db = nataliaDb(ctx);
+      const ownerId = await resolveAttemptOwnerId(exec, db, owner);
+      if (!ownerId) return [];
       const sort = compileSort(query.sort, REQUEST_ATTEMPT_COLUMNS);
 
       let rows = db
-        .selectFrom(requestAttemptRows(db, owner))
+        .selectFrom(requestAttemptRows(db, ownerId))
         .selectAll()
         .where(compilePredicate(query.where, REQUEST_ATTEMPT_COLUMNS));
       rows =
@@ -354,7 +366,7 @@ export function requestQueryMethods<TRaw>(
           : rows.orderBy("r.attempt_number", "asc");
       if (typeof query.limit === "number") rows = rows.limit(query.limit);
 
-      const res = await run(ctx.readFor(raw), rows);
+      const res = await run(exec, rows);
       return res.rows.map((r) => ({
         id: Number(r.attempt_number),
         row: query.fields ? mapRequestAttemptRow(r, query.fields) : {},
@@ -362,11 +374,14 @@ export function requestQueryMethods<TRaw>(
     },
 
     async countRequestAttempts(raw, _requestName, owner, where) {
+      const exec = ctx.readFor(raw);
       const db = nataliaDb(ctx);
+      const ownerId = await resolveAttemptOwnerId(exec, db, owner);
+      if (!ownerId) return 0;
       const res = await run(
-        ctx.readFor(raw),
+        exec,
         db
-          .selectFrom(requestAttemptRows(db, owner))
+          .selectFrom(requestAttemptRows(db, ownerId))
           .select((eb) => eb.fn.countAll().as("cnt"))
           .where(compilePredicate(where, REQUEST_ATTEMPT_COLUMNS)),
       );
@@ -440,10 +455,10 @@ function requestCompRows(
       .selectFrom(table)
       .select([
         "id",
-        "request_id",
+        "forward_request_id",
         "definition_name as request_name",
         "workflow_id",
-        "workflow_definition",
+        "workflow_definition_name",
         "status",
         "payload",
         isNull("payload").as("payload_is_null"),
@@ -506,7 +521,7 @@ export function requestCompensationQueryMethods<TRaw>(
       const db = nataliaDb(ctx);
       const [column, value] = lookup.compId
         ? (["r.id", lookup.compId] as const)
-        : (["r.request_id", lookup.requestId ?? ""] as const);
+        : (["r.forward_request_id", lookup.requestId ?? ""] as const);
       const res = await run(
         ctx.readFor(raw),
         db

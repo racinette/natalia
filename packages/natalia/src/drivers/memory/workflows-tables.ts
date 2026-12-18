@@ -80,7 +80,6 @@ export interface RootArchiveRow {
 export interface ChildRow extends InstanceState {
   id: string;
   parentId: string;
-  parentIsComp: boolean;
   childSlot: string;
   definitionName: string;
   status: WorkflowStatus;

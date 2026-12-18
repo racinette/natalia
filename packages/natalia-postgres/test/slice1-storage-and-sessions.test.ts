@@ -187,7 +187,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     await db.close();
   });
 
-  it("provisions the static 28-table schema with live FKs, zero archive FKs, HOT fillfactors, and zero UNIQUE indexes on event logs", async () => {
+  it("provisions the static 28-table schema with live FKs, composite live PKs, zero archive FKs/UNIQUE indexes, and HOT fillfactors", async () => {
     const schemaName = "slice1_ddl";
     const driver = createPgliteDriver({ db, schemaName });
     const engine = new WorkflowEngine({
@@ -254,24 +254,18 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     assert.deepEqual(optsByName.get(NATALIA_TABLES.workflows_live), ["fillfactor=70"]);
     assert.deepEqual(optsByName.get(NATALIA_TABLES.topic_consumers), ["fillfactor=50"]);
 
-    // 4. Verify zero UNIQUE indexes on workflow_events_live and workflow_events_archive.
-    const uniqueEventsIdx = await db.query<{ cnt: number }>(
+    // 4. Verify zero UNIQUE indexes on archive tables (TimescaleDB hypertable compatibility).
+    const uniqueArchiveIdx = await db.query<{ cnt: number }>(
       `SELECT COUNT(*)::int AS cnt
        FROM pg_index i
        JOIN pg_class tbl ON tbl.oid = i.indrelid
        JOIN pg_namespace n ON n.oid = tbl.relnamespace
        WHERE n.nspname = $1
-         AND tbl.relname = ANY($2::text[])
+         AND tbl.relname LIKE '%_archive'
          AND i.indisunique = TRUE`,
-      [
-        schemaName,
-        [
-          NATALIA_TABLES.workflow_events_live,
-          NATALIA_TABLES.workflow_events_archive,
-        ],
-      ],
+      [schemaName],
     );
-    assert.equal(uniqueEventsIdx.rows[0]?.cnt, 0);
+    assert.equal(uniqueArchiveIdx.rows[0]?.cnt, 0);
 
     // 5. Verify xid8 + pg_snapshot_xmin topic columns work natively in PGlite.
     await db.query(
@@ -320,7 +314,6 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
           "attributes",
           "events",
           "patches",
-          "consumed",
         ],
       ],
     );
@@ -331,7 +324,10 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
       "workflows_live_deadline_idx",
       "workflows_archive_created_idx",
       "workflows_archive_status_idx",
-      "workflow_halts_live_wf_idx",
+      "workflow_events_live_pkey",
+      "workflow_halts_live_pkey",
+      "request_attempts_live_pkey",
+      "queue_attempts_live_pkey",
       "workflow_events_live_ext_link_idx",
       "workflow_events_archive_ext_link_idx",
     ];

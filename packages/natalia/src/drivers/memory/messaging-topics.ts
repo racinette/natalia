@@ -807,6 +807,26 @@ export function sweepExpiredTopicRows(
     if (maxRemoved && maxRemoved.id > t.purgedId) {
       t.purgedId = maxRemoved.id;
     }
+
+    // Sweep settled topic consumer attempts past retention, keeping each
+    // consumer's current attempt row (e.g. while retrying or halted).
+    const activeAttemptIds = new Set<number>();
+    for (const c of t.consumers.values()) {
+      if (c.attempt) {
+        activeAttemptIds.add(c.attempt.rowId);
+      }
+    }
+    const sweptAttempts = removeBatch(
+      t.attempts,
+      (a) =>
+        a.status !== "running" &&
+        a.endedAt !== null &&
+        a.endedAt < cutoff &&
+        !activeAttemptIds.has(a.id),
+      batchSize,
+    );
+    t.attempts = sweptAttempts.kept;
+    total += sweptAttempts.removed.length;
   }
   return total;
 }

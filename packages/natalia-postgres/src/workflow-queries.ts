@@ -544,7 +544,6 @@ function childWorkflows(db: NataliaDb, branch: TableBranchSelection) {
       .select((eb) => [
         "id",
         "parent_id",
-        "parent_is_comp",
         "child_slot",
         "definition_name",
         sql<string | null>`null::text`.as("idempotency_key"),
@@ -580,7 +579,6 @@ function childWorkflowsOf<TRaw>(
   ctx: BackendContext<TRaw>,
   parent: {
     readonly parentId: string;
-    readonly parentIsComp: boolean;
     readonly childSlot: string;
   },
   branch: TableBranchSelection,
@@ -589,7 +587,6 @@ function childWorkflowsOf<TRaw>(
   return db
     .selectFrom(childWorkflows(db, branch).as("r"))
     .where("r.parent_id", "=", parent.parentId)
-    .where("r.parent_is_comp", "=", parent.parentIsComp)
     .where("r.child_slot", "=", parent.childSlot);
 }
 
@@ -620,8 +617,8 @@ function lineageWorkflows<TRaw>(
       .select(sql<string>`payload->>'targetWorkflowId'`.as("target_workflow_id"))
       .where("workflow_id", "=", caller.workflowId)
       .where("kind", "=", "outbound_command")
+      .where("slot", "=", caller.slot)
       .where(sql<boolean>`payload->>'cmdKind' = 'start_external'`)
-      .where(sql<boolean>`payload->>'slot' = ${caller.slot}::text`)
       .where(sql<boolean>`payload->>'targetWorkflowId' is not null`);
   const targetIds = db
     .selectFrom(
@@ -750,14 +747,13 @@ export function workflowQueryMethods<TRaw>(
       raw,
       _parentDefinitionName,
       parentId,
-      parentIsComp,
       childSlot,
       childId,
       fields,
     ) {
       const res = await run(
         ctx.readFor(raw),
-        childWorkflowsOf(ctx, { parentId, parentIsComp, childSlot }, "both")
+        childWorkflowsOf(ctx, { parentId, childSlot }, "both")
           .select(workflowSelection(fields))
           .where("r.id", "=", childId)
           .limit(1),
@@ -770,13 +766,12 @@ export function workflowQueryMethods<TRaw>(
       raw,
       _parentDefinitionName,
       parentId,
-      parentIsComp,
       childSlot,
       query,
     ) {
       const source = childWorkflowsOf(
         ctx,
-        { parentId, parentIsComp, childSlot },
+        { parentId, childSlot },
         childBranch(query.where),
       ).select(workflowSelection(query.fields ?? {}));
       const res = await run(
@@ -795,7 +790,6 @@ export function workflowQueryMethods<TRaw>(
       raw,
       _parentDefinitionName,
       parentId,
-      parentIsComp,
       childSlot,
       where,
     ) {
@@ -803,7 +797,7 @@ export function workflowQueryMethods<TRaw>(
         ctx.readFor(raw),
         childWorkflowsOf(
           ctx,
-          { parentId, parentIsComp, childSlot },
+          { parentId, childSlot },
           childBranch(where),
         )
           .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))

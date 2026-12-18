@@ -600,7 +600,6 @@ export function createWorkflowContext(store: MemoryStore) {
         matches = (child) =>
           child.id === target.childId &&
           child.parentId === parentId &&
-          child.parentIsComp === target.parentIsComp &&
           child.childSlot === target.childSlot;
       }
 

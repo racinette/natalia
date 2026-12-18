@@ -218,7 +218,6 @@ export function buildWorkflowHandle<TRaw, TMode extends ClientMode>(
       {
         workflowId: grounding.id,
         idempotencyKey: grounding.idempotencyKey,
-        parentIsComp: false,
       },
       childMeta,
       rawChild,

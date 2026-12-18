@@ -118,7 +118,6 @@ export interface StorageBackend<
     raw: TRaw | undefined,
     parentDefinitionName: string,
     parentId: string,
-    parentIsComp: boolean,
     childSlot: string,
     childId: string,
     fields?: Readonly<Record<string, true | undefined>>,
@@ -128,7 +127,6 @@ export interface StorageBackend<
     raw: TRaw | undefined,
     parentDefinitionName: string,
     parentId: string,
-    parentIsComp: boolean,
     childSlot: string,
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: string; readonly row: Partial<WorkflowRow> }[]>;
@@ -137,7 +135,6 @@ export interface StorageBackend<
     raw: TRaw | undefined,
     parentDefinitionName: string,
     parentId: string,
-    parentIsComp: boolean,
     childSlot: string,
     where?: Predicate | true,
   ): Promise<number>;

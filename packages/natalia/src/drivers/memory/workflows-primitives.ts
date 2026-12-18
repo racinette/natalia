@@ -320,7 +320,6 @@ export function createWorkflowPrimitiveOps(
         row = {
           id: input.childId,
           parentId: input.parentId,
-          parentIsComp: input.parentIsComp,
           childSlot: input.childSlot,
           definitionName: input.childDefinitionName,
           status: "running",

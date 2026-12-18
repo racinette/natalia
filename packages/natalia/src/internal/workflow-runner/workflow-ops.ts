@@ -32,7 +32,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
   executeNestedInstance: ExecuteNestedInstanceFn<TRaw>,
 ): Record<string, (args: unknown, callOpts?: Record<string, unknown>) => unknown> {
   const { runtime, scopePrefix, scopeAbortSignal, maxLocalOp } = scopeEnv;
-  const { isComp, indexed, abortSignal } = runtime;
+  const { indexed, abortSignal } = runtime;
   const {
     backend,
     clock,
@@ -208,7 +208,6 @@ export function buildChildWorkflowsAccessors<TRaw>(
               rootExpectedLeaseEpoch: adapter.rootExpectedLeaseEpoch,
               childId,
               parentId: adapter.instanceId,
-              parentIsComp: isComp,
               childSlot,
               childDefinitionName: childDef.name,
               args: encodedChildArgs,

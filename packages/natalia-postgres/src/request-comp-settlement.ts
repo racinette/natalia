@@ -5,7 +5,7 @@ import type {
   RequestEscalation,
 } from "natalia";
 import type { RequestCompStateSnapshot } from "natalia/driver";
-import { attemptEndingColumns } from "./attempts";
+import { requestAttemptEndingColumns } from "./attempts";
 import { decodeSettledResult } from "./codec";
 import type { BackendContext } from "./context";
 import { faultJsonb, jsonb, notify, now, run, timestampOrNull } from "./kysely";
@@ -30,7 +30,7 @@ import { freeOfWorkers } from "./workers";
 
 export const COMP_STATE_COLUMNS = [
   "id",
-  "request_id",
+  "forward_request_id",
   "status",
   "response as result",
   isNull("response").as("result_is_null"),
@@ -39,7 +39,7 @@ export const COMP_STATE_COLUMNS = [
 
 export const COMP_STATE_SELECT = [
   "id",
-  "request_id",
+  "forward_request_id",
   "status",
   "result",
   "result_is_null",
@@ -48,7 +48,7 @@ export const COMP_STATE_SELECT = [
 
 export function mapRequestCompStateSnapshot(row: {
   id: string;
-  request_id: string | null;
+  forward_request_id: string | null;
   status: string;
   result: unknown;
   result_is_null: boolean;
@@ -56,7 +56,7 @@ export function mapRequestCompStateSnapshot(row: {
 }): RequestCompStateSnapshot {
   return {
     id: row.id,
-    requestId: row.request_id ?? "",
+    requestId: row.forward_request_id ?? "",
     status: row.status as RequestCompensationStatus,
     result: decodeSettledResult(
       row.result,
@@ -123,9 +123,9 @@ async function skipComp<TRaw>(
                 "id",
                 "kind",
                 "definition_name",
-                "request_id",
+                "forward_request_id",
                 "workflow_id",
-                "workflow_definition",
+                "workflow_definition_name",
                 text("skipped").as("status"),
                 "priority",
                 "attempt_count",
@@ -143,12 +143,12 @@ async function skipComp<TRaw>(
                 "escalation",
               ]),
           )
-          .returning(["id", "workflow_id", "workflow_definition"]),
+          .returning(["id", "workflow_id", "workflow_definition_name"]),
       )
       .with("moved_attempts", (qb) =>
         qb
           .deleteFrom("request_attempts_live")
-          .where("target_id", "in", (eb) =>
+          .where("request_id", "in", (eb) =>
             eb.selectFrom("archived_comp").select("id"),
           )
           .returningAll(),
@@ -160,9 +160,7 @@ async function skipComp<TRaw>(
           .expression((eb) =>
             eb.selectFrom("moved_attempts").select([
               finishedAt.as("finished_at"),
-              "target_id",
               "request_id",
-              "kind",
               "manual",
               "attempt_number",
               sql<string>`case when status = 'running' then 'cancelled' else status end`.as(
@@ -172,10 +170,10 @@ async function skipComp<TRaw>(
               sql<Date | null>`case when status = 'running' then ${finishedAt} else ended_at end`.as(
                 "ended_at",
               ),
-              "code",
-              "message",
+              "error_code",
+              "error_message",
               "error_type",
-              "details",
+              "error_details",
               sql<string | null>`case when status = 'running' then null else interruption end`.as(
                 "interruption",
               ),
@@ -189,7 +187,7 @@ async function skipComp<TRaw>(
       .select([
         "id",
         "workflow_id",
-        "workflow_definition",
+        "workflow_definition_name",
         sql<void>`pg_notify(${ntrca}::text, ${compId}::text)`.as("notified_abort"),
         sql<void>`pg_notify(${ntrcs}::text, ${compId}::text)`.as("notified_settled"),
       ]),
@@ -199,7 +197,7 @@ async function skipComp<TRaw>(
   await wakeOwningWorkflowForRequest(
     ctx,
     exec,
-    comp.workflow_definition,
+    comp.workflow_definition_name,
     comp.workflow_id,
   );
   return true;
@@ -238,8 +236,8 @@ async function escalateComp<TRaw>(
     exec,
     db
       .updateTable("request_attempts_live")
-      .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
-      .where("target_id", "=", compId)
+      .set(requestAttemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
+      .where("request_id", "=", compId)
       .where("status", "=", "running"),
   );
   await notify(exec, ctx.channels.request("ntrca", requestName), compId);
@@ -281,8 +279,8 @@ async function endAbandonedCompAttempt(
     exec,
     db
       .updateTable("request_attempts_live")
-      .set(attemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
-      .where("target_id", "=", compId)
+      .set(requestAttemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
+      .where("request_id", "=", compId)
       .where("status", "=", "running"),
   );
 }
@@ -309,7 +307,7 @@ export async function actOnComp<TRaw>(
     return "signalled";
   }
   await endAbandonedCompAttempt(exec, db, comp.id);
-  const leftBehind = await takeSignals<CompSignal>(exec, db, "comp", comp.id);
+  const leftBehind = await takeSignals<CompSignal>(exec, db, comp.id);
   if (await applyCompSignals(ctx, exec, requestName, comp.id, leftBehind)) {
     return "settled";
   }
@@ -341,8 +339,7 @@ export async function applyStrandedCompSignals<TRaw>(
         exists(
           selectFrom("request_inbox")
             .select("seq")
-            .where("request_inbox.target", "=", "comp")
-            .whereRef("request_inbox.target_id", "=", "requests_live.id"),
+            .whereRef("request_inbox.request_id", "=", "requests_live.id"),
         ),
       )
       .limit(limit)
@@ -356,7 +353,7 @@ export async function applyStrandedCompSignals<TRaw>(
       exec,
       requestName,
       id,
-      await takeSignals<CompSignal>(exec, db, "comp", id),
+      await takeSignals<CompSignal>(exec, db, id),
     );
   }
 }

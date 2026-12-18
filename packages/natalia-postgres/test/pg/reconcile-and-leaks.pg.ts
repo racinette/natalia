@@ -206,8 +206,8 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
       const [reqHandle] = await engine.requests["rec-slow-req"].find();
       assert.ok(reqHandle);
       await adminPool.query(
-        `INSERT INTO "${schemaName}"."${NATALIA_TABLES.request_inbox}" (definition_name, target, target_id, kind, payload)
-         VALUES ('rec-slow-req', 'request', $1, 'cancel', '{"kind":"cancel","reason":"workflow_ended"}'::jsonb)`,
+        `INSERT INTO "${schemaName}"."${NATALIA_TABLES.request_inbox}" (request_id, kind, payload)
+         VALUES ($1, 'cancel', '{"kind":"cancel","reason":"workflow_ended"}'::jsonb)`,
         [reqHandle.id],
       );
 

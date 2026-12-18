@@ -92,10 +92,7 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
         compChildWorkflows[childSlot] = buildAttachedChildNamespace(
           ctx,
           wfDefForSub,
-          {
-            compId,
-            parentIsComp: true,
-          },
+          { workflowId: compId },
           childMeta,
           rawChild,
           mode,

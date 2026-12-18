@@ -157,7 +157,7 @@ function scheduleRows<TRaw>(
       "last_tick_at",
       "next_tick_at",
       "created_at",
-      eb.ref("deleted_at").$castTo<Date | null>().as("deleted_at"),
+      eb.ref("finished_at").$castTo<Date | null>().as("deleted_at"),
     ])
     .where("definition_name", "=", scheduleName);
 
@@ -501,7 +501,6 @@ export async function deleteSchedule<TRaw>(
         "last_tick_at",
         "next_tick_at",
         "created_at",
-        "deleted_at",
       ])
       .expression((eb) =>
         eb
@@ -520,7 +519,6 @@ export async function deleteSchedule<TRaw>(
             "last_tick_at",
             eb.lit(null).as("next_tick_at"),
             "created_at",
-            now.as("deleted_at"),
           ]),
       )
       .returning("id"),

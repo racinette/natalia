@@ -4,7 +4,7 @@ import {
   type ClaimedRequestCompTask,
   type StorageBackend,
 } from "natalia/driver";
-import { attemptEndingColumns } from "./attempts";
+import { requestAttemptEndingColumns } from "./attempts";
 import { decodeJsonbValue, toDate } from "./codec";
 import type { BackendContext } from "./context";
 import type { PostgresEventHub } from "./event-hub";
@@ -92,7 +92,7 @@ export function requestCompensationMethods<TRaw>(
             .where((eb) =>
               eb.or([
                 eb("id", "=", input.compId),
-                eb("request_id", "=", input.requestId),
+                eb("forward_request_id", "=", input.requestId),
               ]),
             )
             .orderBy("finished_at", "desc")
@@ -107,9 +107,9 @@ export function requestCompensationMethods<TRaw>(
               "id",
               "kind",
               "definition_name",
-              "request_id",
+              "forward_request_id",
               "workflow_id",
-              "workflow_definition",
+              "workflow_definition_name",
               "status",
               "payload",
               "forward_info",
@@ -124,7 +124,9 @@ export function requestCompensationMethods<TRaw>(
                   eb
                     .cast<string>(eb.val(input.requestName), "text")
                     .as("definition_name"),
-                  eb.cast<string>(eb.val(input.requestId), "text").as("request_id"),
+                  eb
+                    .cast<string>(eb.val(input.requestId), "text")
+                    .as("forward_request_id"),
                   eb
                     .cast<string | null>(eb.val(input.workflowId), "text")
                     .as("workflow_id"),
@@ -133,7 +135,7 @@ export function requestCompensationMethods<TRaw>(
                       eb.val(input.workflowDefinitionName),
                       "text",
                     )
-                    .as("workflow_definition"),
+                    .as("workflow_definition_name"),
                   eb.cast<string>(eb.val("pending"), "text").as("status"),
                   jsonb(input.payload).as("payload"),
                   jsonb(input.forwardInfo).as("forward_info"),
@@ -154,7 +156,7 @@ export function requestCompensationMethods<TRaw>(
             .selectFrom("requests_live")
             .select(COMP_STATE_COLUMNS)
             .where("kind", "=", "compensation")
-            .where("request_id", "=", input.requestId)
+            .where("forward_request_id", "=", input.requestId)
             .where((eb) =>
               eb.not(
                 eb.exists(
@@ -196,7 +198,7 @@ export function requestCompensationMethods<TRaw>(
                   .selectFrom("requests_archive")
                   .select(COMP_STATE_COLUMNS)
                   .where("kind", "=", "compensation")
-                  .where("request_id", "=", input.requestId)
+                  .where("forward_request_id", "=", input.requestId)
                   .orderBy("finished_at", "desc")
                   .limit(1),
               )
@@ -204,7 +206,7 @@ export function requestCompensationMethods<TRaw>(
                 qb
                   .deleteFrom("requests_live")
                   .where("kind", "=", "compensation")
-                  .where("request_id", "=", input.requestId)
+                  .where("forward_request_id", "=", input.requestId)
                   .where((eb) =>
                     eb.exists(
                       eb.selectFrom("settled").select(eb.lit(1).as("one")),
@@ -216,7 +218,7 @@ export function requestCompensationMethods<TRaw>(
               .leftJoin("settled as s", (join) => join.onTrue())
               .select([
                 "s.id",
-                "s.request_id",
+                "s.forward_request_id",
                 "s.status",
                 "s.result",
                 "s.result_is_null",
@@ -230,7 +232,7 @@ export function requestCompensationMethods<TRaw>(
           if (settled?.id) {
             return mapRequestCompStateSnapshot({
               id: settled.id,
-              request_id: settled.request_id,
+              forward_request_id: settled.forward_request_id,
               status: settled.status!,
               result: settled.result,
               result_is_null: Boolean(settled.result_is_null),
@@ -248,7 +250,7 @@ export function requestCompensationMethods<TRaw>(
                 .selectFrom("requests_live")
                 .select(COMP_STATE_COLUMNS)
                 .where("kind", "=", "compensation")
-                .where("request_id", "=", input.requestId)
+                .where("forward_request_id", "=", input.requestId)
                 .limit(1),
             )
             .with("arch_row", (qb) =>
@@ -256,7 +258,7 @@ export function requestCompensationMethods<TRaw>(
                 .selectFrom("requests_archive")
                 .select(COMP_STATE_COLUMNS)
                 .where("kind", "=", "compensation")
-                .where("request_id", "=", input.requestId)
+                .where("forward_request_id", "=", input.requestId)
                 .where((eb) =>
                   eb.not(
                     eb.exists(
@@ -362,9 +364,9 @@ export function requestCompensationMethods<TRaw>(
         .whereRef("c.id", "=", "candidates.id")
         .returning((eb) => [
           "c.id",
-          "c.request_id",
+          "c.forward_request_id",
           "c.workflow_id",
-          "c.workflow_definition",
+          "c.workflow_definition_name",
           "c.attempt_count",
           "c.payload",
           eb("c.payload", "is", null).as("payload_is_null"),
@@ -387,12 +389,12 @@ export function requestCompensationMethods<TRaw>(
             db
               .updateTable("request_attempts_live")
               .set(
-                attemptEndingColumns({
+                requestAttemptEndingColumns({
                   status: "interrupted",
                   interruption: "worker_lost",
                 }),
               )
-              .where("target_id", "in", retriedIds)
+              .where("request_id", "in", retriedIds)
               .where("status", "=", "running"),
           );
         }
@@ -422,9 +424,7 @@ export function requestCompensationMethods<TRaw>(
           tx,
           db.insertInto("request_attempts_live").values(
             started.map((row) => ({
-              target_id: row.id,
-              request_id: row.request_id ?? "",
-              kind: "compensation" as const,
+              request_id: row.id,
               attempt_number: Number(row.attempt_count),
               manual: false,
               started_at: now,
@@ -436,10 +436,10 @@ export function requestCompensationMethods<TRaw>(
           const createdAt = toDate(row.created_at);
           return {
             id: row.id,
-            requestId: row.request_id ?? "",
+            requestId: row.forward_request_id ?? "",
             requestName,
             workflowId: row.workflow_id ?? null,
-            workflowDefinitionName: row.workflow_definition ?? null,
+            workflowDefinitionName: row.workflow_definition_name ?? null,
             attemptNumber: Number(row.attempt_count),
             payload: decodeJsonbValue(row.payload, Boolean(row.payload_is_null)),
             forwardInfo: row.forward_info as ClaimedRequestCompTask["forwardInfo"],
@@ -465,7 +465,7 @@ export function requestCompensationMethods<TRaw>(
           tx,
           db
             .selectFrom("requests_live")
-            .select(["id", "workflow_id", "workflow_definition"])
+            .select(["id", "workflow_id", "workflow_definition_name"])
             .where("id", "=", compId)
             .where("kind", "=", "compensation")
             .where("status", "=", "running")
@@ -475,7 +475,7 @@ export function requestCompensationMethods<TRaw>(
         const held = locked.rows[0];
         if (!held) return false;
 
-        const wfDef = held.workflow_definition;
+        const wfDef = held.workflow_definition_name;
         const wfId = held.workflow_id;
         const finishedAt = now;
 
@@ -483,8 +483,7 @@ export function requestCompensationMethods<TRaw>(
           .with("taken_inbox", (qb) =>
             qb
               .deleteFrom("request_inbox")
-              .where("target", "=", "comp")
-              .where("target_id", "=", compId)
+              .where("request_id", "=", compId)
               .returning(["seq", "payload"]),
           )
           .with("inbox_list", (qb) =>
@@ -524,9 +523,9 @@ export function requestCompensationMethods<TRaw>(
                     "id",
                     "kind",
                     "definition_name",
-                    "request_id",
+                    "forward_request_id",
                     "workflow_id",
-                    "workflow_definition",
+                    "workflow_definition_name",
                     text("completed").as("status"),
                     "priority",
                     "attempt_count",
@@ -549,7 +548,7 @@ export function requestCompensationMethods<TRaw>(
           .with("moved_attempts", (qb) =>
             qb
               .deleteFrom("request_attempts_live")
-              .where("target_id", "in", (eb) =>
+              .where("request_id", "in", (eb) =>
                 eb.selectFrom("archived_comp").select("id"),
               )
               .returningAll(),
@@ -561,9 +560,7 @@ export function requestCompensationMethods<TRaw>(
               .expression((eb) =>
                 eb.selectFrom("moved_attempts").select([
                   finishedAt.as("finished_at"),
-                  "target_id",
                   "request_id",
-                  "kind",
                   "manual",
                   "attempt_number",
                   sql<string>`case when status = 'running' then 'succeeded' else status end`.as(
@@ -573,10 +570,10 @@ export function requestCompensationMethods<TRaw>(
                   sql<Date | null>`case when status = 'running' then ${finishedAt} else ended_at end`.as(
                     "ended_at",
                   ),
-                  "code",
-                  "message",
+                  "error_code",
+                  "error_message",
                   "error_type",
-                  "details",
+                  "error_details",
                   sql<string | null>`case when status = 'running' then null else interruption end`.as(
                     "interruption",
                   ),
@@ -682,14 +679,14 @@ export function requestCompensationMethods<TRaw>(
 
       const endAttempt = db
         .updateTable("request_attempts_live")
-        .set({ ...attemptEndingColumns(input.ending), manual })
-        .where("target_id", "=", input.compId)
+        .set({ ...requestAttemptEndingColumns(input.ending), manual })
+        .where("request_id", "=", input.compId)
         .where("attempt_number", "=", input.attemptNumber)
         .where("status", "=", "running");
 
       return ctx.transport.transaction(async (_raw, tx) => {
         if (!(await lockHeldComp(tx, db, input.compId, input.attemptNumber))) return false;
-        const left = await takeSignals<CompSignal>(tx, db, "comp", input.compId);
+        const left = await takeSignals<CompSignal>(tx, db, input.compId);
         if (left.length > 0) {
           await applyCompSignals(ctx, tx, input.requestName, input.compId, left);
           return false;
@@ -708,7 +705,7 @@ export function requestCompensationMethods<TRaw>(
       const db = nataliaDb(ctx);
       return ctx.transport.transaction(async (_raw, tx) => {
         if (!(await lockHeldComp(tx, db, compId, attemptNumber))) return false;
-        const left = await takeSignals<CompSignal>(tx, db, "comp", compId);
+        const left = await takeSignals<CompSignal>(tx, db, compId);
         if (left.length === 0) return true;
         await applyCompSignals(ctx, tx, requestName, compId, left);
         return false;

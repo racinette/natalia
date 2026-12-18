@@ -104,7 +104,6 @@ CREATE TABLE IF NOT EXISTS ${wfLive} (
   root_id             TEXT NOT NULL REFERENCES ${wfLive}(id),
   root_definition_name TEXT NOT NULL,
   parent_id           TEXT REFERENCES ${wfLive}(id),
-  parent_is_comp      BOOLEAN NOT NULL DEFAULT FALSE,
   child_slot          TEXT,
   idempotency_key     TEXT,
   status              TEXT NOT NULL,
@@ -149,7 +148,6 @@ CREATE TABLE IF NOT EXISTS ${wfArchive} (
   root_id             TEXT NOT NULL,
   root_definition_name TEXT NOT NULL,
   parent_id           TEXT,
-  parent_is_comp      BOOLEAN NOT NULL DEFAULT FALSE,
   child_slot          TEXT,
   idempotency_key     TEXT,
   status              TEXT NOT NULL,
@@ -196,11 +194,11 @@ CREATE TABLE IF NOT EXISTS ${evLive} (
   kind         TEXT NOT NULL,
   slot         TEXT,
   payload      JSONB,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (workflow_id, seq)
 );
-CREATE INDEX IF NOT EXISTS workflow_events_live_wf_seq_idx ON ${evLive} (workflow_id, seq);
 CREATE INDEX IF NOT EXISTS workflow_events_live_stream_idx ON ${evLive} (workflow_id, slot, ((payload->>'offset')::int)) WHERE kind = 'stream_written';
-CREATE INDEX IF NOT EXISTS workflow_events_live_ext_link_idx ON ${evLive} (workflow_id, (payload->>'slot')) WHERE kind = 'outbound_command' AND (payload->>'cmdKind') = 'start_external';
+CREATE INDEX IF NOT EXISTS workflow_events_live_ext_link_idx ON ${evLive} (workflow_id, slot) WHERE kind = 'outbound_command' AND (payload->>'cmdKind') = 'start_external';
 
 CREATE TABLE IF NOT EXISTS ${evArchive} (
   finished_at  TIMESTAMPTZ NOT NULL,
@@ -213,7 +211,7 @@ CREATE TABLE IF NOT EXISTS ${evArchive} (
 );
 CREATE INDEX IF NOT EXISTS workflow_events_archive_wf_seq_idx ON ${evArchive} (workflow_id, seq);
 CREATE INDEX IF NOT EXISTS workflow_events_archive_stream_idx ON ${evArchive} (workflow_id, slot, ((payload->>'offset')::int)) WHERE kind = 'stream_written';
-CREATE INDEX IF NOT EXISTS workflow_events_archive_ext_link_idx ON ${evArchive} (workflow_id, (payload->>'slot')) WHERE kind = 'outbound_command' AND (payload->>'cmdKind') = 'start_external';
+CREATE INDEX IF NOT EXISTS workflow_events_archive_ext_link_idx ON ${evArchive} (workflow_id, slot) WHERE kind = 'outbound_command' AND (payload->>'cmdKind') = 'start_external';
 CREATE INDEX IF NOT EXISTS workflow_events_archive_finished_idx ON ${evArchive} (finished_at);
 
 CREATE TABLE IF NOT EXISTS ${haltsLive} (
@@ -226,9 +224,9 @@ CREATE TABLE IF NOT EXISTS ${haltsLive} (
   error_stacktrace  TEXT,
   error_details     JSONB,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (workflow_id, id)
 );
-CREATE INDEX IF NOT EXISTS workflow_halts_live_wf_idx ON ${haltsLive} (workflow_id, id);
 
 CREATE TABLE IF NOT EXISTS ${haltsArchive} (
   finished_at       TIMESTAMPTZ NOT NULL,
@@ -252,10 +250,9 @@ CREATE TABLE IF NOT EXISTS ${chLive} (
   target_id    TEXT NOT NULL,
   channel      TEXT NOT NULL,
   payload      JSONB,
-  consumed     BOOLEAN NOT NULL DEFAULT FALSE,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS workflow_channels_live_target_idx ON ${chLive} (target_id, channel, seq) WHERE NOT consumed;
+CREATE INDEX IF NOT EXISTS workflow_channels_live_target_idx ON ${chLive} (target_id, channel, seq);
 CREATE INDEX IF NOT EXISTS workflow_channels_live_root_idx ON ${chLive} (root_id);
 
 CREATE TABLE IF NOT EXISTS ${inbox} (
@@ -278,116 +275,107 @@ function buildRequestsDdl(schemaName: string): string {
 
   return `
 CREATE TABLE IF NOT EXISTS ${reqLive} (
-  id                    TEXT PRIMARY KEY,
-  kind                  TEXT NOT NULL,
-  definition_name       TEXT NOT NULL,
-  request_id            TEXT,
-  workflow_id           TEXT,
-  workflow_definition   TEXT,
-  status                TEXT NOT NULL,
-  priority              INT NOT NULL DEFAULT 0,
-  attempt_count         INT NOT NULL DEFAULT 0,
-  lease_owner           TEXT,
-  eligible_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  payload               JSONB,
-  forward_info          JSONB,
-  response              JSONB,
-  response_defined      BOOLEAN NOT NULL DEFAULT FALSE,
-  cancelled_reason      TEXT,
-  created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  claimed_at            TIMESTAMPTZ,
-  resolved_at           TIMESTAMPTZ,
-  manual_at             TIMESTAMPTZ,
-  cancelled_at          TIMESTAMPTZ,
-  deadline_at           TIMESTAMPTZ,
-  escalation            JSONB
+  id                        TEXT PRIMARY KEY,
+  kind                      TEXT NOT NULL,
+  definition_name           TEXT NOT NULL,
+  forward_request_id        TEXT,
+  workflow_id               TEXT,
+  workflow_definition_name  TEXT,
+  status                    TEXT NOT NULL,
+  priority                  INT NOT NULL DEFAULT 0,
+  attempt_count             INT NOT NULL DEFAULT 0,
+  lease_owner               TEXT,
+  eligible_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  payload                   JSONB,
+  forward_info              JSONB,
+  response                  JSONB,
+  response_defined          BOOLEAN NOT NULL DEFAULT FALSE,
+  cancelled_reason          TEXT,
+  created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  claimed_at                TIMESTAMPTZ,
+  resolved_at               TIMESTAMPTZ,
+  manual_at                 TIMESTAMPTZ,
+  cancelled_at              TIMESTAMPTZ,
+  deadline_at               TIMESTAMPTZ,
+  escalation                JSONB
 ) WITH (fillfactor = 70);
-CREATE UNIQUE INDEX IF NOT EXISTS requests_live_comp_req_uidx ON ${reqLive} (request_id) WHERE kind = 'compensation';
+CREATE UNIQUE INDEX IF NOT EXISTS requests_live_comp_req_uidx ON ${reqLive} (forward_request_id) WHERE kind = 'compensation';
 CREATE INDEX IF NOT EXISTS requests_live_wf_idx ON ${reqLive} (workflow_id) WHERE workflow_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS requests_live_order_idx ON ${reqLive} (kind, definition_name, priority DESC, created_at ASC, id ASC);
 CREATE INDEX IF NOT EXISTS requests_live_deadline_idx ON ${reqLive} (deadline_at) WHERE deadline_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ${reqArchive} (
-  finished_at           TIMESTAMPTZ NOT NULL,
-  id                    TEXT NOT NULL,
-  kind                  TEXT NOT NULL,
-  definition_name       TEXT NOT NULL,
-  request_id            TEXT,
-  workflow_id           TEXT,
-  workflow_definition   TEXT,
-  status                TEXT NOT NULL,
-  priority              INT NOT NULL DEFAULT 0,
-  attempt_count         INT NOT NULL DEFAULT 0,
-  payload               JSONB,
-  forward_info          JSONB,
-  response              JSONB,
-  response_defined      BOOLEAN NOT NULL DEFAULT FALSE,
-  cancelled_reason      TEXT,
-  created_at            TIMESTAMPTZ NOT NULL,
-  claimed_at            TIMESTAMPTZ,
-  resolved_at           TIMESTAMPTZ,
-  manual_at             TIMESTAMPTZ,
-  cancelled_at          TIMESTAMPTZ,
-  deadline_at           TIMESTAMPTZ,
-  escalation            JSONB
+  finished_at               TIMESTAMPTZ NOT NULL,
+  id                        TEXT NOT NULL,
+  kind                      TEXT NOT NULL,
+  definition_name           TEXT NOT NULL,
+  forward_request_id        TEXT,
+  workflow_id               TEXT,
+  workflow_definition_name  TEXT,
+  status                    TEXT NOT NULL,
+  priority                  INT NOT NULL DEFAULT 0,
+  attempt_count             INT NOT NULL DEFAULT 0,
+  payload                   JSONB,
+  forward_info              JSONB,
+  response                  JSONB,
+  response_defined          BOOLEAN NOT NULL DEFAULT FALSE,
+  cancelled_reason          TEXT,
+  created_at                TIMESTAMPTZ NOT NULL,
+  claimed_at                TIMESTAMPTZ,
+  resolved_at               TIMESTAMPTZ,
+  manual_at                 TIMESTAMPTZ,
+  cancelled_at              TIMESTAMPTZ,
+  deadline_at               TIMESTAMPTZ,
+  escalation                JSONB
 );
 CREATE INDEX IF NOT EXISTS requests_archive_finished_idx ON ${reqArchive} (finished_at);
 CREATE INDEX IF NOT EXISTS requests_archive_id_idx ON ${reqArchive} (id);
-CREATE INDEX IF NOT EXISTS requests_archive_req_idx ON ${reqArchive} (request_id) WHERE request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS requests_archive_req_idx ON ${reqArchive} (forward_request_id) WHERE forward_request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS requests_archive_wf_idx ON ${reqArchive} (workflow_id) WHERE workflow_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS requests_archive_order_idx ON ${reqArchive} (kind, definition_name, priority DESC, created_at ASC, id ASC);
 CREATE INDEX IF NOT EXISTS requests_archive_status_idx ON ${reqArchive} (kind, definition_name, status, priority DESC, created_at ASC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${attLive} (
-  target_id       TEXT NOT NULL REFERENCES ${reqLive}(id),
-  request_id      TEXT NOT NULL,
-  kind            TEXT NOT NULL,
+  request_id      TEXT NOT NULL REFERENCES ${reqLive}(id),
   attempt_number  INT NOT NULL,
   manual          BOOLEAN NOT NULL DEFAULT FALSE,
-  code            TEXT,
-  message         TEXT,
+  error_code      TEXT,
+  error_message   TEXT,
   error_type      TEXT,
-  details         JSONB,
+  error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   status          TEXT NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
   interruption    TEXT,
-  cancel_reason   TEXT
+  cancel_reason   TEXT,
+  PRIMARY KEY (request_id, attempt_number)
 );
-CREATE INDEX IF NOT EXISTS request_attempts_live_target_idx ON ${attLive} (target_id, attempt_number);
-CREATE INDEX IF NOT EXISTS request_attempts_live_req_kind_idx ON ${attLive} (request_id, kind, attempt_number);
 
 CREATE TABLE IF NOT EXISTS ${attArchive} (
   finished_at     TIMESTAMPTZ NOT NULL,
-  target_id       TEXT NOT NULL,
   request_id      TEXT NOT NULL,
-  kind            TEXT NOT NULL,
   attempt_number  INT NOT NULL,
   manual          BOOLEAN NOT NULL DEFAULT FALSE,
-  code            TEXT,
-  message         TEXT,
+  error_code      TEXT,
+  error_message   TEXT,
   error_type      TEXT,
-  details         JSONB,
+  error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL,
   status          TEXT NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
   interruption    TEXT,
   cancel_reason   TEXT
 );
-CREATE INDEX IF NOT EXISTS request_attempts_archive_target_idx ON ${attArchive} (target_id, attempt_number);
-CREATE INDEX IF NOT EXISTS request_attempts_archive_req_kind_idx ON ${attArchive} (request_id, kind, attempt_number);
+CREATE INDEX IF NOT EXISTS request_attempts_archive_req_idx ON ${attArchive} (request_id, attempt_number);
 CREATE INDEX IF NOT EXISTS request_attempts_archive_finished_idx ON ${attArchive} (finished_at);
 
 CREATE TABLE IF NOT EXISTS ${inbox} (
-  seq              BIGSERIAL PRIMARY KEY,
-  definition_name  TEXT NOT NULL,
-  target           TEXT NOT NULL,
-  target_id        TEXT NOT NULL REFERENCES ${reqLive}(id) ON DELETE CASCADE,
-  kind             TEXT NOT NULL,
-  payload          JSONB NOT NULL
+  seq         BIGSERIAL PRIMARY KEY,
+  request_id  TEXT NOT NULL REFERENCES ${reqLive}(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL,
+  payload     JSONB NOT NULL
 );
-CREATE INDEX IF NOT EXISTS request_inbox_target_idx ON ${inbox} (target, target_id, seq);
-CREATE INDEX IF NOT EXISTS request_inbox_def_target_idx ON ${inbox} (definition_name, target, target_id);
+CREATE INDEX IF NOT EXISTS request_inbox_req_idx ON ${inbox} (request_id, seq);
 `;
 }
 
@@ -446,17 +434,16 @@ CREATE TABLE IF NOT EXISTS ${attLive} (
   queue_name      TEXT NOT NULL,
   attempt_number  INT NOT NULL,
   dead_letter     BOOLEAN NOT NULL DEFAULT FALSE,
-  code            TEXT,
-  message         TEXT,
+  error_code      TEXT,
+  error_message   TEXT,
   error_type      TEXT,
-  details         JSONB,
+  error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   status          TEXT NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
   interruption    TEXT,
-  cancel_reason   TEXT
+  PRIMARY KEY (message_id, attempt_number)
 );
-CREATE INDEX IF NOT EXISTS queue_attempts_live_msg_idx ON ${attLive} (message_id, attempt_number);
 
 CREATE TABLE IF NOT EXISTS ${attArchive} (
   finished_at     TIMESTAMPTZ NOT NULL,
@@ -464,15 +451,14 @@ CREATE TABLE IF NOT EXISTS ${attArchive} (
   queue_name      TEXT NOT NULL,
   attempt_number  INT NOT NULL,
   dead_letter     BOOLEAN NOT NULL DEFAULT FALSE,
-  code            TEXT,
-  message         TEXT,
+  error_code      TEXT,
+  error_message   TEXT,
   error_type      TEXT,
-  details         JSONB,
+  error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL,
   status          TEXT NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
-  interruption    TEXT,
-  cancel_reason   TEXT
+  interruption    TEXT
 );
 CREATE INDEX IF NOT EXISTS queue_attempts_archive_msg_idx ON ${attArchive} (message_id, attempt_number);
 CREATE INDEX IF NOT EXISTS queue_attempts_archive_finished_idx ON ${attArchive} (finished_at);
@@ -545,6 +531,7 @@ CREATE TABLE IF NOT EXISTS ${attempts} (
   FOREIGN KEY (topic_name, consumer_name) REFERENCES ${consumers}(topic_name, name) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS topic_attempts_consumer_idx ON ${attempts} (topic_name, consumer_name, attempt_number);
+CREATE INDEX IF NOT EXISTS topic_attempts_ended_idx ON ${attempts} (ended_at) WHERE ended_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ${inbox} (
   seq            BIGSERIAL PRIMARY KEY,
@@ -595,8 +582,7 @@ CREATE TABLE IF NOT EXISTS ${archive} (
   tick_index       INT NOT NULL DEFAULT 0,
   last_tick_at     TIMESTAMPTZ,
   next_tick_at     TIMESTAMPTZ,
-  created_at       TIMESTAMPTZ NOT NULL,
-  deleted_at       TIMESTAMPTZ NOT NULL
+  created_at       TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS schedules_archive_def_idem_idx ON ${archive} (definition_name, idempotency_key, finished_at DESC);
 CREATE INDEX IF NOT EXISTS schedules_archive_finished_idx ON ${archive} (finished_at);

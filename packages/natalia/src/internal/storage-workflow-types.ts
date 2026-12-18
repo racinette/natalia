@@ -337,7 +337,6 @@ export type PrimitivePlaneTarget =
       readonly parentDefinitionName: string;
       readonly parentId?: string;
       readonly parentIdempotencyKey?: string;
-      readonly parentIsComp: boolean;
       readonly childSlot: string;
       readonly childId: string;
     }
@@ -537,7 +536,6 @@ export interface ChildWorkflowUpsertInput {
   readonly rootExpectedLeaseEpoch: number;
   readonly childId: string;
   readonly parentId: string;
-  readonly parentIsComp: boolean;
   readonly childSlot: string;
   readonly childDefinitionName: string;
   readonly args: unknown;

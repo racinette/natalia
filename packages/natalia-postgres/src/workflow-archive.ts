@@ -26,7 +26,6 @@ const WORKFLOW_ARCHIVE_COLUMNS = [
   "root_id",
   "root_definition_name",
   "parent_id",
-  "parent_is_comp",
   "child_slot",
   "idempotency_key",
   "status",
@@ -119,7 +118,6 @@ export async function finalizeAndArchiveWorkflow<TRaw>(
               "root_id",
               "root_definition_name",
               "parent_id",
-              "parent_is_comp",
               "child_slot",
               "idempotency_key",
               eb
@@ -460,7 +458,6 @@ export async function archiveTreesAsTerminated<TRaw>(
                 "root_id",
                 "root_definition_name",
                 "parent_id",
-                "parent_is_comp",
                 "child_slot",
                 "idempotency_key",
                 eb

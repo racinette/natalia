@@ -33,7 +33,7 @@ export interface CompensationLookup {
 export function compLookupKey(lookup: CompensationLookup) {
   return lookup.compId
     ? (["id", lookup.compId] as const)
-    : (["request_id", lookup.requestId ?? ""] as const);
+    : (["forward_request_id", lookup.requestId ?? ""] as const);
 }
 
 /**
@@ -148,7 +148,7 @@ export async function queueSignal<TRaw>(
   exec: SqlExecutor,
   requestName: string,
   target: InboxTarget,
-  targetId: string,
+  requestId: string,
   signal: RequestSignal | CompSignal,
 ): Promise<void> {
   const db = nataliaDb(ctx);
@@ -156,13 +156,11 @@ export async function queueSignal<TRaw>(
     exec,
     db
       .insertInto("request_inbox")
-      .columns(["definition_name", "target", "target_id", "kind", "payload"])
+      .columns(["request_id", "kind", "payload"])
       .expression(
         db
           .selectNoFrom((eb) => [
-            eb.val(requestName).as("definition_name"),
-            eb.val(target).as("target"),
-            eb.val(targetId).as("target_id"),
+            eb.val(requestId).as("request_id"),
             eb.val(signal.kind).as("kind"),
             jsonb(signal).as("payload"),
           ])
@@ -171,8 +169,7 @@ export async function queueSignal<TRaw>(
               exists(
                 selectFrom("request_inbox")
                   .select("seq")
-                  .where("target", "=", target)
-                  .where("target_id", "=", targetId)
+                  .where("request_id", "=", requestId)
                   .where("kind", "=", signal.kind),
               ),
             ),
@@ -182,23 +179,21 @@ export async function queueSignal<TRaw>(
   await notify(
     exec,
     ctx.channels.request(target === "request" ? "ntra" : "ntrca", requestName),
-    targetId,
+    requestId,
   );
 }
 
-/** Empty the inbox of `targetId`, returning its signals in arrival order. */
+/** Empty the inbox of `requestId`, returning its signals in arrival order. */
 export async function takeSignals<TSignal extends RequestSignal | CompSignal>(
   exec: SqlExecutor,
   db: NataliaDb,
-  target: InboxTarget,
-  targetId: string,
+  requestId: string,
 ): Promise<TSignal[]> {
   const taken = await run(
     exec,
     db
       .deleteFrom("request_inbox")
-      .where("target", "=", target)
-      .where("target_id", "=", targetId)
+      .where("request_id", "=", requestId)
       .returning(["seq", "payload"]),
   );
   return [...taken.rows]

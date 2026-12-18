@@ -9,9 +9,9 @@ import type { StorageBackend } from "natalia/driver";
 import {
   ATTEMPT_ERROR_JSONB,
   ATTEMPT_QUERY_COLUMNS,
-  ATTEMPT_ROW_COLUMNS,
-  attemptEndingColumns,
+  QUEUE_ATTEMPT_ROW_COLUMNS,
   attemptRowBase,
+  queueAttemptEndingColumns,
 } from "./attempts";
 import {
   decodeJsonbValue,
@@ -101,7 +101,7 @@ function mapDeadLetterRow(
 const QUEUE_ATTEMPT_ROW = [
   "message_id",
   "dead_letter",
-  ...ATTEMPT_ROW_COLUMNS,
+  ...QUEUE_ATTEMPT_ROW_COLUMNS,
 ] as const;
 
 /** Every recorded attempt of a queue, for pending and finished messages alike. */
@@ -110,7 +110,7 @@ function queueAttemptRows(db: NataliaDb, queueName: string) {
     .selectFrom("queue_attempts_live")
     .select(QUEUE_ATTEMPT_ROW)
     .select((eb) => [
-      eb("details", "is", null).as("details_is_null"),
+      eb("error_details", "is", null).as("error_details_is_null"),
       ATTEMPT_ERROR_JSONB.as("error"),
     ])
     .where("queue_name", "=", queueName)
@@ -119,7 +119,7 @@ function queueAttemptRows(db: NataliaDb, queueName: string) {
         .selectFrom("queue_attempts_archive")
         .select(QUEUE_ATTEMPT_ROW)
         .select((eb) => [
-          eb("details", "is", null).as("details_is_null"),
+          eb("error_details", "is", null).as("error_details_is_null"),
           ATTEMPT_ERROR_JSONB.as("error"),
         ])
         .where("queue_name", "=", queueName),
@@ -323,7 +323,7 @@ export function queueMethods<TRaw>(
             db
               .updateTable("queue_attempts_live")
               .set(
-                attemptEndingColumns({
+                queueAttemptEndingColumns({
                   status: "interrupted",
                   interruption: "worker_lost",
                 }),
@@ -437,7 +437,7 @@ export function queueMethods<TRaw>(
               "message_id",
               "queue_name",
               "dead_letter",
-              ...ATTEMPT_ROW_COLUMNS,
+              ...QUEUE_ATTEMPT_ROW_COLUMNS,
             ])
             .expression((eb) =>
               eb.selectFrom("moved_attempts").select([
@@ -453,15 +453,12 @@ export function queueMethods<TRaw>(
                 sql<Date | null>`case when attempt_number = ${attemptNumber} and status = 'running' then ${finishedAt} else ended_at end`.as(
                   "ended_at",
                 ),
-                "code",
-                "message",
+                "error_code",
+                "error_message",
                 "error_type",
-                "details",
+                "error_details",
                 sql<string | null>`case when attempt_number = ${attemptNumber} and status = 'running' then null else interruption end`.as(
                   "interruption",
-                ),
-                sql<string | null>`case when attempt_number = ${attemptNumber} and status = 'running' then null else cancel_reason end`.as(
-                  "cancel_reason",
                 ),
               ]),
             ),
@@ -490,7 +487,7 @@ export function queueMethods<TRaw>(
 
       const endAttempt = db
         .updateTable("queue_attempts_live")
-        .set({ ...attemptEndingColumns(input.ending), dead_letter: deadLetter })
+        .set({ ...queueAttemptEndingColumns(input.ending), dead_letter: deadLetter })
         .where("message_id", "=", input.messageId)
         .where("queue_name", "=", input.queueName)
         .where("attempt_number", "=", input.attemptNumber)

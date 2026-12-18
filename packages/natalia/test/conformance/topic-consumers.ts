@@ -654,5 +654,39 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.equal((await consumer.fetchRow())?.status, "active");
       });
     }, { retention: { topics: 0.05 } });
+
+    scenario("sweeps expired settled consumer attempts while preserving a halted consumer's current attempt", async (driver) => {
+      await withEngine(driver, async (engine) => {
+        const done: number[] = [];
+        engine.topics[SHORT_LIVED].registerConsumer(
+          "swept",
+          async (ctx) => {
+            if (ctx.record.seq === 2) {
+              throw new Error("halt on second");
+            }
+            done.push(ctx.record.seq);
+          },
+          { retryPolicy: { maxAttempts: 1 } },
+        );
+        await publish(engine, "att-sweep", [1, 2], "shortLived");
+        const consumer = engine.topics[SHORT_LIVED].consumers.get("swept");
+        await statusIs(consumer, "halted");
+        assert.deepEqual(done, [1]);
+        assert.equal(await consumer.attempts.count(), 2);
+
+        await pause(120);
+        await engine.runGarbageCollection();
+
+        // The old succeeded attempt for seq=1 is swept, while the halted
+        // consumer's current failed attempt for seq=2 is retained.
+        const remaining = await consumer.attempts.find({
+          fields: { status: true },
+        });
+        assert.deepEqual(
+          remaining.map((a) => a.row),
+          [{ status: "failed" }],
+        );
+      });
+    }, { retention: { topics: 0.05 } });
   });
 }

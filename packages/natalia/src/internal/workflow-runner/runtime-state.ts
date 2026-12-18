@@ -230,18 +230,21 @@ export function createInstanceRuntime<TRaw>(
       const persisted = indexed.outboundCmdCountByScope.get(scopePrefix) ?? 0;
       if (nextIndex <= persisted) return;
       runtime.isLive = true;
-      runtime.bufferEvent("outbound_command", scopePrefix, {
-        scopePrefix,
-        cmdIndex: nextIndex,
-        cmdKind: cmd.kind,
-        ...(cmd.kind === "start_external"
-          ? {
-              slot: cmd.slot,
-              targetDefinitionName: cmd.targetDefinitionName,
-              targetIdempotencyKey: cmd.idempotencyKey,
-            }
-          : {}),
-      });
+      runtime.bufferEvent(
+        "outbound_command",
+        cmd.kind === "start_external" ? cmd.slot : null,
+        {
+          scopePrefix,
+          cmdIndex: nextIndex,
+          cmdKind: cmd.kind,
+          ...(cmd.kind === "start_external"
+            ? {
+                targetDefinitionName: cmd.targetDefinitionName,
+                targetIdempotencyKey: cmd.idempotencyKey,
+              }
+            : {}),
+        },
+      );
       pendingOutboundCommands.push(cmd);
     },
 

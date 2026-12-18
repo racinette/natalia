@@ -66,17 +66,11 @@ export function createWorkflowQueryOps(
   function childRows(
     parentDefinitionName: string,
     parentId: string,
-    parentIsComp: boolean,
     childSlot: string,
   ): WorkflowRow[] {
     const t = tables(parentDefinitionName);
     return [...t.childrenLive.values(), ...t.childrenArchive.values()]
-      .filter(
-        (c) =>
-          c.parentId === parentId &&
-          c.parentIsComp === parentIsComp &&
-          c.childSlot === childSlot,
-      )
+      .filter((c) => c.parentId === parentId && c.childSlot === childSlot)
       .map(childToPublic);
   }
 
@@ -179,18 +173,14 @@ export function createWorkflowQueryOps(
       raw,
       parentDefinitionName,
       parentId,
-      parentIsComp,
       childSlot,
       childId,
       fields,
     ) {
       await store.enter(raw);
-      const row = childRows(
-        parentDefinitionName,
-        parentId,
-        parentIsComp,
-        childSlot,
-      ).find((r) => r.id === childId);
+      const row = childRows(parentDefinitionName, parentId, childSlot).find(
+        (r) => r.id === childId,
+      );
       return row ? finishRow(row, fields) : undefined;
     },
 
@@ -198,12 +188,11 @@ export function createWorkflowQueryOps(
       raw,
       parentDefinitionName,
       parentId,
-      parentIsComp,
       childSlot,
       query,
     ) {
       await store.enter(raw);
-      const rows = childRows(parentDefinitionName, parentId, parentIsComp, childSlot);
+      const rows = childRows(parentDefinitionName, parentId, childSlot);
       return queryRows(rows, query, oldestFirst).map((row) => ({
         id: row.id,
         row: query.fields ? finishRow(row, query.fields) : {},
@@ -214,15 +203,11 @@ export function createWorkflowQueryOps(
       raw,
       parentDefinitionName,
       parentId,
-      parentIsComp,
       childSlot,
       where,
     ) {
       await store.enter(raw);
-      return countRows(
-        childRows(parentDefinitionName, parentId, parentIsComp, childSlot),
-        where,
-      );
+      return countRows(childRows(parentDefinitionName, parentId, childSlot), where);
     },
 
     async findExternalLineageWorkflows(
