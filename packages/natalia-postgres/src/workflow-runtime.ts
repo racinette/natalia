@@ -454,14 +454,8 @@ export function workflowRuntimeMethods<TRaw>(
                   .where("workflow_id", "in", (eb) =>
                     eb.selectFrom("updated").select("updated.id"),
                   )
-                  .where("comp_id", "is", null)
                   .where("status", "=", "pending")
-                  .where((eb) =>
-                    eb.or([
-                      eb("after_step_id", "is", null),
-                      eb("after_step_id", "<", input.newLastSeq),
-                    ]),
-                  ),
+                  .where("after_seq", "<", input.newLastSeq),
               )
               .selectFrom("updated")
               .select("id")
@@ -517,14 +511,8 @@ export function workflowRuntimeMethods<TRaw>(
             .updateTable("workflow_halts_live")
             .set({ status: "resolved", updated_at: now })
             .where("workflow_id", "=", input.workflowId)
-            .where("comp_id", "is", null)
             .where("status", "=", "pending")
-            .where((eb) =>
-              eb.or([
-                eb("after_step_id", "is", null),
-                eb("after_step_id", "<", input.newLastSeq),
-              ]),
-            ),
+            .where("after_seq", "<", input.newLastSeq),
         );
         if (hasWatchRelevantEvents(enrichedEvents)) {
           await notify(tx, ctx.channels.workflowWatch, input.workflowId);
@@ -629,7 +617,7 @@ export function workflowRuntimeMethods<TRaw>(
         await recordPendingHalt(
           ctx,
           tx,
-          { workflowId: input.workflowId, compId: null },
+          input.workflowId,
           input.lastSeq,
           input,
         );

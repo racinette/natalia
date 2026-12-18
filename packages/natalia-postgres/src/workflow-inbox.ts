@@ -98,7 +98,6 @@ export async function applySigterm<TRaw>(
       .updateTable("workflow_halts_live")
       .set({ status: "abandoned", updated_at: now })
       .where("workflow_id", "=", workflowId)
-      .where("comp_id", "is", null)
       .where("status", "=", "pending"),
   );
   await run(
@@ -173,7 +172,7 @@ export async function applyCompSkip<TRaw>(
     db
       .updateTable("workflow_halts_live")
       .set({ status: "skipped", updated_at: now })
-      .where("comp_id", "=", skip.compId)
+      .where("workflow_id", "=", skip.compId)
       .where("status", "=", "pending"),
   );
   await run(

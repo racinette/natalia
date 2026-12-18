@@ -363,14 +363,8 @@ export function childWorkflowRuntimeMethods<TRaw>(
                   .where("workflow_id", "in", (eb) =>
                     eb.selectFrom("updated").select("updated.id"),
                   )
-                  .where("comp_id", "is", null)
                   .where("status", "=", "pending")
-                  .where((eb) =>
-                    eb.or([
-                      eb("after_step_id", "is", null),
-                      eb("after_step_id", "<", input.newLastSeq),
-                    ]),
-                  ),
+                  .where("after_seq", "<", input.newLastSeq),
               )
               .selectFrom("updated")
               .select("id")
@@ -429,14 +423,8 @@ export function childWorkflowRuntimeMethods<TRaw>(
             .updateTable("workflow_halts_live")
             .set({ status: "resolved", updated_at: now })
             .where("workflow_id", "=", input.childId)
-            .where("comp_id", "is", null)
             .where("status", "=", "pending")
-            .where((eb) =>
-              eb.or([
-                eb("after_step_id", "is", null),
-                eb("after_step_id", "<", input.newLastSeq),
-              ]),
-            ),
+            .where("after_seq", "<", input.newLastSeq),
         );
         if (deps.hasWatchRelevantEvents(enrichedEvents)) {
           await notify(tx, ctx.channels.workflowWatch, input.childId);
@@ -484,13 +472,7 @@ export function childWorkflowRuntimeMethods<TRaw>(
         );
         await deps.insertWorkflowEvents(tx, input.childId, enrichedEvents);
 
-        await recordPendingHalt(
-          ctx,
-          tx,
-          { workflowId: input.childId, compId: null },
-          input.lastSeq,
-          input,
-        );
+        await recordPendingHalt(ctx, tx, input.childId, input.lastSeq, input);
 
         if (deps.hasWatchRelevantEvents(enrichedEvents)) {
           await notify(tx, ctx.channels.workflowWatch, input.childId);
@@ -595,7 +577,6 @@ export function childWorkflowRuntimeMethods<TRaw>(
                 .where("workflow_id", "in", (eb) =>
                   eb.selectFrom("updated").select("updated.id"),
                 )
-                .where("comp_id", "is", null)
                 .where("status", "=", "pending"),
             )
             .with("dropped_channels", (qb) =>
@@ -679,7 +660,6 @@ export function childWorkflowRuntimeMethods<TRaw>(
             .updateTable("workflow_halts_live")
             .set({ status: "abandoned", updated_at: now })
             .where((eb) => eb("workflow_id", "=", eb.fn.any(idList)))
-            .where("comp_id", "is", null)
             .where("status", "=", "pending"),
         );
 

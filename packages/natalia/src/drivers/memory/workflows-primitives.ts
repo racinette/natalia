@@ -276,12 +276,7 @@ export function createWorkflowPrimitiveOps(
       insertEvents(t, instanceId, finalEvents);
       executeOutboundCommands(input.outboundCommands);
       if (msg) {
-        resolveHaltsBefore(
-          t,
-          (h) => h.workflowId === instanceId && h.compId === null,
-          newLastSeq,
-          now,
-        );
+        resolveHaltsBefore(t, instanceId, newLastSeq, now);
       }
       if (hasWatchRelevantEvents(finalEvents)) {
         notifyWatch(rootDefinitionName, instanceId);
@@ -367,12 +362,7 @@ export function createWorkflowPrimitiveOps(
 
       insertEvents(t, input.childId, input.newEvents);
       executeOutboundCommands(input.outboundCommands);
-      resolveHaltsBefore(
-        t,
-        (h) => h.workflowId === input.childId && h.compId === null,
-        input.newLastSeq,
-        store.now(),
-      );
+      resolveHaltsBefore(t, input.childId, input.newLastSeq, store.now());
       if (hasWatchRelevantEvents(input.newEvents)) {
         notifyWatch(input.rootDefinitionName, input.childId);
       }
@@ -394,7 +384,7 @@ export function createWorkflowPrimitiveOps(
 
       insertEvents(t, input.childId, input.newEvents);
       executeOutboundCommands(input.outboundCommands);
-      insertHalt(t, { workflowId: input.childId, compId: null }, input.lastSeq, input);
+      insertHalt(t, input.childId, input.lastSeq, input);
       if (hasWatchRelevantEvents(input.newEvents)) {
         notifyWatch(input.rootDefinitionName, input.childId);
       }
@@ -428,7 +418,7 @@ export function createWorkflowPrimitiveOps(
       executeOutboundCommands(input.outboundCommands);
       setPendingHalts(
         t,
-        (h) => h.workflowId === input.childId && h.compId === null,
+        (h) => h.workflowId === input.childId,
         input.status === "terminated" ? "abandoned" : "resolved",
         now,
       );
@@ -459,7 +449,7 @@ export function createWorkflowPrimitiveOps(
       }
       setPendingHalts(
         t,
-        (h) => idSet.has(h.workflowId) && h.compId === null,
+        (h) => idSet.has(h.workflowId),
         "abandoned",
         now,
       );
@@ -519,12 +509,7 @@ export function createWorkflowPrimitiveOps(
 
       insertEvents(t, input.compId, input.newEvents);
       executeOutboundCommands(input.outboundCommands);
-      resolveHaltsBefore(
-        t,
-        (h) => h.compId === input.compId,
-        input.newLastSeq,
-        store.now(),
-      );
+      resolveHaltsBefore(t, input.compId, input.newLastSeq, store.now());
       if (hasWatchRelevantEvents(input.newEvents)) {
         notifyWatch(input.rootDefinitionName, input.compId);
       }
@@ -547,12 +532,7 @@ export function createWorkflowPrimitiveOps(
 
       insertEvents(t, input.compId, input.newEvents);
       executeOutboundCommands(input.outboundCommands);
-      insertHalt(
-        t,
-        { workflowId: input.rootWorkflowId, compId: input.compId },
-        input.lastSeq,
-        input,
-      );
+      insertHalt(t, input.compId, input.lastSeq, input);
       if (hasWatchRelevantEvents(input.newEvents)) {
         notifyWatch(input.rootDefinitionName, input.compId);
       }
@@ -577,7 +557,7 @@ export function createWorkflowPrimitiveOps(
 
       insertEvents(t, input.compId, input.newEvents);
       executeOutboundCommands(input.outboundCommands);
-      setPendingHalts(t, (h) => h.compId === input.compId, "resolved", now);
+      setPendingHalts(t, (h) => h.workflowId === input.compId, "resolved", now);
       t.channels.delete(input.compId);
       notifyWatch(input.rootDefinitionName, input.compId);
       return true;

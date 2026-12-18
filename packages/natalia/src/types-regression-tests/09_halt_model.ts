@@ -41,8 +41,8 @@ type _HaltRecordHasIds = Assert<IsEqual<typeof _haltRecord.id, number>>;
 type _HaltRecordWorkflowId = Assert<
   IsEqual<typeof _haltRecord.workflowId, string>
 >;
-type _HaltRecordAfterStepId = Assert<
-  IsEqual<typeof _haltRecord.afterStepId, number | null>
+type _HaltRecordAfterSeq = Assert<
+  IsEqual<typeof _haltRecord.afterSeq, number>
 >;
 type _HaltRecordStatusUnion = Assert<
   IsEqual<

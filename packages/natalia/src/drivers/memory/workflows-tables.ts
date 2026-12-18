@@ -119,8 +119,7 @@ export interface CompRow extends InstanceState {
 export interface HaltRow {
   id: number;
   workflowId: string;
-  compId: string | null;
-  afterStepId: number | null;
+  afterSeq: number;
   status: HaltStatus;
   errorType: string | null;
   errorMessage: string | null;
@@ -348,7 +347,7 @@ export function haltToPublic(row: HaltRow): HaltRecord {
   return {
     id: row.id,
     workflowId: row.workflowId,
-    afterStepId: row.afterStepId,
+    afterSeq: row.afterSeq,
     status: row.status,
     errorType: row.errorType,
     errorMessage: row.errorMessage,

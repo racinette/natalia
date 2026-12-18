@@ -244,7 +244,7 @@ type _HaltRecordFields = Assert<
     keyof HaltRecord,
     | "id"
     | "workflowId"
-    | "afterStepId"
+    | "afterSeq"
     | "status"
     | "errorType"
     | "errorMessage"
@@ -460,8 +460,8 @@ async function _exerciseHaltsNamespace(): Promise<void> {
   });
 
   const _found = await workflowHandle.halts.find(
-    ({ status, afterStepId }) =>
-      and(eq(status, "pending"), eq(afterStepId, 10)),
+    ({ status, afterSeq }) =>
+      and(eq(status, "pending"), eq(afterSeq, 10)),
   );
   type _FoundHalts = Assert<IsEqual<typeof _found, readonly HaltHandle[]>>;
 

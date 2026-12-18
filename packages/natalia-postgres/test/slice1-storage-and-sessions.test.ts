@@ -331,7 +331,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
       "workflows_live_deadline_idx",
       "workflows_archive_created_idx",
       "workflows_archive_status_idx",
-      "workflow_halts_live_comp_idx",
+      "workflow_halts_live_wf_idx",
       "workflow_events_live_ext_link_idx",
       "workflow_events_archive_ext_link_idx",
     ];

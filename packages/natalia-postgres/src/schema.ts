@@ -115,8 +115,7 @@ export interface WorkflowEventArchiveTable {
 interface HaltColumns {
   id: number;
   workflow_id: string;
-  comp_id: Nullable<string>;
-  after_step_id: Nullable<number>;
+  after_seq: number;
   status: string;
   error_type: Nullable<string>;
   error_message: Nullable<string>;

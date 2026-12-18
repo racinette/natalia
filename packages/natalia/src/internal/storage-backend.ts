@@ -168,7 +168,6 @@ export interface StorageBackend<
     owner: {
       readonly workflowId?: string;
       readonly idempotencyKey?: string;
-      readonly compId?: string;
     },
     haltId: number,
     fields?: Readonly<Record<string, true | undefined>>,
@@ -180,7 +179,6 @@ export interface StorageBackend<
     owner: {
       readonly workflowId?: string;
       readonly idempotencyKey?: string;
-      readonly compId?: string;
     },
     query: BackendQuerySpec,
   ): Promise<readonly { readonly id: number; readonly row: Partial<HaltRecord> }[]>;
@@ -191,7 +189,6 @@ export interface StorageBackend<
     owner: {
       readonly workflowId?: string;
       readonly idempotencyKey?: string;
-      readonly compId?: string;
     },
     where?: Predicate | true,
   ): Promise<number>;

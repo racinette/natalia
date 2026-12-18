@@ -87,7 +87,7 @@ const order = client.workflows.fulfillOrder.get({
 // Halts recorded on this workflow instance
 const openHalts = await order.halts.find(
   (h) => eq(h.status, "pending"),
-  { fields: { status: true, afterStepId: true, errorType: true, errorMessage: true } },
+  { fields: { status: true, afterSeq: true, errorType: true, errorMessage: true } },
 );
 void openHalts;
 

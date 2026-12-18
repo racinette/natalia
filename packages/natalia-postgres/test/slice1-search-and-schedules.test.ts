@@ -497,7 +497,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
     // Seed halt, child, external lineage event, step comp, request + attempt + comp, dead letter + attempt, topic consumer + attempt
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflow_halts_live}"
-       (id, workflow_id, after_step_id, status, error_type, error_message)
+       (id, workflow_id, after_seq, status, error_type, error_message)
        VALUES (1, $1, 2, 'pending', 'TypeError', 'unexpected null')`,
       [parentOrder.id],
     );

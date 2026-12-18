@@ -52,7 +52,6 @@ export interface WorkflowRef {
 export interface HaltOwner {
   readonly workflowId?: string;
   readonly idempotencyKey?: string;
-  readonly compId?: string;
 }
 
 export interface StateInput {
@@ -229,16 +228,16 @@ export function setPendingHalts(
   }
 }
 
-/** Resolve pending halts the instance has replayed past (`after_step_id < newLastSeq`). */
+/** Resolve pending halts the instance has replayed past (`after_seq < newLastSeq`). */
 export function resolveHaltsBefore(
   t: WorkflowTables,
-  owner: (halt: HaltRow) => boolean,
+  workflowId: string,
   newLastSeq: number,
   at: Date,
 ): void {
   setPendingHalts(
     t,
-    (h) => owner(h) && (h.afterStepId === null || h.afterStepId < newLastSeq),
+    (h) => h.workflowId === workflowId && h.afterSeq < newLastSeq,
     "resolved",
     at,
   );
@@ -422,22 +421,18 @@ export function createWorkflowContext(store: MemoryStore) {
 
   function insertHalt(
     t: WorkflowTables,
-    owner: { readonly workflowId: string; readonly compId: string | null },
-    afterStepId: number,
+    workflowId: string,
+    afterSeq: number,
     error: HaltErrorInput,
   ): void {
     const now = store.now();
-    // An owner has at most one pending halt: halting again, as a replay of
+    // An instance has at most one pending halt: halting again, as a replay of
     // the same fault does, records the latest error on it.
     const pending = t.haltsLive.find(
-      (h) =>
-        h.status === "pending" &&
-        (owner.compId !== null
-          ? h.compId === owner.compId
-          : h.workflowId === owner.workflowId && h.compId === null),
+      (h) => h.status === "pending" && h.workflowId === workflowId,
     );
     if (pending) {
-      pending.afterStepId = afterStepId;
+      pending.afterSeq = afterSeq;
       pending.errorType = error.errorType;
       pending.errorMessage = error.errorMessage;
       pending.errorStacktrace = error.errorStacktrace;
@@ -446,17 +441,12 @@ export function createWorkflowContext(store: MemoryStore) {
       return;
     }
 
-    // Halt ids are numbered per owner: `MAX(id) + 1` over the owner's live halts.
-    const siblings = t.haltsLive.filter((h) =>
-      owner.compId !== null
-        ? h.compId === owner.compId
-        : h.workflowId === owner.workflowId,
-    );
+    // Halt ids are numbered per instance: `MAX(id) + 1` over the instance's live halts.
+    const siblings = t.haltsLive.filter((h) => h.workflowId === workflowId);
     t.haltsLive.push({
       id: siblings.reduce((max, h) => Math.max(max, h.id), 0) + 1,
-      workflowId: owner.workflowId,
-      compId: owner.compId,
-      afterStepId,
+      workflowId,
+      afterSeq,
       status: "pending",
       errorType: error.errorType,
       errorMessage: error.errorMessage,
@@ -522,9 +512,10 @@ export function createWorkflowContext(store: MemoryStore) {
 
     // Only workflow/child halts are settled here; pending halts of
     // compensation blocks are archived as they are.
+    const workflowAndChildIds = new Set([workflowId, ...childIds]);
     setPendingHalts(
       t,
-      (h) => allIds.has(h.workflowId) && h.compId === null,
+      (h) => workflowAndChildIds.has(h.workflowId),
       terminated ? "abandoned" : "resolved",
       finishedAt,
     );
@@ -799,7 +790,7 @@ export function createWorkflowContext(store: MemoryStore) {
   function applySigterm(t: WorkflowTables, row: RootLiveRow): void {
     setPendingHalts(
       t,
-      (h) => h.workflowId === row.id && h.compId === null,
+      (h) => h.workflowId === row.id,
       "abandoned",
       store.now(),
     );
@@ -842,7 +833,7 @@ export function createWorkflowContext(store: MemoryStore) {
     comp.result = jsonClone(skip.result);
     comp.resultDefined = skip.resultDefined;
     comp.skippedAt = now;
-    setPendingHalts(t, (h) => h.compId === skip.compId, "skipped", now);
+    setPendingHalts(t, (h) => h.workflowId === skip.compId, "skipped", now);
     t.channels.delete(skip.compId);
 
     // Terminate any active children spawned by this compensation block.

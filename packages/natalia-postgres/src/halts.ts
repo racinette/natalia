@@ -23,51 +23,45 @@ export interface HaltError {
 }
 
 /**
- * Open a pending halt for a workflow or child (`compId` null) or for a
- * compensation block. When the owner still has a pending halt, as when a
- * replay halts again, that halt records the latest error instead: an owner
- * has at most one pending halt. Halt ids are numbered per owner.
+ * Open a pending halt for a workflow, child workflow, or step compensation
+ * instance (`workflowId`). When the instance still has a pending halt, as when
+ * a replay halts again, that halt records the latest error instead: an
+ * instance has at most one pending halt. Halt ids are numbered per instance.
  */
 export async function recordPendingHalt<TRaw>(
   ctx: BackendContext<TRaw>,
   tx: SqlExecutor,
-  owner: { readonly workflowId: string; readonly compId: string | null },
-  afterStepId: number,
+  workflowId: string,
+  afterSeq: number,
   error: HaltError,
 ): Promise<void> {
   const db = nataliaDb(ctx);
   const latest = {
-    after_step_id: afterStepId,
+    after_seq: afterSeq,
     error_type: sanitizePgTextOrNull(error.errorType),
     error_message: sanitizePgTextOrNull(error.errorMessage),
     error_stacktrace: sanitizePgTextOrNull(error.errorStacktrace),
     error_details: faultJsonb(error.errorDetails),
   };
 
-  const pending = db
-    .updateTable("workflow_halts_live")
-    .set({ ...latest, updated_at: now })
-    .where("status", "=", "pending");
   const updated = await run(
     tx,
-    owner.compId !== null
-      ? pending.where("comp_id", "=", owner.compId)
-      : pending
-          .where("workflow_id", "=", owner.workflowId)
-          .where("comp_id", "is", null),
+    db
+      .updateTable("workflow_halts_live")
+      .set({ ...latest, updated_at: now })
+      .where("workflow_id", "=", workflowId)
+      .where("status", "=", "pending"),
   );
   if (updated.rowCount > 0) return;
 
-  const siblings = db
-    .selectFrom("workflow_halts_live")
-    .select((eb) =>
-      eb(eb.fn.coalesce(eb.fn.max("id"), eb.lit(0)), "+", eb.lit(1)).as("next_id"),
-    );
   const next = await run(
     tx,
-    owner.compId !== null
-      ? siblings.where("comp_id", "=", owner.compId)
-      : siblings.where("workflow_id", "=", owner.workflowId),
+    db
+      .selectFrom("workflow_halts_live")
+      .select((eb) =>
+        eb(eb.fn.coalesce(eb.fn.max("id"), eb.lit(0)), "+", eb.lit(1)).as("next_id"),
+      )
+      .where("workflow_id", "=", workflowId),
   );
   await run(
     tx,
@@ -75,8 +69,7 @@ export async function recordPendingHalt<TRaw>(
       created_at: now,
       updated_at: now,
       id: Number(next.rows[0]?.next_id ?? 1),
-      workflow_id: owner.workflowId,
-      comp_id: owner.compId,
+      workflow_id: workflowId,
       status: "pending",
       ...latest,
     }),
@@ -87,9 +80,9 @@ export async function recordPendingHalt<TRaw>(
 const HALT_COLUMNS: TableColumnMap = {
   id: { kind: "scalar", column: "r.id", scalarType: "int" },
   workflowId: { kind: "scalar", column: "r.workflow_id", scalarType: "text" },
-  afterStepId: {
+  afterSeq: {
     kind: "scalar",
-    column: "r.after_step_id",
+    column: "r.after_seq",
     scalarType: "int",
   },
   status: { kind: "scalar", column: "r.status", scalarType: "text" },
@@ -124,10 +117,7 @@ function mapHaltRow(
   const full: HaltRecord = {
     id: Number(rawRow.id),
     workflowId: rawRow.workflow_id as string,
-    afterStepId:
-      rawRow.after_step_id === null || rawRow.after_step_id === undefined
-        ? null
-        : Number(rawRow.after_step_id),
+    afterSeq: Number(rawRow.after_seq),
     status: rawRow.status as HaltStatus,
     errorType: (rawRow.error_type as string | null) ?? null,
     errorMessage: (rawRow.error_message as string | null) ?? null,
@@ -145,13 +135,12 @@ function mapHaltRow(
 interface HaltOwner {
   readonly workflowId?: string;
   readonly idempotencyKey?: string;
-  readonly compId?: string;
 }
 
 /**
- * The halts of one owner, open and archived, as the row source `r`: those of
- * a compensation block when `owner.compId` is set, otherwise those of the
- * workflow's own body. `null` when the workflow reference matches nothing.
+ * The halts of one execution instance (workflow, child, or step compensation),
+ * open and archived, as the row source `r`. `null` when the reference matches
+ * nothing.
  */
 async function haltsOf<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -159,6 +148,14 @@ async function haltsOf<TRaw>(
   workflowDefinitionName: string,
   owner: HaltOwner,
 ) {
+  const workflowId = await resolveWorkflowId(
+    ctx,
+    exec,
+    workflowDefinitionName,
+    owner,
+  );
+  if (!workflowId) return null;
+
   const db = nataliaDb(ctx);
   const from = (table: "workflow_halts_live" | "workflow_halts_archive") =>
     db
@@ -166,8 +163,7 @@ async function haltsOf<TRaw>(
       .select((eb) => [
         "id",
         "workflow_id",
-        "comp_id",
-        "after_step_id",
+        "after_seq",
         "status",
         "error_type",
         "error_message",
@@ -176,25 +172,13 @@ async function haltsOf<TRaw>(
         eb("error_details", "is", null).as("details_is_null"),
         "created_at",
         "updated_at",
-      ]);
-  const halts = db.selectFrom(
+      ])
+      .where("workflow_id", "=", workflowId);
+  return db.selectFrom(
     from("workflow_halts_live")
       .unionAll(from("workflow_halts_archive"))
       .as("r"),
   );
-
-  if (owner.compId) return halts.where("r.comp_id", "=", owner.compId);
-
-  const workflowId = await resolveWorkflowId(
-    ctx,
-    exec,
-    workflowDefinitionName,
-    owner,
-  );
-  if (!workflowId) return null;
-  return halts
-    .where("r.workflow_id", "=", workflowId)
-    .where("r.comp_id", "is", null);
 }
 
 type HaltMethods<TRaw> = Pick<
@@ -202,7 +186,7 @@ type HaltMethods<TRaw> = Pick<
   "fetchHaltRow" | "findHalts" | "countHalts"
 >;
 
-/** Operator reads of the halts of a workflow or of a compensation block. */
+/** Operator reads of the halts of a workflow, child, or compensation block. */
 export function haltMethods<TRaw>(ctx: BackendContext<TRaw>): HaltMethods<TRaw> {
   return {
     async fetchHaltRow(raw, workflowDefinitionName, owner, haltId, fields) {
@@ -245,7 +229,9 @@ export function haltMethods<TRaw>(ctx: BackendContext<TRaw>): HaltMethods<TRaw> 
       const res = await run(
         exec,
         halts
-          .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
+          .select((eb) =>
+            eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"),
+          )
           .where(compilePredicate(where, HALT_COLUMNS)),
       );
       return Number(res.rows[0]?.cnt ?? 0);

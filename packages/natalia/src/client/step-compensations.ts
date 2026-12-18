@@ -114,7 +114,7 @@ export function buildStepCompNamespace<TRaw, TMode extends ClientMode>(
       childWorkflows: compChildWorkflows as never,
       halts: buildHaltsNamespace(
         wfDefForSub,
-        { compId },
+        { workflowId: compId },
         runTx,
         assertAvailable,
       ),

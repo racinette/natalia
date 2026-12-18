@@ -278,12 +278,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
 
       insertEvents(t, input.workflowId, input.newEvents);
       executeOutboundCommands(input.outboundCommands);
-      resolveHaltsBefore(
-        t,
-        (h) => h.workflowId === input.workflowId && h.compId === null,
-        input.newLastSeq,
-        now,
-      );
+      resolveHaltsBefore(t, input.workflowId, input.newLastSeq, now);
       if (hasWatchRelevantEvents(input.newEvents)) {
         notifyWatch(input.definitionName, input.workflowId);
       }
@@ -324,7 +319,7 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
         notifyEngine();
         return true;
       }
-      insertHalt(t, { workflowId: input.workflowId, compId: null }, input.lastSeq, input);
+      insertHalt(t, input.workflowId, input.lastSeq, input);
       if (hasWatchRelevantEvents(input.newEvents)) {
         notifyWatch(input.definitionName, input.workflowId);
       }

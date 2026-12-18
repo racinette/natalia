@@ -20,7 +20,6 @@ import {
   haltToPublic,
   rootArchiveToPublic,
   rootLiveToPublic,
-  type HaltRow,
 } from "./workflows-tables";
 
 export type WorkflowQueryOpName =
@@ -105,18 +104,14 @@ export function createWorkflowQueryOps(
     owner: HaltOwner,
   ): HaltRecord[] {
     const t = tables(workflowDefinitionName);
-    let matches: (halt: HaltRow) => boolean;
-    if (owner.compId) {
-      matches = (h) => h.compId === owner.compId;
-    } else {
-      const workflowId = resolveWorkflowId(workflowDefinitionName, {
-        id: owner.workflowId,
-        idempotencyKey: owner.idempotencyKey,
-      });
-      if (!workflowId) return [];
-      matches = (h) => h.workflowId === workflowId && h.compId === null;
-    }
-    return [...t.haltsLive, ...t.haltsArchive].filter(matches).map(haltToPublic);
+    const workflowId = resolveWorkflowId(workflowDefinitionName, {
+      id: owner.workflowId,
+      idempotencyKey: owner.idempotencyKey,
+    });
+    if (!workflowId) return [];
+    return [...t.haltsLive, ...t.haltsArchive]
+      .filter((h) => h.workflowId === workflowId)
+      .map(haltToPublic);
   }
 
   /** Matching compensation blocks (insertion-ordered) → owning workflow definition. */

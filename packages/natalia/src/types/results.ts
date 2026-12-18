@@ -523,7 +523,7 @@ export type HaltStatus = WorkflowHaltStatus | CompensationBlockHaltStatus;
 export interface HaltRecord {
   readonly id: number;
   readonly workflowId: string;
-  readonly afterStepId: number | null;
+  readonly afterSeq: number;
   readonly status: HaltStatus;
   readonly errorType: string | null;
   readonly errorMessage: string | null;

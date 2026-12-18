@@ -311,16 +311,11 @@ export function stepCompensationRuntimeMethods<TRaw>(
                 qb
                   .updateTable("workflow_halts_live")
                   .set({ status: "resolved", updated_at: now })
-                  .where("comp_id", "in", (eb) =>
+                  .where("workflow_id", "in", (eb) =>
                     eb.selectFrom("updated").select("updated.id"),
                   )
                   .where("status", "=", "pending")
-                  .where((eb) =>
-                    eb.or([
-                      eb("after_step_id", "is", null),
-                      eb("after_step_id", "<", input.newLastSeq),
-                    ]),
-                  ),
+                  .where("after_seq", "<", input.newLastSeq),
               )
               .selectFrom("updated")
               .select("id")
@@ -378,14 +373,9 @@ export function stepCompensationRuntimeMethods<TRaw>(
           db
             .updateTable("workflow_halts_live")
             .set({ status: "resolved", updated_at: now })
-            .where("comp_id", "=", input.compId)
+            .where("workflow_id", "=", input.compId)
             .where("status", "=", "pending")
-            .where((eb) =>
-              eb.or([
-                eb("after_step_id", "is", null),
-                eb("after_step_id", "<", input.newLastSeq),
-              ]),
-            ),
+            .where("after_seq", "<", input.newLastSeq),
         );
         if (deps.hasWatchRelevantEvents(enrichedEvents)) {
           await notify(tx, ctx.channels.workflowWatch, input.compId);
@@ -434,13 +424,7 @@ export function stepCompensationRuntimeMethods<TRaw>(
         );
         await deps.insertWorkflowEvents(tx, input.compId, enrichedEvents);
 
-        await recordPendingHalt(
-          ctx,
-          tx,
-          { workflowId: input.rootWorkflowId, compId: input.compId },
-          input.lastSeq,
-          input,
-        );
+        await recordPendingHalt(ctx, tx, input.compId, input.lastSeq, input);
 
         if (deps.hasWatchRelevantEvents(enrichedEvents)) {
           await notify(tx, ctx.channels.workflowWatch, input.compId);
@@ -534,7 +518,7 @@ export function stepCompensationRuntimeMethods<TRaw>(
               qb
                 .updateTable("workflow_halts_live")
                 .set({ status: "resolved", updated_at: now })
-                .where("comp_id", "in", (eb) =>
+                .where("workflow_id", "in", (eb) =>
                   eb.selectFrom("updated").select("updated.id"),
                 )
                 .where("status", "=", "pending"),

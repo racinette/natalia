@@ -240,8 +240,7 @@ export async function finalizeAndArchiveWorkflow<TRaw>(
           "finished_at",
           "id",
           "workflow_id",
-          "comp_id",
-          "after_step_id",
+          "after_seq",
           "status",
           "error_type",
           "error_message",
@@ -250,40 +249,42 @@ export async function finalizeAndArchiveWorkflow<TRaw>(
           "created_at",
           "updated_at",
         ])
-        .expression((eb) => {
-          const closes = eb.and([
-            eb("comp_id", "is", null),
-            eb("status", "=", "pending"),
-          ]);
-          return eb
-            .selectFrom("moved_halts")
-            .select([
-              finishedAt.as("finished_at"),
-              "id",
-              "workflow_id",
-              "comp_id",
-              "after_step_id",
-              eb
-                .case()
-                .when(closes)
-                .then(terminated ? "abandoned" : "resolved")
-                .else(eb.ref("status"))
-                .end()
-                .as("status"),
-              "error_type",
-              "error_message",
-              "error_stacktrace",
-              "error_details",
-              "created_at",
-              eb
-                .case()
-                .when(closes)
-                .then(finishedAt)
-                .else(eb.ref("updated_at"))
-                .end()
-                .as("updated_at"),
-            ]);
-        }),
+        .expression((eb) =>
+          eb
+            .selectFrom("moved_halts as h")
+            .innerJoin("moved_wf as w", "w.id", "h.workflow_id")
+            .select((sb) => {
+              const closes = sb.and([
+                sb("w.kind", "!=", "step_compensation"),
+                sb("h.status", "=", "pending"),
+              ]);
+              return [
+                finishedAt.as("finished_at"),
+                "h.id",
+                "h.workflow_id",
+                "h.after_seq",
+                sb
+                  .case()
+                  .when(closes)
+                  .then(terminated ? "abandoned" : "resolved")
+                  .else(sb.ref("h.status"))
+                  .end()
+                  .as("status"),
+                "h.error_type",
+                "h.error_message",
+                "h.error_stacktrace",
+                "h.error_details",
+                "h.created_at",
+                sb
+                  .case()
+                  .when(closes)
+                  .then(finishedAt)
+                  .else(sb.ref("h.updated_at"))
+                  .end()
+                  .as("updated_at"),
+              ];
+            }),
+        ),
     );
 
   let q = base;
@@ -543,8 +544,7 @@ export async function archiveTreesAsTerminated<TRaw>(
             "finished_at",
             "id",
             "workflow_id",
-            "comp_id",
-            "after_step_id",
+            "after_seq",
             "status",
             "error_type",
             "error_message",
@@ -553,40 +553,42 @@ export async function archiveTreesAsTerminated<TRaw>(
             "created_at",
             "updated_at",
           ])
-          .expression((eb) => {
-            const closes = eb.and([
-              eb("comp_id", "is", null),
-              eb("status", "=", "pending"),
-            ]);
-            return eb
-              .selectFrom("moved_halts")
-              .select([
-                finishedAt.as("finished_at"),
-                "id",
-                "workflow_id",
-                "comp_id",
-                "after_step_id",
-                eb
-                  .case()
-                  .when(closes)
-                  .then(eb.cast<string>(eb.val("abandoned"), "text"))
-                  .else(eb.ref("status"))
-                  .end()
-                  .as("status"),
-                "error_type",
-                "error_message",
-                "error_stacktrace",
-                "error_details",
-                "created_at",
-                eb
-                  .case()
-                  .when(closes)
-                  .then(finishedAt)
-                  .else(eb.ref("updated_at"))
-                  .end()
-                  .as("updated_at"),
-              ]);
-          }),
+          .expression((eb) =>
+            eb
+              .selectFrom("moved_halts as h")
+              .innerJoin("moved_wf as w", "w.id", "h.workflow_id")
+              .select((sb) => {
+                const closes = sb.and([
+                  sb("w.kind", "!=", "step_compensation"),
+                  sb("h.status", "=", "pending"),
+                ]);
+                return [
+                  finishedAt.as("finished_at"),
+                  "h.id",
+                  "h.workflow_id",
+                  "h.after_seq",
+                  sb
+                    .case()
+                    .when(closes)
+                    .then(sb.cast<string>(sb.val("abandoned"), "text"))
+                    .else(sb.ref("h.status"))
+                    .end()
+                    .as("status"),
+                  "h.error_type",
+                  "h.error_message",
+                  "h.error_stacktrace",
+                  "h.error_details",
+                  "h.created_at",
+                  sb
+                    .case()
+                    .when(closes)
+                    .then(finishedAt)
+                    .else(sb.ref("h.updated_at"))
+                    .end()
+                    .as("updated_at"),
+                ];
+              }),
+          ),
       )
       .with("moved_events", (qb) =>
         qb

@@ -546,14 +546,8 @@ async function commitPopBatch<TRaw>(
         .updateTable("workflow_halts_live")
         .set({ status: "resolved", updated_at: now })
         .where("workflow_id", "=", ids.instanceId)
-        .where("comp_id", "is", null)
         .where("status", "=", "pending")
-        .where((eb) =>
-          eb.or([
-            eb("after_step_id", "is", null),
-            eb("after_step_id", "<", newLastSeq),
-          ]),
-        ),
+        .where("after_seq", "<", newLastSeq),
     ) as unknown as typeof q;
   }
 

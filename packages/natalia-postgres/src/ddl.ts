@@ -219,8 +219,7 @@ CREATE INDEX IF NOT EXISTS workflow_events_archive_finished_idx ON ${evArchive} 
 CREATE TABLE IF NOT EXISTS ${haltsLive} (
   id                INT NOT NULL,
   workflow_id       TEXT NOT NULL REFERENCES ${wfLive}(id),
-  comp_id           TEXT REFERENCES ${wfLive}(id),
-  after_step_id     INT,
+  after_seq         INT NOT NULL,
   status            TEXT NOT NULL,
   error_type        TEXT,
   error_message     TEXT,
@@ -230,14 +229,12 @@ CREATE TABLE IF NOT EXISTS ${haltsLive} (
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS workflow_halts_live_wf_idx ON ${haltsLive} (workflow_id, id);
-CREATE INDEX IF NOT EXISTS workflow_halts_live_comp_idx ON ${haltsLive} (comp_id) WHERE comp_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ${haltsArchive} (
   finished_at       TIMESTAMPTZ NOT NULL,
   id                INT NOT NULL,
   workflow_id       TEXT NOT NULL,
-  comp_id           TEXT,
-  after_step_id     INT,
+  after_seq         INT NOT NULL,
   status            TEXT NOT NULL,
   error_type        TEXT,
   error_message     TEXT,
@@ -247,7 +244,6 @@ CREATE TABLE IF NOT EXISTS ${haltsArchive} (
   updated_at        TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS workflow_halts_archive_wf_idx ON ${haltsArchive} (workflow_id, id);
-CREATE INDEX IF NOT EXISTS workflow_halts_archive_comp_idx ON ${haltsArchive} (comp_id) WHERE comp_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS workflow_halts_archive_finished_idx ON ${haltsArchive} (finished_at);
 
 CREATE TABLE IF NOT EXISTS ${chLive} (

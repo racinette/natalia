@@ -31,7 +31,7 @@ Provisioning runs in one transaction under an advisory lock on the schema name (
 ### Foreign keys on `_live` tables
 
 - `workflows_live.root_id` and `workflows_live.parent_id` reference `workflows_live(id)`.
-- `workflow_events_live.workflow_id` and `workflow_halts_live.workflow_id` / `comp_id` reference `workflows_live(id)`.
+- `workflow_events_live.workflow_id` and `workflow_halts_live.workflow_id` reference `workflows_live(id)`.
 - `workflow_channels_live.root_id` and `workflow_inbox.workflow_id` reference `workflows_live(id) ON DELETE CASCADE`. (Parent-to-child channel sends inside `ctx.scope` may be written before the child row is inserted, so `workflow_channels_live` anchors its FK to `root_id` while routing by `target_id`.)
 - `request_attempts_live.target_id` references `requests_live(id)`, and `request_inbox.target_id` references `requests_live(id) ON DELETE CASCADE`.
 - `topic_attempts.(topic_name, consumer_name)` and `topic_inbox.(topic_name, consumer_name)` reference `topic_consumers(topic_name, name) ON DELETE CASCADE`.
@@ -133,9 +133,8 @@ resolved AS (
   UPDATE workflow_halts_live
   SET status = 'resolved', updated_at = NOW()
   WHERE workflow_id IN (SELECT id FROM updated)
-    AND comp_id IS NULL
     AND status = 'pending'
-    AND (after_step_id IS NULL OR after_step_id < $new_seq)
+    AND after_seq < $new_seq
 )
 SELECT id -- plus pg_notify on the watch channel when watch-relevant events are appended
 FROM updated;
@@ -176,7 +175,7 @@ Postgres executes an `UPDATE` as a **Heap-Only Tuple (HOT)** update — bypassin
 2. Free space exists on the same 8 KB heap page.
 
 To preserve HOT updates on `_live` tables:
-- Keep `_live` secondary indexes restricted to immutable columns: primary/idempotency keys (`id`, `definition_name`, `idempotency_key`), default-order columns (`created_at`, `priority`), immutable parent/owner keys (`root_id`, `parent_id`, `workflow_id`, `comp_id`, `queue_name`, `topic_name`), and partial expiry indexes (`deadline_at WHERE deadline_at IS NOT NULL`, `expires_at WHERE expires_at IS NOT NULL`). Because `_live` holds only active instances and avoids secondary indexes on mutable columns (`status`, `last_seq`, `lease_owner`, `lease_epoch`, `wake_at`, `eligible_at`, `next_tick_at`, `attributes`, `events`, `patches`, `consumed`), batch commits and lease transitions stay eligible for HOT updates.
+- Keep `_live` secondary indexes restricted to immutable columns: primary/idempotency keys (`id`, `definition_name`, `idempotency_key`), default-order columns (`created_at`, `priority`), immutable parent/owner keys (`root_id`, `parent_id`, `workflow_id`, `queue_name`, `topic_name`), and partial expiry indexes (`deadline_at WHERE deadline_at IS NOT NULL`, `expires_at WHERE expires_at IS NOT NULL`). Because `_live` holds only active instances and avoids secondary indexes on mutable columns (`status`, `last_seq`, `lease_owner`, `lease_epoch`, `wake_at`, `eligible_at`, `next_tick_at`, `attributes`, `events`, `patches`, `consumed`), batch commits and lease transitions stay eligible for HOT updates.
 - Configure `fillfactor = 70` on `_live` tables (`fillfactor = 50` on `topic_consumers` and `topic_meta`, where `(last_xid, last_id)` / `(purged_xid, purged_id)` update frequently and have no secondary indexes).
 
 ---

@@ -247,7 +247,6 @@ export function buildHaltsNamespace<TRaw>(
   owner: {
     readonly workflowId?: string;
     readonly idempotencyKey?: string;
-    readonly compId?: string;
   },
   runTx: TxRunner<TRaw>,
   assertAvailable: () => void,
