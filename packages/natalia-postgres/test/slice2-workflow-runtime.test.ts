@@ -10,10 +10,7 @@ import {
 } from "natalia";
 import { createPgliteDriver } from "../src/pglite";
 import { eq } from "natalia/search";
-import { TableNaming } from "../src";
-
-const naming = new TableNaming();
-const workflowTableNames = (name: string) => naming.workflowTableNames(name);
+import { NATALIA_TABLES } from "../src";
 
 describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passivation, and signals", () => {
   let db: PGlite;
@@ -95,18 +92,17 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
     });
 
     // Verify `_live` and `_events_live` are empty and moved to `_archive` & `_events_archive`:
-    const tables = workflowTableNames("invoice-calc");
     const liveCnt = await db.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${tables.live}"`,
+      `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${NATALIA_TABLES.workflows_live}"`,
     );
     const liveEventsCnt = await db.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${tables.eventsLive}"`,
+      `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${NATALIA_TABLES.workflow_events_live}"`,
     );
     const archCnt = await db.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${tables.archive}"`,
+      `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${NATALIA_TABLES.workflows_archive}"`,
     );
     const archEventsCnt = await db.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${tables.eventsArchive}"`,
+      `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${NATALIA_TABLES.workflow_events_archive}"`,
     );
     assert.equal(liveCnt.rows[0]?.cnt, 0);
     assert.equal(liveEventsCnt.rows[0]?.cnt, 0);

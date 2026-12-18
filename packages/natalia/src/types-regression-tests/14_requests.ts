@@ -29,7 +29,6 @@ import type {
   RequestCompensationResultFromBlock,
   RequestNamespaceExternal,
   RequestRow,
-  RetentionValue,
   UnhandledHandlerAttemptError,
   Unsubscribe,
 } from "../types";
@@ -52,7 +51,6 @@ const approvalRequest = defineRequest({
     NeedsHumanReview: true,
     RulesEngineRejected: z.object({ ruleId: z.string() }),
   },
-  retention: 86400 * 30,
   compensation: {
     result: z.object({ cancelled: z.boolean() }),
     errors: {
@@ -384,10 +382,6 @@ type _ApprovalErrors = InferRequestErrors<typeof approvalRequest>;
 
 type _RequestTerminalStatuses = Assert<
   IsEqual<RequestTerminalStatus, "resolved" | "cancelled">
->;
-
-type _RequestRetentionField = Assert<
-  IsEqual<typeof approvalRequest.retention, RetentionValue | undefined>
 >;
 
 client.requests.approvalRequestAcceptance.registerHandler(

@@ -35,15 +35,8 @@ import {
   some,
   whereTrue,
 } from "natalia/search";
-import { TableNaming } from "../src";
+import { NATALIA_TABLES } from "../src";
 import { createPgliteDriver } from "../src/pglite";
-
-const naming = new TableNaming();
-const queueTableNames = (name: string) => naming.queueTableNames(name);
-const requestTableNames = (name: string) => naming.requestTableNames(name);
-const scheduleTableNames = (name: string) => naming.scheduleTableNames(name);
-const topicTableNames = (name: string) => naming.topicTableNames(name);
-const workflowTableNames = (name: string) => naming.workflowTableNames(name);
 
 const packChildWorkflow = defineWorkflow({
   name: "pack-shipment",
@@ -65,7 +58,6 @@ const billingExternalWorkflow = defineWorkflow({
     deriveIdentity: ({ args }) => ({ invoiceId: args.invoiceId }),
     deriveIdempotencyKey: ({ invoiceId }) => `inv:${invoiceId}`,
   },
-  retention: 60,
   async execute() {},
 });
 
@@ -91,7 +83,6 @@ const approveHighValueRequest = defineRequest({
   errors: {
     ReviewerOffline: z.object({ queueDepth: z.number() }),
   },
-  retention: 120,
   compensation: {
     result: z.object({ voided: z.boolean() }),
   },
@@ -104,15 +95,12 @@ const emailDispatchQueue = defineQueue({
     SmtpRejected: z.object({ smtpCode: z.number() }),
   },
   defaultTtl: 300,
-  retention: 120,
-  deadLetterRetention: 60,
 });
 
 const orderAuditTopic = defineTopic({
   name: "orderAudit",
   record: z.object({ orderId: z.string(), event: z.string() }),
   metadata: z.object({ tenantId: z.string() }),
-  retention: 120,
 });
 
 const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
@@ -178,7 +166,6 @@ const orderWorkflow = defineWorkflow({
   topics: { orderAudit: orderAuditTopic },
   childWorkflows: { pack: packChildWorkflow },
   externalWorkflows: { billing: billingExternalWorkflow },
-  retention: 60,
   async execute(ctx) {
     return { shipmentId: `ship-${ctx.args.orderId}` };
   },
@@ -193,7 +180,6 @@ const explicitKeyAuditWorkflow = defineWorkflow({
     schema: z.object({ day: z.string() }),
     deriveIdempotencyKey: ({ day }) => `audit:${day}`,
   },
-  retention: 30,
   async execute() {},
 });
 
@@ -209,7 +195,6 @@ const nightlyAuditSchedule = defineSchedule({
   },
   expression: ({ params }) => `0 ${params.hourUtc} * * *`,
   timezone: "UTC",
-  retention: 60,
   start: ({ tick, params }) => ({
     args: undefined,
     metadata: undefined,
@@ -236,7 +221,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
       { order: orderHeader },
       driver,
     );
-    await ensureClientSchema({ order: orderWorkflow }, driver);
+    await ensureClientSchema(driver);
 
     await client.workflows.order.start(
       {
@@ -413,9 +398,10 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
     ]);
 
     // 6. Verify `fetchRow()` always performs a fresh DB read without mutating `handle.row`
-    const wfTables = workflowTableNames("fulfill-order");
     await db.query(
-      `UPDATE "${schemaName}"."${wfTables.live}" SET status = 'halted' WHERE idempotency_key = 'acme:o-2'`,
+      `UPDATE "${schemaName}"."${NATALIA_TABLES.workflows_live}"
+       SET status = 'halted'
+       WHERE kind = 'workflow' AND definition_name = 'fulfill-order' AND idempotency_key = 'acme:o-2'`,
     );
     assert.equal(topOne[0]!.row.status, "pending");
     const fresh = await topOne[0]!.fetchRow({ fields: { status: true } });
@@ -443,15 +429,7 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
       driver,
       { schedules: { "nightly-audit-schedule": nightlyAuditSchedule } },
     );
-    await ensureClientSchema(
-      {
-        order: orderWorkflow,
-        audit: explicitKeyAuditWorkflow,
-        billing: billingExternalWorkflow,
-      },
-      driver,
-      { schedules: { "nightly-audit-schedule": nightlyAuditSchedule } },
-    );
+    await ensureClientSchema(driver);
 
     // 1. Schedule lifecycle
     const s1 = await client.schedules["nightly-audit-schedule"].create(
@@ -516,51 +494,53 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
       { metadata: undefined },
     );
 
-    const wfTables = workflowTableNames("fulfill-order");
-    const reqTables = requestTableNames("approveHighValue");
-    const qTables = queueTableNames("emailDispatch");
-    const tTables = topicTableNames("orderAudit");
-    const sTables = scheduleTableNames("nightly-audit-schedule");
-    void sTables;
-
-    // Seed halt, child, external lineage link, step comp, request + attempt + comp, dead letter + attempt, topic consumer + attempt
+    // Seed halt, child, external lineage event, step comp, request + attempt + comp, dead letter + attempt, topic consumer + attempt
     await db.query(
-      `INSERT INTO "${schemaName}"."${wfTables.haltsLive}"
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflow_halts_live}"
        (id, workflow_id, after_step_id, status, error_type, error_message)
        VALUES (1, $1, 2, 'pending', 'TypeError', 'unexpected null')`,
       [parentOrder.id],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${wfTables.childrenLive}"
-       (id, parent_id, parent_is_comp, child_slot, definition_name, status, args)
-       VALUES ('child-1', $1, FALSE, 'pack', 'pack-shipment', 'running', $2::jsonb)`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflows_live}"
+       (id, kind, definition_name, root_id, root_definition_name, parent_id, parent_is_comp, child_slot, status, args)
+       VALUES ('child-1', 'child', 'pack-shipment', $1, 'fulfill-order', $1, FALSE, 'pack', 'running', $2::jsonb)`,
       [parentOrder.id, JSON.stringify({ boxCount: 3 })],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${wfTables.linksLive}"
-       (workflow_id, slot, target_definition_name, target_idempotency_key, target_workflow_id)
-       VALUES ($1, 'billing', 'billing-invoice', $2, $3)`,
-      [parentOrder.id, targetBilling.idempotencyKey, targetBilling.id],
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflow_events_live}"
+       (workflow_id, seq, kind, payload)
+       VALUES ($1, 1, 'outbound_command', $2::jsonb)`,
+      [
+        parentOrder.id,
+        JSON.stringify({
+          cmdKind: "start_external",
+          slot: "billing",
+          targetDefinitionName: "billing-invoice",
+          targetIdempotencyKey: targetBilling.idempotencyKey,
+          targetWorkflowId: targetBilling.id,
+        }),
+      ],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${wfTables.compLive}"
-       (id, workflow_id, step_name, status, args)
-       VALUES ('comp-step-1', $1, 'reserveStock', 'halted', $2::jsonb)`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflows_live}"
+       (id, kind, definition_name, root_id, root_definition_name, parent_id, status, args)
+       VALUES ('comp-step-1', 'step_compensation', 'reserveStock', $1, 'fulfill-order', $1, 'halted', $2::jsonb)`,
       [parentOrder.id, JSON.stringify({ sku: "item-1", qty: 4 })],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${reqTables.live}"
-       (id, workflow_id, workflow_definition, status, priority, payload)
-       VALUES ('req-1', $1, 'fulfill-order', 'manual', 15, $2::jsonb)`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.requests_live}"
+       (id, kind, definition_name, workflow_id, workflow_definition, status, priority, payload)
+       VALUES ('req-1', 'request', 'approveHighValue', $1, 'fulfill-order', 'manual', 15, $2::jsonb)`,
       [
         parentOrder.id,
         JSON.stringify({ orderId: "ord-nested", amountCents: 8000 }),
       ],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${reqTables.attemptsLive}"
-       (request_id, attempt_number, status, ended_at, manual, code, message, details)
-       VALUES ('req-1', 1, 'failed', NOW(), TRUE, 'ReviewerOffline', 'escalated', $1::jsonb)`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.request_attempts_live}"
+       (target_id, request_id, kind, attempt_number, status, ended_at, manual, code, message, details)
+       VALUES ('req-1', 'req-1', 'request', 1, 'failed', NOW(), TRUE, 'ReviewerOffline', 'escalated', $1::jsonb)`,
       [
         JSON.stringify({
           ok: true,
@@ -570,34 +550,34 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
       ],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${reqTables.compLive}"
-       (id, request_id, workflow_id, workflow_definition, status, payload)
-       VALUES ('req-comp-1', 'req-1', $1, 'fulfill-order', 'pending', $2::jsonb)`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.requests_live}"
+       (id, kind, definition_name, request_id, workflow_id, workflow_definition, status, payload)
+       VALUES ('req-comp-1', 'compensation', 'approveHighValue', 'req-1', $1, 'fulfill-order', 'pending', $2::jsonb)`,
       [
         parentOrder.id,
         JSON.stringify({ orderId: "ord-nested", amountCents: 8000 }),
       ],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${qTables.deadLetters}"
-       (id, payload, reason, priority, attempt_count, created_at)
-       VALUES ('dl-1', $1::jsonb, 'max_attempts', 5, 3, NOW())`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_dead_letters}"
+       (id, queue_name, payload, reason, priority, attempt_count, created_at)
+       VALUES ('dl-1', 'emailDispatch', $1::jsonb, 'max_attempts', 5, 3, NOW())`,
       [JSON.stringify({ recipient: "ops@acme.test", subject: "Alert" })],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${qTables.attemptsArchive}"
-       (finished_at, message_id, attempt_number, status, ended_at, dead_letter, code, message, started_at)
-       VALUES (NOW(), 'dl-1', 1, 'failed', NOW(), FALSE, NULL, 'socket hang up', NOW())`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_attempts_archive}"
+       (finished_at, message_id, queue_name, attempt_number, status, ended_at, dead_letter, code, message, started_at)
+       VALUES (NOW(), 'dl-1', 'emailDispatch', 1, 'failed', NOW(), FALSE, NULL, 'socket hang up', NOW())`,
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${tTables.consumers}"
-       (name, lock_id, status, last_id)
-       VALUES ('warehouse-proj', 4242, 'halted', 19)`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.topic_consumers}"
+       (topic_name, name, lock_id, status, last_id)
+       VALUES ('orderAudit', 'warehouse-proj', 4242, 'halted', 19)`,
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${tTables.attempts}"
-       (consumer_name, from_xid, from_id, to_xid, to_id, attempt_number, status, ended_at, error_type, error_message)
-       VALUES ('warehouse-proj', '1'::xid8, 19, '1'::xid8, 20, 1, 'failed', NOW(), 'Error', 'warehouse down')`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.topic_attempts}"
+       (topic_name, consumer_name, from_xid, from_id, to_xid, to_id, attempt_number, status, ended_at, error_type, error_message)
+       VALUES ('orderAudit', 'warehouse-proj', '1'::xid8, 19, '1'::xid8, 20, 1, 'failed', NOW(), 'Error', 'warehouse down')`,
     );
 
     // Query every nested namespace!

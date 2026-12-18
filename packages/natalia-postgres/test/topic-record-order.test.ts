@@ -1,21 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
-import { z } from "zod";
-import { defineTopic } from "natalia";
-import {
-  STORAGE_BACKEND_SYMBOL,
-  buildStorageSchemaCatalog,
-} from "natalia/driver";
-import { TableNaming } from "../src";
+import { STORAGE_BACKEND_SYMBOL } from "natalia/driver";
+import { NATALIA_TABLES } from "../src";
 import { createPgliteDriver } from "../src/pglite";
-
-const events = defineTopic({
-  name: "events",
-  record: z.object({ n: z.number() }),
-  metadata: z.object({}),
-  retention: 60,
-});
 
 /**
  * A topic holding two records whose transaction ids differ in length, so
@@ -23,19 +11,21 @@ const events = defineTopic({
  */
 async function topicAcrossDigitBoundary(schemaName: string) {
   const db = new PGlite();
-  const driver = createPgliteDriver({ db, schemaName });
-  await driver.ensureSchema(
-    buildStorageSchemaCatalog({}, { topics: { events } }),
-  );
-  const tables = new TableNaming().topicTableNames("events");
-  const records = `"${schemaName}"."${tables.records}"`;
+  const driver = createPgliteDriver({ db, schemaName, retention: 60 });
+  await driver.ensureSchema();
+  const records = `"${schemaName}"."${NATALIA_TABLES.topic_records}"`;
   await db.query(
-    `INSERT INTO ${records} (xid, id, record) VALUES
-       ('998'::xid8, 3, '{"n":1}'), ('1001'::xid8, 4, '{"n":2}')`,
+    `INSERT INTO ${records} (topic_name, xid, id, record) VALUES
+       ('events', '998'::xid8, 3, '{"n":1}'), ('events', '1001'::xid8, 4, '{"n":2}')`,
   );
   const backend = driver[STORAGE_BACKEND_SYMBOL];
   await backend.ensureTopicConsumer("events", "reader");
-  return { db, driver, backend, meta: `"${schemaName}"."${tables.meta}"` };
+  return {
+    db,
+    driver,
+    backend,
+    meta: `"${schemaName}"."${NATALIA_TABLES.topic_meta}"`,
+  };
 }
 
 describe("Topic record order across transaction id lengths", () => {
@@ -73,7 +63,11 @@ describe("Topic record order across transaction id lengths", () => {
           null,
         );
         await db.query(
-          `UPDATE ${meta} SET purged_xid = '950'::xid8, purged_id = 2`,
+          `INSERT INTO ${meta} (topic_name, purged_xid, purged_id)
+           VALUES ('events', '950'::xid8, 2)
+           ON CONFLICT (topic_name) DO UPDATE
+             SET purged_xid = EXCLUDED.purged_xid,
+                 purged_id = EXCLUDED.purged_id`,
         );
 
         const result = await backend.checkAndHandleTopicOffsetExpiry(

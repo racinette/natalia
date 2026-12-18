@@ -4,15 +4,13 @@ import { describe, it } from "node:test";
 import { Pool } from "pg";
 import { z } from "zod";
 import { WorkflowEngine, defineStep, defineWorkflow } from "natalia";
-import { TableNaming, createPostgresDriver } from "../../src";
+import { NATALIA_TABLES, createPostgresDriver } from "../../src";
 import { workerLockNamespace } from "../../src/workers";
 
 const CONNECTION_STRING =
   process.env.NATALIA_TEST_PG_URL ??
   process.env.DATABASE_URL ??
   "postgres://postgres:postgres@127.0.0.1:5432/postgres";
-
-const naming = new TableNaming();
 
 function uniqueSchema(prefix: string): string {
   return `nt_edge_${prefix}_${randomUUID().slice(0, 8)}`;
@@ -316,19 +314,43 @@ describe("Multi-engine PostgreSQL nested-scope and ctx.ticks chaos recovery", ()
         }
       }
 
-      const pTbl = naming.workflowTableNames("edge_nested_parent");
       await waitForCondition(async () => {
-        const liveSum =
-          (await queryCount(adminPool, schemaName, pTbl.live)) +
-          (await queryCount(adminPool, schemaName, pTbl.childrenLive));
-        return liveSum === 0;
+        return (
+          (await queryCount(adminPool, schemaName, NATALIA_TABLES.workflows_live)) ===
+          0
+        );
       });
-      assert.equal(await queryCount(adminPool, schemaName, pTbl.compLive), 0);
-      assert.equal(await queryCount(adminPool, schemaName, pTbl.eventsLive), 0);
-      assert.equal(await queryCount(adminPool, schemaName, pTbl.channelsLive), 0);
-      assert.equal(await queryCount(adminPool, schemaName, pTbl.archive), total);
+      assert.equal(
+        await queryCount(adminPool, schemaName, NATALIA_TABLES.workflow_events_live),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.workflow_channels_live,
+        ),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.workflows_archive,
+          "WHERE kind = 'workflow' AND definition_name = 'edge_nested_parent'",
+        ),
+        total,
+      );
       // Every parent spawned 3 attached children (fanChild, scopeWinner, scopeLoser).
-      assert.equal(await queryCount(adminPool, schemaName, pTbl.childrenArchive), total * 3);
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.workflows_archive,
+          "WHERE kind = 'child'",
+        ),
+        total * 3,
+      );
     } finally {
       await Promise.allSettled(engines.map((e) => e.shutdown()));
       await Promise.allSettled(drivers.map((d) => d.close()));
@@ -469,11 +491,23 @@ describe("Multi-engine PostgreSQL nested-scope and ctx.ticks chaos recovery", ()
         assert.equal(termOutcomes[i]!.status, "terminated", `tick-term-${i} should terminate`);
       }
 
-      const tbl = naming.workflowTableNames("edge_ticker_wf");
-      assert.equal(await queryCount(adminPool, schemaName, tbl.live), 0);
-      assert.equal(await queryCount(adminPool, schemaName, tbl.eventsLive), 0);
-      assert.equal(await queryCount(adminPool, schemaName, tbl.compLive), 0);
-      assert.equal(await queryCount(adminPool, schemaName, tbl.archive), 10);
+      assert.equal(
+        await queryCount(adminPool, schemaName, NATALIA_TABLES.workflows_live),
+        0,
+      );
+      assert.equal(
+        await queryCount(adminPool, schemaName, NATALIA_TABLES.workflow_events_live),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.workflows_archive,
+          "WHERE kind = 'workflow' AND definition_name = 'edge_ticker_wf'",
+        ),
+        10,
+      );
     } finally {
       await Promise.allSettled(engines.map((e) => e.shutdown()));
       await Promise.allSettled(drivers.map((d) => d.close()));

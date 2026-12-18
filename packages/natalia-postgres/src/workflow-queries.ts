@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sql, type Kysely, type SelectQueryBuilder, type SqlBool } from "kysely";
+import { sql, type SelectQueryBuilder, type SqlBool } from "kysely";
 import type {
   WorkflowErrorEnvelope,
   WorkflowId,
@@ -24,9 +24,13 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import {
+  findIdByKey,
+  takeIdempotencyKey,
+  workflowKeyTables,
+} from "./idempotency-keys";
+import {
   jsonb,
   now,
-  queryBuilder,
   run,
   secondsFromNow,
   timestampOrNull,
@@ -39,15 +43,7 @@ import {
   type TableBranchSelection,
   type TableColumnMap,
 } from "./predicate-compiler";
-import {
-  workflowDb,
-  type WorkflowArchiveTable,
-  type WorkflowLinkArchiveTable,
-  type WorkflowLinkLiveTable,
-  type WorkflowLiveTable,
-  type WorkflowTables,
-} from "./schema";
-import { findIdByKey, takeIdempotencyKey } from "./idempotency-keys";
+import { nataliaDb, type NataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 
 /** Searchable fields of a workflow row, over the row source aliased `r`. */
@@ -263,98 +259,47 @@ export function applyQuerySpec<DB, TB extends keyof DB, O>(
 // -----------------------------------------------------------------------------
 
 /**
- * The root workflows of one definition, and the links through which workflows
- * of a caller definition started workflows elsewhere.
- */
-interface RootWorkflowTables {
-  live: WorkflowLiveTable;
-  archive: WorkflowArchiveTable;
-  caller_links_live: WorkflowLinkLiveTable;
-  caller_links_archive: WorkflowLinkArchiveTable;
-}
-
-function rootWorkflowDb<TRaw>(
-  ctx: BackendContext<TRaw>,
-  definitionName: string,
-  callerDefinitionName = definitionName,
-): Kysely<RootWorkflowTables> {
-  const tables = ctx.naming.workflowTableNames(definitionName);
-  const callerTables = ctx.naming.workflowTableNames(callerDefinitionName);
-  return queryBuilder<RootWorkflowTables>(ctx.schemaName, {
-    live: tables.live,
-    archive: tables.archive,
-    caller_links_live: callerTables.linksLive,
-    caller_links_archive: callerTables.linksArchive,
-  });
-}
-
-/**
- * Root workflows of one definition as uniform rows: running ones from the
- * live table, settled ones from the archive, or both.
+ * Root workflows of one definition as uniform rows: running ones from
+ * `workflows_live`, settled ones from `workflows_archive`, or both.
  */
 function rootWorkflows(
-  db: Kysely<RootWorkflowTables>,
+  db: NataliaDb,
   definitionName: string,
   branch: TableBranchSelection,
 ) {
-  const live = db.selectFrom("live").select((eb) => [
-    "id",
-    eb.cast<string>(eb.val(definitionName), "text").as("definition_name"),
-    "idempotency_key",
-    "status",
-    "args",
-    eb("args", "is", null).as("args_is_null"),
-    sql<unknown>`null::jsonb`.as("result"),
-    sql<SqlBool>`true`.as("result_is_null"),
-    sql<boolean>`false`.as("result_defined"),
-    "metadata",
-    eb("metadata", "is", null).as("metadata_is_null"),
-    sql<unknown>`null::jsonb`.as("error"),
-    sql<boolean>`false`.as("attached"),
-    sql<boolean>`false`.as("is_compensation"),
-    sql<string | null>`null::text`.as("compensation_step_name"),
-    "created_at",
-    "started_at",
-    sql<Date | null>`null::timestamptz`.as("completed_at"),
-    sql<Date | null>`null::timestamptz`.as("failed_at"),
-    sql<Date | null>`null::timestamptz`.as("terminated_at"),
-    "scheduled_at",
-    "deadline_at",
-  ]);
-  if (branch === "live_only") return live;
+  const from = (table: "workflows_live" | "workflows_archive") =>
+    db
+      .selectFrom(table)
+      .select((eb) => [
+        "id",
+        "definition_name",
+        "idempotency_key",
+        "status",
+        "args",
+        eb("args", "is", null).as("args_is_null"),
+        "result",
+        eb("result", "is", null).as("result_is_null"),
+        "result_defined",
+        "metadata",
+        eb("metadata", "is", null).as("metadata_is_null"),
+        "error",
+        sql<boolean>`false`.as("attached"),
+        sql<boolean>`false`.as("is_compensation"),
+        sql<string | null>`null::text`.as("compensation_step_name"),
+        "created_at",
+        "started_at",
+        "completed_at",
+        "failed_at",
+        "terminated_at",
+        "scheduled_at",
+        "deadline_at",
+      ])
+      .where("kind", "=", "workflow")
+      .where("definition_name", "=", definitionName);
 
-  const archive = db.selectFrom("archive").select((eb) => [
-    "id",
-    eb.cast<string>(eb.val(definitionName), "text").as("definition_name"),
-    "idempotency_key",
-    "status",
-    "args",
-    eb("args", "is", null).as("args_is_null"),
-    "result",
-    eb("result", "is", null).as("result_is_null"),
-    "result_defined",
-    "metadata",
-    eb("metadata", "is", null).as("metadata_is_null"),
-    "error",
-    sql<boolean>`false`.as("attached"),
-    sql<boolean>`false`.as("is_compensation"),
-    sql<string | null>`null::text`.as("compensation_step_name"),
-    "created_at",
-    "started_at",
-    "completed_at",
-    "failed_at",
-    "terminated_at",
-    "scheduled_at",
-    "deadline_at",
-  ]);
-  if (branch === "archive_only") return archive;
-
-  return live.unionAll(archive);
-}
-
-/** The tables workflows of `definitionName` are keyed in. */
-function workflowKeyTables<TRaw>(ctx: BackendContext<TRaw>, definitionName: string) {
-  return { schemaName: ctx.schemaName, ...ctx.naming.workflowTableNames(definitionName) };
+  if (branch === "live_only") return from("workflows_live");
+  if (branch === "archive_only") return from("workflows_archive");
+  return from("workflows_live").unionAll(from("workflows_archive"));
 }
 
 /** Resolve a workflow reference to its id; `null` when the key matches nothing. */
@@ -368,7 +313,8 @@ export async function resolveWorkflowId<TRaw>(
   if (!ref.idempotencyKey) return null;
   const id = await findIdByKey(
     exec,
-    workflowKeyTables(ctx, definitionName),
+    workflowKeyTables(ctx.schemaName),
+    definitionName,
     ref.idempotencyKey,
   );
   return id ?? null;
@@ -383,15 +329,15 @@ function startTime(time: WorkflowStartTime) {
 
 /**
  * Start a workflow on `exec`, or return the existing one with the same
- * idempotency key. Run it in a transaction: the key and the workflow it
- * started are written together.
+ * `(definition_name, idempotency_key)`. Run it in a transaction: the key and
+ * the workflow it started are written together.
  */
 export async function startWorkflowRecord<TRaw>(
   ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
   input: WorkflowStartRecordInput,
 ): Promise<WorkflowStartRecordResult> {
-  const db = workflowDb(ctx, input.definitionName);
+  const db = nataliaDb(ctx);
   const id = randomUUID() as WorkflowId;
   const wakeAt = input.scheduledAt ? startTime(input.scheduledAt) : now;
   const scheduledAt = timestampOrNull(
@@ -410,17 +356,27 @@ export async function startWorkflowRecord<TRaw>(
     db
       .with("inserted_key", (qb) =>
         qb
-          .insertInto("keys")
-          .values({ idempotency_key: input.idempotencyKey, id })
-          .onConflict((oc) => oc.column("idempotency_key").doNothing())
+          .insertInto("workflow_keys")
+          .values({
+            definition_name: input.definitionName,
+            idempotency_key: input.idempotencyKey,
+            id,
+          })
+          .onConflict((oc) =>
+            oc.columns(["definition_name", "idempotency_key"]).doNothing(),
+          )
           .returning("id"),
       )
       .with("inserted_live", (qb) =>
         qb
-          .insertInto("live")
+          .insertInto("workflows_live")
           .columns([
             "created_at",
             "id",
+            "kind",
+            "definition_name",
+            "root_id",
+            "root_definition_name",
             "idempotency_key",
             "status",
             "wake_at",
@@ -436,7 +392,17 @@ export async function startWorkflowRecord<TRaw>(
               .select([
                 now.as("created_at"),
                 "inserted_key.id",
-                eb.cast<string>(eb.val(input.idempotencyKey), "text").as("idempotency_key"),
+                eb.cast<string>(eb.val("workflow"), "text").as("kind"),
+                eb
+                  .cast<string>(eb.val(input.definitionName), "text")
+                  .as("definition_name"),
+                "inserted_key.id as root_id",
+                eb
+                  .cast<string>(eb.val(input.definitionName), "text")
+                  .as("root_definition_name"),
+                eb
+                  .cast<string>(eb.val(input.idempotencyKey), "text")
+                  .as("idempotency_key"),
                 eb.cast<string>(eb.val("pending"), "text").as("status"),
                 wakeAt.as("wake_at"),
                 eb.cast<string | null>(eb.val(input.seed), "text").as("seed"),
@@ -458,7 +424,7 @@ export async function startWorkflowRecord<TRaw>(
           ])
           .unionAll(
             qb
-              .selectFrom("keys as k")
+              .selectFrom("workflow_keys as k")
               .select((eb) => [
                 "k.id",
                 sql<boolean>`false`.as("created"),
@@ -466,23 +432,26 @@ export async function startWorkflowRecord<TRaw>(
                   .or([
                     eb.exists(
                       eb
-                        .selectFrom("live as l")
+                        .selectFrom("workflows_live as l")
                         .select(eb.lit(1).as("one"))
                         .whereRef("l.id", "=", "k.id"),
                     ),
                     eb.exists(
                       eb
-                        .selectFrom("archive as a")
+                        .selectFrom("workflows_archive as a")
                         .select(eb.lit(1).as("one"))
                         .whereRef("a.id", "=", "k.id"),
                     ),
                   ])
                   .as("kept"),
               ])
+              .where("k.definition_name", "=", input.definitionName)
               .where("k.idempotency_key", "=", input.idempotencyKey)
               .where((eb) =>
                 eb.not(
-                  eb.exists(eb.selectFrom("inserted_live").select(eb.lit(1).as("one"))),
+                  eb.exists(
+                    eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
+                  ),
                 ),
               ),
           ),
@@ -515,12 +484,17 @@ export async function startWorkflowRecord<TRaw>(
   // was removed outside the sweep.
   const key = await takeIdempotencyKey(
     exec,
-    workflowKeyTables(ctx, input.definitionName),
+    workflowKeyTables(ctx.schemaName),
+    input.definitionName,
     input.idempotencyKey,
     id,
   );
   if (!key.taken) {
-    return { id: key.id as WorkflowId, idempotencyKey: input.idempotencyKey, created: false };
+    return {
+      id: key.id as WorkflowId,
+      idempotencyKey: input.idempotencyKey,
+      created: false,
+    };
   }
 
   await run(
@@ -528,10 +502,14 @@ export async function startWorkflowRecord<TRaw>(
     db
       .with("inserted_live", (qb) =>
         qb
-          .insertInto("live")
+          .insertInto("workflows_live")
           .values({
             created_at: now,
             id,
+            kind: "workflow",
+            definition_name: input.definitionName,
+            root_id: id,
+            root_definition_name: input.definitionName,
             idempotency_key: input.idempotencyKey,
             status: "pending",
             wake_at: wakeAt,
@@ -559,52 +537,47 @@ export async function startWorkflowRecord<TRaw>(
 // Attached child workflows
 // -----------------------------------------------------------------------------
 
-/**
- * Child workflows attached to instances of one parent definition, as rows of
- * the same shape as root workflows plus the columns locating the parent.
- */
-function childWorkflows(
-  db: Kysely<WorkflowTables>,
-  branch: TableBranchSelection,
-) {
-  const from = (table: "children_live" | "children_archive") =>
-    db.selectFrom(table).select((eb) => [
-      "id",
-      "parent_id",
-      "parent_is_comp",
-      "child_slot",
-      "definition_name",
-      sql<string | null>`null::text`.as("idempotency_key"),
-      "status",
-      "args",
-      eb("args", "is", null).as("args_is_null"),
-      "result",
-      eb("result", "is", null).as("result_is_null"),
-      "result_defined",
-      "metadata",
-      eb("metadata", "is", null).as("metadata_is_null"),
-      "error",
-      sql<boolean>`true`.as("attached"),
-      sql<boolean>`false`.as("is_compensation"),
-      sql<string | null>`null::text`.as("compensation_step_name"),
-      "created_at",
-      "started_at",
-      "completed_at",
-      "failed_at",
-      "terminated_at",
-      "scheduled_at",
-      "deadline_at",
-    ]);
+function childWorkflows(db: NataliaDb, branch: TableBranchSelection) {
+  const from = (table: "workflows_live" | "workflows_archive") =>
+    db
+      .selectFrom(table)
+      .select((eb) => [
+        "id",
+        "parent_id",
+        "parent_is_comp",
+        "child_slot",
+        "definition_name",
+        sql<string | null>`null::text`.as("idempotency_key"),
+        "status",
+        "args",
+        eb("args", "is", null).as("args_is_null"),
+        "result",
+        eb("result", "is", null).as("result_is_null"),
+        "result_defined",
+        "metadata",
+        eb("metadata", "is", null).as("metadata_is_null"),
+        "error",
+        sql<boolean>`true`.as("attached"),
+        sql<boolean>`false`.as("is_compensation"),
+        sql<string | null>`null::text`.as("compensation_step_name"),
+        "created_at",
+        "started_at",
+        "completed_at",
+        "failed_at",
+        "terminated_at",
+        "scheduled_at",
+        "deadline_at",
+      ])
+      .where("kind", "=", "child");
 
-  if (branch === "live_only") return from("children_live");
-  if (branch === "archive_only") return from("children_archive");
-  return from("children_live").unionAll(from("children_archive"));
+  if (branch === "live_only") return from("workflows_live");
+  if (branch === "archive_only") return from("workflows_archive");
+  return from("workflows_live").unionAll(from("workflows_archive"));
 }
 
 /** The children in one slot of one parent instance, as the row source `r`. */
 function childWorkflowsOf<TRaw>(
   ctx: BackendContext<TRaw>,
-  parentDefinitionName: string,
   parent: {
     readonly parentId: string;
     readonly parentIsComp: boolean;
@@ -612,7 +585,7 @@ function childWorkflowsOf<TRaw>(
   },
   branch: TableBranchSelection,
 ) {
-  const db = workflowDb(ctx, parentDefinitionName);
+  const db = nataliaDb(ctx);
   return db
     .selectFrom(childWorkflows(db, branch).as("r"))
     .where("r.parent_id", "=", parent.parentId)
@@ -621,35 +594,39 @@ function childWorkflowsOf<TRaw>(
 }
 
 // -----------------------------------------------------------------------------
-// External workflow lineage
+// External workflow lineage (read directly from workflow events)
 // -----------------------------------------------------------------------------
 
 /**
  * Workflows of `targetDefinitionName` that the caller workflow started through
- * `slot`, as the row source `r`.
+ * `slot`, as the row source `r`. Reads target IDs from the caller's
+ * `"outbound_command"` (`cmdKind = 'start_external'`) events in both
+ * `workflow_events_live` and `workflow_events_archive`.
  */
 function lineageWorkflows<TRaw>(
   ctx: BackendContext<TRaw>,
   caller: {
-    readonly definitionName: string;
     readonly workflowId: string;
     readonly slot: string;
   },
   targetDefinitionName: string,
   branch: TableBranchSelection,
 ) {
-  const db = rootWorkflowDb(ctx, targetDefinitionName, caller.definitionName);
+  const db = nataliaDb(ctx);
 
-  const linksIn = (table: "caller_links_live" | "caller_links_archive") =>
+  const linksIn = (table: "workflow_events_live" | "workflow_events_archive") =>
     db
       .selectFrom(table)
-      .select("target_workflow_id")
+      .select(sql<string>`payload->>'targetWorkflowId'`.as("target_workflow_id"))
       .where("workflow_id", "=", caller.workflowId)
-      .where("slot", "=", caller.slot);
+      .where("kind", "=", "outbound_command")
+      .where(sql<boolean>`payload->>'cmdKind' = 'start_external'`)
+      .where(sql<boolean>`payload->>'slot' = ${caller.slot}::text`)
+      .where(sql<boolean>`payload->>'targetWorkflowId' is not null`);
   const targetIds = db
     .selectFrom(
-      linksIn("caller_links_live")
-        .unionAll(linksIn("caller_links_archive"))
+      linksIn("workflow_events_live")
+        .unionAll(linksIn("workflow_events_archive"))
         .as("lnk"),
     )
     .select("lnk.target_workflow_id")
@@ -708,7 +685,7 @@ export function workflowQueryMethods<TRaw>(
 
     /** The most recently created workflow with `idempotencyKey`. */
     async fetchWorkflowRowByKey(raw, definitionName, idempotencyKey, fields) {
-      const db = rootWorkflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
@@ -722,7 +699,7 @@ export function workflowQueryMethods<TRaw>(
     },
 
     async fetchWorkflowRowById(raw, definitionName, workflowId, fields) {
-      const db = rootWorkflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
@@ -736,7 +713,7 @@ export function workflowQueryMethods<TRaw>(
 
     /** Newest first unless the query sorts. */
     async findWorkflows(raw, definitionName, query) {
-      const db = rootWorkflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
       const source = db
         .selectFrom(
           rootWorkflows(db, definitionName, workflowBranch(query.where)).as("r"),
@@ -756,7 +733,7 @@ export function workflowQueryMethods<TRaw>(
     },
 
     async countWorkflows(raw, definitionName, where) {
-      const db = rootWorkflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
@@ -771,7 +748,7 @@ export function workflowQueryMethods<TRaw>(
 
     async fetchChildWorkflowRow(
       raw,
-      parentDefinitionName,
+      _parentDefinitionName,
       parentId,
       parentIsComp,
       childSlot,
@@ -780,12 +757,7 @@ export function workflowQueryMethods<TRaw>(
     ) {
       const res = await run(
         ctx.readFor(raw),
-        childWorkflowsOf(
-          ctx,
-          parentDefinitionName,
-          { parentId, parentIsComp, childSlot },
-          "both",
-        )
+        childWorkflowsOf(ctx, { parentId, parentIsComp, childSlot }, "both")
           .select(workflowSelection(fields))
           .where("r.id", "=", childId)
           .limit(1),
@@ -796,7 +768,7 @@ export function workflowQueryMethods<TRaw>(
     /** Oldest first unless the query sorts. */
     async findChildWorkflows(
       raw,
-      parentDefinitionName,
+      _parentDefinitionName,
       parentId,
       parentIsComp,
       childSlot,
@@ -804,7 +776,6 @@ export function workflowQueryMethods<TRaw>(
     ) {
       const source = childWorkflowsOf(
         ctx,
-        parentDefinitionName,
         { parentId, parentIsComp, childSlot },
         childBranch(query.where),
       ).select(workflowSelection(query.fields ?? {}));
@@ -822,7 +793,7 @@ export function workflowQueryMethods<TRaw>(
 
     async countChildWorkflows(
       raw,
-      parentDefinitionName,
+      _parentDefinitionName,
       parentId,
       parentIsComp,
       childSlot,
@@ -832,7 +803,6 @@ export function workflowQueryMethods<TRaw>(
         ctx.readFor(raw),
         childWorkflowsOf(
           ctx,
-          parentDefinitionName,
           { parentId, parentIsComp, childSlot },
           childBranch(where),
         )
@@ -860,7 +830,7 @@ export function workflowQueryMethods<TRaw>(
 
       const source = lineageWorkflows(
         ctx,
-        { definitionName: callerDefinitionName, workflowId: callerId, slot },
+        { workflowId: callerId, slot },
         targetDefinitionName,
         workflowBranch(query.where),
       ).select(workflowSelection(query.fields ?? {}));
@@ -896,7 +866,7 @@ export function workflowQueryMethods<TRaw>(
         exec,
         lineageWorkflows(
           ctx,
-          { definitionName: callerDefinitionName, workflowId: callerId, slot },
+          { workflowId: callerId, slot },
           targetDefinitionName,
           workflowBranch(where),
         )

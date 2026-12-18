@@ -22,7 +22,6 @@ function countedCalls(driver: ConformanceDriver) {
       const value: unknown = Reflect.get(target, property, receiver);
       if (
         typeof value !== "function" ||
-        property === "registerDefinitions" ||
         property === "compareTopicCursors"
       ) {
         return value;

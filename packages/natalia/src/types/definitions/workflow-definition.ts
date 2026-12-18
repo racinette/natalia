@@ -15,7 +15,6 @@ import type {
 } from "./primitives";
 import type { QueueDefinitions, TopicDefinitions } from "./messaging";
 import type { RequestDefinitions } from "./requests";
-import type { RetentionValue } from "./policies";
 import type { RngDefinitions } from "./rng";
 import type { ScheduleDefinitions } from "./schedules";
 import type { StepDefinitions } from "./steps";
@@ -148,11 +147,6 @@ export type WorkflowDefinition<
    * RNG definitions for deterministic randomness.
    */
   readonly rng?: TRng;
-
-  /**
-   * Declarative archive retention duration in seconds, or `null` to keep forever.
-   */
-  readonly retention?: RetentionValue;
 
   /**
    * Passivation threshold for this workflow definition.

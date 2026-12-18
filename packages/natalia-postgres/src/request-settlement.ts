@@ -1,4 +1,4 @@
-import { sql, type Kysely, type RawBuilder } from "kysely";
+import { sql, type RawBuilder } from "kysely";
 import type {
   RequestCancellationReason,
   RequestEscalation,
@@ -22,18 +22,19 @@ import {
   type RequestSignal,
 } from "./request-inbox";
 import { isNull, text } from "./request-queries";
-import { requestDb, workflowDb, type RequestTables } from "./schema";
+import { nataliaDb, type NataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
-import { quotePgIdentifier } from "./table-names";
 import { freeOfWorkers } from "./workers";
 
 export function boolean(value: boolean) {
   return sql<boolean>`${value}::boolean`;
 }
 
-/** The stored columns of a request attempt, as moved to the archive. */
+/** The stored columns of a request/compensation attempt, as moved to the archive. */
 export const REQUEST_ATTEMPT_ROW = [
+  "target_id",
   "request_id",
+  "kind",
   "manual",
   ...ATTEMPT_ROW_COLUMNS,
 ] as const;
@@ -41,12 +42,16 @@ export const REQUEST_ATTEMPT_ROW = [
 export const REQUEST_ARCHIVE_COLUMNS = [
   "finished_at",
   "id",
+  "kind",
+  "definition_name",
+  "request_id",
   "workflow_id",
   "workflow_definition",
   "status",
   "priority",
   "attempt_count",
   "payload",
+  "forward_info",
   "response",
   "response_defined",
   "cancelled_reason",
@@ -70,25 +75,31 @@ export const REQUEST_STATE_COLUMNS = [
 ] as const;
 
 export function archivedRequestState(
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
+  requestName: string,
   requestId: string,
 ) {
   return db
-    .selectFrom("archive")
+    .selectFrom("requests_archive")
     .select(REQUEST_STATE_COLUMNS)
     .where("id", "=", requestId)
+    .where("kind", "=", "request")
+    .where("definition_name", "=", requestName)
     .orderBy("finished_at", "desc")
     .limit(1);
 }
 
 export function archivedRequestStatus(
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
+  requestName: string,
   requestId: string,
 ) {
   return db
-    .selectFrom("archive")
+    .selectFrom("requests_archive")
     .select("status")
     .where("id", "=", requestId)
+    .where("kind", "=", "request")
+    .where("definition_name", "=", requestName)
     .orderBy("finished_at", "desc")
     .limit(1);
 }
@@ -136,20 +147,22 @@ export async function wakeOwningWorkflowForRequest<TRaw>(
   workflowId: string | null,
 ): Promise<void> {
   if (!workflowDefinitionName || !workflowId) return;
-  const db = workflowDb(ctx, workflowDefinitionName);
+  const db = nataliaDb(ctx);
   const payload = `req:${workflowDefinitionName}:${workflowId}`;
   await run(
     exec,
     db
       .with("woken", (qb) =>
         qb
-          .insertInto("inbox")
+          .insertInto("workflow_inbox")
           .columns(["workflow_id", "kind"])
           .expression(
             qb
-              .selectFrom("live")
+              .selectFrom("workflows_live")
               .select((eb) => ["id", eb.val("wake").as("kind")])
-              .where("id", "=", workflowId),
+              .where("id", "=", workflowId)
+              .where("kind", "=", "workflow")
+              .forKeyShare(),
           ),
       )
       .selectNoFrom(
@@ -174,7 +187,7 @@ export async function settleRequest<TRaw>(
   outcome: RequestOutcome,
   finishedAt: RawBuilder<Date> = now,
 ) {
-  const db = requestDb(ctx, requestName);
+  const db = nataliaDb(ctx);
   const settled =
     outcome.status === "resolved"
       ? {
@@ -200,11 +213,15 @@ export async function settleRequest<TRaw>(
     exec,
     db
       .with("deleted_req", (qb) =>
-        qb.deleteFrom("live").where("id", "=", requestId).returningAll(),
+        qb
+          .deleteFrom("requests_live")
+          .where("id", "=", requestId)
+          .where("kind", "=", "request")
+          .returningAll(),
       )
       .with("archived_req", (qb) =>
         qb
-          .insertInto("archive")
+          .insertInto("requests_archive")
           .columns([...REQUEST_ARCHIVE_COLUMNS])
           .expression((eb) =>
             eb
@@ -212,12 +229,16 @@ export async function settleRequest<TRaw>(
               .select([
                 finishedAt.as("finished_at"),
                 "id",
+                "kind",
+                "definition_name",
+                "request_id",
                 "workflow_id",
                 "workflow_definition",
                 text(outcome.status).as("status"),
                 "priority",
                 "attempt_count",
                 "payload",
+                "forward_info",
                 jsonb(settled.response).as("response"),
                 boolean(settled.responseDefined).as("response_defined"),
                 text(settled.cancelledReason).as("cancelled_reason"),
@@ -234,20 +255,22 @@ export async function settleRequest<TRaw>(
       )
       .with("moved_attempts", (qb) =>
         qb
-          .deleteFrom("attempts_live")
-          .where("request_id", "in", (eb) =>
+          .deleteFrom("request_attempts_live")
+          .where("target_id", "in", (eb) =>
             eb.selectFrom("archived_req").select("id"),
           )
           .returningAll(),
       )
       .with("archived_attempts", (qb) =>
         qb
-          .insertInto("attempts_archive")
+          .insertInto("request_attempts_archive")
           .columns(["finished_at", ...REQUEST_ATTEMPT_ROW])
           .expression((eb) =>
             eb.selectFrom("moved_attempts").select([
               finishedAt.as("finished_at"),
+              "target_id",
               "request_id",
+              "kind",
               "manual",
               "attempt_number",
               sql<string>`case when status = 'running' then 'cancelled' else status end`.as(
@@ -306,11 +329,11 @@ async function escalateRequest<TRaw>(
   requestId: string,
   escalation: RequestEscalation,
 ): Promise<void> {
-  const db = requestDb(ctx, requestName);
+  const db = nataliaDb(ctx);
   const updated = await run(
     exec,
     db
-      .updateTable("live")
+      .updateTable("requests_live")
       .set((eb) => ({
         status: "manual",
         lease_owner: null,
@@ -318,6 +341,7 @@ async function escalateRequest<TRaw>(
         escalation: faultJsonb(escalation),
       }))
       .where("id", "=", requestId)
+      .where("kind", "=", "request")
       .where("status", "!=", "manual")
       .returning("id"),
   );
@@ -325,9 +349,9 @@ async function escalateRequest<TRaw>(
   await run(
     exec,
     db
-      .updateTable("attempts_live")
+      .updateTable("request_attempts_live")
       .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
-      .where("request_id", "=", requestId)
+      .where("target_id", "=", requestId)
       .where("status", "=", "running"),
   );
   await notify(exec, ctx.channels.request("ntra", requestName), requestId);
@@ -376,15 +400,15 @@ export async function applyRequestSignals<TRaw>(
  */
 async function endAbandonedRequestAttempt(
   exec: SqlExecutor,
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
   requestId: string,
 ): Promise<void> {
   await run(
     exec,
     db
-      .updateTable("attempts_live")
+      .updateTable("request_attempts_live")
       .set(attemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
-      .where("request_id", "=", requestId)
+      .where("target_id", "=", requestId)
       .where("status", "=", "running"),
   );
 }
@@ -406,8 +430,8 @@ export async function actOnRequest<TRaw>(
   | { readonly status: "signalled" | "settled" }
   | { readonly status: "applied"; readonly attemptCount: number }
 > {
-  const db = requestDb(ctx, requestName);
-  const request = await lockLiveRequest(ctx, exec, db, requestId);
+  const db = nataliaDb(ctx);
+  const request = await lockLiveRequest(ctx, exec, db, requestName, requestId);
   if (!request) return { status: "settled" };
   if (request.held) {
     await queueSignal(ctx, exec, requestName, "request", requestId, signal);
@@ -432,20 +456,22 @@ export async function applyStrandedRequestSignals<TRaw>(
   requestName: string,
   limit: number,
 ): Promise<void> {
-  const db = requestDb(ctx, requestName);
+  const db = nataliaDb(ctx);
   const stranded = await run(
     exec,
     db
-      .selectFrom("live")
+      .selectFrom("requests_live")
       .select("id")
+      .where("kind", "=", "request")
+      .where("definition_name", "=", requestName)
       .where("status", "=", "claimed")
       .where(freeOfWorkers(ctx, "lease_owner"))
       .where(({ exists, selectFrom }) =>
         exists(
-          selectFrom("inbox")
+          selectFrom("request_inbox")
             .select("seq")
-            .where("inbox.target", "=", "request")
-            .whereRef("inbox.target_id", "=", "live.id"),
+            .where("request_inbox.target", "=", "request")
+            .whereRef("request_inbox.target_id", "=", "requests_live.id"),
         ),
       )
       .limit(limit)
@@ -467,10 +493,11 @@ export async function applyStrandedRequestSignals<TRaw>(
 /** How a request that is no longer live settled, for an operator. */
 export async function settledRequestStatus(
   exec: SqlExecutor,
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
+  requestName: string,
   requestId: string,
 ) {
-  const arch = await run(exec, archivedRequestStatus(db, requestId));
+  const arch = await run(exec, archivedRequestStatus(db, requestName, requestId));
   if (arch.rows[0]) {
     return {
       status: "already_terminal",
@@ -482,8 +509,7 @@ export async function settledRequestStatus(
 
 /**
  * Cancel every live request owned by the root workflow `workflowId` as
- * `workflow_ended` and tell its handler to abort. Only request tables that exist
- * are searched: a client may register definitions no engine has provisioned yet.
+ * `workflow_ended` and tell its handler to abort.
  */
 export async function cancelRequestsOwnedBy<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -491,45 +517,32 @@ export async function cancelRequestsOwnedBy<TRaw>(
   workflowId: string,
   finishedAt: RawBuilder<Date>,
 ): Promise<void> {
-  if (ctx.requestNames.size === 0) return;
-  const byTable = new Map<string, string>();
-  for (const requestName of ctx.requestNames) {
-    const live = ctx.naming.requestTableNames(requestName).live;
-    byTable.set(
-      `${quotePgIdentifier(ctx.schemaName)}.${quotePgIdentifier(live)}`,
-      requestName,
-    );
-  }
-  const existing = await tx.query<{ table_name: string }>(
-    "SELECT table_name FROM unnest($1::text[]) AS table_name WHERE to_regclass(table_name) IS NOT NULL",
-    [[...byTable.keys()]],
+  const db = nataliaDb(ctx);
+  const owned = await run(
+    tx,
+    db
+      .selectFrom("requests_live")
+      .select(["id", "definition_name"])
+      .where("kind", "=", "request")
+      .where("workflow_id", "=", workflowId),
   );
-
-  for (const { table_name } of existing.rows) {
-    const requestName = byTable.get(table_name)!;
-    const db = requestDb(ctx, requestName);
-    const owned = await run(
-      tx,
-      db.selectFrom("live").select("id").where("workflow_id", "=", workflowId),
-    );
-    const cancel = { kind: "cancel", reason: "workflow_ended" } as const;
-    for (const { id } of owned.rows) {
-      const request = await lockLiveRequest(ctx, tx, db, id);
-      if (!request) continue;
-      if (request.held) {
-        await queueSignal(ctx, tx, requestName, "request", id, cancel);
-        continue;
-      }
-      await endAbandonedRequestAttempt(tx, db, id);
-      await applyRequestSignals(
-        ctx,
-        tx,
-        requestName,
-        id,
-        [...(await takeSignals<RequestSignal>(tx, db, "request", id)), cancel],
-        finishedAt,
-      );
+  const cancel = { kind: "cancel", reason: "workflow_ended" } as const;
+  for (const { id, definition_name: requestName } of owned.rows) {
+    const request = await lockLiveRequest(ctx, tx, db, requestName, id);
+    if (!request) continue;
+    if (request.held) {
+      await queueSignal(ctx, tx, requestName, "request", id, cancel);
+      continue;
     }
+    await endAbandonedRequestAttempt(tx, db, id);
+    await applyRequestSignals(
+      ctx,
+      tx,
+      requestName,
+      id,
+      [...(await takeSignals<RequestSignal>(tx, db, "request", id)), cancel],
+      finishedAt,
+    );
   }
 }
 

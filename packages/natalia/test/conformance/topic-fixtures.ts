@@ -25,7 +25,6 @@ const plain = defineTopic({
 const shortLived = defineTopic({
   name: SHORT_LIVED,
   record: z.object({ seq: z.number() }),
-  retention: 0.05,
 });
 
 const publishedSchema = z.object({

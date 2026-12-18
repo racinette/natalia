@@ -20,7 +20,7 @@ const engine = new WorkflowEngine({ driver, workflows: { checkout } });
 await engine.start(); // provisions the tables, then runs workflows and handlers
 ```
 
-Storage is provisioned explicitly: `engine.start()` creates the schema and tables its definitions need, and a process that only uses a client calls `ensureClientSchema(workflows, driver, options)` instead. Using storage that was never provisioned throws `SchemaNotProvisionedError`.
+Storage is provisioned explicitly: `engine.start()` creates the fixed static schema and tables, and a process that only uses a client calls `ensureClientSchema(driver)` instead. Using storage that was never provisioned throws `SchemaNotProvisionedError`.
 
 `natalia-postgres` needs PostgreSQL 14 or later, reached directly or through a pooler in session mode. `connection` takes a connection string or `pg` client settings. A driver does its own work over one connection, which it keeps: it commits the work of all its engines' runs and handlers together, listens for notifications on it, and holds on it the session advisory lock by which other engines know an engine is alive. Operator reads (`find`, `count`, `fetchRow`) and operator sessions (`client.session`) use a separate pool, opened on first use, so a slow read never holds up running work.
 
@@ -35,6 +35,8 @@ const driver = createPostgresDriver({
   liveness: { timeoutMs: 30_000 },
   // How long a statement waits for a row lock.
   lockTimeoutMs: 5_000,
+  // Storage-wide retention (seconds or null to retain indefinitely), scalar or per category.
+  retention: { workflows: 86_400 * 30, requests: 86_400 * 30, queues: 86_400 * 7, deadLetters: null, topics: 86_400 * 14, schedules: 86_400 * 90 },
   // Background peer-reaping and missed-notification reconciliation cadence.
   reconcileIntervalMs: 10_000,
 });

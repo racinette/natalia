@@ -1,7 +1,6 @@
 import type {
   CompensationBlockStatus,
   Predicate,
-  RetentionValue,
   ScheduleTick,
   SearchSortDirection,
   SigkillOutcome,
@@ -35,7 +34,6 @@ export interface RegisteredRequestMeta {
   readonly compensationResultSchema?: ZodSchema;
   readonly compensationErrors?: Readonly<Record<string, unknown>>;
   readonly isCompensable: boolean;
-  readonly retention?: RetentionValue;
 }
 
 export interface RegisteredQueueMeta {
@@ -44,15 +42,12 @@ export interface RegisteredQueueMeta {
   readonly errors?: Readonly<Record<string, unknown>>;
   readonly defaultDelay?: TimeBoundary;
   readonly defaultTtl?: TimeBoundary | null;
-  readonly retention?: RetentionValue;
-  readonly deadLetterRetention?: RetentionValue;
 }
 
 export interface RegisteredTopicMeta {
   readonly name: string;
   readonly recordSchema?: ZodSchema;
   readonly metadataSchema?: ZodSchema;
-  readonly retention?: RetentionValue;
 }
 
 export interface RegisteredScheduleMeta {
@@ -68,7 +63,6 @@ export interface RegisteredScheduleMeta {
   readonly deriveIdempotencyKey?: (identity: unknown) => string;
   readonly expression?: string | ((input: { readonly params: unknown; readonly metadata: unknown }) => string);
   readonly timezone?: string | ((input: { readonly params: unknown; readonly metadata: unknown }) => string);
-  readonly retention?: RetentionValue;
   readonly start?: (input: {
     readonly tick: ScheduleTick;
     readonly params: unknown;
@@ -89,7 +83,6 @@ export interface RegisteredWorkflowMeta {
     readonly metadata: unknown;
   }) => unknown;
   readonly deriveIdempotencyKey?: (identity: unknown) => string;
-  readonly retention?: RetentionValue;
   readonly childSlots: Readonly<Record<string, RegisteredChildWorkflowMeta>>;
   readonly externalSlots: Readonly<Record<string, string>>;
   readonly compensableStepSlots: Readonly<Record<string, string>>;
@@ -284,6 +277,7 @@ export type WorkflowOutboundCommand =
   | {
       readonly kind: "channel_send_child";
       readonly rootDefinitionName: string;
+      readonly rootWorkflowId: string;
       readonly childId: string;
       readonly channel: string;
       readonly payload: unknown;

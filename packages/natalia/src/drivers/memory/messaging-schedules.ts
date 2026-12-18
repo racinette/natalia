@@ -4,7 +4,6 @@ import type {
   ScheduleCreateRecordInput,
   ScheduleCreateRecordResult,
   StorageBackend,
-  StorageSchemaCatalog,
 } from "../../internal/storage-backend";
 import type { ScheduleId, ScheduleRow } from "../../types";
 import { compareText, earliestAfter, removeBatch } from "./messaging-shared";
@@ -411,15 +410,14 @@ export function createScheduleOps(store: MemoryStore): ScheduleOps {
 
 export function sweepExpiredScheduleRows(
   store: MemoryStore,
-  catalog: StorageSchemaCatalog,
   batchSize: number,
 ): number {
+  const retention = store.retention.schedules;
+  if (typeof retention !== "number" || retention <= 0) return 0;
   const now = store.nowMs();
+  const cutoff = now - retention * MS_PER_SECOND;
   let total = 0;
-  for (const sched of catalog.schedulesByName.values()) {
-    if (typeof sched.retention !== "number" || sched.retention <= 0) continue;
-    const t = scheduleTables(store, sched.name);
-    const cutoff = now - sched.retention * MS_PER_SECOND;
+  for (const t of store.statesByPrefix<ScheduleTables>("sched:")) {
     const { kept, removed } = removeBatch(t.archive, (r) => r.finishedAt < cutoff, batchSize);
     t.archive = kept;
     total += removed.length;

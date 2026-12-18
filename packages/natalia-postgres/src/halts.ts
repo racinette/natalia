@@ -10,7 +10,7 @@ import type { BackendContext } from "./context";
 import { faultJsonb, now, run } from "./kysely";
 import { sanitizePgTextOrNull } from "./pg-storable";
 import { compilePredicate, type TableColumnMap } from "./predicate-compiler";
-import { workflowDb } from "./schema";
+import { nataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { applyQuerySpec, resolveWorkflowId } from "./workflow-queries";
 
@@ -31,12 +31,11 @@ export interface HaltError {
 export async function recordPendingHalt<TRaw>(
   ctx: BackendContext<TRaw>,
   tx: SqlExecutor,
-  definitionName: string,
   owner: { readonly workflowId: string; readonly compId: string | null },
   afterStepId: number,
   error: HaltError,
 ): Promise<void> {
-  const db = workflowDb(ctx, definitionName);
+  const db = nataliaDb(ctx);
   const latest = {
     after_step_id: afterStepId,
     error_type: sanitizePgTextOrNull(error.errorType),
@@ -46,19 +45,21 @@ export async function recordPendingHalt<TRaw>(
   };
 
   const pending = db
-    .updateTable("halts_live")
+    .updateTable("workflow_halts_live")
     .set({ ...latest, updated_at: now })
     .where("status", "=", "pending");
   const updated = await run(
     tx,
     owner.compId !== null
       ? pending.where("comp_id", "=", owner.compId)
-      : pending.where("workflow_id", "=", owner.workflowId).where("comp_id", "is", null),
+      : pending
+          .where("workflow_id", "=", owner.workflowId)
+          .where("comp_id", "is", null),
   );
   if (updated.rowCount > 0) return;
 
   const siblings = db
-    .selectFrom("halts_live")
+    .selectFrom("workflow_halts_live")
     .select((eb) =>
       eb(eb.fn.coalesce(eb.fn.max("id"), eb.lit(0)), "+", eb.lit(1)).as("next_id"),
     );
@@ -70,7 +71,7 @@ export async function recordPendingHalt<TRaw>(
   );
   await run(
     tx,
-    db.insertInto("halts_live").values({
+    db.insertInto("workflow_halts_live").values({
       created_at: now,
       updated_at: now,
       id: Number(next.rows[0]?.next_id ?? 1),
@@ -158,8 +159,8 @@ async function haltsOf<TRaw>(
   workflowDefinitionName: string,
   owner: HaltOwner,
 ) {
-  const db = workflowDb(ctx, workflowDefinitionName);
-  const from = (table: "halts_live" | "halts_archive") =>
+  const db = nataliaDb(ctx);
+  const from = (table: "workflow_halts_live" | "workflow_halts_archive") =>
     db
       .selectFrom(table)
       .select((eb) => [
@@ -177,7 +178,9 @@ async function haltsOf<TRaw>(
         "updated_at",
       ]);
   const halts = db.selectFrom(
-    from("halts_live").unionAll(from("halts_archive")).as("r"),
+    from("workflow_halts_live")
+      .unionAll(from("workflow_halts_archive"))
+      .as("r"),
   );
 
   if (owner.compId) return halts.where("r.comp_id", "=", owner.compId);

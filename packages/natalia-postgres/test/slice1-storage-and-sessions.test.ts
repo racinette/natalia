@@ -16,11 +16,7 @@ import {
   ensureClientSchema,
 } from "natalia";
 import { createPgliteDriver } from "../src/pglite";
-import { TableNaming } from "../src";
-
-const naming = new TableNaming();
-const topicTableNames = (name: string) => naming.topicTableNames(name);
-const workflowTableNames = (name: string) => naming.workflowTableNames(name);
+import { NATALIA_TABLES } from "../src";
 
 // =============================================================================
 // TEST DOMAIN DEFINITIONS
@@ -46,7 +42,6 @@ const billingExternalWorkflow = defineWorkflow({
     deriveIdentity: ({ args }) => ({ invoiceId: args.invoiceId }),
     deriveIdempotencyKey: ({ invoiceId }) => `inv:${invoiceId}`,
   },
-  retention: 60,
   async execute() {},
 });
 
@@ -72,7 +67,6 @@ const approveHighValueRequest = defineRequest({
   errors: {
     ReviewerOffline: z.object({ queueDepth: z.number() }),
   },
-  retention: 120,
   compensation: {
     result: z.object({ voided: z.boolean() }),
   },
@@ -85,15 +79,12 @@ const emailDispatchQueue = defineQueue({
     SmtpRejected: z.object({ smtpCode: z.number() }),
   },
   defaultTtl: 300,
-  retention: 120,
-  deadLetterRetention: 60,
 });
 
 const orderAuditTopic = defineTopic({
   name: "orderAudit",
   record: z.object({ orderId: z.string(), event: z.string() }),
   metadata: z.object({ tenantId: z.string() }),
-  retention: 120,
 });
 
 const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
@@ -144,7 +135,6 @@ const orderWorkflow = defineWorkflow({
   topics: { orderAudit: orderAuditTopic },
   childWorkflows: { pack: packChildWorkflow },
   externalWorkflows: { billing: billingExternalWorkflow },
-  retention: 60,
   async execute(ctx) {
     return { shipmentId: `ship-${ctx.args.orderId}` };
   },
@@ -159,7 +149,6 @@ const explicitKeyAuditWorkflow = defineWorkflow({
     schema: z.object({ day: z.string() }),
     deriveIdempotencyKey: ({ day }) => `audit:${day}`,
   },
-  retention: 30,
   async execute() {},
 });
 
@@ -175,7 +164,6 @@ const nightlyAuditSchedule = defineSchedule({
   },
   expression: ({ params }) => `0 ${params.hourUtc} * * *`,
   timezone: "UTC",
-  retention: 60,
   start: ({ tick, params }) => ({
     args: undefined,
     metadata: undefined,
@@ -199,7 +187,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     await db.close();
   });
 
-  it("provisions per-entity _live / _archive tables without FKs, with HOT fillfactors, and without event-log UNIQUE indexes", async () => {
+  it("provisions the static 28-table schema with live FKs, zero archive FKs, HOT fillfactors, and zero UNIQUE indexes on event logs", async () => {
     const schemaName = "slice1_ddl";
     const driver = createPgliteDriver({ db, schemaName });
     const engine = new WorkflowEngine({
@@ -215,40 +203,58 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
 
     await engine.start();
     // Idempotent second call:
-    await ensureClientSchema(
-      { order: orderWorkflow, audit: explicitKeyAuditWorkflow },
-      driver,
-      { schedules: { nightlyAudit: nightlyAuditSchedule } },
-    );
+    await ensureClientSchema(driver);
 
-    // 1. Verify zero foreign keys exist anywhere in the schema.
-    const fkRes = await db.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt
-       FROM pg_constraint c
-       JOIN pg_namespace n ON n.oid = c.connamespace
-       WHERE n.nspname = $1 AND c.contype = 'f'`,
+    // 1. Verify exact set of 28 static tables exists in the schema.
+    const tablesRes = await db.query<{ tablename: string }>(
+      `SELECT tablename FROM pg_tables WHERE schemaname = $1 ORDER BY tablename`,
       [schemaName],
     );
-    assert.equal(fkRes.rows[0]?.cnt, 0);
+    assert.deepEqual(
+      tablesRes.rows.map((r) => r.tablename),
+      Object.values(NATALIA_TABLES).sort(),
+    );
 
-    // 2. Verify fillfactor = 70 on workflow _live and fillfactor = 50 on topic _consumers.
-    const wfTables = workflowTableNames("fulfill-order");
-    const topicTables = topicTableNames("orderAudit");
+    // 2. Verify zero foreign keys on _archive tables, and real foreign keys on _live / inbox / topic child tables.
+    const fkTablesRes = await db.query<{ tbl: string }>(
+      `SELECT DISTINCT tbl.relname AS tbl
+       FROM pg_constraint c
+       JOIN pg_class tbl ON tbl.oid = c.conrelid
+       JOIN pg_namespace n ON n.oid = c.connamespace
+       WHERE n.nspname = $1 AND c.contype = 'f'
+       ORDER BY tbl.relname`,
+      [schemaName],
+    );
+    assert.deepEqual(
+      fkTablesRes.rows.map((r) => r.tbl),
+      [
+        NATALIA_TABLES.request_attempts_live,
+        NATALIA_TABLES.request_inbox,
+        NATALIA_TABLES.topic_attempts,
+        NATALIA_TABLES.topic_inbox,
+        NATALIA_TABLES.workflow_channels_live,
+        NATALIA_TABLES.workflow_events_live,
+        NATALIA_TABLES.workflow_halts_live,
+        NATALIA_TABLES.workflow_inbox,
+        NATALIA_TABLES.workflows_live,
+      ].sort(),
+    );
 
+    // 3. Verify fillfactor = 70 on workflows_live and fillfactor = 50 on topic_consumers.
     const relOpts = await db.query<{ relname: string; reloptions: string[] | null }>(
       `SELECT c.relname, c.reloptions
        FROM pg_class c
        JOIN pg_namespace n ON n.oid = c.relnamespace
        WHERE n.nspname = $1 AND c.relname = ANY($2::text[])`,
-      [schemaName, [wfTables.live, topicTables.consumers]],
+      [schemaName, [NATALIA_TABLES.workflows_live, NATALIA_TABLES.topic_consumers]],
     );
     const optsByName = new Map(
       relOpts.rows.map((r) => [r.relname, r.reloptions ?? []]),
     );
-    assert.deepEqual(optsByName.get(wfTables.live), ["fillfactor=70"]);
-    assert.deepEqual(optsByName.get(topicTables.consumers), ["fillfactor=50"]);
+    assert.deepEqual(optsByName.get(NATALIA_TABLES.workflows_live), ["fillfactor=70"]);
+    assert.deepEqual(optsByName.get(NATALIA_TABLES.topic_consumers), ["fillfactor=50"]);
 
-    // 3. Verify zero UNIQUE indexes on workflow events_live and events_archive.
+    // 4. Verify zero UNIQUE indexes on workflow_events_live and workflow_events_archive.
     const uniqueEventsIdx = await db.query<{ cnt: number }>(
       `SELECT COUNT(*)::int AS cnt
        FROM pg_index i
@@ -257,27 +263,35 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
        WHERE n.nspname = $1
          AND tbl.relname = ANY($2::text[])
          AND i.indisunique = TRUE`,
-      [schemaName, [wfTables.eventsLive, wfTables.eventsArchive]],
+      [
+        schemaName,
+        [
+          NATALIA_TABLES.workflow_events_live,
+          NATALIA_TABLES.workflow_events_archive,
+        ],
+      ],
     );
     assert.equal(uniqueEventsIdx.rows[0]?.cnt, 0);
 
-    // 4. Verify xid8 + pg_snapshot_xmin topic columns work natively in PGlite.
+    // 5. Verify xid8 + pg_snapshot_xmin topic columns work natively in PGlite.
     await db.query(
-      `INSERT INTO "${schemaName}"."${topicTables.records}" (record, metadata)
-       VALUES ($1::jsonb, $2::jsonb)`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.topic_records}" (topic_name, record, metadata)
+       VALUES ($1, $2::jsonb, $3::jsonb)`,
       [
+        "orderAudit",
         JSON.stringify({ orderId: "o-1", event: "created" }),
         JSON.stringify({ tenantId: "acme" }),
       ],
     );
     const topicVisible = await db.query<{ id: string }>(
       `SELECT id
-       FROM "${schemaName}"."${topicTables.records}"
-       WHERE xid < pg_snapshot_xmin(pg_current_snapshot())`,
+       FROM "${schemaName}"."${NATALIA_TABLES.topic_records}"
+       WHERE topic_name = 'orderAudit'
+         AND xid < pg_snapshot_xmin(pg_current_snapshot())`,
     );
     assert.equal(topicVisible.rows.length, 1);
 
-    // 5. Verify HOT-update invariant: no mutable column is indexed on any _live table,
+    // 6. Verify HOT-update invariant: no mutable column is indexed on any _live table,
     //    and immutable/archive read & expiry indexes are provisioned.
     const mutableLiveIndexes = await db.query<{
       tbl: string;
@@ -313,11 +327,13 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     assert.deepEqual(mutableLiveIndexes.rows, []);
 
     const expectedIndexes = [
-      `${wfTables.live}_created_idx`,
-      `${wfTables.live}_deadline_idx`,
-      `${wfTables.archive}_created_idx`,
-      `${wfTables.archive}_status_idx`,
-      `${wfTables.haltsLive}_comp_idx`,
+      "workflows_live_created_idx",
+      "workflows_live_deadline_idx",
+      "workflows_archive_created_idx",
+      "workflows_archive_status_idx",
+      "workflow_halts_live_comp_idx",
+      "workflow_events_live_ext_link_idx",
+      "workflow_events_archive_ext_link_idx",
     ];
     const presentIndexes = await db.query<{ indexname: string }>(
       `SELECT indexname FROM pg_indexes
@@ -335,7 +351,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
 
   it("handles workflow start, duplicate attach across _live and _archive, Date coercion, undefined args, and GC retention sweep", async () => {
     const schemaName = "slice1_lifecycle";
-    const driver = createPgliteDriver({ db, schemaName });
+    const driver = createPgliteDriver({ db, schemaName, retention: 30 });
     const engine = new WorkflowEngine({
       driver,
       workflows: {
@@ -428,19 +444,20 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
 
     // Simulate live -> archive finalization with an already-expired `finished_at`
     // and verify duplicate start still attaches BEFORE GC, then becomes reusable AFTER GC!
-    const auditTables = workflowTableNames("nightly-audit");
     await db.query(
       `WITH moved AS (
-         DELETE FROM "${schemaName}"."${auditTables.live}"
+         DELETE FROM "${schemaName}"."${NATALIA_TABLES.workflows_live}"
          WHERE id = $1
          RETURNING *
        )
-       INSERT INTO "${schemaName}"."${auditTables.archive}" (
-         finished_at, id, idempotency_key, status, result, result_defined,
+       INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflows_archive}" (
+         finished_at, id, kind, definition_name, root_id, root_definition_name,
+         idempotency_key, status, result, result_defined,
          args, metadata, created_at, completed_at
        )
        SELECT
-         NOW() - INTERVAL '120 seconds', id, idempotency_key, 'completed',
+         NOW() - INTERVAL '120 seconds', id, kind, definition_name, root_id, root_definition_name,
+         idempotency_key, 'completed',
          NULL, TRUE, args, metadata, created_at, NOW() - INTERVAL '120 seconds'
        FROM moved`,
       [auditStart.handle.id],
@@ -477,21 +494,24 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     // chunk) leaves its key behind; the next start takes the key over.
     await db.query(
       `WITH moved AS (
-         DELETE FROM "${schemaName}"."${auditTables.live}"
+         DELETE FROM "${schemaName}"."${NATALIA_TABLES.workflows_live}"
          WHERE id = $1
          RETURNING *
        )
-       INSERT INTO "${schemaName}"."${auditTables.archive}" (
-         finished_at, id, idempotency_key, status, result, result_defined,
+       INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflows_archive}" (
+         finished_at, id, kind, definition_name, root_id, root_definition_name,
+         idempotency_key, status, result, result_defined,
          args, metadata, created_at, completed_at
        )
-       SELECT NOW(), id, idempotency_key, 'completed', NULL, TRUE, args, metadata, created_at, NOW()
+       SELECT NOW(), id, kind, definition_name, root_id, root_definition_name,
+         idempotency_key, 'completed', NULL, TRUE, args, metadata, created_at, NOW()
        FROM moved`,
       [afterSweep.handle.id],
     );
-    await db.query(`DELETE FROM "${schemaName}"."${auditTables.archive}" WHERE id = $1`, [
-      afterSweep.handle.id,
-    ]);
+    await db.query(
+      `DELETE FROM "${schemaName}"."${NATALIA_TABLES.workflows_archive}" WHERE id = $1`,
+      [afterSweep.handle.id],
+    );
     const afterDrop = await engine.workflows.audit.start(undefined, {
       metadata: undefined,
       identity: { day: "2026-12-09" },
@@ -538,7 +558,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     const schemaName = "slice1_sessions";
     const driver = createPgliteDriver({ db, schemaName });
     const client = createWorkflowClient({ audit: explicitKeyAuditWorkflow }, driver);
-    await ensureClientSchema({ audit: explicitKeyAuditWorkflow }, driver);
+    await ensureClientSchema(driver);
 
     await db.exec(
       `CREATE TABLE IF NOT EXISTS "${schemaName}".app_ledger (entry_key TEXT PRIMARY KEY)`,

@@ -3,7 +3,7 @@ import { sql, type RawBuilder } from "kysely";
 import type { StorageBackend, WorkerRegistration } from "natalia/driver";
 import type { BackendContext } from "./context";
 import { notify } from "./kysely";
-import { quotePgIdentifier } from "./table-names";
+import { quotePgIdentifier } from "./ddl";
 
 export const WORKERS_TABLE = "natalia_workers";
 export const WORKERS_LOCK_KEY_SEQUENCE = "natalia_workers_lock_key_seq";

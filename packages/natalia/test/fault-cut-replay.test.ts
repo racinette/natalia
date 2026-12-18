@@ -132,7 +132,6 @@ function createFaultCutDriver(
       const value: unknown = Reflect.get(target, property, receiver);
       if (
         typeof value !== "function" ||
-        property === "registerDefinitions" ||
         property === "compareTopicCursors"
       ) {
         return value;
@@ -759,7 +758,6 @@ describe("Exhaustive fault-cut replay across every storage commit boundary", () 
         name: "fc3-events",
         record: z.object({ seq: z.number() }),
         metadata: z.undefined(),
-        retention: 3600,
       });
 
       const tickWf = defineWorkflow({

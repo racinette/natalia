@@ -1,10 +1,10 @@
+import { NATALIA_TABLES, qualifiedTable } from "./ddl";
 import type { SqlExecutor } from "./sql-transport";
-import { quotePgIdentifier } from "./table-names";
 
 /**
- * The tables of records started under an idempotency key: the key table
- * (`idempotency_key` primary key, the `id` of the record it started) and the
- * live and archive tables the record lives in.
+ * The static tables of records started under `(definition_name, idempotency_key)`:
+ * the key table (`PRIMARY KEY (definition_name, idempotency_key)` -> `id`) and
+ * the live and archive tables the record lives in.
  *
  * A single `UNIQUE` index cannot span live and archive (and TimescaleDB
  * hypertables refuse one without the partitioning column), so the key table
@@ -18,36 +18,58 @@ export interface KeyedTables {
   readonly archive: string;
 }
 
+export function workflowKeyTables(schemaName: string): KeyedTables {
+  return {
+    schemaName,
+    keys: NATALIA_TABLES.workflow_keys,
+    live: NATALIA_TABLES.workflows_live,
+    archive: NATALIA_TABLES.workflows_archive,
+  };
+}
+
+export function scheduleKeyTables(schemaName: string): KeyedTables {
+  return {
+    schemaName,
+    keys: NATALIA_TABLES.schedule_keys,
+    live: NATALIA_TABLES.schedules_live,
+    archive: NATALIA_TABLES.schedules_archive,
+  };
+}
+
 export type KeyTaken =
   | { readonly taken: true }
   | { readonly taken: false; readonly id: string };
 
 function qualified(tables: KeyedTables) {
-  const q = (table: string) =>
-    `${quotePgIdentifier(tables.schemaName)}.${quotePgIdentifier(table)}`;
-  return { keys: q(tables.keys), live: q(tables.live), archive: q(tables.archive) };
+  return {
+    keys: qualifiedTable(tables.schemaName, tables.keys),
+    live: qualifiedTable(tables.schemaName, tables.live),
+    archive: qualifiedTable(tables.schemaName, tables.archive),
+  };
 }
 
 /**
- * Record `key` as starting record `id`, or report the record it already
- * started. Call it in the transaction that inserts the record. A start with the
- * same key that has not committed yet makes this wait for it. A key whose
- * record is gone from both tables (removed outside the sweep, such as by a
- * TimescaleDB chunk drop) is taken over.
+ * Record `(definitionName, key)` as starting record `id`, or report the record
+ * it already started. Call it in the transaction that inserts the record. A
+ * start with the same key that has not committed yet makes this wait for it. A
+ * key whose record is gone from both tables (removed outside the sweep, such
+ * as by a TimescaleDB chunk drop) is taken over.
  */
 export async function takeIdempotencyKey(
   exec: SqlExecutor,
   tables: KeyedTables,
+  definitionName: string,
   key: string,
   id: string,
 ): Promise<KeyTaken> {
   const t = qualified(tables);
   for (;;) {
     const inserted = await exec.query(
-      `INSERT INTO ${t.keys} (idempotency_key, id) VALUES ($1::text, $2::text)
-       ON CONFLICT (idempotency_key) DO NOTHING
+      `INSERT INTO ${t.keys} (definition_name, idempotency_key, id)
+       VALUES ($1::text, $2::text, $3::text)
+       ON CONFLICT (definition_name, idempotency_key) DO NOTHING
        RETURNING id`,
-      [key, id],
+      [definitionName, key, id],
     );
     if (inserted.rowCount > 0) return { taken: true };
 
@@ -56,8 +78,9 @@ export async function takeIdempotencyKey(
               EXISTS (SELECT 1 FROM ${t.live} l WHERE l.id = k.id)
                 OR EXISTS (SELECT 1 FROM ${t.archive} a WHERE a.id = k.id) AS kept
        FROM ${t.keys} k
-       WHERE k.idempotency_key = $1::text`,
-      [key],
+       WHERE k.definition_name = $1::text
+         AND k.idempotency_key = $2::text`,
+      [definitionName, key],
     );
     const held = existing.rows[0];
     // Freed by the sweep since the insert: try again.
@@ -65,23 +88,27 @@ export async function takeIdempotencyKey(
     if (held.kept) return { taken: false, id: held.id };
 
     const takenOver = await exec.query(
-      `UPDATE ${t.keys} SET id = $2::text
-       WHERE idempotency_key = $1::text AND id = $3::text`,
-      [key, id, held.id],
+      `UPDATE ${t.keys} SET id = $3::text
+       WHERE definition_name = $1::text
+         AND idempotency_key = $2::text
+         AND id = $4::text`,
+      [definitionName, key, id, held.id],
     );
     if (takenOver.rowCount > 0) return { taken: true };
   }
 }
 
-/** The id of the record `key` started, if the key is still held. */
+/** The id of the record `(definitionName, key)` started, if the key is still held. */
 export async function findIdByKey(
   exec: SqlExecutor,
   tables: KeyedTables,
+  definitionName: string,
   key: string,
 ): Promise<string | undefined> {
   const res = await exec.query<{ id: string }>(
-    `SELECT id FROM ${qualified(tables).keys} WHERE idempotency_key = $1::text`,
-    [key],
+    `SELECT id FROM ${qualified(tables).keys}
+     WHERE definition_name = $1::text AND idempotency_key = $2::text`,
+    [definitionName, key],
   );
   return res.rows[0]?.id;
 }

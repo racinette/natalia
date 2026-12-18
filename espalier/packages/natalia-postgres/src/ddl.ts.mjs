@@ -1,1 +1,1 @@
-export const description = "explicit schema/table provisioning (`ensurePostgresCatalogSchema`)";
+export const description = "static schema/table provisioning (`NATALIA_TABLES`, `ensurePostgresSchema`)";

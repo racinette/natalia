@@ -7,6 +7,7 @@ import {
   defineRequest,
   defineSchedule,
   defineWorkflow,
+  type RetentionConfig,
 } from "../../src";
 import { VirtualClock } from "../../src/internal/clock";
 import { eventually, type ConformanceDriver, type ConformanceTarget } from "./harness";
@@ -32,7 +33,6 @@ const sleeper = defineWorkflow({
     deriveIdentity: ({ args }) => ({ id: args.id }),
     deriveIdempotencyKey: ({ id }) => `conf-vt-sleeper:${id}`,
   },
-  retention: DAY,
   async execute(ctx) {
     await ctx.sleep(ctx.args.seconds);
     return "woke";
@@ -139,10 +139,14 @@ export function virtualTimeScenarios(target: ConformanceTarget): void {
     const scenario = (
       title: string,
       body: (clock: VirtualClock, driver: ConformanceDriver) => Promise<void>,
+      options?: { readonly retention?: RetentionConfig },
     ) =>
       it(title, async (t) => {
         const clock = new VirtualClock(START);
-        const driver = await target.createDriver({ clock });
+        const driver = await target.createDriver({
+          clock,
+          retention: options?.retention,
+        });
         t.after(() => driver.close());
         await body(clock, driver);
       });
@@ -270,23 +274,27 @@ export function virtualTimeScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("keeps a finished workflow for its retention period and removes it after", async (clock, driver) => {
-      await withEngine(driver, async (engine) => {
-        const result = await engine.workflows.sleeper.execute(
-          { id: "kept", seconds: 0 },
-          { metadata: undefined },
-        );
-        assert.equal(result.ok, true);
-        const handle = engine.workflows.sleeper.get({ id: "kept" });
+    scenario(
+      "keeps a finished workflow for its retention period and removes it after",
+      async (clock, driver) => {
+        await withEngine(driver, async (engine) => {
+          const result = await engine.workflows.sleeper.execute(
+            { id: "kept", seconds: 0 },
+            { metadata: undefined },
+          );
+          assert.equal(result.ok, true);
+          const handle = engine.workflows.sleeper.get({ id: "kept" });
 
-        await clock.advance(DAY);
-        await engine.runGarbageCollection();
-        assert.equal((await handle.fetchRow())?.status, "completed");
+          await clock.advance(DAY);
+          await engine.runGarbageCollection();
+          assert.equal((await handle.fetchRow())?.status, "completed");
 
-        await clock.advance(1);
-        await engine.runGarbageCollection();
-        assert.equal(await handle.fetchRow(), undefined);
-      });
-    });
+          await clock.advance(1);
+          await engine.runGarbageCollection();
+          assert.equal(await handle.fetchRow(), undefined);
+        });
+      },
+      { retention: { workflows: DAY } },
+    );
   });
 }

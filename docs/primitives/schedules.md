@@ -26,7 +26,6 @@ const billingRun = defineWorkflow({
     }),
     deriveIdempotencyKey: (id) => `billing:${id.accountId}:${id.periodIso}`,
   },
-  retention: 86400 * 90,
   async execute(ctx) {
     return { invoiceId: `inv:${ctx.args.accountId}:${ctx.args.periodIso}` };
   },
@@ -44,7 +43,6 @@ export const accountBillingSchedule = defineSchedule({
   },
   expression: ({ params }) => `0 ${params.hourUtc} * * *`,
   timezone: "UTC",
-  retention: 86400 * 365,
   start: ({ tick, params }) => ({
     args: {
       accountId: params.accountId,
@@ -168,7 +166,7 @@ Each awaited tick records a step in the workflow's replay log. Use `ctx.ticks` f
 | --- | --- |
 | `active` | Eligible to fire on `nextTickAt`. |
 | `paused` | Durable cursor preserved; ticks are not dispatched while paused. |
-| `deleted` | Terminal; moved to archive storage and retained per `retention`. |
+| `deleted` | Terminal; moved to archive storage and retained per the storage driver's `retention.schedules` policy. |
 
 | Command | Outcomes |
 | --- | --- |

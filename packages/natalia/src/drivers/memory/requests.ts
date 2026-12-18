@@ -4,7 +4,6 @@ import {
   type BackendQuerySpec,
   type ClaimedRequestTask,
   type StorageBackend,
-  type StorageSchemaCatalog,
 } from "../../internal/storage-backend";
 import type {
   Predicate,
@@ -571,19 +570,17 @@ export function createRequestOps(
  */
 export function sweepExpiredRequestRows(
   store: MemoryStore,
-  catalog: StorageSchemaCatalog,
   batchSize: number,
 ): number {
+  const retention = store.retention.requests;
+  if (typeof retention !== "number" || retention <= 0) return 0;
   let totalDeleted = 0;
   const now = store.nowMs();
+  const cutoff = now - retention * MS_PER_SECOND;
 
-  for (const req of catalog.requestsByName.values()) {
-    const retention = req.retention;
-    if (typeof retention !== "number" || retention <= 0) continue;
-    const cutoff = now - retention * MS_PER_SECOND;
+  for (const t of allRequestTables(store).values()) {
     const expired = (row: { finishedAt: number | null }): boolean =>
       row.finishedAt !== null && row.finishedAt < cutoff;
-    const t = tablesOf(store, req.name);
 
     const sweepRows = <TRow extends { finishedAt: number | null }>(
       table: Map<string, TRow>,

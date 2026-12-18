@@ -537,6 +537,7 @@ export function buildChildWorkflowsAccessors<TRaw>(
                   runtime.bufferOutboundCommand(scopePrefix, {
                     kind: "channel_send_child",
                     rootDefinitionName: adapter.rootDefinitionName,
+                    rootWorkflowId: adapter.rootWorkflowId,
                     childId,
                     channel: chName,
                     payload: encoded,

@@ -89,7 +89,7 @@ describe("PostgreSQL NOTIFY boundary event decoding & hub synthesis", () => {
     let hitsA = 0;
     let hitsB = 0;
     let hitsAny = 0;
-    const ch = ctx.channels.workflowSettlement("orders");
+    const ch = ctx.channels.workflowSettlement;
 
     const unsubA1 = await hub.subscribeTarget(ch, "key-a", () => {
       hitsA += 1;
@@ -184,7 +184,6 @@ describe("PostgreSQL NOTIFY boundary event decoding & hub synthesis", () => {
     };
 
     const { ctx } = createBackendContext(fakeTransport, SYSTEM_CLOCK, "evt_syn");
-    ctx.workflowNames.add("orders");
     const hub = createPostgresEventHub(ctx);
 
     const engineEvents: EngineWakeupEvent[] = [];
@@ -300,7 +299,6 @@ describe("PostgreSQL NOTIFY boundary event decoding & hub synthesis", () => {
     };
 
     const { ctx } = createBackendContext(fakeTransport, SYSTEM_CLOCK, "evt_edge");
-    ctx.workflowNames.add("orders");
     const hub = createPostgresEventHub(ctx);
 
     // 1. Listen failure cleans up state so subsequent subscribe succeeds.

@@ -1,6 +1,5 @@
 import type { JsonSchemaConstraint, SchemaOutput, ZodSchema } from "../json-input";
 import type { ErrorDefinitions } from "./errors";
-import type { RetentionValue } from "./policies";
 
 /**
  * Compensation payload schema and optional handler error codes for a
@@ -42,8 +41,6 @@ export type RequestDefinition<
   readonly response: TResponseSchema;
   /** Optional declared forward-handler error codes (`true` or schema per code). */
   readonly errors?: TErrors;
-  /** Archive retention in seconds for terminal (`resolved` / `cancelled`) invocations, or `null` to keep forever. */
-  readonly retention?: RetentionValue;
 } & (IsAny<TCompensation> extends true
   ? {
       readonly compensation?: RequestCompensationConfig<any, any> | undefined;

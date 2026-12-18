@@ -213,7 +213,7 @@ export class WorkflowEngine<
     const backend = tryGetStorageBackend(this.driver);
     if (backend) {
       await backend.clock.ready();
-      await backend.ensureSchema(this.schemaCatalog);
+      await backend.ensureSchema();
 
       for (const wfName of this.definitionsByName.keys()) {
         await backend.requeueHaltedWorkflows(wfName);
@@ -333,7 +333,7 @@ export class WorkflowEngine<
     if (!backend) {
       return 0;
     }
-    return backend.runGarbageCollection(this.schemaCatalog, batchSize);
+    return backend.runGarbageCollection(batchSize);
   }
 
   /**
@@ -412,7 +412,7 @@ export class WorkflowEngine<
         ) {
           nextGcAtMs = clock.monotonicNow() + gcIntervalMs;
           gcInFlight = backend
-            .runGarbageCollection(this.schemaCatalog, DEFAULT_GC_BATCH_SIZE)
+            .runGarbageCollection(DEFAULT_GC_BATCH_SIZE)
             .then(() => undefined)
             .catch((err) => {
               this.config.logger?.error("Garbage collection failed", {

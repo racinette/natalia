@@ -13,12 +13,12 @@ import {
   type FieldSelection,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { queryBuilder, run } from "./kysely";
+import { anyOf, run } from "./kysely";
 import {
   compilePredicate,
   type TableColumnMap,
 } from "./predicate-compiler";
-import type { StepCompensationArchiveTable } from "./schema";
+import { nataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { applyQuerySpec, resolveWorkflowId } from "./workflow-queries";
 
@@ -27,7 +27,7 @@ const COMP_BLOCK_COLUMNS: TableColumnMap = {
   id: { kind: "scalar", column: "r.id", scalarType: "text" },
   definitionName: {
     kind: "scalar",
-    column: "r.step_name",
+    column: "r.definition_name",
     scalarType: "text",
   },
   status: { kind: "scalar", column: "r.status", scalarType: "text" },
@@ -71,7 +71,7 @@ function mapCompBlockRow(
 ): Partial<CompensationBlockRow<unknown>> {
   const full: CompensationBlockRow<unknown> = {
     id: rawRow.id as CompensationId<unknown>,
-    definitionName: rawRow.step_name as string,
+    definitionName: rawRow.definition_name as string,
     status: rawRow.status as CompensationBlockStatus,
     args: decodeJsonbValue(rawRow.args, Boolean(rawRow.args_is_null)),
     result: decodeSettledResult(
@@ -89,15 +89,6 @@ function mapCompBlockRow(
   return pickProjected(full, fields);
 }
 
-/**
- * The live and archive block tables of any number of workflow definitions,
- * each under its own logical name, with the columns both kinds share.
- */
-type BlockTables = Record<
-  `blocks_${number}`,
-  Omit<StepCompensationArchiveTable, "finished_at">
->;
-
 interface ParentFilter {
   readonly workflowId?: string;
   readonly idempotencyKey?: string;
@@ -105,10 +96,7 @@ interface ParentFilter {
 
 /**
  * The compensation blocks of step `stepName` across `workflowDefinitionNames`
- * as the row source `r`, each row tagged with the definition it belongs to.
- * Both tables are always read: a settled block stays live until its workflow
- * settles, and an unsettled one is archived as it is when the workflow is
- * killed.
+ * as the row source `r`, from both `workflows_live` and `workflows_archive`.
  * `parentFilter` narrows to one workflow and applies only when a single
  * definition is searched; `null` when that workflow reference matches nothing.
  */
@@ -119,28 +107,15 @@ async function stepCompensationsOf<TRaw>(
   stepName: string,
   parentFilter: ParentFilter | undefined,
 ) {
-  const tables = workflowDefinitionNames.flatMap((definitionName) => {
-    const t = ctx.naming.workflowTableNames(definitionName);
-    return [
-      { definitionName, physical: t.compLive },
-      { definitionName, physical: t.compArchive },
-    ];
-  });
-  const logicalName = (index: number) => `blocks_${index}` as const;
-  const db = queryBuilder<BlockTables>(
-    ctx.schemaName,
-    Object.fromEntries(
-      tables.map((table, index) => [logicalName(index), table.physical]),
-    ),
-  );
-
-  const blocks = tables
-    .map((table, index) =>
-      db.selectFrom(logicalName(index)).select((eb) => [
+  const db = nataliaDb(ctx);
+  const from = (table: "workflows_live" | "workflows_archive") =>
+    db
+      .selectFrom(table)
+      .select((eb) => [
         "id",
-        eb.cast<string>(eb.val(table.definitionName), "text").as("wf_def_name"),
-        "workflow_id",
-        "step_name",
+        "root_definition_name",
+        "root_id",
+        "definition_name",
         "status",
         "args",
         eb("args", "is", null).as("args_is_null"),
@@ -153,12 +128,14 @@ async function stepCompensationsOf<TRaw>(
         "completed_at",
         "halted_at",
         "skipped_at",
-      ]),
-    )
-    .reduce((all, next) => all.unionAll(next));
-  const source = db
-    .selectFrom(blocks.as("r"))
-    .where("r.step_name", "=", stepName);
+      ])
+      .where("kind", "=", "step_compensation")
+      .where("definition_name", "=", stepName)
+      .where("root_definition_name", "=", anyOf(workflowDefinitionNames));
+
+  const source = db.selectFrom(
+    from("workflows_live").unionAll(from("workflows_archive")).as("r"),
+  );
 
   if (!parentFilter || workflowDefinitionNames.length !== 1) return source;
   const workflowId = await resolveWorkflowId(
@@ -168,7 +145,7 @@ async function stepCompensationsOf<TRaw>(
     parentFilter,
   );
   if (!workflowId) return null;
-  return source.where("r.workflow_id", "=", workflowId);
+  return source.where("r.root_id", "=", workflowId);
 }
 
 type StepCompensationQueryMethods<TRaw> = Pick<
@@ -208,7 +185,7 @@ export function stepCompensationQueryMethods<TRaw>(
       const row = res.rows[0];
       if (!row) return undefined;
       return {
-        workflowDefinitionName: row.wf_def_name,
+        workflowDefinitionName: row.root_definition_name,
         row: mapCompBlockRow(row, fields),
       };
     },
@@ -239,7 +216,7 @@ export function stepCompensationQueryMethods<TRaw>(
       );
       return res.rows.map((r) => ({
         id: r.id,
-        workflowDefinitionName: r.wf_def_name,
+        workflowDefinitionName: r.root_definition_name,
         row: query.fields ? mapCompBlockRow(r, query.fields) : {},
       }));
     },

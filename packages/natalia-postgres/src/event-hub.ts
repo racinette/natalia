@@ -1,7 +1,7 @@
 import type { EngineWakeupEvent, TopicEvent } from "natalia/driver";
 import type { BackendContext } from "./context";
 import { run } from "./kysely";
-import { requestDb, topicDb, workflowDb } from "./schema";
+import { nataliaDb } from "./schema";
 
 const ABORT_PREFIX = "abort:";
 const SIGTERM_PREFIX = "sigterm:";
@@ -138,23 +138,20 @@ export function createPostgresEventHub<TRaw>(
 
   const synthesizeEngineInbox = createCoalescedRunner(async () => {
     if (closed || engineCallbacks.size === 0) return;
-    for (const defName of [...ctx.workflowNames]) {
+    try {
+      const db = nataliaDb(ctx);
+      const res = await run(
+        ctx.transport,
+        db.selectFrom("workflow_inbox").select("workflow_id").distinct(),
+      );
       if (closed || engineCallbacks.size === 0) return;
-      try {
-        const db = workflowDb(ctx, defName);
-        const res = await run(
-          ctx.transport,
-          db.selectFrom("inbox").select("workflow_id").distinct(),
-        );
-        if (closed || engineCallbacks.size === 0) return;
-        for (const row of res.rows) {
-          for (const cb of [...engineCallbacks]) {
-            cb({ kind: "inbox", workflowId: row.workflow_id });
-          }
+      for (const row of res.rows) {
+        for (const cb of [...engineCallbacks]) {
+          cb({ kind: "inbox", workflowId: row.workflow_id });
         }
-      } catch {
-        // Schema may not be provisioned yet or transport may still be recovering.
       }
+    } catch {
+      // Schema may not be provisioned yet or transport may still be recovering.
     }
   });
 
@@ -197,21 +194,23 @@ export function createPostgresEventHub<TRaw>(
       if (closed || consumers.size === 0) return;
       const names = [...consumers.keys()];
       try {
-        const db = topicDb(ctx, topicName);
+        const db = nataliaDb(ctx);
         const [inboxRes, existingRes] = await Promise.all([
           run(
             ctx.transport,
             db
-              .selectFrom("inbox")
+              .selectFrom("topic_inbox")
               .select("consumer_name")
               .distinct()
+              .where("topic_name", "=", topicName)
               .where("consumer_name", "in", names),
           ),
           run(
             ctx.transport,
             db
-              .selectFrom("consumers")
+              .selectFrom("topic_consumers")
               .select(["name", "status"])
+              .where("topic_name", "=", topicName)
               .where("name", "in", names),
           ),
         ]);
@@ -382,13 +381,14 @@ export function createPostgresEventHub<TRaw>(
       const reconcile = createCoalescedRunner(async () => {
         if (closed || !active) return;
         try {
-          const db = requestDb(ctx, requestName);
+          const db = nataliaDb(ctx);
           const res = await run(
             ctx.transport,
             db
-              .selectFrom("inbox")
+              .selectFrom("request_inbox")
               .select("target_id")
               .distinct()
+              .where("definition_name", "=", requestName)
               .where("target", "=", target),
           );
           if (closed || !active) return;

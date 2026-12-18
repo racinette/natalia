@@ -20,7 +20,7 @@ import type {
   RequestDefinition,
   NonCompensableRequestDefinitions,
 } from "./requests";
-import type { RetentionValue, RetryPolicyOptions, TimeBoundary } from "./policies";
+import type { RetryPolicyOptions, TimeBoundary } from "./policies";
 import type { RngDefinitions } from "./rng";
 import type { ScheduleDefinitions } from "./schedules";
 import type {
@@ -323,7 +323,6 @@ export type WorkflowInterface<
   readonly childWorkflows?: TChildren;
   readonly patches?: TPatches;
   readonly rng?: TRng;
-  readonly retention?: RetentionValue;
   readonly evictAfterSeconds?: number | null;
 };
 

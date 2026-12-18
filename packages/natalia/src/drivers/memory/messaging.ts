@@ -1,4 +1,4 @@
-import type { StorageBackend, StorageSchemaCatalog } from "../../internal/storage-backend";
+import type { StorageBackend } from "../../internal/storage-backend";
 import { createQueueOps, sweepExpiredQueueRows } from "./messaging-queues";
 import { createScheduleOps, sweepExpiredScheduleRows } from "./messaging-schedules";
 import {
@@ -34,12 +34,11 @@ export function createMessagingOps(store: MemoryStore): MessagingOps {
  */
 export function sweepExpiredMessagingRows(
   store: MemoryStore,
-  catalog: StorageSchemaCatalog,
   batchSize: number,
 ): number {
   return (
-    sweepExpiredQueueRows(store, catalog, batchSize) +
-    sweepExpiredTopicRows(store, catalog, batchSize) +
-    sweepExpiredScheduleRows(store, catalog, batchSize)
+    sweepExpiredQueueRows(store, batchSize) +
+    sweepExpiredTopicRows(store, batchSize) +
+    sweepExpiredScheduleRows(store, batchSize)
   );
 }

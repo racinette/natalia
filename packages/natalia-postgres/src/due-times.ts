@@ -3,7 +3,7 @@ import type { DueTarget, NextDueResult, StorageBackend } from "natalia/driver";
 import { toDate, toDateOrNull } from "./codec";
 import type { BackendContext } from "./context";
 import { now, run } from "./kysely";
-import { queueDb, requestDb, scheduleDb, workflowDb } from "./schema";
+import { nataliaDb } from "./schema";
 import { freeOfWorkers } from "./workers";
 
 /** The earliest of `times` later than now, as one aggregate column. */
@@ -26,17 +26,20 @@ function earliestAfterNow(...times: RawBuilder<unknown>[]): RawBuilder<Date | nu
 export function dueTimeMethods<TRaw>(
   ctx: BackendContext<TRaw>,
 ): Pick<StorageBackend<TRaw>, "nextDueAt"> {
+  const db = nataliaDb(ctx);
   const free = freeOfWorkers(ctx, "lease_owner");
 
   const workflowDue = async (name: string): Promise<NextDueResult> => {
     const res = await run(
       ctx.transport,
-      workflowDb(ctx, name)
-        .selectFrom("live")
+      db
+        .selectFrom("workflows_live")
         .select([
           earliestAfterNow(sql.ref("wake_at"), sql.ref("deadline_at")).as("due"),
           now.as("db_now"),
         ])
+        .where("kind", "=", "workflow")
+        .where("definition_name", "=", name)
         .where("status", "in", ["pending", "running"])
         .where(free),
     );
@@ -47,12 +50,13 @@ export function dueTimeMethods<TRaw>(
   const queueDue = async (name: string): Promise<NextDueResult> => {
     const res = await run(
       ctx.transport,
-      queueDb(ctx, name)
-        .selectFrom("live")
+      db
+        .selectFrom("queue_messages_live")
         .select([
           earliestAfterNow(sql.ref("eligible_at"), sql.ref("expires_at")).as("due"),
           now.as("db_now"),
         ])
+        .where("queue_name", "=", name)
         .where(free),
     );
     const row = res.rows[0]!;
@@ -60,20 +64,16 @@ export function dueTimeMethods<TRaw>(
   };
 
   const requestDue = async (name: string): Promise<NextDueResult> => {
-    const db = requestDb(ctx, name);
-    const due = earliestAfterNow(sql.ref("eligible_at")).as("due");
     const res = await run(
       ctx.transport,
-      db.selectNoFrom((eb) => [
-        sql<Date | null>`least(${eb
-          .selectFrom("live")
-          .select(due)
-          .where("status", "=", "pending")}, ${eb
-          .selectFrom("comp_live")
-          .select(due)
-          .where("status", "=", "pending")})`.as("due"),
-        now.as("db_now"),
-      ]),
+      db
+        .selectFrom("requests_live")
+        .select([
+          earliestAfterNow(sql.ref("eligible_at")).as("due"),
+          now.as("db_now"),
+        ])
+        .where("definition_name", "=", name)
+        .where("status", "=", "pending"),
     );
     const row = res.rows[0]!;
     return { dueAt: toDateOrNull(row.due), now: toDate(row.db_now) };
@@ -82,12 +82,13 @@ export function dueTimeMethods<TRaw>(
   const scheduleDue = async (name: string): Promise<NextDueResult> => {
     const res = await run(
       ctx.transport,
-      scheduleDb(ctx, name)
-        .selectFrom("live")
+      db
+        .selectFrom("schedules_live")
         .select([
           earliestAfterNow(sql.ref("next_tick_at")).as("due"),
           now.as("db_now"),
         ])
+        .where("definition_name", "=", name)
         .where("status", "=", "active")
         .where(free),
     );

@@ -16,6 +16,7 @@ import {
   toDateOrNull,
 } from "./codec";
 import type { BackendContext } from "./context";
+import { scheduleKeyTables, takeIdempotencyKey } from "./idempotency-keys";
 import {
   databaseNow,
   jsonb,
@@ -31,8 +32,7 @@ import {
   type TableBranchSelection,
   type TableColumnMap,
 } from "./predicate-compiler";
-import { scheduleDb } from "./schema";
-import { takeIdempotencyKey } from "./idempotency-keys";
+import { nataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { freeOfWorkers } from "./workers";
 
@@ -120,14 +120,13 @@ function scheduleRows<TRaw>(
   scheduleName: string,
   branch: TableBranchSelection,
 ) {
-  const db = scheduleDb(ctx, scheduleName);
-  const name = sql<string>`${scheduleName}::text`;
+  const db = nataliaDb(ctx);
 
   const live = db
-    .selectFrom("live")
+    .selectFrom("schedules_live")
     .select((eb) => [
       "id",
-      name.as("schedule_name"),
+      "definition_name as schedule_name",
       "idempotency_key",
       "status",
       "params",
@@ -140,12 +139,13 @@ function scheduleRows<TRaw>(
       "next_tick_at",
       "created_at",
       sql<Date | null>`null::timestamptz`.as("deleted_at"),
-    ]);
+    ])
+    .where("definition_name", "=", scheduleName);
   const archive = db
-    .selectFrom("archive")
+    .selectFrom("schedules_archive")
     .select((eb) => [
       "id",
-      name.as("schedule_name"),
+      "definition_name as schedule_name",
       "idempotency_key",
       "status",
       "params",
@@ -158,7 +158,8 @@ function scheduleRows<TRaw>(
       "next_tick_at",
       "created_at",
       eb.ref("deleted_at").$castTo<Date | null>().as("deleted_at"),
-    ]);
+    ])
+    .where("definition_name", "=", scheduleName);
 
   const rows =
     branch === "live_only"
@@ -202,9 +203,10 @@ async function isScheduleArchived<TRaw>(
 ): Promise<boolean> {
   const archived = await run(
     exec,
-    scheduleDb(ctx, scheduleName)
-      .selectFrom("archive")
+    nataliaDb(ctx)
+      .selectFrom("schedules_archive")
       .select((eb) => eb.lit(1).as("found"))
+      .where("definition_name", "=", scheduleName)
       .where("idempotency_key", "=", idempotencyKey)
       .limit(1),
   );
@@ -221,7 +223,7 @@ export async function createSchedule<TRaw>(
   exec: SqlExecutor,
   input: ScheduleCreateRecordInput,
 ): Promise<ScheduleCreateRecordResult> {
-  const db = scheduleDb(ctx, input.scheduleName);
+  const db = nataliaDb(ctx);
   const id = randomUUID();
   const channel = ctx.channels.schedule(input.scheduleName);
 
@@ -237,17 +239,24 @@ export async function createSchedule<TRaw>(
     db
       .with("inserted_key", (qb) =>
         qb
-          .insertInto("keys")
-          .values({ idempotency_key: input.idempotencyKey, id })
-          .onConflict((oc) => oc.column("idempotency_key").doNothing())
+          .insertInto("schedule_keys")
+          .values({
+            definition_name: input.scheduleName,
+            idempotency_key: input.idempotencyKey,
+            id,
+          })
+          .onConflict((oc) =>
+            oc.columns(["definition_name", "idempotency_key"]).doNothing(),
+          )
           .returning("id"),
       )
       .with("inserted_live", (qb) =>
         qb
-          .insertInto("live")
+          .insertInto("schedules_live")
           .columns([
             "created_at",
             "id",
+            "definition_name",
             "idempotency_key",
             "status",
             "params",
@@ -262,6 +271,9 @@ export async function createSchedule<TRaw>(
               .select([
                 now.as("created_at"),
                 "inserted_key.id",
+                eb
+                  .cast<string>(eb.val(input.scheduleName), "text")
+                  .as("definition_name"),
                 eb
                   .cast<string>(eb.val(input.idempotencyKey), "text")
                   .as("idempotency_key"),
@@ -287,7 +299,7 @@ export async function createSchedule<TRaw>(
           ])
           .unionAll(
             qb
-              .selectFrom("keys as k")
+              .selectFrom("schedule_keys as k")
               .select((eb) => [
                 "k.id",
                 sql<boolean>`false`.as("created"),
@@ -295,19 +307,20 @@ export async function createSchedule<TRaw>(
                   .or([
                     eb.exists(
                       eb
-                        .selectFrom("live as l")
+                        .selectFrom("schedules_live as l")
                         .select(eb.lit(1).as("one"))
                         .whereRef("l.id", "=", "k.id"),
                     ),
                     eb.exists(
                       eb
-                        .selectFrom("archive as a")
+                        .selectFrom("schedules_archive as a")
                         .select(eb.lit(1).as("one"))
                         .whereRef("a.id", "=", "k.id"),
                     ),
                   ])
                   .as("kept"),
               ])
+              .where("k.definition_name", "=", input.scheduleName)
               .where("k.idempotency_key", "=", input.idempotencyKey)
               .where((eb) =>
                 eb.not(
@@ -343,10 +356,8 @@ export async function createSchedule<TRaw>(
 
   const key = await takeIdempotencyKey(
     exec,
-    {
-      schemaName: ctx.schemaName,
-      ...ctx.naming.scheduleTableNames(input.scheduleName),
-    },
+    scheduleKeyTables(ctx.schemaName),
+    input.scheduleName,
     input.idempotencyKey,
     id,
   );
@@ -359,10 +370,11 @@ export async function createSchedule<TRaw>(
     db
       .with("inserted", (qb) =>
         qb
-          .insertInto("live")
+          .insertInto("schedules_live")
           .values({
             created_at: now,
             id,
+            definition_name: input.scheduleName,
             idempotency_key: input.idempotencyKey,
             status: "active",
             params: jsonb(input.params),
@@ -390,9 +402,10 @@ export async function pauseSchedule<TRaw>(
 ): Promise<PauseScheduleResult> {
   const updated = await run(
     exec,
-    scheduleDb(ctx, scheduleName)
-      .updateTable("live")
+    nataliaDb(ctx)
+      .updateTable("schedules_live")
       .set({ status: "paused" })
+      .where("definition_name", "=", scheduleName)
       .where("idempotency_key", "=", idempotencyKey)
       .returning("id"),
   );
@@ -417,12 +430,13 @@ export async function resumeSchedule<TRaw>(
   idempotencyKey: string,
   nextTickAt?: Date | null,
 ): Promise<ResumeScheduleResult> {
-  const db = scheduleDb(ctx, scheduleName);
+  const db = nataliaDb(ctx);
   const live = await run(
     exec,
     db
-      .selectFrom("live")
+      .selectFrom("schedules_live")
       .select(["id", "expression", "timezone", "next_tick_at"])
+      .where("definition_name", "=", scheduleName)
       .where("idempotency_key", "=", idempotencyKey)
       .forUpdate(),
   );
@@ -442,7 +456,7 @@ export async function resumeSchedule<TRaw>(
     await run(
       exec,
       db
-        .updateTable("live")
+        .updateTable("schedules_live")
         .set({ status: "active", next_tick_at: timestamptz(resolvedNext) })
         .where("id", "=", row.id),
     );
@@ -464,17 +478,19 @@ export async function deleteSchedule<TRaw>(
 ): Promise<DeleteScheduleResult> {
   const moved = await run(
     exec,
-    scheduleDb(ctx, scheduleName)
+    nataliaDb(ctx)
       .with("deleted", (qb) =>
         qb
-          .deleteFrom("live")
+          .deleteFrom("schedules_live")
+          .where("definition_name", "=", scheduleName)
           .where("idempotency_key", "=", idempotencyKey)
           .returningAll(),
       )
-      .insertInto("archive")
+      .insertInto("schedules_archive")
       .columns([
         "finished_at",
         "id",
+        "definition_name",
         "idempotency_key",
         "status",
         "params",
@@ -493,6 +509,7 @@ export async function deleteSchedule<TRaw>(
           .select([
             now.as("finished_at"),
             "id",
+            "definition_name",
             "idempotency_key",
             sql<string>`'deleted'`.as("status"),
             "params",
@@ -579,7 +596,9 @@ export function scheduleMethods<TRaw>(
       const res = await run(
         ctx.readFor(raw),
         scheduleRows(ctx, scheduleName, branch)
-          .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
+          .select((eb) =>
+            eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"),
+          )
           .where(compilePredicate(where, SCHEDULE_COLUMNS)),
       );
       return Number(res.rows[0]?.cnt ?? 0);
@@ -596,7 +615,12 @@ export function scheduleMethods<TRaw>(
     },
 
     deleteSchedule(raw, scheduleName, idempotencyKey) {
-      return deleteSchedule(ctx, ctx.execFor(raw), scheduleName, idempotencyKey);
+      return deleteSchedule(
+        ctx,
+        ctx.execFor(raw),
+        scheduleName,
+        idempotencyKey,
+      );
     },
 
     /**
@@ -606,11 +630,12 @@ export function scheduleMethods<TRaw>(
     async claimDueSchedules(scheduleName, workerId, limit) {
       if (limit <= 0) return [];
 
-      const claim = scheduleDb(ctx, scheduleName)
+      const claim = nataliaDb(ctx)
         .with("candidates", (qb) =>
           qb
-            .selectFrom("live")
+            .selectFrom("schedules_live")
             .select("id")
+            .where("definition_name", "=", scheduleName)
             .where("status", "=", "active")
             .where("next_tick_at", "is not", null)
             .where("next_tick_at", "<=", now)
@@ -621,7 +646,7 @@ export function scheduleMethods<TRaw>(
             .forUpdate()
             .skipLocked(),
         )
-        .updateTable("live as s")
+        .updateTable("schedules_live as s")
         .from("candidates")
         .set({
           lease_owner: workerId,
@@ -662,8 +687,8 @@ export function scheduleMethods<TRaw>(
      * longer holds the schedule or it is not active.
      */
     async completeScheduleTick(input) {
-      const advance = scheduleDb(ctx, input.scheduleName)
-        .updateTable("live")
+      const advance = nataliaDb(ctx)
+        .updateTable("schedules_live")
         .set((eb) => ({
           last_tick_at: timestamptz(input.scheduledAt),
           next_tick_at: timestamptz(input.nextScheduledAt),
@@ -671,6 +696,7 @@ export function scheduleMethods<TRaw>(
           lease_owner: null,
         }))
         .where("id", "=", input.scheduleId)
+        .where("definition_name", "=", input.scheduleName)
         .where("lease_owner", "=", input.workerId)
         .where("status", "=", "active")
         .returning("id");
@@ -688,10 +714,11 @@ export function scheduleMethods<TRaw>(
     async releaseScheduleLease(scheduleName, scheduleId, workerId) {
       await run(
         ctx.transport,
-        scheduleDb(ctx, scheduleName)
-          .updateTable("live")
+        nataliaDb(ctx)
+          .updateTable("schedules_live")
           .set({ lease_owner: null })
           .where("id", "=", scheduleId)
+          .where("definition_name", "=", scheduleName)
           .where("lease_owner", "=", workerId),
       );
     },

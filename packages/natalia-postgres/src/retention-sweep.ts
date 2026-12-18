@@ -1,22 +1,29 @@
-import type { RetentionValue } from "natalia";
-import type { StorageSchemaCatalog } from "natalia/driver";
-import { detectTimescaleDb, qualifiedTable } from "./ddl";
-import { sweepFreedKeys } from "./idempotency-keys";
+import type { ResolvedRetentionPolicy, RetentionValue } from "natalia/driver";
+import {
+  NATALIA_TABLES,
+  detectTimescaleDb,
+  qualifiedTable,
+  quotePgIdentifier,
+} from "./ddl";
+import {
+  scheduleKeyTables,
+  sweepFreedKeys,
+  workflowKeyTables,
+} from "./idempotency-keys";
 import type { SqlExecutor } from "./sql-transport";
-import { quotePgIdentifier, type TableNaming } from "./table-names";
 
 const DEFAULT_RETENTION_BATCH_SIZE = 1_000;
 
 /**
- * Batched retention sweep: archive tables on standard PostgreSQL (TimescaleDB
- * drops their chunks instead), topic records everywhere, and
- * `queue_<q>_dead_letters` when `deadLetterRetention` is configured.
+ * Batched retention sweep across static Natalia tables: archive tables on
+ * standard PostgreSQL (TimescaleDB drops their chunks instead), freed
+ * idempotency keys, topic records everywhere (advancing per-topic purge
+ * watermarks), and dead letters when `retention.deadLetters` is configured.
  */
 export async function sweepPostgresExpiredRows(
   exec: SqlExecutor,
   schemaName: string,
-  naming: TableNaming,
-  catalog: StorageSchemaCatalog,
+  retention: ResolvedRetentionPolicy,
   batchSize = DEFAULT_RETENTION_BATCH_SIZE,
 ): Promise<number> {
   const timescaleDbEnabled = await detectTimescaleDb(exec);
@@ -25,9 +32,9 @@ export async function sweepPostgresExpiredRows(
   const sweepTable = async (
     tableName: string,
     timeCol: string,
-    retention: RetentionValue | undefined,
+    seconds: RetentionValue,
   ): Promise<void> => {
-    if (typeof retention !== "number" || retention <= 0) {
+    if (typeof seconds !== "number" || seconds <= 0) {
       return;
     }
     const qTable = qualifiedTable(schemaName, tableName);
@@ -39,178 +46,107 @@ export async function sweepPostgresExpiredRows(
          WHERE ${qTime} < NOW() - make_interval(secs => $1::double precision)
          LIMIT $2::int
        )`,
-      [retention, batchSize],
+      [seconds, batchSize],
     );
     totalDeleted += res.rowCount;
   };
 
   if (!timescaleDbEnabled) {
-    for (const wf of catalog.workflowsByName.values()) {
-      const t = naming.workflowTableNames(wf.name);
-      for (const tbl of [
-        t.archive,
-        t.eventsArchive,
-        t.childrenArchive,
-        t.linksArchive,
-        t.compArchive,
-        t.haltsArchive,
-      ]) {
-        await sweepTable(tbl, "finished_at", wf.retention);
-      }
+    for (const tbl of [
+      NATALIA_TABLES.workflows_archive,
+      NATALIA_TABLES.workflow_events_archive,
+      NATALIA_TABLES.workflow_halts_archive,
+    ]) {
+      await sweepTable(tbl, "finished_at", retention.workflows);
     }
-    for (const req of catalog.requestsByName.values()) {
-      const t = naming.requestTableNames(req.name);
-      for (const tbl of [
-        t.archive,
-        t.attemptsArchive,
-        t.compArchive,
-        t.compAttemptsArchive,
-      ]) {
-        await sweepTable(tbl, "finished_at", req.retention);
-      }
+    for (const tbl of [
+      NATALIA_TABLES.requests_archive,
+      NATALIA_TABLES.request_attempts_archive,
+    ]) {
+      await sweepTable(tbl, "finished_at", retention.requests);
     }
-    for (const q of catalog.queuesByName.values()) {
-      const t = naming.queueTableNames(q.name);
-      for (const tbl of [t.archive, t.attemptsArchive]) {
-        await sweepTable(tbl, "finished_at", q.retention);
-      }
+    for (const tbl of [
+      NATALIA_TABLES.queue_messages_archive,
+      NATALIA_TABLES.queue_attempts_archive,
+    ]) {
+      await sweepTable(tbl, "finished_at", retention.queues);
     }
-    for (const sched of catalog.schedulesByName.values()) {
-      const t = naming.scheduleTableNames(sched.name);
-      await sweepTable(t.archive, "finished_at", sched.retention);
-    }
+    await sweepTable(
+      NATALIA_TABLES.schedules_archive,
+      "finished_at",
+      retention.schedules,
+    );
   }
 
   // An idempotency key is held while its record is live or archived, and
   // becomes free once retention removes the archived record.
-  for (const wf of catalog.workflowsByName.values()) {
-    const t = naming.workflowTableNames(wf.name);
-    totalDeleted += await sweepFreedKeys(exec, { schemaName, ...t }, batchSize);
-  }
-  for (const sched of catalog.schedulesByName.values()) {
-    const t = naming.scheduleTableNames(sched.name);
-    totalDeleted += await sweepFreedKeys(exec, { schemaName, ...t }, batchSize);
-  }
-
-  // An inbox entry that raced with its workflow settling can outlive the
-  // workflow; such rows are never read again.
-  for (const wf of catalog.workflowsByName.values()) {
-    const t = naming.workflowTableNames(wf.name);
-    const qInbox = qualifiedTable(schemaName, t.inbox);
-    const qLive = qualifiedTable(schemaName, t.live);
-    const res = await exec.query(
-      `DELETE FROM ${qInbox}
-       WHERE ctid IN (
-         SELECT w.ctid FROM ${qInbox} w
-         WHERE NOT EXISTS (SELECT 1 FROM ${qLive} l WHERE l.id = w.workflow_id)
-         LIMIT $1::int
-       )`,
-      [batchSize],
-    );
-    totalDeleted += res.rowCount;
-  }
-
-  // Likewise an entry for a request or compensation that settled meanwhile.
-  for (const req of catalog.requestsByName.values()) {
-    const t = naming.requestTableNames(req.name);
-    const qInbox = qualifiedTable(schemaName, t.inbox);
-    const qLive = qualifiedTable(schemaName, t.live);
-    const qCompLive = qualifiedTable(schemaName, t.compLive);
-    const res = await exec.query(
-      `DELETE FROM ${qInbox}
-       WHERE ctid IN (
-         SELECT i.ctid FROM ${qInbox} i
-         WHERE NOT EXISTS (
-             SELECT 1 FROM ${qLive} l WHERE i.target = 'request' AND l.id = i.target_id
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM ${qCompLive} c WHERE i.target = 'comp' AND c.id = i.target_id
-           )
-         LIMIT $1::int
-       )`,
-      [batchSize],
-    );
-    totalDeleted += res.rowCount;
-  }
-
-  // And an entry for a topic consumer deleted meanwhile.
-  for (const topic of catalog.topicsByName.values()) {
-    const t = naming.topicTableNames(topic.name);
-    const qInbox = qualifiedTable(schemaName, t.inbox);
-    const qConsumers = qualifiedTable(schemaName, t.consumers);
-    const res = await exec.query(
-      `DELETE FROM ${qInbox}
-       WHERE ctid IN (
-         SELECT i.ctid FROM ${qInbox} i
-         WHERE NOT EXISTS (SELECT 1 FROM ${qConsumers} c WHERE c.name = i.consumer_name)
-         LIMIT $1::int
-       )`,
-      [batchSize],
-    );
-    totalDeleted += res.rowCount;
-  }
+  totalDeleted += await sweepFreedKeys(
+    exec,
+    workflowKeyTables(schemaName),
+    batchSize,
+  );
+  totalDeleted += await sweepFreedKeys(
+    exec,
+    scheduleKeyTables(schemaName),
+    batchSize,
+  );
 
   // Topic records are always swept here, even on TimescaleDB: the sweep
-  // advances the purge watermark that offset-expiry detection relies on.
-  for (const topic of catalog.topicsByName.values()) {
-    if (typeof topic.retention === "number" && topic.retention > 0) {
-      const t = naming.topicTableNames(topic.name);
-      const qRecords = qualifiedTable(schemaName, t.records);
-      const qMeta = qualifiedTable(schemaName, t.meta);
-      const res = await exec.query<{ cnt: number }>(
-        `WITH deleted AS (
-           DELETE FROM ${qRecords}
-           WHERE ctid IN (
-             SELECT ctid FROM ${qRecords}
-             WHERE created_at < NOW() - make_interval(secs => $1::double precision)
-             LIMIT $2::int
-           )
-           RETURNING xid, id
-         ),
-         max_deleted AS (
-           SELECT xid, id FROM deleted ORDER BY xid DESC, id DESC LIMIT 1
-         ),
-         upd_meta AS (
-           UPDATE ${qMeta} m
-           SET purged_xid = md.xid,
-               purged_id = md.id
-           FROM max_deleted md
-           WHERE (md.xid, md.id) > (m.purged_xid, m.purged_id)
+  // advances each topic's purge watermark that offset-expiry detection relies on.
+  if (typeof retention.topics === "number" && retention.topics > 0) {
+    const qRecords = qualifiedTable(schemaName, NATALIA_TABLES.topic_records);
+    const qMeta = qualifiedTable(schemaName, NATALIA_TABLES.topic_meta);
+    const res = await exec.query<{ cnt: number }>(
+      `WITH deleted AS (
+         DELETE FROM ${qRecords}
+         WHERE ctid IN (
+           SELECT ctid FROM ${qRecords}
+           WHERE created_at < NOW() - make_interval(secs => $1::double precision)
+           LIMIT $2::int
          )
-         SELECT COUNT(*)::int AS cnt FROM deleted`,
-        [topic.retention, batchSize],
-      );
-      totalDeleted += Number(res.rows[0]?.cnt ?? 0);
-    }
+         RETURNING topic_name, xid, id
+       ),
+       max_deleted AS (
+         SELECT DISTINCT ON (topic_name) topic_name, xid, id
+         FROM deleted
+         ORDER BY topic_name, xid DESC, id DESC
+       ),
+       upd_meta AS (
+         INSERT INTO ${qMeta} (topic_name, purged_xid, purged_id)
+         SELECT topic_name, xid, id FROM max_deleted
+         ON CONFLICT (topic_name) DO UPDATE
+         SET purged_xid = EXCLUDED.purged_xid,
+             purged_id = EXCLUDED.purged_id
+         WHERE (EXCLUDED.purged_xid, EXCLUDED.purged_id) > (${qMeta}.purged_xid, ${qMeta}.purged_id)
+       )
+       SELECT COUNT(*)::int AS cnt FROM deleted`,
+      [retention.topics, batchSize],
+    );
+    totalDeleted += Number(res.rows[0]?.cnt ?? 0);
   }
-  // `dead_letters` carries a primary key (`id`) and always sweeps via `deadLetterRetention`.
-  for (const q of catalog.queuesByName.values()) {
-    if (
-      typeof q.deadLetterRetention === "number" &&
-      q.deadLetterRetention > 0
-    ) {
-      const t = naming.queueTableNames(q.name);
-      const qDl = qualifiedTable(schemaName, t.deadLetters);
-      const qAtt = qualifiedTable(schemaName, t.attemptsLive);
-      const res = await exec.query<{ cnt: number }>(
-        `WITH deleted AS (
-           DELETE FROM ${qDl}
-           WHERE ctid IN (
-             SELECT ctid FROM ${qDl}
-             WHERE dead_lettered_at < NOW() - make_interval(secs => $1::double precision)
-             LIMIT $2::int
-           )
-           RETURNING id
-         ),
-         del_attempts AS (
-           DELETE FROM ${qAtt}
-           WHERE message_id IN (SELECT id FROM deleted)
+
+  // `queue_dead_letters` carries a primary key (`id`) and sweeps via `retention.deadLetters`.
+  if (typeof retention.deadLetters === "number" && retention.deadLetters > 0) {
+    const qDl = qualifiedTable(schemaName, NATALIA_TABLES.queue_dead_letters);
+    const qAtt = qualifiedTable(schemaName, NATALIA_TABLES.queue_attempts_live);
+    const res = await exec.query<{ cnt: number }>(
+      `WITH deleted AS (
+         DELETE FROM ${qDl}
+         WHERE ctid IN (
+           SELECT ctid FROM ${qDl}
+           WHERE dead_lettered_at < NOW() - make_interval(secs => $1::double precision)
+           LIMIT $2::int
          )
-         SELECT COUNT(*)::int AS cnt FROM deleted`,
-        [q.deadLetterRetention, batchSize],
-      );
-      totalDeleted += Number(res.rows[0]?.cnt ?? 0);
-    }
+         RETURNING id
+       ),
+       del_attempts AS (
+         DELETE FROM ${qAtt}
+         WHERE message_id IN (SELECT id FROM deleted)
+       )
+       SELECT COUNT(*)::int AS cnt FROM deleted`,
+      [retention.deadLetters, batchSize],
+    );
+    totalDeleted += Number(res.rows[0]?.cnt ?? 0);
   }
 
   return totalDeleted;

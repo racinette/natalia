@@ -65,7 +65,6 @@ const digest = defineSchedule({
   },
   expression: ({ params }) => params.expression ?? "0 9 * * *",
   timezone: ({ params }) => params.zone,
-  retention: 0.05,
   start: ({ tick }) => ({
     args: { subject: "digest", slot: tick.scheduledAt.toISOString() },
     metadata: undefined,
@@ -510,26 +509,30 @@ export function scheduleScenarios(target: ConformanceTarget): void {
       });
     });
 
-    scenario("forgets a deleted schedule once its retention has passed and been swept", async (driver) => {
-      await withEngine(driver, async (engine) => {
-        const create = () =>
-          engine.schedules[DIGEST].create(
-            { zone: "UTC" },
-            { metadata: { owner: "ops" }, identity: { name: "short" } },
-          );
-        const first = await create();
-        await first.handle.delete();
-        await pause(120);
-        await engine.runGarbageCollection();
-        assert.equal(await first.handle.fetchRow(), undefined);
-        assert.deepEqual(await first.handle.pause(), { status: "not_found" });
+    scenario(
+      "forgets a deleted schedule once its retention has passed and been swept",
+      async (driver) => {
+        await withEngine(driver, async (engine) => {
+          const create = () =>
+            engine.schedules[DIGEST].create(
+              { zone: "UTC" },
+              { metadata: { owner: "ops" }, identity: { name: "short" } },
+            );
+          const first = await create();
+          await first.handle.delete();
+          await pause(120);
+          await engine.runGarbageCollection();
+          assert.equal(await first.handle.fetchRow(), undefined);
+          assert.deepEqual(await first.handle.pause(), { status: "not_found" });
 
-        const second = await create();
-        assert.equal(second.created, true);
-        assert.notEqual(second.handle.id, first.handle.id);
-        assert.equal((await second.handle.fetchRow())?.status, "active");
-      });
-    });
+          const second = await create();
+          assert.equal(second.created, true);
+          assert.notEqual(second.handle.id, first.handle.id);
+          assert.equal((await second.handle.fetchRow())?.status, "active");
+        });
+      },
+      { retention: { schedules: 0.05 } },
+    );
 
     scenario("finds and counts schedules by status", async (driver) => {
       await withEngine(driver, async (engine) => {

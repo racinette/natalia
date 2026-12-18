@@ -234,6 +234,13 @@ export function createInstanceRuntime<TRaw>(
         scopePrefix,
         cmdIndex: nextIndex,
         cmdKind: cmd.kind,
+        ...(cmd.kind === "start_external"
+          ? {
+              slot: cmd.slot,
+              targetDefinitionName: cmd.targetDefinitionName,
+              targetIdempotencyKey: cmd.idempotencyKey,
+            }
+          : {}),
       });
       pendingOutboundCommands.push(cmd);
     },

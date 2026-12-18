@@ -79,7 +79,10 @@ interface SeedSummary {
 async function runSimulationSeed(seed: number, actionsCount: number): Promise<SeedSummary> {
   const rng = createPrng(seed);
   const clock = new VirtualClock(START_TIME);
-  const baseDriver = createMemoryDriver({ clock });
+  const baseDriver = createMemoryDriver({
+    clock,
+    retention: { workflows: 600, schedules: 60, topics: 3600 },
+  });
 
   // Ground-truth side-effect tracking for invariant verification.
   const reserveUndone = new Map<string, number>();
@@ -153,7 +156,6 @@ async function runSimulationSeed(seed: number, actionsCount: number): Promise<Se
     name: "sim-orders",
     record: z.object({ seq: z.number(), orderId: z.string() }),
     metadata: z.undefined(),
-    retention: 3600,
   });
 
   const tickWf = defineWorkflow({
@@ -166,7 +168,6 @@ async function runSimulationSeed(seed: number, actionsCount: number): Promise<Se
       deriveIdentity: ({ args }) => ({ name: args.name, at: args.at }),
       deriveIdempotencyKey: ({ name, at }) => `sim-tick:${name}:${at}`,
     },
-    retention: 60,
     async execute() {},
   });
 
@@ -182,7 +183,6 @@ async function runSimulationSeed(seed: number, actionsCount: number): Promise<Se
     },
     expression: "* * * * *",
     timezone: "UTC",
-    retention: 60,
     start: ({ tick, params }) => ({
       args: { name: params.name, at: tick.scheduledAt.toISOString() },
       metadata: undefined,
@@ -228,7 +228,6 @@ async function runSimulationSeed(seed: number, actionsCount: number): Promise<Se
     topics: { orderTopic },
     schedules: { digestSched },
     evictAfterSeconds: 0.3,
-    retention: 600,
     async execute(ctx) {
       await ctx.steps.reserveStep({ orderId: ctx.args.orderId });
       const child = await ctx.childWorkflows.paymentChild(
@@ -669,14 +668,16 @@ describe("Seeded randomized state-machine simulation", () => {
     // Second stress scenario: poison topic records (halt -> skip) + manual request escalation/resolve across 3 crashing engines.
     const rng = createPrng(4242);
     const clock = new VirtualClock(START_TIME);
-    const baseDriver = createMemoryDriver({ clock });
+    const baseDriver = createMemoryDriver({
+    clock,
+    retention: { workflows: 600, schedules: 60, topics: 3600 },
+  });
 
     const seenNonPoison: number[] = [];
     const poisonTopic = defineTopic({
       name: "sim-poison-topic",
       record: z.object({ seq: z.number(), poison: z.boolean() }),
       metadata: z.undefined(),
-      retention: 3600,
     });
     const manualReq = defineRequest({
       name: "sim-manual-req",

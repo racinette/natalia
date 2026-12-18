@@ -198,13 +198,12 @@ describe("WakeSignal", () => {
 
   it("schedules automatic engine GC on the backend clock (VirtualClock)", async () => {
     const clock = new VirtualClock(10_000);
-    const driver = createMemoryDriver({ clock });
+    const driver = createMemoryDriver({ clock, retention: { workflows: 30 } });
     const wf = defineWorkflow({
       name: "gc-virtual-clock",
       args: z.object({ id: z.string() }),
       metadata: z.undefined(),
       result: z.object({ ok: z.boolean() }),
-      retention: 30,
       identity: {
         schema: z.object({ id: z.string() }),
         deriveIdentity: ({ args }) => ({ id: args.id }),

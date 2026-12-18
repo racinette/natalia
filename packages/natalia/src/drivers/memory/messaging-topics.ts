@@ -4,7 +4,6 @@ import {
   RETRY_LIMIT_ERROR,
   type AttemptEnding,
   type StorageBackend,
-  type StorageSchemaCatalog,
   type TopicConsumerState,
   type TopicFetchedRecord,
   type WorkflowOutboundCommand,
@@ -786,16 +785,15 @@ function skipConsumer(
 
 export function sweepExpiredTopicRows(
   store: MemoryStore,
-  catalog: StorageSchemaCatalog,
   batchSize: number,
 ): number {
+  const retention = store.retention.topics;
+  if (typeof retention !== "number" || retention <= 0) return 0;
   const now = store.nowMs();
+  const cutoff = now - retention * MS_PER_SECOND;
   let total = 0;
 
-  for (const topic of catalog.topicsByName.values()) {
-    if (typeof topic.retention !== "number" || topic.retention <= 0) continue;
-    const t = topicTables(store, topic.name);
-    const cutoff = now - topic.retention * MS_PER_SECOND;
+  for (const t of store.statesByPrefix<TopicTables>("topic:")) {
     const { kept, removed } = removeBatch(
       t.records,
       (r) => r.createdAt < cutoff,

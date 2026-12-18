@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
-import type { RuntimeClock } from "natalia/driver";
+import {
+  resolveRetentionPolicy,
+  type ResolvedRetentionPolicy,
+  type RuntimeClock,
+} from "natalia/driver";
 import type { SqlExecutor, SqlTransport } from "./sql-transport";
-import { TableNaming, type TableNameOverrides } from "./table-names";
 
 const ENGINE_CHANNEL_HASH_LENGTH = 8;
 const SCHEMA_TAG_HASH_LENGTH = 6;
+const DEF_TAG_HASH_LENGTH = 12;
 
 export type RequestChannelPrefix =
   | "ntr"
@@ -14,52 +18,53 @@ export type RequestChannelPrefix =
   | "ntrcs"
   | "ntrca";
 
+function defTag(name: string): string {
+  return createHash("sha256").update(name).digest("hex").slice(0, DEF_TAG_HASH_LENGTH);
+}
+
 /** LISTEN/NOTIFY channel names, unique to one schema. */
 export class ChannelNames {
   /** Announces newly started workflows to engines. */
   readonly engine: string;
+  /** Announces workflow terminal settlements (`workflowSettlementKey(def, key)`). */
+  readonly workflowSettlement: string;
+  /** Announces primitive watch updates (`instanceId`). */
+  readonly workflowWatch: string;
+  /** Announces workflow channel messages (`instanceId`). */
+  readonly workflowChannelMessage: string;
+  /** Announces that lost workers were reaped: every subscriber looks again. */
+  readonly workers: string;
   private readonly schemaTag: string;
 
-  constructor(
-    schemaName: string,
-    private readonly naming: TableNaming,
-  ) {
+  constructor(schemaName: string) {
     const hash = createHash("sha256").update(schemaName).digest("hex");
     this.engine = `nt_eng_${hash.slice(0, ENGINE_CHANNEL_HASH_LENGTH)}`;
     this.schemaTag = hash.slice(0, SCHEMA_TAG_HASH_LENGTH);
+    this.workflowSettlement = `nt_wfd_${this.schemaTag}`;
+    this.workflowWatch = `nt_wfw_${this.schemaTag}`;
+    this.workflowChannelMessage = `nt_wfc_${this.schemaTag}`;
+    this.workers = `ntk_${this.schemaTag}`;
   }
 
-  workflowSettlement(definitionName: string): string {
-    return `nt_${this.schemaTag}_${this.naming.workflowTableNames(definitionName).base}`;
-  }
-
-  workflowWatch(definitionName: string): string {
-    return `ntw_${this.schemaTag}_${this.naming.workflowTableNames(definitionName).base}`;
-  }
-
-  workflowChannelMessage(definitionName: string): string {
-    return `ntc_${this.schemaTag}_${this.naming.workflowTableNames(definitionName).base}`;
+  /** Injective payload key matching `subscribeWorkflowSettlement` to `workflowSettlement`. */
+  workflowSettlementKey(definitionName: string, idempotencyKey: string): string {
+    return `${definitionName.length}:${definitionName}:${idempotencyKey}`;
   }
 
   request(prefix: RequestChannelPrefix, requestName: string): string {
-    return `${prefix}_${this.schemaTag}_${this.naming.requestTableNames(requestName).base}`;
+    return `${prefix}_${this.schemaTag}_${defTag(requestName)}`;
   }
 
   queue(queueName: string): string {
-    return `ntq_${this.schemaTag}_${this.naming.queueTableNames(queueName).base}`;
+    return `ntq_${this.schemaTag}_${defTag(queueName)}`;
   }
 
   topic(topicName: string): string {
-    return `ntt_${this.schemaTag}_${this.naming.topicTableNames(topicName).base}`;
+    return `ntt_${this.schemaTag}_${defTag(topicName)}`;
   }
 
   schedule(scheduleName: string): string {
-    return `nts_${this.schemaTag}_${this.naming.scheduleTableNames(scheduleName).base}`;
-  }
-
-  /** Announces that lost workers were reaped: every subscriber looks again. */
-  get workers(): string {
-    return `ntk_${this.schemaTag}`;
+    return `nts_${this.schemaTag}_${defTag(scheduleName)}`;
   }
 
   /**
@@ -81,12 +86,8 @@ export interface BackendContext<TRaw> {
   readonly transport: SqlTransport<TRaw>;
   readonly clock: RuntimeClock;
   readonly schemaName: string;
-  readonly naming: TableNaming;
+  readonly retention: ResolvedRetentionPolicy;
   readonly channels: ChannelNames;
-  /** Workflow definitions registered by the clients and engines of this backend. */
-  readonly workflowNames: Set<string>;
-  /** Request definitions registered by the clients and engines of this backend. */
-  readonly requestNames: Set<string>;
   /** Cleanup callbacks invoked when the driver closes. */
   readonly onCloseCallbacks: Set<() => void>;
   /** The executor of an operator session, or the transport when `raw` is absent. */
@@ -111,11 +112,10 @@ export function createBackendContext<TRaw>(
   baseTransport: SqlTransport<TRaw>,
   clock: RuntimeClock,
   schemaName: string,
-  tableNames: TableNameOverrides = {},
+  retention: ResolvedRetentionPolicy = resolveRetentionPolicy(undefined),
   reconcileIntervalMs: number | null = null,
 ): { readonly ctx: BackendContext<TRaw>; readonly reconcile: ReconcileController } {
-  const naming = new TableNaming(tableNames);
-  const channels = new ChannelNames(schemaName, naming);
+  const channels = new ChannelNames(schemaName);
   const effectiveReconcileMs =
     clock.isVirtual || reconcileIntervalMs === null || reconcileIntervalMs <= 0
       ? null
@@ -130,10 +130,8 @@ export function createBackendContext<TRaw>(
     transport,
     clock,
     schemaName,
-    naming,
+    retention,
     channels,
-    workflowNames: new Set(),
-    requestNames: new Set(),
     onCloseCallbacks,
     execFor: (raw) =>
       raw !== undefined ? transport.executorFromRaw(raw) : transport,
@@ -250,14 +248,13 @@ function withReapAndReconciliation<TRaw>(
   return {
     transport: wrapped,
     reconcile: {
-      setOnReap: (fn) => {
+      setOnReap(fn) {
         onReap = fn;
       },
     },
   };
 }
 
-/** Sleep `ms` unless `signal` aborts first; returns whether the timer elapsed. */
 function sleepUnref(ms: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
@@ -268,7 +265,7 @@ function sleepUnref(ms: number, signal: AbortSignal): Promise<boolean> {
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", onAbort);
       resolve(true);
-    }, Math.max(0, ms));
+    }, ms);
     timer.unref();
     signal.addEventListener("abort", onAbort, { once: true });
   });

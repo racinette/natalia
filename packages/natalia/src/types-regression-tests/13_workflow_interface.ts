@@ -205,7 +205,6 @@ const ctx13FullInterface = ctx13MainHeader.extend({
     rngSimple: true,
     rngKeyed: (...args: unknown[]) => `b:${String(args[0])}`,
   },
-  retention: 86400,
   evictAfterSeconds: 7200,
   steps: {
     plain: ctx13PlainStepIface,

@@ -6,7 +6,7 @@ import { Pool } from "pg";
 import { z } from "zod";
 import { WorkflowEngine, defineQueue, defineStep, defineWorkflow } from "natalia";
 import { getStorageBackend } from "natalia/driver";
-import { createPostgresDriver } from "../../src";
+import { NATALIA_TABLES, createPostgresDriver } from "../../src";
 import { workerLockNamespace } from "../../src/workers";
 
 const CONNECTION_STRING =
@@ -287,7 +287,7 @@ describe("Worker liveness on PostgreSQL", () => {
         const deadline = Date.now() + 15_000;
         while (Date.now() < deadline) {
           const res = await adminPool.query<{ cnt: number }>(
-            `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."queue_race_q_archive"`,
+            `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${NATALIA_TABLES.queue_messages_archive}" WHERE queue_name = 'race_q'`,
           );
           if ((res.rows[0]?.cnt ?? 0) >= 200) break;
           await new Promise((resolve) => setTimeout(resolve, 15));
@@ -298,12 +298,13 @@ describe("Worker liveness on PostgreSQL", () => {
 
       const arch = await adminPool.query<{ cnt: number; max_att: number }>(
         `SELECT COUNT(*)::int AS cnt, COALESCE(MAX(attempt_count), 0)::int AS max_att
-         FROM "${schemaName}"."queue_race_q_archive"`,
+         FROM "${schemaName}"."${NATALIA_TABLES.queue_messages_archive}"
+         WHERE queue_name = 'race_q'`,
       );
       const lostAttempts = await adminPool.query<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt
-         FROM "${schemaName}"."queue_race_q_attempts_archive"
-         WHERE interruption = 'worker_lost'`,
+         FROM "${schemaName}"."${NATALIA_TABLES.queue_attempts_archive}"
+         WHERE queue_name = 'race_q' AND interruption = 'worker_lost'`,
       );
       assert.equal(arch.rows[0]?.cnt, 200);
       assert.equal(arch.rows[0]?.max_att, 1);
@@ -353,9 +354,9 @@ describe("Worker liveness on PostgreSQL", () => {
     try {
       await engine.start();
       await adminPool.query(
-        `INSERT INTO "${schemaName}"."queue_epq_q_live"
-           (id, payload, priority, attempt_count, cycle_attempts, eligible_at, expires_at)
-         VALUES ('msg-1', '{"n":1}'::jsonb, 0, 0, 0, NOW() - INTERVAL '5 seconds', NOW() - INTERVAL '1 second')`,
+        `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_messages_live}"
+           (id, queue_name, payload, priority, attempt_count, cycle_attempts, eligible_at, expires_at)
+         VALUES ('msg-1', 'epq_q', '{"n":1}'::jsonb, 0, 0, 0, NOW() - INTERVAL '5 seconds', NOW() - INTERVAL '1 second')`,
       );
 
       // Hold a row lock on msg-1 so expireOverdueQueueMessages blocks on it
@@ -365,7 +366,7 @@ describe("Worker liveness on PostgreSQL", () => {
       try {
         await blocker.query("BEGIN");
         await blocker.query(
-          `UPDATE "${schemaName}"."queue_epq_q_live" SET attempt_count = 1 WHERE id = 'msg-1'`,
+          `UPDATE "${schemaName}"."${NATALIA_TABLES.queue_messages_live}" SET attempt_count = 1 WHERE id = 'msg-1'`,
         );
 
         const expirePromise = backend.expireOverdueQueueMessages("epq_q");
@@ -375,7 +376,7 @@ describe("Worker liveness on PostgreSQL", () => {
           `INSERT INTO "${schemaName}"."natalia_workers" (id, lock_key) VALUES ('worker-new', 99999)`,
         );
         await blocker.query(
-          `UPDATE "${schemaName}"."queue_epq_q_live" SET lease_owner = 'worker-new' WHERE id = 'msg-1'`,
+          `UPDATE "${schemaName}"."${NATALIA_TABLES.queue_messages_live}" SET lease_owner = 'worker-new' WHERE id = 'msg-1'`,
         );
         await blocker.query("COMMIT");
 
@@ -386,7 +387,7 @@ describe("Worker liveness on PostgreSQL", () => {
       }
 
       const live = await adminPool.query<{ id: string; lease_owner: string | null }>(
-        `SELECT id, lease_owner FROM "${schemaName}"."queue_epq_q_live" WHERE id = 'msg-1'`,
+        `SELECT id, lease_owner FROM "${schemaName}"."${NATALIA_TABLES.queue_messages_live}" WHERE id = 'msg-1'`,
       );
       assert.deepEqual(live.rows, [{ id: "msg-1", lease_owner: "worker-new" }]);
     } finally {

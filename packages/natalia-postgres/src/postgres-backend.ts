@@ -3,25 +3,23 @@ import {
   STORAGE_BACKEND_SYMBOL,
   SYSTEM_CLOCK,
   SessionClosedError,
+  resolveRetentionPolicy,
   type BackendStorageDriver,
+  type ResolvedRetentionPolicy,
   type RuntimeClock,
   type StorageBackend,
-  type StorageSchemaCatalog,
 } from "natalia/driver";
 import { childWorkflowRuntimeMethods } from "./child-workflow-runtime";
-import { dueTimeMethods } from "./due-times";
-import { workerMethods } from "./workers";
 import {
   ChannelNames,
   createBackendContext,
   type BackendContext,
 } from "./context";
-import { ensurePostgresCatalogSchema } from "./ddl";
+import { ensurePostgresSchema } from "./ddl";
+import { dueTimeMethods } from "./due-times";
 import { createPostgresEventHub } from "./event-hub";
-import { sweepPostgresExpiredRows } from "./retention-sweep";
 import { haltMethods } from "./halts";
 import { advisoryXactLock } from "./kysely";
-import type { SqlExecutor } from "./sql-transport";
 import {
   executeOutboundCommands,
   hasWatchRelevantEvents,
@@ -36,6 +34,7 @@ import {
 import { queueMethods } from "./queues";
 import { requestCompensationMethods } from "./request-compensations";
 import { requestMethods } from "./requests";
+import { sweepPostgresExpiredRows } from "./retention-sweep";
 import {
   createSchedule,
   deleteSchedule,
@@ -43,12 +42,12 @@ import {
   resumeSchedule,
   scheduleMethods,
 } from "./schedules";
-import type { SqlTransport } from "./sql-transport";
+import type { SqlExecutor, SqlTransport } from "./sql-transport";
 import { stepCompensationQueryMethods } from "./step-compensation-queries";
 import { stepCompensationRuntimeMethods } from "./step-compensation-runtime";
-import { TableNaming, type TableNameOverrides } from "./table-names";
-import { onVirtualTime } from "./virtual-time";
 import { topicMethods, type PgTopicCursor } from "./topics";
+import { onVirtualTime } from "./virtual-time";
+import { workerMethods } from "./workers";
 import {
   resolveWorkflowId,
   startWorkflowRecord,
@@ -78,8 +77,8 @@ function createBackend<TRaw>(
   const instance: PrimitiveDeps = {
     resolveWorkflowId: (exec, definitionName, ref) =>
       resolveWorkflowId(ctx, exec, definitionName, ref),
-    insertWorkflowEvents: (tx, eventsLiveTable, workflowId, newEvents) =>
-      insertWorkflowEvents(ctx, tx, eventsLiveTable, workflowId, newEvents),
+    insertWorkflowEvents: (tx, workflowId, newEvents) =>
+      insertWorkflowEvents(ctx, tx, workflowId, newEvents),
     executeOutboundCommands: (tx, commands) =>
       executeOutboundCommands(ctx, outbound, tx, commands),
     hasWatchRelevantEvents,
@@ -90,23 +89,13 @@ function createBackend<TRaw>(
   return {
     clock,
 
-    registerDefinitions(catalog) {
-      for (const workflowName of catalog.workflowsByName.keys()) {
-        ctx.workflowNames.add(workflowName);
-      }
-      for (const requestName of catalog.requestsByName.keys()) {
-        ctx.requestNames.add(requestName);
-      }
-    },
-
-    async ensureSchema(catalog, raw) {
-      ctx.naming.validateCatalog(catalog);
+    async ensureSchema(raw) {
       // Engines starting together on a fresh database would race on
       // `CREATE ... IF NOT EXISTS`, which is not safe under concurrency:
       // provision under a lock, one engine at a time.
       const provision = async (exec: SqlExecutor) => {
         await advisoryXactLock(exec, `natalia:ddl:${ctx.schemaName}`);
-        await ensurePostgresCatalogSchema(exec, ctx.schemaName, ctx.naming, catalog);
+        await ensurePostgresSchema(exec, ctx.schemaName, ctx.retention);
       };
       if (raw === undefined) {
         await ctx.transport.transaction((_raw, tx) => provision(tx));
@@ -115,12 +104,11 @@ function createBackend<TRaw>(
       }
     },
 
-    runGarbageCollection(catalog, batchSize = DEFAULT_GC_BATCH_SIZE) {
+    runGarbageCollection(batchSize = DEFAULT_GC_BATCH_SIZE) {
       return sweepPostgresExpiredRows(
         ctx.transport,
         ctx.schemaName,
-        ctx.naming,
-        catalog,
+        ctx.retention,
         batchSize,
       );
     },
@@ -175,11 +163,11 @@ function createGuardedOperatorSession<TRaw, TOrigin extends "engine" | "adopted"
 export function createSqlStorageDriver<TRaw>(
   baseTransport: SqlTransport<TRaw>,
   schemaName = "workflows",
-  tableNames: TableNameOverrides = {},
+  retention: ResolvedRetentionPolicy = resolveRetentionPolicy(undefined),
   clock: RuntimeClock = SYSTEM_CLOCK,
   reconcileIntervalMs: number | null = null,
 ): BackendStorageDriver<TRaw, PgTopicCursor> {
-  const channels = new ChannelNames(schemaName, new TableNaming(tableNames));
+  const channels = new ChannelNames(schemaName);
   const transport = clock.isVirtual
     ? onVirtualTime(baseTransport, clock, schemaName, (channel) =>
         channels.isWorkChannel(channel),
@@ -189,7 +177,7 @@ export function createSqlStorageDriver<TRaw>(
     transport,
     clock,
     schemaName,
-    tableNames,
+    retention,
     reconcileIntervalMs,
   );
   const backend = createBackend(ctx, clock);
@@ -224,11 +212,8 @@ export function createSqlStorageDriver<TRaw>(
       };
     },
 
-    async ensureSchema(
-      catalog: StorageSchemaCatalog,
-      session?: OperatorSession<TRaw>,
-    ): Promise<void> {
-      await backend.ensureSchema(catalog, session?.raw);
+    async ensureSchema(session?: OperatorSession<TRaw>): Promise<void> {
+      await backend.ensureSchema(session?.raw);
     },
 
     async close(): Promise<void> {

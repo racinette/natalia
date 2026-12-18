@@ -1,4 +1,4 @@
-import { sql, type InferResult, type Kysely } from "kysely";
+import { sql, type InferResult } from "kysely";
 import type {
   AttemptInterruption,
   JsonInput,
@@ -16,10 +16,9 @@ import {
   compileSort,
   type TableColumnMap,
 } from "./predicate-compiler";
-import { topicDb, type TopicTables } from "./schema";
+import { nataliaDb, type NataliaDb } from "./schema";
 
 type Fields = Readonly<Record<string, true | undefined>>;
-type TopicDb = Kysely<TopicTables>;
 
 const TOPIC_CONSUMER_COLUMNS: TableColumnMap = {
   topicName: { kind: "scalar", column: "r.topic_name", scalarType: "text" },
@@ -58,18 +57,19 @@ const TOPIC_ATTEMPT_COLUMNS: TableColumnMap = {
 /** The error of a failed topic attempt as one JSONB value, for predicates. */
 const TOPIC_ATTEMPT_ERROR_JSONB = sql<unknown>`CASE WHEN status = 'failed' THEN jsonb_build_object('type', error_type, 'message', error_message, 'details', error_details) END`;
 
-/** The consumers of a topic, each carrying the topic's name. */
-function consumerRows(db: TopicDb, topicName: string) {
+/** The consumers of a topic. */
+function consumerRows(db: NataliaDb, topicName: string) {
   return db
-    .selectFrom("consumers")
-    .select((eb) => [
-      eb.cast<string>(eb.val(topicName), "text").as("topic_name"),
+    .selectFrom("topic_consumers")
+    .select([
+      "topic_name",
       "name",
       "status",
       "last_id",
       "last_error",
       "updated_at",
-    ]);
+    ])
+    .where("topic_name", "=", topicName);
 }
 
 function mapTopicConsumerRow(
@@ -88,9 +88,9 @@ function mapTopicConsumerRow(
 }
 
 /** The attempts recorded for one consumer. */
-function attemptRows(db: TopicDb, consumerName: string) {
+function attemptRows(db: NataliaDb, topicName: string, consumerName: string) {
   return db
-    .selectFrom("attempts")
+    .selectFrom("topic_attempts")
     .select((eb) => [
       "id",
       "attempt_number",
@@ -104,6 +104,7 @@ function attemptRows(db: TopicDb, consumerName: string) {
       "interruption",
       TOPIC_ATTEMPT_ERROR_JSONB.as("error"),
     ])
+    .where("topic_name", "=", topicName)
     .where("consumer_name", "=", consumerName);
 }
 
@@ -151,7 +152,7 @@ export function topicQueryMethods<TRaw>(
     async fetchTopicConsumerRow(raw, topicName, consumerName, fields) {
       const res = await run(
         ctx.readFor(raw),
-        consumerRows(topicDb(ctx, topicName), topicName)
+        consumerRows(nataliaDb(ctx), topicName)
           .where("name", "=", consumerName)
           .limit(1),
       );
@@ -160,7 +161,7 @@ export function topicQueryMethods<TRaw>(
 
     /** Consumers matching `query`, by name by default. */
     async findTopicConsumers(raw, topicName, query) {
-      const db = topicDb(ctx, topicName);
+      const db = nataliaDb(ctx);
       const order = compileSort(query.sort, TOPIC_CONSUMER_COLUMNS);
       let select = db
         .selectFrom(consumerRows(db, topicName).as("r"))
@@ -180,12 +181,14 @@ export function topicQueryMethods<TRaw>(
     },
 
     async countTopicConsumers(raw, topicName, where) {
-      const db = topicDb(ctx, topicName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
           .selectFrom(consumerRows(db, topicName).as("r"))
-          .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
+          .select((eb) =>
+            eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"),
+          )
           .where(compilePredicate(where, TOPIC_CONSUMER_COLUMNS)),
       );
       return Number(res.rows[0]?.cnt ?? 0);
@@ -194,17 +197,21 @@ export function topicQueryMethods<TRaw>(
     async fetchTopicAttemptRow(raw, topicName, consumerName, attemptId, fields) {
       const res = await run(
         ctx.readFor(raw),
-        attemptRows(topicDb(ctx, topicName), consumerName).where("id", "=", attemptId),
+        attemptRows(nataliaDb(ctx), topicName, consumerName).where(
+          "id",
+          "=",
+          attemptId,
+        ),
       );
       return res.rows[0] ? mapTopicAttemptRow(res.rows[0], fields) : undefined;
     },
 
     /** Failed attempts of a consumer matching `query`, oldest first by default. */
     async findTopicAttempts(raw, topicName, consumerName, query) {
-      const db = topicDb(ctx, topicName);
+      const db = nataliaDb(ctx);
       const order = compileSort(query.sort, TOPIC_ATTEMPT_COLUMNS);
       let select = db
-        .selectFrom(attemptRows(db, consumerName).as("r"))
+        .selectFrom(attemptRows(db, topicName, consumerName).as("r"))
         .selectAll("r")
         .where(compilePredicate(query.where, TOPIC_ATTEMPT_COLUMNS));
       select =
@@ -221,12 +228,14 @@ export function topicQueryMethods<TRaw>(
     },
 
     async countTopicAttempts(raw, topicName, consumerName, where) {
-      const db = topicDb(ctx, topicName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
-          .selectFrom(attemptRows(db, consumerName).as("r"))
-          .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
+          .selectFrom(attemptRows(db, topicName, consumerName).as("r"))
+          .select((eb) =>
+            eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"),
+          )
           .where(compilePredicate(where, TOPIC_ATTEMPT_COLUMNS)),
       );
       return Number(res.rows[0]?.cnt ?? 0);

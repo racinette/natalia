@@ -1,11 +1,11 @@
-import { sql, type Kysely } from "kysely";
+import { sql } from "kysely";
 import type {
   RequestCompensationStatus,
   RequestCompensationTerminalStatus,
   RequestEscalation,
 } from "natalia";
 import type { RequestCompStateSnapshot } from "natalia/driver";
-import { ATTEMPT_ROW_COLUMNS, attemptEndingColumns } from "./attempts";
+import { attemptEndingColumns } from "./attempts";
 import { decodeSettledResult } from "./codec";
 import type { BackendContext } from "./context";
 import { faultJsonb, jsonb, notify, now, run, timestampOrNull } from "./kysely";
@@ -18,8 +18,13 @@ import {
   type CompensationLookup,
 } from "./request-inbox";
 import { isNull, text } from "./request-queries";
-import { boolean, wakeOwningWorkflowForRequest } from "./request-settlement";
-import { requestDb, type RequestTables } from "./schema";
+import {
+  boolean,
+  REQUEST_ARCHIVE_COLUMNS,
+  REQUEST_ATTEMPT_ROW,
+  wakeOwningWorkflowForRequest,
+} from "./request-settlement";
+import { nataliaDb, type NataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { freeOfWorkers } from "./workers";
 
@@ -27,9 +32,9 @@ export const COMP_STATE_COLUMNS = [
   "id",
   "request_id",
   "status",
-  "result",
-  isNull("result").as("result_is_null"),
-  "result_defined",
+  "response as result",
+  isNull("response").as("result_is_null"),
+  "response_defined as result_defined",
 ] as const;
 
 export const COMP_STATE_SELECT = [
@@ -41,37 +46,9 @@ export const COMP_STATE_SELECT = [
   "result_defined",
 ] as const;
 
-export const COMP_ARCHIVE_COLUMNS = [
-  "finished_at",
-  "id",
-  "request_id",
-  "workflow_id",
-  "workflow_definition",
-  "status",
-  "attempt_count",
-  "payload",
-  "forward_info",
-  "result",
-  "result_defined",
-  "created_at",
-  "started_at",
-  "completed_at",
-  "manual_at",
-  "skipped_at",
-  "escalation",
-] as const;
-
-/** The stored columns of a compensation attempt, as moved to the archive. */
-export const COMP_ATTEMPT_ROW = [
-  "comp_id",
-  "request_id",
-  "manual",
-  ...ATTEMPT_ROW_COLUMNS,
-] as const;
-
 export function mapRequestCompStateSnapshot(row: {
   id: string;
-  request_id: string;
+  request_id: string | null;
   status: string;
   result: unknown;
   result_is_null: boolean;
@@ -79,7 +56,7 @@ export function mapRequestCompStateSnapshot(row: {
 }): RequestCompStateSnapshot {
   return {
     id: row.id,
-    requestId: row.request_id,
+    requestId: row.request_id ?? "",
     status: row.status as RequestCompensationStatus,
     result: decodeSettledResult(
       row.result,
@@ -91,13 +68,16 @@ export function mapRequestCompStateSnapshot(row: {
 }
 
 function archivedCompStatus(
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
+  requestName: string,
   lookup: CompensationLookup,
 ) {
   const [column, value] = compLookupKey(lookup);
   return db
-    .selectFrom("comp_archive")
+    .selectFrom("requests_archive")
     .select("status")
+    .where("kind", "=", "compensation")
+    .where("definition_name", "=", requestName)
     .where(column, "=", value)
     .orderBy("finished_at", "desc")
     .limit(1);
@@ -116,7 +96,7 @@ async function skipComp<TRaw>(
   result: unknown,
   resultDefined: boolean,
 ): Promise<boolean> {
-  const db = requestDb(ctx, requestName);
+  const db = nataliaDb(ctx);
   const finishedAt = now;
   const ntrca = ctx.channels.request("ntrca", requestName);
   const ntrcs = ctx.channels.request("ntrcs", requestName);
@@ -125,32 +105,41 @@ async function skipComp<TRaw>(
     exec,
     db
       .with("deleted_comp", (qb) =>
-        qb.deleteFrom("comp_live").where("id", "=", compId).returningAll(),
+        qb
+          .deleteFrom("requests_live")
+          .where("id", "=", compId)
+          .where("kind", "=", "compensation")
+          .returningAll(),
       )
       .with("archived_comp", (qb) =>
         qb
-          .insertInto("comp_archive")
-          .columns([...COMP_ARCHIVE_COLUMNS])
+          .insertInto("requests_archive")
+          .columns([...REQUEST_ARCHIVE_COLUMNS])
           .expression((eb) =>
             eb
               .selectFrom("deleted_comp")
               .select([
                 finishedAt.as("finished_at"),
                 "id",
+                "kind",
+                "definition_name",
                 "request_id",
                 "workflow_id",
                 "workflow_definition",
                 text("skipped").as("status"),
+                "priority",
                 "attempt_count",
                 "payload",
                 "forward_info",
-                jsonb(result).as("result"),
-                boolean(resultDefined).as("result_defined"),
+                jsonb(result).as("response"),
+                boolean(resultDefined).as("response_defined"),
+                "cancelled_reason",
                 "created_at",
-                "started_at",
-                timestampOrNull(null).as("completed_at"),
+                "claimed_at",
+                timestampOrNull(null).as("resolved_at"),
                 "manual_at",
-                timestampOrNull(finishedAt).as("skipped_at"),
+                timestampOrNull(finishedAt).as("cancelled_at"),
+                "deadline_at",
                 "escalation",
               ]),
           )
@@ -158,21 +147,22 @@ async function skipComp<TRaw>(
       )
       .with("moved_attempts", (qb) =>
         qb
-          .deleteFrom("comp_attempts_live")
-          .where("comp_id", "in", (eb) =>
+          .deleteFrom("request_attempts_live")
+          .where("target_id", "in", (eb) =>
             eb.selectFrom("archived_comp").select("id"),
           )
           .returningAll(),
       )
       .with("archived_attempts", (qb) =>
         qb
-          .insertInto("comp_attempts_archive")
-          .columns(["finished_at", ...COMP_ATTEMPT_ROW])
+          .insertInto("request_attempts_archive")
+          .columns(["finished_at", ...REQUEST_ATTEMPT_ROW])
           .expression((eb) =>
             eb.selectFrom("moved_attempts").select([
               finishedAt.as("finished_at"),
-              "comp_id",
+              "target_id",
               "request_id",
+              "kind",
               "manual",
               "attempt_number",
               sql<string>`case when status = 'running' then 'cancelled' else status end`.as(
@@ -227,11 +217,11 @@ async function escalateComp<TRaw>(
   compId: string,
   escalation: RequestEscalation,
 ): Promise<void> {
-  const db = requestDb(ctx, requestName);
+  const db = nataliaDb(ctx);
   const updated = await run(
     exec,
     db
-      .updateTable("comp_live")
+      .updateTable("requests_live")
       .set((eb) => ({
         status: "manual",
         lease_owner: null,
@@ -239,6 +229,7 @@ async function escalateComp<TRaw>(
         escalation: faultJsonb(escalation),
       }))
       .where("id", "=", compId)
+      .where("kind", "=", "compensation")
       .where("status", "!=", "manual")
       .returning("id"),
   );
@@ -246,9 +237,9 @@ async function escalateComp<TRaw>(
   await run(
     exec,
     db
-      .updateTable("comp_attempts_live")
+      .updateTable("request_attempts_live")
       .set(attemptEndingColumns({ status: "cancelled", cancelReason: "escalated" }))
-      .where("comp_id", "=", compId)
+      .where("target_id", "=", compId)
       .where("status", "=", "running"),
   );
   await notify(exec, ctx.channels.request("ntrca", requestName), compId);
@@ -283,15 +274,15 @@ export async function applyCompSignals<TRaw>(
  */
 async function endAbandonedCompAttempt(
   exec: SqlExecutor,
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
   compId: string,
 ): Promise<void> {
   await run(
     exec,
     db
-      .updateTable("comp_attempts_live")
+      .updateTable("request_attempts_live")
       .set(attemptEndingColumns({ status: "interrupted", interruption: "worker_lost" }))
-      .where("comp_id", "=", compId)
+      .where("target_id", "=", compId)
       .where("status", "=", "running"),
   );
 }
@@ -310,8 +301,8 @@ export async function actOnComp<TRaw>(
   lookup: CompensationLookup,
   signal: CompSignal,
 ): Promise<"signalled" | "settled" | "applied"> {
-  const db = requestDb(ctx, requestName);
-  const comp = await lockLiveComp(ctx, exec, db, lookup);
+  const db = nataliaDb(ctx);
+  const comp = await lockLiveComp(ctx, exec, db, requestName, lookup);
   if (!comp) return "settled";
   if (comp.held) {
     await queueSignal(ctx, exec, requestName, "comp", comp.id, signal);
@@ -336,20 +327,22 @@ export async function applyStrandedCompSignals<TRaw>(
   requestName: string,
   limit: number,
 ): Promise<void> {
-  const db = requestDb(ctx, requestName);
+  const db = nataliaDb(ctx);
   const stranded = await run(
     exec,
     db
-      .selectFrom("comp_live")
+      .selectFrom("requests_live")
       .select("id")
+      .where("kind", "=", "compensation")
+      .where("definition_name", "=", requestName)
       .where("status", "=", "running")
       .where(freeOfWorkers(ctx, "lease_owner"))
       .where(({ exists, selectFrom }) =>
         exists(
-          selectFrom("inbox")
+          selectFrom("request_inbox")
             .select("seq")
-            .where("inbox.target", "=", "comp")
-            .whereRef("inbox.target_id", "=", "comp_live.id"),
+            .where("request_inbox.target", "=", "comp")
+            .whereRef("request_inbox.target_id", "=", "requests_live.id"),
         ),
       )
       .limit(limit)
@@ -371,10 +364,11 @@ export async function applyStrandedCompSignals<TRaw>(
 /** How a compensation that is no longer live settled, for an operator. */
 export async function settledCompStatus(
   exec: SqlExecutor,
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
+  requestName: string,
   lookup: CompensationLookup,
 ) {
-  const arch = await run(exec, archivedCompStatus(db, lookup));
+  const arch = await run(exec, archivedCompStatus(db, requestName, lookup));
   if (arch.rows[0]) {
     return {
       status: "already_terminal",

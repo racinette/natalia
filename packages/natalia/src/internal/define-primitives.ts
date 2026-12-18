@@ -16,7 +16,8 @@ import type {
   ScheduleIdentityBlock,
   ScheduleTickStartPayload,
   ScheduleTick,
-  RetentionValue,
+  ResolvedRetentionPolicy,
+  RetentionConfig,
   RetryPolicyOptions,
   TimeBoundary,
   AttributeDefinitions,
@@ -45,9 +46,49 @@ export function validateRetentionValue(retention: unknown, label: string): void 
   if (retention === undefined || retention === null) {
     return;
   }
-  if (typeof retention !== "number" || retention < 0) {
+  if (typeof retention !== "number" || !Number.isFinite(retention) || retention < 0) {
     throw new Error(`${label} must be a non-negative number (seconds) or null`);
   }
+}
+
+export function resolveRetentionPolicy(
+  config: RetentionConfig | undefined,
+): ResolvedRetentionPolicy {
+  if (config === undefined || config === null) {
+    return {
+      workflows: null,
+      requests: null,
+      queues: null,
+      deadLetters: null,
+      topics: null,
+      schedules: null,
+    };
+  }
+  if (typeof config === "number") {
+    validateRetentionValue(config, "Retention");
+    return {
+      workflows: config,
+      requests: config,
+      queues: config,
+      deadLetters: null,
+      topics: config,
+      schedules: config,
+    };
+  }
+  validateRetentionValue(config.workflows, "Workflow retention");
+  validateRetentionValue(config.requests, "Request retention");
+  validateRetentionValue(config.queues, "Queue retention");
+  validateRetentionValue(config.deadLetters, "Dead-letter retention");
+  validateRetentionValue(config.topics, "Topic retention");
+  validateRetentionValue(config.schedules, "Schedule retention");
+  return {
+    workflows: config.workflows ?? null,
+    requests: config.requests ?? null,
+    queues: config.queues ?? null,
+    deadLetters: config.deadLetters ?? null,
+    topics: config.topics ?? null,
+    schedules: config.schedules ?? null,
+  };
 }
 
 export function validateIdentityBlock(identity: unknown): void {
@@ -442,7 +483,6 @@ export function defineRequest<
   payload: TPayloadSchema;
   response: TResponseSchema;
   errors: TErrors;
-  retention?: RetentionValue;
   compensation: RequestCompensationConfig<
     TCompensationResultSchema,
     TCompensationErrors
@@ -464,7 +504,6 @@ export function defineRequest<
   name: TName;
   payload: TPayloadSchema;
   response: TResponseSchema;
-  retention?: RetentionValue;
   compensation: RequestCompensationConfig<
     TCompensationResultSchema,
     TCompensationErrors
@@ -486,7 +525,6 @@ export function defineRequest<
   payload: TPayloadSchema;
   response: TResponseSchema;
   errors: TErrors;
-  retention?: RetentionValue;
 }): RequestDefinition<TName, TPayloadSchema, TResponseSchema, TErrors>;
 export function defineRequest<
   TName extends string,
@@ -496,7 +534,6 @@ export function defineRequest<
   name: TName;
   payload: TPayloadSchema;
   response: TResponseSchema;
-  retention?: RetentionValue;
 }): RequestDefinition<
   TName,
   TPayloadSchema,
@@ -509,7 +546,6 @@ export function defineRequest(config: {
   payload: JsonSchemaConstraint;
   response: JsonSchemaConstraint;
   errors?: ErrorDefinitions;
-  retention?: RetentionValue;
   compensation?: RequestCompensationDefinition<
     JsonSchemaConstraint,
     ErrorDefinitions
@@ -526,7 +562,6 @@ export function defineRequest(config: {
   }
   assertEncodableSchema(config.payload, `request "${config.name}".payload`);
   assertEncodableSchema(config.response, `request "${config.name}".response`);
-  validateRetentionValue(config.retention, "Request retention");
   if (config.errors !== undefined) {
     validateErrorDefinitions(config.errors, `request "${config.name}".errors`);
   }
@@ -555,7 +590,6 @@ export function defineRequest(config: {
     payload: config.payload,
     response: config.response,
     errors: config.errors,
-    retention: config.retention,
     ...(config.compensation !== undefined
       ? { compensation: config.compensation }
       : {}),
@@ -575,8 +609,6 @@ export function defineQueue<
   message: TMessageSchema;
   defaultDelay?: TimeBoundary;
   defaultTtl?: TDefaultTtl;
-  retention?: RetentionValue;
-  deadLetterRetention?: RetentionValue;
 }): QueueDefinition<TName, TMessageSchema, Record<string, never>, TDefaultTtl>;
 export function defineQueue<
   TName extends string,
@@ -589,8 +621,6 @@ export function defineQueue<
   errors: TErrors;
   defaultDelay?: TimeBoundary;
   defaultTtl?: TDefaultTtl;
-  retention?: RetentionValue;
-  deadLetterRetention?: RetentionValue;
 }): QueueDefinition<TName, TMessageSchema, TErrors, TDefaultTtl>;
 export function defineQueue<
   TName extends string,
@@ -603,15 +633,11 @@ export function defineQueue<
   errors?: TErrors;
   defaultDelay?: TimeBoundary;
   defaultTtl?: TDefaultTtl;
-  retention?: RetentionValue;
-  deadLetterRetention?: RetentionValue;
 }): QueueDefinition<TName, TMessageSchema, TErrors, TDefaultTtl> {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Queue name must be a non-empty string");
   }
   assertEncodableSchema(config.message, `queue "${config.name}".message`);
-  validateRetentionValue(config.retention, "Queue retention");
-  validateRetentionValue(config.deadLetterRetention, "Queue deadLetterRetention");
   if (config.errors !== undefined) {
     validateErrorDefinitions(config.errors, `queue "${config.name}".errors`);
   }
@@ -622,8 +648,6 @@ export function defineQueue<
     ...(config.errors !== undefined ? { errors: config.errors } : {}),
     defaultDelay: config.defaultDelay,
     defaultTtl: config.defaultTtl,
-    retention: config.retention,
-    deadLetterRetention: config.deadLetterRetention,
   };
 }
 
@@ -639,13 +663,11 @@ export function defineTopic<
   name: TName;
   record: TRecordSchema;
   metadata?: TMetadataSchema;
-  retention?: RetentionValue;
 }): TopicDefinition<TName, TRecordSchema, TMetadataSchema>;
 export function defineTopic(config: {
   name: string;
   record: JsonSchemaConstraint;
   metadata?: JsonSchemaConstraint;
-  retention?: RetentionValue;
 }): TopicDefinition<string, JsonSchemaConstraint, JsonSchemaConstraint | undefined> {
   if (!config.name || typeof config.name !== "string") {
     throw new Error("Topic name must be a non-empty string");
@@ -654,13 +676,11 @@ export function defineTopic(config: {
   if (config.metadata !== undefined) {
     assertEncodableSchema(config.metadata, `topic "${config.name}".metadata`);
   }
-  validateRetentionValue(config.retention, "Topic retention");
 
   return {
     name: config.name,
     record: config.record,
     metadata: config.metadata,
-    retention: config.retention,
   };
 }
 
@@ -693,7 +713,6 @@ export function defineSchedule<
         readonly params: SchemaOutput<TParams>;
         readonly metadata: SchemaOutput<TMetadata>;
       }) => string);
-  retention?: RetentionValue;
   start: (input: {
     readonly tick: ScheduleTick;
     readonly params: SchemaOutput<TParams>;
@@ -722,7 +741,6 @@ export function defineSchedule<
   if (typeof config.start !== "function") {
     throw new Error("Schedule start must be a function");
   }
-  validateRetentionValue(config.retention, "Schedule retention");
 
   return {
     name: config.name,
@@ -732,7 +750,6 @@ export function defineSchedule<
     identity: config.identity,
     expression: config.expression,
     timezone: config.timezone,
-    retention: config.retention,
     start: config.start,
   };
 }

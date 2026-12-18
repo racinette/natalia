@@ -1,5 +1,6 @@
 import type { ColumnType, Kysely } from "kysely";
 import type { BackendContext } from "./context";
+import { NATALIA_TABLES } from "./ddl";
 import { queryBuilder } from "./kysely";
 
 // Column types. The first parameter is what a SELECT returns, the second what
@@ -33,8 +34,10 @@ export type Defaulted<T> = ColumnType<T, T | undefined, T>;
 export type Nullable<T> = ColumnType<T | null, T | null | undefined, T | null>;
 
 // -----------------------------------------------------------------------------
-// Workflows
+// Workflows (unified roots, attached children, and step compensations)
 // -----------------------------------------------------------------------------
+
+export type WorkflowRowKind = "workflow" | "child" | "step_compensation";
 
 interface InstanceStateColumns {
   attributes: JsonbObject;
@@ -49,39 +52,45 @@ interface LeaseColumns {
   last_seq: Defaulted<number>;
 }
 
-export interface WorkflowLiveTable extends InstanceStateColumns, LeaseColumns {
+interface WorkflowCommonColumns extends InstanceStateColumns {
   id: string;
-  idempotency_key: string;
+  kind: WorkflowRowKind;
+  definition_name: string;
+  root_id: string;
+  root_definition_name: string;
+  parent_id: Nullable<string>;
+  parent_is_comp: Defaulted<boolean>;
+  child_slot: Nullable<string>;
+  idempotency_key: Nullable<string>;
   status: string;
-  sigterm_requested: Defaulted<boolean>;
   seed: Nullable<string>;
   args: Jsonb;
   metadata: Jsonb;
-  created_at: TimestampDefaultNow;
-  started_at: NullableTimestamp;
-  scheduled_at: NullableTimestamp;
-  deadline_at: NullableTimestamp;
-}
-
-export interface WorkflowArchiveTable extends InstanceStateColumns {
-  finished_at: Timestamp;
-  id: string;
-  idempotency_key: string;
-  status: string;
+  info: Jsonb;
   result: Jsonb;
   result_defined: Defaulted<boolean>;
   error: Jsonb;
   termination_reason: Nullable<string>;
-  seed: Nullable<string>;
-  args: Jsonb;
-  metadata: Jsonb;
-  created_at: Timestamp;
   started_at: NullableTimestamp;
   completed_at: NullableTimestamp;
   failed_at: NullableTimestamp;
   terminated_at: NullableTimestamp;
+  halted_at: NullableTimestamp;
+  skipped_at: NullableTimestamp;
   scheduled_at: NullableTimestamp;
   deadline_at: NullableTimestamp;
+}
+
+export interface WorkflowsLiveTable
+  extends WorkflowCommonColumns,
+    LeaseColumns {
+  sigterm_requested: Defaulted<boolean>;
+  created_at: TimestampDefaultNow;
+}
+
+export interface WorkflowsArchiveTable extends WorkflowCommonColumns {
+  finished_at: Timestamp;
+  created_at: Timestamp;
 }
 
 export interface WorkflowEventLiveTable {
@@ -100,84 +109,6 @@ export interface WorkflowEventArchiveTable {
   kind: string;
   slot: Nullable<string>;
   payload: Jsonb;
-  created_at: Timestamp;
-}
-
-interface ChildWorkflowColumns extends InstanceStateColumns {
-  id: string;
-  parent_id: string;
-  parent_is_comp: Defaulted<boolean>;
-  child_slot: string;
-  definition_name: string;
-  status: string;
-  seed: Nullable<string>;
-  args: Jsonb;
-  metadata: Jsonb;
-  result: Jsonb;
-  result_defined: Defaulted<boolean>;
-  error: Jsonb;
-  termination_reason: Nullable<string>;
-  started_at: NullableTimestamp;
-  completed_at: NullableTimestamp;
-  failed_at: NullableTimestamp;
-  terminated_at: NullableTimestamp;
-  scheduled_at: NullableTimestamp;
-  deadline_at: NullableTimestamp;
-}
-
-export interface ChildWorkflowLiveTable
-  extends ChildWorkflowColumns,
-    LeaseColumns {
-  created_at: TimestampDefaultNow;
-}
-
-export interface ChildWorkflowArchiveTable extends ChildWorkflowColumns {
-  finished_at: Timestamp;
-  created_at: Timestamp;
-}
-
-export interface WorkflowLinkLiveTable {
-  workflow_id: string;
-  slot: string;
-  target_definition_name: string;
-  target_idempotency_key: string;
-  target_workflow_id: string;
-  created_at: TimestampDefaultNow;
-}
-
-export interface WorkflowLinkArchiveTable {
-  finished_at: Timestamp;
-  workflow_id: string;
-  slot: string;
-  target_definition_name: string;
-  target_idempotency_key: string;
-  target_workflow_id: string;
-  created_at: Timestamp;
-}
-
-interface StepCompensationColumns extends InstanceStateColumns {
-  id: string;
-  workflow_id: string;
-  step_name: string;
-  status: string;
-  args: Jsonb;
-  result: Jsonb;
-  result_defined: Defaulted<boolean>;
-  info: Jsonb;
-  started_at: NullableTimestamp;
-  completed_at: NullableTimestamp;
-  halted_at: NullableTimestamp;
-  skipped_at: NullableTimestamp;
-}
-
-export interface StepCompensationLiveTable
-  extends StepCompensationColumns,
-    LeaseColumns {
-  created_at: TimestampDefaultNow;
-}
-
-export interface StepCompensationArchiveTable extends StepCompensationColumns {
-  finished_at: Timestamp;
   created_at: Timestamp;
 }
 
@@ -206,6 +137,7 @@ export interface HaltArchiveTable extends HaltColumns {
 
 export interface ChannelMessageTable {
   seq: BigIntColumn;
+  root_id: string;
   target_id: string;
   channel: string;
   payload: Jsonb;
@@ -226,69 +158,45 @@ export interface WorkflowInboxTable {
 }
 
 /**
- * The record each idempotency key started, held while the record is live or
- * archived, so concurrent starts with one key agree on one record.
+ * The record each `(definition_name, idempotency_key)` started, held while the
+ * record is live or archived so concurrent starts agree on one record.
  */
 export interface IdempotencyKeyTable {
+  definition_name: string;
   idempotency_key: string;
   id: string;
 }
 
-/** Tables of one workflow definition, by the names queries refer to them. */
-export interface WorkflowTables {
-  live: WorkflowLiveTable;
-  archive: WorkflowArchiveTable;
-  events_live: WorkflowEventLiveTable;
-  events_archive: WorkflowEventArchiveTable;
-  children_live: ChildWorkflowLiveTable;
-  children_archive: ChildWorkflowArchiveTable;
-  links_live: WorkflowLinkLiveTable;
-  links_archive: WorkflowLinkArchiveTable;
-  comp_live: StepCompensationLiveTable;
-  comp_archive: StepCompensationArchiveTable;
-  halts_live: HaltLiveTable;
-  halts_archive: HaltArchiveTable;
-  channels_live: ChannelMessageTable;
-  inbox: WorkflowInboxTable;
-  keys: IdempotencyKeyTable;
-}
-
-export function workflowDb<TRaw>(
-  ctx: BackendContext<TRaw>,
-  definitionName: string,
-): Kysely<WorkflowTables> {
-  const t = ctx.naming.workflowTableNames(definitionName);
-  return queryBuilder<WorkflowTables>(ctx.schemaName, {
-    live: t.live,
-    archive: t.archive,
-    events_live: t.eventsLive,
-    events_archive: t.eventsArchive,
-    children_live: t.childrenLive,
-    children_archive: t.childrenArchive,
-    links_live: t.linksLive,
-    links_archive: t.linksArchive,
-    comp_live: t.compLive,
-    comp_archive: t.compArchive,
-    halts_live: t.haltsLive,
-    halts_archive: t.haltsArchive,
-    channels_live: t.channelsLive,
-    inbox: t.inbox,
-    keys: t.keys,
-  });
-}
-
 // -----------------------------------------------------------------------------
-// Requests
+// Requests (unified requests and request compensations)
 // -----------------------------------------------------------------------------
 
-interface RequestColumns {
+export type RequestRowKind = "request" | "compensation";
+
+interface AttemptColumns {
+  attempt_number: number;
+  code: Nullable<string>;
+  message: Nullable<string>;
+  error_type: Nullable<string>;
+  details: Jsonb;
+  status: Defaulted<string>;
+  ended_at: NullableTimestamp;
+  interruption: Nullable<string>;
+  cancel_reason: Nullable<string>;
+}
+
+interface RequestCommonColumns {
   id: string;
+  kind: RequestRowKind;
+  definition_name: string;
+  request_id: Nullable<string>;
   workflow_id: Nullable<string>;
   workflow_definition: Nullable<string>;
   status: string;
   priority: Defaulted<number>;
   attempt_count: Defaulted<number>;
   payload: Jsonb;
+  forward_info: Jsonb;
   response: Jsonb;
   response_defined: Defaulted<boolean>;
   cancelled_reason: Nullable<string>;
@@ -297,149 +205,56 @@ interface RequestColumns {
   manual_at: NullableTimestamp;
   cancelled_at: NullableTimestamp;
   deadline_at: NullableTimestamp;
-  /** A `RequestEscalation`, set once the request went to manual. */
   escalation: Jsonb;
 }
 
-export interface RequestLiveTable extends RequestColumns {
+export interface RequestsLiveTable extends RequestCommonColumns {
   lease_owner: Nullable<string>;
   eligible_at: TimestampDefaultNow;
   created_at: TimestampDefaultNow;
 }
 
-export interface RequestArchiveTable extends RequestColumns {
+export interface RequestsArchiveTable extends RequestCommonColumns {
   finished_at: Timestamp;
   created_at: Timestamp;
 }
 
-interface AttemptColumns {
-  attempt_number: number;
-  /** An `AttemptStatus`; the error columns are set when it is `failed`. */
-  status: Defaulted<string>;
-  ended_at: NullableTimestamp;
-  code: Nullable<string>;
-  message: Nullable<string>;
-  error_type: Nullable<string>;
-  details: Jsonb;
-  interruption: Nullable<string>;
-  cancel_reason: Nullable<string>;
-}
-
-interface RequestAttemptColumns extends AttemptColumns {
+export interface RequestAttemptLiveTable extends AttemptColumns {
+  target_id: string;
   request_id: string;
+  kind: RequestRowKind;
   manual: Defaulted<boolean>;
-}
-
-export interface RequestAttemptLiveTable extends RequestAttemptColumns {
   started_at: TimestampDefaultNow;
 }
 
-export interface RequestAttemptArchiveTable extends RequestAttemptColumns {
+export interface RequestAttemptArchiveTable extends AttemptColumns {
   finished_at: Timestamp;
-  started_at: Timestamp;
-}
-
-interface RequestCompensationColumns {
-  id: string;
+  target_id: string;
   request_id: string;
-  workflow_id: Nullable<string>;
-  workflow_definition: Nullable<string>;
-  status: string;
-  attempt_count: Defaulted<number>;
-  payload: Jsonb;
-  forward_info: Jsonb;
-  result: Jsonb;
-  result_defined: Defaulted<boolean>;
-  started_at: NullableTimestamp;
-  completed_at: NullableTimestamp;
-  manual_at: NullableTimestamp;
-  skipped_at: NullableTimestamp;
-  /** A `RequestEscalation`, set once the compensation went to manual. */
-  escalation: Jsonb;
-}
-
-export interface RequestCompensationLiveTable
-  extends RequestCompensationColumns {
-  lease_owner: Nullable<string>;
-  eligible_at: TimestampDefaultNow;
-  created_at: TimestampDefaultNow;
-}
-
-export interface RequestCompensationArchiveTable
-  extends RequestCompensationColumns {
-  finished_at: Timestamp;
-  created_at: Timestamp;
-}
-
-export interface RequestCompensationAttemptLiveTable
-  extends RequestAttemptColumns {
-  comp_id: string;
-  started_at: TimestampDefaultNow;
-}
-
-export interface RequestCompensationAttemptArchiveTable
-  extends RequestAttemptColumns {
-  finished_at: Timestamp;
-  comp_id: string;
+  kind: RequestRowKind;
+  manual: Defaulted<boolean>;
   started_at: Timestamp;
 }
 
-/**
- * An outsider's action on a request (`target` `request`) or request
- * compensation (`comp`) a worker holds, in arrival order, for that worker to
- * apply: the signal itself is the payload.
- */
 export interface RequestInboxTable {
   seq: BigIntColumn;
-  target: string;
+  definition_name: string;
+  target: "request" | "comp";
   target_id: string;
   kind: string;
   payload: Jsonb;
-}
-
-/** Tables of one request definition, by the names queries refer to them. */
-export interface RequestTables {
-  live: RequestLiveTable;
-  archive: RequestArchiveTable;
-  attempts_live: RequestAttemptLiveTable;
-  attempts_archive: RequestAttemptArchiveTable;
-  comp_live: RequestCompensationLiveTable;
-  comp_archive: RequestCompensationArchiveTable;
-  comp_attempts_live: RequestCompensationAttemptLiveTable;
-  comp_attempts_archive: RequestCompensationAttemptArchiveTable;
-  inbox: RequestInboxTable;
-}
-
-export function requestDb<TRaw>(
-  ctx: BackendContext<TRaw>,
-  requestName: string,
-): Kysely<RequestTables> {
-  const t = ctx.naming.requestTableNames(requestName);
-  return queryBuilder<RequestTables>(ctx.schemaName, {
-    live: t.live,
-    archive: t.archive,
-    attempts_live: t.attemptsLive,
-    attempts_archive: t.attemptsArchive,
-    comp_live: t.compLive,
-    comp_archive: t.compArchive,
-    comp_attempts_live: t.compAttemptsLive,
-    comp_attempts_archive: t.compAttemptsArchive,
-    inbox: t.inbox,
-  });
 }
 
 // -----------------------------------------------------------------------------
 // Queues
 // -----------------------------------------------------------------------------
 
-interface QueueMessageColumns {
+export interface QueueLiveTable {
   id: string;
+  queue_name: string;
   payload: Jsonb;
   priority: Defaulted<number>;
   attempt_count: Defaulted<number>;
-}
-
-export interface QueueLiveTable extends QueueMessageColumns {
   cycle_attempts: Defaulted<number>;
   lease_owner: Nullable<string>;
   eligible_at: TimestampDefaultNow;
@@ -448,53 +263,41 @@ export interface QueueLiveTable extends QueueMessageColumns {
   created_at: TimestampDefaultNow;
 }
 
-export interface QueueArchiveTable extends QueueMessageColumns {
+export interface QueueArchiveTable {
   finished_at: Timestamp;
+  id: string;
+  queue_name: string;
+  payload: Jsonb;
+  priority: Defaulted<number>;
+  attempt_count: Defaulted<number>;
   created_at: Timestamp;
 }
 
-export interface QueueDeadLetterTable extends QueueMessageColumns {
+export interface QueueDeadLetterTable {
+  id: string;
+  queue_name: string;
+  payload: Jsonb;
   reason: string;
+  priority: Defaulted<number>;
+  attempt_count: Defaulted<number>;
   original_window_secs: Nullable<number>;
   dead_lettered_at: TimestampDefaultNow;
   created_at: Timestamp;
 }
 
-interface QueueAttemptColumns extends AttemptColumns {
+export interface QueueAttemptLiveTable extends AttemptColumns {
   message_id: string;
+  queue_name: string;
   dead_letter: Defaulted<boolean>;
-}
-
-export interface QueueAttemptLiveTable extends QueueAttemptColumns {
   started_at: TimestampDefaultNow;
 }
 
-export interface QueueAttemptArchiveTable extends QueueAttemptColumns {
+export interface QueueAttemptArchiveTable extends AttemptColumns {
   finished_at: Timestamp;
+  message_id: string;
+  queue_name: string;
+  dead_letter: Defaulted<boolean>;
   started_at: Timestamp;
-}
-
-/** Tables of one queue definition, by the names queries refer to them. */
-export interface QueueTables {
-  live: QueueLiveTable;
-  archive: QueueArchiveTable;
-  dead_letters: QueueDeadLetterTable;
-  attempts_live: QueueAttemptLiveTable;
-  attempts_archive: QueueAttemptArchiveTable;
-}
-
-export function queueDb<TRaw>(
-  ctx: BackendContext<TRaw>,
-  queueName: string,
-): Kysely<QueueTables> {
-  const t = ctx.naming.queueTableNames(queueName);
-  return queryBuilder<QueueTables>(ctx.schemaName, {
-    live: t.live,
-    archive: t.archive,
-    dead_letters: t.deadLetters,
-    attempts_live: t.attemptsLive,
-    attempts_archive: t.attemptsArchive,
-  });
 }
 
 // -----------------------------------------------------------------------------
@@ -502,6 +305,7 @@ export function queueDb<TRaw>(
 // -----------------------------------------------------------------------------
 
 export interface TopicRecordTable {
+  topic_name: string;
   xid: Xid8;
   id: BigIntColumn;
   record: Jsonb;
@@ -510,104 +314,63 @@ export interface TopicRecordTable {
 }
 
 export interface TopicConsumerTable {
+  topic_name: string;
   name: string;
   lock_id: number;
   status: Defaulted<string>;
   last_xid: Xid8;
   last_id: BigIntColumn;
-  halted_to_xid: ColumnType<string | null, string | null | undefined, string | null>;
-  halted_to_id: ColumnType<
-    string | number | bigint | null,
-    string | number | bigint | null | undefined,
-    string | number | bigint | null
-  >;
+  halted_to_xid: Nullable<string>;
+  halted_to_id: Nullable<string | number | bigint>;
   last_error: Jsonb;
   updated_at: TimestampDefaultNow;
-  attempt_from_xid: ColumnType<string | null, string | null | undefined, string | null>;
-  attempt_from_id: ColumnType<
-    string | number | bigint | null,
-    string | number | bigint | null | undefined,
-    string | number | bigint | null
-  >;
-  attempt_to_xid: ColumnType<string | null, string | null | undefined, string | null>;
-  attempt_to_id: ColumnType<
-    string | number | bigint | null,
-    string | number | bigint | null | undefined,
-    string | number | bigint | null
-  >;
+  attempt_from_xid: Nullable<string>;
+  attempt_from_id: Nullable<string | number | bigint>;
+  attempt_to_xid: Nullable<string>;
+  attempt_to_id: Nullable<string | number | bigint>;
   attempt_number: Defaulted<number>;
-  first_attempt_at: ColumnType<Date | null, Date | string | null | undefined, Date | string | null>;
-  /** The row in `attempts` of the latest attempt. */
-  attempt_id: ColumnType<
-    string | number | bigint | null,
-    string | number | bigint | null | undefined,
-    string | number | bigint | null
-  >;
+  first_attempt_at: NullableTimestamp;
+  attempt_id: Nullable<string | number | bigint>;
 }
 
 export interface TopicMetaTable {
-  singleton: Defaulted<boolean>;
+  topic_name: string;
   purged_xid: Xid8;
   purged_id: BigIntColumn;
 }
 
 export interface TopicAttemptTable {
   id: BigIntColumn;
+  topic_name: string;
   consumer_name: string;
-  from_xid: ColumnType<string, string, string>;
-  from_id: ColumnType<string | number | bigint, string | number | bigint, string | number | bigint>;
-  to_xid: ColumnType<string, string, string>;
-  to_id: ColumnType<string | number | bigint, string | number | bigint, string | number | bigint>;
+  from_xid: string;
+  from_id: string | number | bigint;
+  to_xid: string;
+  to_id: string | number | bigint;
   attempt_number: number;
-  /** An `AttemptStatus`; the error columns are set when it is `failed`. */
-  status: Defaulted<string>;
-  started_at: TimestampDefaultNow;
-  ended_at: NullableTimestamp;
   error_type: Nullable<string>;
   error_message: Nullable<string>;
   error_details: Jsonb;
+  started_at: TimestampDefaultNow;
+  status: Defaulted<string>;
+  ended_at: NullableTimestamp;
   interruption: Nullable<string>;
 }
 
-/** Tables of one topic definition, by the names queries refer to them. */
-/**
- * A skip or delete an outsider left for the worker holding consumer
- * `consumer_name`, in arrival order.
- */
 export interface TopicInboxTable {
   seq: BigIntColumn;
+  topic_name: string;
   consumer_name: string;
   kind: string;
-}
-
-export interface TopicTables {
-  records: TopicRecordTable;
-  consumers: TopicConsumerTable;
-  meta: TopicMetaTable;
-  attempts: TopicAttemptTable;
-  inbox: TopicInboxTable;
-}
-
-export function topicDb<TRaw>(
-  ctx: BackendContext<TRaw>,
-  topicName: string,
-): Kysely<TopicTables> {
-  const t = ctx.naming.topicTableNames(topicName);
-  return queryBuilder<TopicTables>(ctx.schemaName, {
-    records: t.records,
-    consumers: t.consumers,
-    meta: t.meta,
-    attempts: t.attempts,
-    inbox: t.inbox,
-  });
 }
 
 // -----------------------------------------------------------------------------
 // Schedules
 // -----------------------------------------------------------------------------
 
-interface ScheduleColumns {
+interface ScheduleCommonColumns {
   id: string;
+  definition_name: string;
   idempotency_key: string;
   status: string;
   params: Jsonb;
@@ -619,32 +382,84 @@ interface ScheduleColumns {
   next_tick_at: NullableTimestamp;
 }
 
-export interface ScheduleLiveTable extends ScheduleColumns {
+export interface ScheduleLiveTable extends ScheduleCommonColumns {
   lease_owner: Nullable<string>;
   created_at: TimestampDefaultNow;
 }
 
-export interface ScheduleArchiveTable extends ScheduleColumns {
+export interface ScheduleArchiveTable extends ScheduleCommonColumns {
   finished_at: Timestamp;
   created_at: Timestamp;
   deleted_at: Timestamp;
 }
 
-/** Tables of one schedule definition, by the names queries refer to them. */
-export interface ScheduleTables {
-  live: ScheduleLiveTable;
-  archive: ScheduleArchiveTable;
-  keys: IdempotencyKeyTable;
+// -----------------------------------------------------------------------------
+// Unified static Kysely database schema
+// -----------------------------------------------------------------------------
+
+export interface NataliaDatabase {
+  workflows_live: WorkflowsLiveTable;
+  workflows_archive: WorkflowsArchiveTable;
+  workflow_keys: IdempotencyKeyTable;
+  workflow_events_live: WorkflowEventLiveTable;
+  workflow_events_archive: WorkflowEventArchiveTable;
+  workflow_halts_live: HaltLiveTable;
+  workflow_halts_archive: HaltArchiveTable;
+  workflow_channels_live: ChannelMessageTable;
+  workflow_inbox: WorkflowInboxTable;
+  requests_live: RequestsLiveTable;
+  requests_archive: RequestsArchiveTable;
+  request_attempts_live: RequestAttemptLiveTable;
+  request_attempts_archive: RequestAttemptArchiveTable;
+  request_inbox: RequestInboxTable;
+  queue_messages_live: QueueLiveTable;
+  queue_messages_archive: QueueArchiveTable;
+  queue_dead_letters: QueueDeadLetterTable;
+  queue_attempts_live: QueueAttemptLiveTable;
+  queue_attempts_archive: QueueAttemptArchiveTable;
+  topic_records: TopicRecordTable;
+  topic_consumers: TopicConsumerTable;
+  topic_meta: TopicMetaTable;
+  topic_attempts: TopicAttemptTable;
+  topic_inbox: TopicInboxTable;
+  schedules_live: ScheduleLiveTable;
+  schedules_archive: ScheduleArchiveTable;
+  schedule_keys: IdempotencyKeyTable;
 }
 
-export function scheduleDb<TRaw>(
-  ctx: BackendContext<TRaw>,
-  scheduleName: string,
-): Kysely<ScheduleTables> {
-  const t = ctx.naming.scheduleTableNames(scheduleName);
-  return queryBuilder<ScheduleTables>(ctx.schemaName, {
-    live: t.live,
-    archive: t.archive,
-    keys: t.keys,
-  });
+const NATALIA_DB_TABLE_MAP: Readonly<Record<keyof NataliaDatabase, string>> = {
+  workflows_live: NATALIA_TABLES.workflows_live,
+  workflows_archive: NATALIA_TABLES.workflows_archive,
+  workflow_keys: NATALIA_TABLES.workflow_keys,
+  workflow_events_live: NATALIA_TABLES.workflow_events_live,
+  workflow_events_archive: NATALIA_TABLES.workflow_events_archive,
+  workflow_halts_live: NATALIA_TABLES.workflow_halts_live,
+  workflow_halts_archive: NATALIA_TABLES.workflow_halts_archive,
+  workflow_channels_live: NATALIA_TABLES.workflow_channels_live,
+  workflow_inbox: NATALIA_TABLES.workflow_inbox,
+  requests_live: NATALIA_TABLES.requests_live,
+  requests_archive: NATALIA_TABLES.requests_archive,
+  request_attempts_live: NATALIA_TABLES.request_attempts_live,
+  request_attempts_archive: NATALIA_TABLES.request_attempts_archive,
+  request_inbox: NATALIA_TABLES.request_inbox,
+  queue_messages_live: NATALIA_TABLES.queue_messages_live,
+  queue_messages_archive: NATALIA_TABLES.queue_messages_archive,
+  queue_dead_letters: NATALIA_TABLES.queue_dead_letters,
+  queue_attempts_live: NATALIA_TABLES.queue_attempts_live,
+  queue_attempts_archive: NATALIA_TABLES.queue_attempts_archive,
+  topic_records: NATALIA_TABLES.topic_records,
+  topic_consumers: NATALIA_TABLES.topic_consumers,
+  topic_meta: NATALIA_TABLES.topic_meta,
+  topic_attempts: NATALIA_TABLES.topic_attempts,
+  topic_inbox: NATALIA_TABLES.topic_inbox,
+  schedules_live: NATALIA_TABLES.schedules_live,
+  schedules_archive: NATALIA_TABLES.schedules_archive,
+  schedule_keys: NATALIA_TABLES.schedule_keys,
+};
+
+export type NataliaDb = Kysely<NataliaDatabase>;
+
+/** Query builder over all static Natalia tables in `ctx.schemaName`. */
+export function nataliaDb<TRaw>(ctx: BackendContext<TRaw>): NataliaDb {
+  return queryBuilder<NataliaDatabase>(ctx.schemaName, NATALIA_DB_TABLE_MAP);
 }

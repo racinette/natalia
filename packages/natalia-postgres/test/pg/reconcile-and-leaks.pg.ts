@@ -12,12 +12,11 @@ import {
   defineTopic,
   defineWorkflow,
 } from "natalia";
-import { createPostgresDriver } from "../../src";
+import { NATALIA_TABLES, createPostgresDriver } from "../../src";
 import { ChannelNames } from "../../src/context";
 import { createPgTransport } from "../../src/pg-transport";
 import { createSqlStorageDriver } from "../../src/postgres-backend";
 import { createSyncedClock, type SyncedClock } from "../../src/synced-clock";
-import { TableNaming } from "../../src/table-names";
 
 const CONNECTION_STRING =
   process.env.NATALIA_TEST_PG_URL ??
@@ -48,7 +47,6 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
   it("1. reconcileIntervalMs synthesizes missed workflow inbox, request abort, and topic inbox events from real PG tables without disconnect", async () => {
     const schemaName = uniqueSchema("reconcile");
     const adminPool = new Pool({ connectionString: CONNECTION_STRING });
-    const naming = new TableNaming();
 
     let stepCompRan = false;
     let reqHandlerStarted = false;
@@ -80,7 +78,6 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
       name: "rec-events",
       record: z.object({ seq: z.number() }),
       metadata: z.undefined(),
-      retention: 3600,
     });
 
     const termWf = defineWorkflow({
@@ -184,7 +181,7 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
     try {
       await engine.start();
 
-      // (a) Workflow inbox: write `sigterm` straight to wf_*_inbox with ZERO pg_notify.
+      // (a) Workflow inbox: write `sigterm` straight to workflow_inbox with ZERO pg_notify.
       const { handle: termH } = await engine.workflows.termWf.start(
         { id: "wf-silent-term" },
         { metadata: undefined },
@@ -192,9 +189,8 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
       await termH.events.ready.wait();
       const termRow = await termH.fetchRow({ fields: { id: true } });
       assert.ok(termRow?.id);
-      const wfInboxTable = naming.workflowTableNames("rec-term-wf").inbox;
       await adminPool.query(
-        `INSERT INTO "${schemaName}"."${wfInboxTable}" (workflow_id, kind) VALUES ($1, 'sigterm')`,
+        `INSERT INTO "${schemaName}"."${NATALIA_TABLES.workflow_inbox}" (workflow_id, kind) VALUES ($1, 'sigterm')`,
         [termRow.id],
       );
 
@@ -204,15 +200,14 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
       });
       assert.equal(stepCompRan, true, "Expected silent sigterm to unwind holdStep");
 
-      // (b) Request abort inbox: write `cancel` straight to req_*_inbox with ZERO pg_notify.
+      // (b) Request abort inbox: write `cancel` straight to request_inbox with ZERO pg_notify.
       await engine.workflows.reqWf.start({ id: "req-silent-abort" }, { metadata: undefined });
       await waitFor(() => reqHandlerStarted);
       const [reqHandle] = await engine.requests["rec-slow-req"].find();
       assert.ok(reqHandle);
-      const reqInboxTable = naming.requestTableNames("rec-slow-req").inbox;
       await adminPool.query(
-        `INSERT INTO "${schemaName}"."${reqInboxTable}" (target, target_id, kind, payload)
-         VALUES ('request', $1, 'cancel', '{"kind":"cancel","reason":"workflow_ended"}'::jsonb)`,
+        `INSERT INTO "${schemaName}"."${NATALIA_TABLES.request_inbox}" (definition_name, target, target_id, kind, payload)
+         VALUES ('rec-slow-req', 'request', $1, 'cancel', '{"kind":"cancel","reason":"workflow_ended"}'::jsonb)`,
         [reqHandle.id],
       );
 
@@ -231,15 +226,14 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
         return row?.status === "halted";
       });
 
-      const topicInboxTable = naming.topicTableNames("rec-events").inbox;
       await adminPool.query(
-        `INSERT INTO "${schemaName}"."${topicInboxTable}" (consumer_name, kind) VALUES ('c1', 'skip')`,
+        `INSERT INTO "${schemaName}"."${NATALIA_TABLES.topic_inbox}" (topic_name, consumer_name, kind) VALUES ('rec-events', 'c1', 'skip')`,
       );
       await waitFor(() => topicProcessed.includes(2));
       assert.deepEqual(topicProcessed, [2]);
 
       await adminPool.query(
-        `INSERT INTO "${schemaName}"."${topicInboxTable}" (consumer_name, kind) VALUES ('c1', 'delete')`,
+        `INSERT INTO "${schemaName}"."${NATALIA_TABLES.topic_inbox}" (topic_name, consumer_name, kind) VALUES ('rec-events', 'c1', 'delete')`,
       );
       await waitFor(async () => {
         const row = await engine.topics["rec-events"].consumers
@@ -305,7 +299,6 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
       name: "leak-t",
       record: z.object({ n: z.number() }),
       metadata: z.undefined(),
-      retention: 3600,
     });
     const tickWf = defineWorkflow({
       name: "leak-tick",
@@ -401,11 +394,10 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
       }
 
       // Wait until all 10 workflows hit their channel gate and all 10 `wait()` calls are listening.
-      const naming = new TableNaming();
-      const expectedChannels = new ChannelNames(schemaName, naming);
-      const settlementCh = expectedChannels.workflowSettlement("leak-wf");
-      const watchCh = expectedChannels.workflowWatch("leak-wf");
-      const wfChannelCh = expectedChannels.workflowChannelMessage("leak-wf");
+      const expectedChannels = new ChannelNames(schemaName);
+      const settlementCh = expectedChannels.workflowSettlement;
+      const watchCh = expectedChannels.workflowWatch;
+      const wfChannelCh = expectedChannels.workflowChannelMessage;
 
       await Promise.all(eventWaits);
       const channelsWhileWatching = await listeningChannels();

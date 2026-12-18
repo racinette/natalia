@@ -416,7 +416,6 @@ describe("Adversarial StorageBackend wrapper tests", () => {
       name: "adv1-topic",
       record: z.object({ seq: z.number() }),
       metadata: z.undefined(),
-      retention: 3600,
     });
 
     const tickWf = defineWorkflow({
@@ -580,7 +579,6 @@ describe("Adversarial StorageBackend wrapper tests", () => {
       name: "adv2-t",
       record: z.object({ n: z.number() }),
       metadata: z.undefined(),
-      retention: 3600,
     });
     const rDef = defineRequest({
       name: "adv2-r",
@@ -735,7 +733,6 @@ describe("Adversarial StorageBackend wrapper tests", () => {
       name: "adv3-t",
       record: z.object({ seq: z.number() }),
       metadata: z.undefined(),
-      retention: 3600,
     });
     const rDef = defineRequest({
       name: "adv3-r",

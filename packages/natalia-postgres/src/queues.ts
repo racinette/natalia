@@ -1,4 +1,4 @@
-import { sql, type InferResult, type Kysely } from "kysely";
+import { sql, type InferResult } from "kysely";
 import type {
   DeadLetterId,
   DeadLetterReason,
@@ -26,7 +26,7 @@ import {
   compileSort,
   type TableColumnMap,
 } from "./predicate-compiler";
-import { queueDb, type QueueTables } from "./schema";
+import { nataliaDb, type NataliaDb } from "./schema";
 import { freeOfWorkers } from "./workers";
 
 type Fields = Readonly<Record<string, true | undefined>>;
@@ -63,13 +63,13 @@ const QUEUE_ATTEMPT_COLUMNS: TableColumnMap = {
   },
 };
 
-/** The dead letters of a queue, each carrying the queue's name. */
-function deadLetterRows(db: Kysely<QueueTables>, queueName: string) {
+/** The dead letters of a queue. */
+function deadLetterRows(db: NataliaDb, queueName: string) {
   return db
-    .selectFrom("dead_letters")
+    .selectFrom("queue_dead_letters")
     .select((eb) => [
       "id",
-      eb.cast<string>(eb.val(queueName), "text").as("queue_name"),
+      "queue_name",
       "payload",
       eb("payload", "is", null).as("payload_is_null"),
       "reason",
@@ -77,7 +77,8 @@ function deadLetterRows(db: Kysely<QueueTables>, queueName: string) {
       "attempt_count",
       "dead_lettered_at",
       "created_at",
-    ]);
+    ])
+    .where("queue_name", "=", queueName);
 }
 
 function mapDeadLetterRow(
@@ -97,25 +98,31 @@ function mapDeadLetterRow(
   return pickProjected(full, fields);
 }
 
-const QUEUE_ATTEMPT_ROW = ["message_id", "dead_letter", ...ATTEMPT_ROW_COLUMNS] as const;
+const QUEUE_ATTEMPT_ROW = [
+  "message_id",
+  "dead_letter",
+  ...ATTEMPT_ROW_COLUMNS,
+] as const;
 
 /** Every recorded attempt of a queue, for pending and finished messages alike. */
-function queueAttemptRows(db: Kysely<QueueTables>) {
+function queueAttemptRows(db: NataliaDb, queueName: string) {
   return db
-    .selectFrom("attempts_live")
+    .selectFrom("queue_attempts_live")
     .select(QUEUE_ATTEMPT_ROW)
     .select((eb) => [
       eb("details", "is", null).as("details_is_null"),
       ATTEMPT_ERROR_JSONB.as("error"),
     ])
+    .where("queue_name", "=", queueName)
     .unionAll(
       db
-        .selectFrom("attempts_archive")
+        .selectFrom("queue_attempts_archive")
         .select(QUEUE_ATTEMPT_ROW)
         .select((eb) => [
           eb("details", "is", null).as("details_is_null"),
           ATTEMPT_ERROR_JSONB.as("error"),
-        ]),
+        ])
+        .where("queue_name", "=", queueName),
     );
 }
 
@@ -137,18 +144,24 @@ function mapQueueAttemptRow(
  * this transaction claimed and is handing straight on.
  */
 function deadLetterMessages(
-  db: Kysely<QueueTables>,
+  db: NataliaDb,
+  queueName: string,
   ids: readonly string[],
   reason: DeadLetterReason,
   claimedInThisTransaction: boolean,
 ) {
   return db
     .with("deleted", (qb) =>
-      qb.deleteFrom("live").where("id", "in", ids).returningAll(),
+      qb
+        .deleteFrom("queue_messages_live")
+        .where("id", "in", ids)
+        .where("queue_name", "=", queueName)
+        .returningAll(),
     )
-    .insertInto("dead_letters")
+    .insertInto("queue_dead_letters")
     .columns([
       "id",
+      "queue_name",
       "payload",
       "reason",
       "priority",
@@ -162,6 +175,7 @@ function deadLetterMessages(
         .selectFrom("deleted")
         .select([
           "id",
+          "queue_name",
           "payload",
           eb.cast<string>(eb.val(reason), "text").as("reason"),
           "priority",
@@ -200,10 +214,11 @@ export function queueMethods<TRaw>(
   return {
     /** Move unleased messages past their TTL to the dead letters; returns how many. */
     async expireOverdueQueueMessages(queueName) {
-      const query = queueDb(ctx, queueName)
+      const query = nataliaDb(ctx)
         .with("expired", (db) =>
           db
-            .deleteFrom("live")
+            .deleteFrom("queue_messages_live")
+            .where("queue_name", "=", queueName)
             .where("expires_at", "is not", null)
             .where("expires_at", "<=", now)
             .where(freeOfWorkers(ctx, "lease_owner"))
@@ -211,9 +226,10 @@ export function queueMethods<TRaw>(
         )
         .with("inserted", (db) =>
           db
-            .insertInto("dead_letters")
+            .insertInto("queue_dead_letters")
             .columns([
               "id",
+              "queue_name",
               "payload",
               "reason",
               "priority",
@@ -227,6 +243,7 @@ export function queueMethods<TRaw>(
                 .selectFrom("expired")
                 .select([
                   "id",
+                  "queue_name",
                   "payload",
                   eb.val("ttl_expired").as("reason"),
                   "priority",
@@ -252,13 +269,14 @@ export function queueMethods<TRaw>(
      */
     async claimEligibleQueueMessages(queueName, workerId, limit, limits) {
       if (limit <= 0) return [];
-      const db = queueDb(ctx, queueName);
+      const db = nataliaDb(ctx);
 
       const claim = db
         .with("candidates", (qb) =>
           qb
-            .selectFrom("live")
+            .selectFrom("queue_messages_live")
             .select("id")
+            .where("queue_name", "=", queueName)
             .where("eligible_at", "<=", now)
             .where((eb) =>
               eb.or([eb("expires_at", "is", null), eb("expires_at", ">", now)]),
@@ -271,7 +289,7 @@ export function queueMethods<TRaw>(
             .forUpdate()
             .skipLocked(),
         )
-        .updateTable("live as m")
+        .updateTable("queue_messages_live as m")
         .from("candidates")
         .set((eb) => ({
           attempt_count: eb("m.attempt_count", "+", 1),
@@ -303,7 +321,7 @@ export function queueMethods<TRaw>(
           await run(
             tx,
             db
-              .updateTable("attempts_live")
+              .updateTable("queue_attempts_live")
               .set(
                 attemptEndingColumns({
                   status: "interrupted",
@@ -327,6 +345,7 @@ export function queueMethods<TRaw>(
             tx,
             deadLetterMessages(
               db,
+              queueName,
               exhausted.map((row) => row.id),
               "max_attempts",
               true,
@@ -338,9 +357,10 @@ export function queueMethods<TRaw>(
 
         await run(
           tx,
-          db.insertInto("attempts_live").values(
+          db.insertInto("queue_attempts_live").values(
             started.map((row) => ({
               message_id: row.id,
+              queue_name: queueName,
               attempt_number: Number(row.attempt_count),
               dead_letter: false,
               started_at: now,
@@ -362,23 +382,25 @@ export function queueMethods<TRaw>(
     },
 
     async completeQueueMessageAttempt(queueName, messageId, attemptNumber) {
-      const db = queueDb(ctx, queueName);
+      const db = nataliaDb(ctx);
       const finishedAt = now;
 
       const complete = db
         .with("deleted", (qb) =>
           qb
-            .deleteFrom("live")
+            .deleteFrom("queue_messages_live")
             .where("id", "=", messageId)
+            .where("queue_name", "=", queueName)
             .where("attempt_count", "=", attemptNumber)
             .returningAll(),
         )
         .with("archived_msg", (qb) =>
           qb
-            .insertInto("archive")
+            .insertInto("queue_messages_archive")
             .columns([
               "finished_at",
               "id",
+              "queue_name",
               "payload",
               "priority",
               "attempt_count",
@@ -390,6 +412,7 @@ export function queueMethods<TRaw>(
                 .select([
                   finishedAt.as("finished_at"),
                   "id",
+                  "queue_name",
                   "payload",
                   "priority",
                   "attempt_count",
@@ -400,7 +423,7 @@ export function queueMethods<TRaw>(
         )
         .with("moved_attempts", (qb) =>
           qb
-            .deleteFrom("attempts_live")
+            .deleteFrom("queue_attempts_live")
             .where("message_id", "in", (eb) =>
               eb.selectFrom("archived_msg").select("id"),
             )
@@ -408,12 +431,19 @@ export function queueMethods<TRaw>(
         )
         .with("archived_attempts", (qb) =>
           qb
-            .insertInto("attempts_archive")
-            .columns(["finished_at", ...QUEUE_ATTEMPT_ROW])
+            .insertInto("queue_attempts_archive")
+            .columns([
+              "finished_at",
+              "message_id",
+              "queue_name",
+              "dead_letter",
+              ...ATTEMPT_ROW_COLUMNS,
+            ])
             .expression((eb) =>
               eb.selectFrom("moved_attempts").select([
                 finishedAt.as("finished_at"),
                 "message_id",
+                "queue_name",
                 "dead_letter",
                 "attempt_number",
                 sql<string>`case when attempt_number = ${attemptNumber} and status = 'running' then 'succeeded' else status end`.as(
@@ -451,7 +481,7 @@ export function queueMethods<TRaw>(
      * if the message is no longer on that attempt.
      */
     async endQueueAttempt(input) {
-      const db = queueDb(ctx, input.queueName);
+      const db = nataliaDb(ctx);
       const deadLetter = input.deadLetterReason !== null;
       const delaySecs =
         input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
@@ -459,16 +489,18 @@ export function queueMethods<TRaw>(
           : null;
 
       const endAttempt = db
-        .updateTable("attempts_live")
+        .updateTable("queue_attempts_live")
         .set({ ...attemptEndingColumns(input.ending), dead_letter: deadLetter })
         .where("message_id", "=", input.messageId)
+        .where("queue_name", "=", input.queueName)
         .where("attempt_number", "=", input.attemptNumber)
         .where("status", "=", "running");
 
       const onAttempt = db
-        .selectFrom("live")
+        .selectFrom("queue_messages_live")
         .select("id")
         .where("id", "=", input.messageId)
+        .where("queue_name", "=", input.queueName)
         .where("attempt_count", "=", input.attemptNumber);
 
       return ctx.transport.transaction(async (_raw, tx) => {
@@ -477,14 +509,20 @@ export function queueMethods<TRaw>(
         if (input.deadLetterReason !== null) {
           await run(
             tx,
-            deadLetterMessages(db, [input.messageId], input.deadLetterReason, false),
+            deadLetterMessages(
+              db,
+              input.queueName,
+              [input.messageId],
+              input.deadLetterReason,
+              false,
+            ),
           );
           return true;
         }
         await run(
           tx,
           db
-            .updateTable("live")
+            .updateTable("queue_messages_live")
             .set({
               lease_owner: null,
               eligible_at: delaySecs !== null ? secondsFromNow(delaySecs) : now,
@@ -502,20 +540,24 @@ export function queueMethods<TRaw>(
     /**
      * Put a dead letter back on the queue for immediate delivery. Its TTL is
      * the one in `spec` when given, otherwise the window it was enqueued with.
-     * 
      */
     async retryDeadLetter(raw, queueName, deadLetterId, spec) {
       const exec = ctx.execFor(raw);
       const ttlSeconds = spec?.ttlSeconds ?? null;
       const expiresAt = spec?.expiresAt ?? null;
 
-      const query = queueDb(ctx, queueName)
+      const query = nataliaDb(ctx)
         .with("deleted", (qb) =>
-          qb.deleteFrom("dead_letters").where("id", "=", deadLetterId).returningAll(),
+          qb
+            .deleteFrom("queue_dead_letters")
+            .where("id", "=", deadLetterId)
+            .where("queue_name", "=", queueName)
+            .returningAll(),
         )
-        .insertInto("live")
+        .insertInto("queue_messages_live")
         .columns([
           "id",
+          "queue_name",
           "payload",
           "priority",
           "attempt_count",
@@ -529,6 +571,7 @@ export function queueMethods<TRaw>(
           const base = eb.selectFrom("deleted as d");
           const common = [
             "d.id",
+            "d.queue_name",
             "d.payload",
             "d.priority",
             "d.attempt_count",
@@ -561,14 +604,18 @@ export function queueMethods<TRaw>(
             return base.select([
               ...common,
               secondsFromNow(ttlSeconds).as("expires_at"),
-              sql<number>`${ttlSeconds}::double precision`.as("original_window_secs"),
+              sql<number>`${ttlSeconds}::double precision`.as(
+                "original_window_secs",
+              ),
               "d.created_at",
             ]);
           }
           return base.select([
             ...common,
             sql<Date | null>`null::timestamptz`.as("expires_at"),
-            sql<number | null>`null::double precision`.as("original_window_secs"),
+            sql<number | null>`null::double precision`.as(
+              "original_window_secs",
+            ),
             "d.created_at",
           ]);
         })
@@ -583,27 +630,35 @@ export function queueMethods<TRaw>(
     /** Delete a dead letter and its attempts. */
     async purgeDeadLetter(raw, queueName, deadLetterId) {
       const exec = ctx.execFor(raw);
-      const db = queueDb(ctx, queueName);
+      const db = nataliaDb(ctx);
       const deleted = await run(
         exec,
-        db.deleteFrom("dead_letters").where("id", "=", deadLetterId).returning("id"),
+        db
+          .deleteFrom("queue_dead_letters")
+          .where("id", "=", deadLetterId)
+          .where("queue_name", "=", queueName)
+          .returning("id"),
       );
       if (deleted.rowCount === 0) return { status: "not_found" };
       await run(
         exec,
-        db.deleteFrom("attempts_live").where("message_id", "=", deadLetterId),
+        db
+          .deleteFrom("queue_attempts_live")
+          .where("message_id", "=", deadLetterId),
       );
       return { status: "purged" };
     },
 
     subscribeQueueNotify(queueName, callback) {
-      return ctx.transport.listen(ctx.channels.queue(queueName), () => callback());
+      return ctx.transport.listen(ctx.channels.queue(queueName), () =>
+        callback(),
+      );
     },
 
     async fetchDeadLetterRow(raw, queueName, deadLetterId, fields) {
       const res = await run(
         ctx.readFor(raw),
-        deadLetterRows(queueDb(ctx, queueName), queueName)
+        deadLetterRows(nataliaDb(ctx), queueName)
           .where("id", "=", deadLetterId)
           .limit(1),
       );
@@ -612,7 +667,7 @@ export function queueMethods<TRaw>(
 
     /** Dead letters matching `query`, most recently dead-lettered first by default. */
     async findDeadLetters(raw, queueName, query) {
-      const db = queueDb(ctx, queueName);
+      const db = nataliaDb(ctx);
       const order = compileSort(query.sort, DEAD_LETTER_COLUMNS);
       let select = db
         .selectFrom(deadLetterRows(db, queueName).as("r"))
@@ -632,23 +687,31 @@ export function queueMethods<TRaw>(
     },
 
     async countDeadLetters(raw, queueName, where) {
-      const db = queueDb(ctx, queueName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
           .selectFrom(deadLetterRows(db, queueName).as("r"))
-          .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
+          .select((eb) =>
+            eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"),
+          )
           .where(compilePredicate(where, DEAD_LETTER_COLUMNS)),
       );
       return Number(res.rows[0]?.cnt ?? 0);
     },
 
-    async fetchQueueAttemptRow(raw, queueName, messageId, attemptNumber, fields) {
-      const db = queueDb(ctx, queueName);
+    async fetchQueueAttemptRow(
+      raw,
+      queueName,
+      messageId,
+      attemptNumber,
+      fields,
+    ) {
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
-          .selectFrom(queueAttemptRows(db).as("r"))
+          .selectFrom(queueAttemptRows(db, queueName).as("r"))
           .selectAll("r")
           .where("r.message_id", "=", messageId)
           .where("r.attempt_number", "=", attemptNumber)
@@ -659,10 +722,10 @@ export function queueMethods<TRaw>(
 
     /** Attempts of one message matching `query`, oldest first by default. */
     async findQueueAttempts(raw, queueName, messageId, query) {
-      const db = queueDb(ctx, queueName);
+      const db = nataliaDb(ctx);
       const order = compileSort(query.sort, QUEUE_ATTEMPT_COLUMNS);
       let select = db
-        .selectFrom(queueAttemptRows(db).as("r"))
+        .selectFrom(queueAttemptRows(db, queueName).as("r"))
         .selectAll("r")
         .where("r.message_id", "=", messageId)
         .where(compilePredicate(query.where, QUEUE_ATTEMPT_COLUMNS));
@@ -680,12 +743,14 @@ export function queueMethods<TRaw>(
     },
 
     async countQueueAttempts(raw, queueName, messageId, where) {
-      const db = queueDb(ctx, queueName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
-          .selectFrom(queueAttemptRows(db).as("r"))
-          .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"))
+          .selectFrom(queueAttemptRows(db, queueName).as("r"))
+          .select((eb) =>
+            eb.cast<number>(eb.fn.countAll(), "integer").as("cnt"),
+          )
           .where("r.message_id", "=", messageId)
           .where(compilePredicate(where, QUEUE_ATTEMPT_COLUMNS)),
       );

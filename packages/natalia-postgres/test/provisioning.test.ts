@@ -51,7 +51,7 @@ describe("Schema provisioning", () => {
     const db = new PGlite();
     try {
       const driver = createPgliteDriver({ db });
-      await ensureClientSchema({ greet }, driver);
+      await ensureClientSchema(driver);
       const client = createWorkflowClient({ greet }, driver);
       const { handle } = await client.workflows.greet.start({ id: "a" }, { metadata: undefined });
       assert.equal((await handle.fetchRow())?.status, "pending");

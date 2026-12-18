@@ -24,7 +24,6 @@ const humanReview = defineRequest({
     NeedsSeniorReviewer: true,
     RulesEngineUnavailable: z.object({ ruleId: z.string() }),
   },
-  retention: 86400 * 30,
 });
 ```
 
@@ -101,7 +100,7 @@ if (!bounded.ok) {
 }
 ```
 
-When a call-time `timeout` elapses (or an enclosing `ctx.scope` exits without consuming the request), the request transitions to `status: "cancelled"` (`cancelledReason: "timeout" | "scope_exit"`), any in-flight handler attempt is aborted, and archive retention (`retention` on `defineRequest`) applies.
+When a call-time `timeout` elapses (or an enclosing `ctx.scope` exits without consuming the request), the request transitions to `status: "cancelled"` (`cancelledReason: "timeout" | "scope_exit"`), any in-flight handler attempt is aborted, and archive retention (`retention.requests` on the storage driver) applies.
 
 When the workflow that issued a request ends while the request is still open (a declared failure or `sigterm` unwinds it, `sigkill` or its `deadline` terminates it), the request is cancelled with `cancelledReason: "workflow_ended"` and any in-flight handler attempt is aborted. This includes requests issued by its child workflows, and a child that outlives its own `deadline` cancels its open requests the same way.
 
@@ -149,7 +148,6 @@ const reserveFlightTicket = defineRequest({
   name: "reserveFlightTicket",
   payload: z.object({ customerId: z.string(), flightDate: z.string() }),
   response: z.object({ reservationId: z.string(), ticketId: z.string() }),
-  retention: 86400 * 30,
   compensation: {
     result: z.object({ released: z.boolean() }),
     errors: {
@@ -215,7 +213,7 @@ await req.compensation.skip({ released: true });
 | `pending` | no | Recorded; waiting for handler claim or external `resolve`. |
 | `claimed` | no | Forward handler attempt in flight. |
 | `manual` | no | Parked for external resolution (`manual: true`, retry exhaustion, or `escalateToManual`). |
-| `resolved` | yes | Typed response recorded; moved to archive storage and retained per `retention`. |
+| `resolved` | yes | Typed response recorded; moved to archive storage and retained per the storage driver's `retention.requests` policy. |
 | `cancelled` | yes | Cancelled (`cancelledReason: "timeout" \| "scope_exit" \| "workflow_ended"`); in-flight handler aborted; moved to archive storage. |
 
 ### Request compensation statuses

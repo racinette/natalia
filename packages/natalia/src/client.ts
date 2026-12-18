@@ -15,7 +15,6 @@ import { SessionClosedError } from "./internal/errors";
 import { buildStorageSchemaCatalog } from "./internal/schema-catalog";
 import {
   getStorageBackend,
-  tryGetStorageBackend,
   type StorageBackend,
   type StorageSchemaCatalog,
 } from "./internal/storage-backend";
@@ -104,7 +103,6 @@ export abstract class AbstractWorkflowClient<
     this.driver = driver;
     this.rawWorkflowDefs = workflows;
     this.schemaCatalog = buildStorageSchemaCatalog(workflows, options);
-    tryGetStorageBackend(driver)?.registerDefinitions(this.schemaCatalog);
 
     const visitedRawWfs = new Set<object>();
     const registerRawWfTree = (raw: RawPrimitiveMapsLike | undefined): void => {
@@ -467,15 +465,9 @@ export function createWorkflowClient<
  * Provision storage tables for a `createWorkflowClient` setup without starting
  * an executable `WorkflowEngine`.
  */
-export async function ensureClientSchema<
-  TSchedules extends ScheduleDefinitions = Record<string, never>,
-  TTopics extends TopicDefinitions = Record<string, never>,
->(
-  workflows: Record<string, TopLevelWorkflowHeader>,
+export async function ensureClientSchema(
   driver: StorageDriver<unknown>,
-  options?: WorkflowClientOptions<TSchedules, TTopics>,
 ): Promise<void> {
-  const catalog = buildStorageSchemaCatalog(workflows, options);
   const backend = getStorageBackend(driver);
-  await backend.ensureSchema(catalog);
+  await backend.ensureSchema();
 }

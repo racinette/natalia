@@ -1,20 +1,20 @@
-import type { BackendStorageDriver, RuntimeClock } from "natalia/driver";
+import {
+  resolveRetentionPolicy,
+  type BackendStorageDriver,
+  type RetentionConfig,
+  type RuntimeClock,
+} from "natalia/driver";
 import {
   createPgliteTransport,
   type PgliteDatabaseLike,
   type PgliteTransactionLike,
 } from "./sql-transport";
 import { createSqlStorageDriver } from "./postgres-backend";
-import type { TableNameOverrides } from "./table-names";
 import type { PgTopicCursor } from "./topics";
 
 export { UnstorableValueError } from "./pg-storable";
+export { NATALIA_TABLES, type NataliaTableKey } from "./ddl";
 export type { PgTopicCursor } from "./topics";
-export {
-  InvalidTableNameError,
-  TableNaming,
-  type TableNameOverrides,
-} from "./table-names";
 
 export type {
   PgliteDatabaseLike,
@@ -29,8 +29,11 @@ export interface PgliteDriverConfig<
   readonly db: PgliteDatabaseLike<TTx>;
   /** Target PostgreSQL schema for Natalia tables (default: `"workflows"`). */
   readonly schemaName?: string;
-  /** Table names for definitions whose own name cannot be used as one. */
-  readonly tableNames?: TableNameOverrides;
+  /**
+   * Storage-wide retention policy for archive tables, topic records, and
+   * dead-lettered queue messages. Defaults to keeping everything indefinitely.
+   */
+  readonly retention?: RetentionConfig;
   /**
    * Optional background reconciliation interval in milliseconds. PGlite runs
    * in-process with lossless notifications, so background reconciliation is
@@ -58,11 +61,12 @@ export type PgliteStorageDriver<
 export function createPgliteDriver<
   TTx extends PgliteTransactionLike = PgliteTransactionLike,
 >(config: PgliteDriverConfig<TTx>): PgliteStorageDriver<TTx> {
+  const retention = resolveRetentionPolicy(config.retention);
   const transport = createPgliteTransport(config.db);
   return createSqlStorageDriver(
     transport,
     config.schemaName ?? "workflows",
-    config.tableNames,
+    retention,
     config.clock,
     config.reconcileIntervalMs ?? null,
   );

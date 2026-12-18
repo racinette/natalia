@@ -20,8 +20,8 @@ pnpm add natalia natalia-postgres @electric-sql/pglite
 
 | Subpath | Contents |
 | --- | --- |
-| `natalia-postgres` | `createPostgresDriver`, `TableNaming`, `InvalidTableNameError`, `CommitOutcomeUnknownError`. |
-| `natalia-postgres/pglite` | `createPgliteDriver`, `TableNaming`, `InvalidTableNameError`, and PGlite interface types. |
+| `natalia-postgres` | `createPostgresDriver`, `NATALIA_TABLES`, `CommitOutcomeUnknownError`, `UnstorableValueError`. |
+| `natalia-postgres/pglite` | `createPgliteDriver`, `NATALIA_TABLES`, `UnstorableValueError`, and PGlite interface types. |
 
 ## PostgreSQL usage
 
@@ -32,6 +32,7 @@ import { createPostgresDriver } from "natalia-postgres";
 const driver = createPostgresDriver({
   connection: process.env.DATABASE_URL!,
   schemaName: "workflows",
+  retention: { workflows: 86_400 * 30, requests: 86_400 * 30, queues: 86_400 * 7, topics: 86_400 * 14, schedules: 86_400 * 90 },
   operator: { max: 4, statement_timeout: 60_000 },
   liveness: { timeoutMs: 30_000 },
   lockTimeoutMs: 5_000,

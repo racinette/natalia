@@ -5,7 +5,7 @@ import type {
   ZodSchema,
 } from "../json-input";
 import type { ScheduleTick } from "../context/schedule-logger";
-import type { RequiredInvocationField, RetentionValue, WorkflowInvocationOptions } from "./policies";
+import type { RequiredInvocationField, WorkflowInvocationOptions } from "./policies";
 import type { AnyWorkflowIdentity, TopLevelWorkflowReference } from "./workflow-headers";
 
 /**
@@ -99,7 +99,6 @@ export interface ScheduleDefinition<
         readonly params: SchemaOutput<TParams>;
         readonly metadata: SchemaOutput<TMetadata>;
       }) => string);
-  readonly retention?: RetentionValue;
   readonly start: (input: {
     readonly tick: ScheduleTick;
     readonly params: SchemaOutput<TParams>;

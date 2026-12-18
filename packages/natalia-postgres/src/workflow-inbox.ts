@@ -1,13 +1,11 @@
 import type { WorkflowInboxSignal } from "natalia/driver";
 import type { BackendContext } from "./context";
 import { anyOf, jsonb, notify, now, run } from "./kysely";
-import { workflowDb } from "./schema";
+import { cancelRequestsOwnedBy } from "./requests";
+import { nataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { heldByWorker } from "./workers";
-import {
-  archiveAsTerminated,
-  moveLiveWorkflowChildrenToArchive,
-} from "./workflow-archive";
+import { archiveTreesAsTerminated } from "./workflow-archive";
 
 const TERMINAL_COMP_STATUSES = ["completed", "skipped"] as const;
 
@@ -30,20 +28,21 @@ export interface CompSkip {
 export async function lockLiveRoot<TRaw>(
   ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
-  definitionName: string,
   workflowId: string,
 ) {
   const res = await run(
     exec,
-    workflowDb(ctx, definitionName)
-      .selectFrom("live")
+    nataliaDb(ctx)
+      .selectFrom("workflows_live")
       .select([
         "id",
+        "definition_name",
         "status",
         "last_seq",
         heldByWorker(ctx, "lease_owner").as("held"),
       ])
       .where("id", "=", workflowId)
+      .where("kind", "=", "workflow")
       .forUpdate(),
   );
   return res.rows[0];
@@ -63,21 +62,22 @@ export async function queueWorkflowSignal<TRaw>(
   kind: WorkflowInboxSignal["kind"],
   payload?: CompSkip,
 ): Promise<boolean> {
-  const db = workflowDb(ctx, definitionName);
+  const db = nataliaDb(ctx);
   const queued = await run(
     exec,
     db
-      .insertInto("inbox")
+      .insertInto("workflow_inbox")
       .columns(["workflow_id", "kind", "payload"])
       .expression(
         db
-          .selectFrom("live")
+          .selectFrom("workflows_live")
           .select((eb) => [
             "id",
             eb.val(kind).as("kind"),
             jsonb(payload).as("payload"),
           ])
-          .where("id", "=", workflowId),
+          .where("id", "=", workflowId)
+          .where("kind", "=", "workflow"),
       ),
   );
   if (queued.rowCount === 0) return false;
@@ -89,14 +89,13 @@ export async function queueWorkflowSignal<TRaw>(
 export async function applySigterm<TRaw>(
   ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
-  definitionName: string,
   workflowId: string,
 ): Promise<void> {
-  const db = workflowDb(ctx, definitionName);
+  const db = nataliaDb(ctx);
   await run(
     exec,
     db
-      .updateTable("halts_live")
+      .updateTable("workflow_halts_live")
       .set({ status: "abandoned", updated_at: now })
       .where("workflow_id", "=", workflowId)
       .where("comp_id", "is", null)
@@ -105,9 +104,10 @@ export async function applySigterm<TRaw>(
   await run(
     exec,
     db
-      .updateTable("live")
+      .updateTable("workflows_live")
       .set({ sigterm_requested: true, status: "running", wake_at: now })
-      .where("id", "=", workflowId),
+      .where("id", "=", workflowId)
+      .where("kind", "=", "workflow"),
   );
 }
 
@@ -118,30 +118,20 @@ export async function applySigkill<TRaw>(
   definitionName: string,
   workflowId: string,
 ): Promise<boolean> {
-  const db = workflowDb(ctx, definitionName);
-  const moved = await run(
-    exec,
-    archiveAsTerminated(
-      db,
-      (eb) => eb("id", "=", workflowId),
-      "terminated_by_signal",
-      now,
-    ),
-  );
-  const terminated = moved.rows[0];
-  if (!terminated) return false;
-  await moveLiveWorkflowChildrenToArchive(
+  const moved = await archiveTreesAsTerminated(
     ctx,
     exec,
-    definitionName,
-    terminated.id,
+    (eb) => eb("id", "=", workflowId),
+    "terminated_by_signal",
     now,
-    true,
   );
+  const terminated = moved[0];
+  if (!terminated) return false;
+  await cancelRequestsOwnedBy(ctx, exec, terminated.id, now);
   await notify(
     exec,
-    ctx.channels.workflowSettlement(definitionName),
-    terminated.idempotency_key,
+    ctx.channels.workflowSettlement,
+    ctx.channels.workflowSettlementKey(definitionName, terminated.idempotency_key),
   );
   await notify(exec, ctx.channels.engine, `abort:${definitionName}:${terminated.id}`);
   return true;
@@ -158,11 +148,11 @@ export async function applyCompSkip<TRaw>(
   definitionName: string,
   skip: CompSkip,
 ): Promise<boolean> {
-  const db = workflowDb(ctx, definitionName);
+  const db = nataliaDb(ctx);
   const skipped = await run(
     exec,
     db
-      .updateTable("comp_live")
+      .updateTable("workflows_live")
       .set({
         status: "skipped",
         result: jsonb(skip.result),
@@ -170,22 +160,28 @@ export async function applyCompSkip<TRaw>(
         skipped_at: now,
       })
       .where("id", "=", skip.compId)
-      .where("step_name", "=", skip.stepName)
+      .where("kind", "=", "step_compensation")
+      .where("definition_name", "=", skip.stepName)
       .where("status", "not in", TERMINAL_COMP_STATUSES)
-      .returning("workflow_id"),
+      .returning("root_id"),
   );
-  const rootWfId = skipped.rows[0]?.workflow_id;
+  const rootWfId = skipped.rows[0]?.root_id;
   if (rootWfId === undefined) return false;
 
   await run(
     exec,
     db
-      .updateTable("halts_live")
+      .updateTable("workflow_halts_live")
       .set({ status: "skipped", updated_at: now })
       .where("comp_id", "=", skip.compId)
       .where("status", "=", "pending"),
   );
-  await run(exec, db.deleteFrom("channels_live").where("target_id", "=", skip.compId));
+  await run(
+    exec,
+    db
+      .deleteFrom("workflow_channels_live")
+      .where("target_id", "=", skip.compId),
+  );
 
   // Terminate any active children spawned by this compensation block.
   await run(
@@ -193,17 +189,19 @@ export async function applyCompSkip<TRaw>(
     db
       .withRecursive("descendants", (qb) =>
         qb
-          .selectFrom("children_live")
+          .selectFrom("workflows_live")
           .select("id")
           .where("parent_id", "=", skip.compId)
+          .where("kind", "=", "child")
           .unionAll(
             qb
-              .selectFrom("children_live as c")
+              .selectFrom("workflows_live as c")
               .innerJoin("descendants as d", "c.parent_id", "d.id")
-              .select("c.id"),
+              .select("c.id")
+              .where("c.kind", "=", "child"),
           ),
       )
-      .updateTable("children_live")
+      .updateTable("workflows_live")
       .set({
         status: "terminated",
         termination_reason: "terminated_by_parent",
@@ -217,15 +215,16 @@ export async function applyCompSkip<TRaw>(
   await run(
     exec,
     db
-      .updateTable("live")
+      .updateTable("workflows_live")
       .set({ status: "running", wake_at: now })
       .where("id", "=", rootWfId)
+      .where("kind", "=", "workflow")
       .where((eb) =>
         eb.or([eb("status", "=", "halted"), eb("lease_owner", "is", null)]),
       ),
   );
 
-  await notify(exec, ctx.channels.workflowWatch(definitionName), skip.compId);
+  await notify(exec, ctx.channels.workflowWatch, skip.compId);
   await notify(exec, ctx.channels.engine, `wake:${definitionName}:${rootWfId}`);
   return true;
 }
@@ -243,15 +242,14 @@ export interface InboxEntry {
 export async function takeWorkflowInboxes<TRaw>(
   ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
-  definitionName: string,
   workflowIds: readonly string[],
 ): Promise<Map<string, InboxEntry[]>> {
   const byWorkflow = new Map<string, InboxEntry[]>();
   if (workflowIds.length === 0) return byWorkflow;
   const taken = await run(
     exec,
-    workflowDb(ctx, definitionName)
-      .deleteFrom("inbox")
+    nataliaDb(ctx)
+      .deleteFrom("workflow_inbox")
       .where("workflow_id", "=", anyOf(workflowIds))
       .returning(["seq", "workflow_id", "kind", "payload"]),
   );
@@ -282,7 +280,7 @@ export async function applyWorkflowInboxEntries<TRaw>(
   const applied: WorkflowInboxSignal[] = [];
   for (const entry of entries) {
     if (entry.kind === "sigterm") {
-      await applySigterm(ctx, exec, definitionName, workflowId);
+      await applySigterm(ctx, exec, workflowId);
       applied.push({ kind: "sigterm" });
     } else if (entry.kind === "sigkill") {
       if (await applySigkill(ctx, exec, definitionName, workflowId)) {

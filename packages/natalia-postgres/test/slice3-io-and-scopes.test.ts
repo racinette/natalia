@@ -8,10 +8,7 @@ import {
   defineWorkflow,
 } from "natalia";
 import { createPgliteDriver } from "../src/pglite";
-import { TableNaming } from "../src";
-
-const naming = new TableNaming();
-const workflowTableNames = (name: string) => naming.workflowTableNames(name);
+import { NATALIA_TABLES } from "../src";
 
 async function waitUntil(
   predicate: () => Promise<boolean> | boolean,
@@ -128,14 +125,13 @@ describe("Slice 3 — Instance I/O and structured concurrency", () => {
       );
 
       // Wait until workflow passivates (lease_owner becomes NULL while waiting on inbox.receive())
-      const t = workflowTableNames("channel-wf");
       await waitUntil(async () => {
         const res = await db.query<{
           status: string;
           lease_owner: string | null;
           last_seq: number;
         }>(
-          `SELECT status, lease_owner, last_seq FROM "${schemaName}"."${t.live}" WHERE id = $1`,
+          `SELECT status, lease_owner, last_seq FROM "${schemaName}"."${NATALIA_TABLES.workflows_live}" WHERE id = $1`,
           [handle.id],
         );
         const row = res.rows[0];

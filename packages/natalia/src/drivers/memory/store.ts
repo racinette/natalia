@@ -3,6 +3,7 @@ import { SYSTEM_CLOCK, type RuntimeClock } from "../../internal/clock";
 import { SessionClosedError } from "../../internal/errors";
 
 const WORKER_ID_SUFFIX_LENGTH = 8;
+import { resolveRetentionPolicy } from "../../internal/define-primitives";
 import {
   evaluatePredicateInMemory,
   projectRowFields,
@@ -13,12 +14,16 @@ import type {
   EngineWakeupEvent,
   ScheduleCreateRecordInput,
   ScheduleCreateRecordResult,
-  StorageSchemaCatalog,
   WorkflowOutboundCommand,
   WorkflowStartRecordInput,
   WorkflowStartRecordResult,
 } from "../../internal/storage-backend";
-import type { Predicate, SearchSort, WhereTemplateRecord } from "../../types";
+import type {
+  Predicate,
+  ResolvedRetentionPolicy,
+  SearchSort,
+  WhereTemplateRecord,
+} from "../../types";
 
 // =============================================================================
 // MEMORY TRANSACTION — the adoptable raw session handle (`TRaw`)
@@ -118,7 +123,7 @@ const FAR_FUTURE_THRESHOLD_MS = Date.UTC(9000, 0, 1);
  */
 export class MemoryStore {
   readonly clock: RuntimeClock;
-  catalog: StorageSchemaCatalog | null = null;
+  readonly retention: ResolvedRetentionPolicy;
   readonly links: Partial<MemoryLinks> = {};
 
   private data = new Map<string, unknown>();
@@ -128,8 +133,12 @@ export class MemoryStore {
   private closed = false;
   private activity = 0;
 
-  constructor(clock: RuntimeClock = SYSTEM_CLOCK) {
+  constructor(
+    clock: RuntimeClock = SYSTEM_CLOCK,
+    retention: ResolvedRetentionPolicy = resolveRetentionPolicy(undefined),
+  ) {
     this.clock = clock;
+    this.retention = retention;
   }
 
   // --- time & ids ------------------------------------------------------------
@@ -172,6 +181,17 @@ export class MemoryStore {
       }
       return value;
     };
+  }
+
+  /** Return every initialized state slot whose key starts with `prefix`. */
+  statesByPrefix<T>(prefix: string): T[] {
+    const out: T[] = [];
+    for (const [key, value] of this.data) {
+      if (key.startsWith(prefix)) {
+        out.push(value as T);
+      }
+    }
+    return out;
   }
 
   /** Link accessor that fails loudly when the owning module is not wired. */

@@ -1,4 +1,4 @@
-import type { RetentionValue, ScheduleTick, TimeBoundary, ZodSchema } from "../types";
+import type { ScheduleTick, TimeBoundary, ZodSchema } from "../types";
 import type {
   RegisteredChildWorkflowMeta,
   RegisteredQueueMeta,
@@ -33,7 +33,6 @@ interface RawRequestLike {
   readonly payload?: ZodSchema;
   readonly response?: ZodSchema;
   readonly errors?: Readonly<Record<string, unknown>>;
-  readonly retention?: RetentionValue;
   readonly compensation?: {
     readonly result?: ZodSchema;
     readonly errors?: Readonly<Record<string, unknown>>;
@@ -46,15 +45,12 @@ interface RawQueueLike {
   readonly errors?: Readonly<Record<string, unknown>>;
   readonly defaultDelay?: TimeBoundary;
   readonly defaultTtl?: TimeBoundary | null;
-  readonly retention?: RetentionValue;
-  readonly deadLetterRetention?: RetentionValue;
 }
 
 interface RawTopicLike {
   readonly name?: string;
   readonly record?: ZodSchema;
   readonly metadata?: ZodSchema;
-  readonly retention?: RetentionValue;
 }
 
 interface RawScheduleLike {
@@ -69,7 +65,6 @@ interface RawScheduleLike {
   readonly timezone?:
     | string
     | ((input: { readonly params: unknown; readonly metadata: unknown }) => string);
-  readonly retention?: RetentionValue;
   readonly start?: (input: {
     readonly tick: ScheduleTick;
     readonly params: unknown;
@@ -98,7 +93,6 @@ interface RawWorkflowLike {
   readonly result?: ZodSchema;
   readonly errors?: Readonly<Record<string, unknown>>;
   readonly identity?: RawIdentityLike;
-  readonly retention?: RetentionValue;
   readonly steps?: Record<string, RawStepLike>;
   readonly requests?: Record<string, RawRequestLike>;
   readonly queues?: Record<string, RawQueueLike>;
@@ -152,7 +146,6 @@ export function buildStorageSchemaCatalog(
         req.compensation?.errors ?? existing?.compensationErrors,
       isCompensable:
         Boolean(req.compensation !== undefined) || Boolean(existing?.isCompensable),
-      retention: req.retention !== undefined ? req.retention : existing?.retention,
     });
   };
 
@@ -166,11 +159,6 @@ export function buildStorageSchemaCatalog(
       defaultDelay:
         q.defaultDelay !== undefined ? q.defaultDelay : existing?.defaultDelay,
       defaultTtl: q.defaultTtl !== undefined ? q.defaultTtl : existing?.defaultTtl,
-      retention: q.retention !== undefined ? q.retention : existing?.retention,
-      deadLetterRetention:
-        q.deadLetterRetention !== undefined
-          ? q.deadLetterRetention
-          : existing?.deadLetterRetention,
     });
   };
 
@@ -181,7 +169,6 @@ export function buildStorageSchemaCatalog(
       name: t.name,
       recordSchema: t.record ?? existing?.recordSchema,
       metadataSchema: t.metadata ?? existing?.metadataSchema,
-      retention: t.retention !== undefined ? t.retention : existing?.retention,
     });
   };
 
@@ -428,7 +415,6 @@ export function buildStorageSchemaCatalog(
       deriveIdentity: wf.identity?.deriveIdentity ?? existing?.deriveIdentity,
       deriveIdempotencyKey:
         wf.identity?.deriveIdempotencyKey ?? existing?.deriveIdempotencyKey,
-      retention: wf.retention !== undefined ? wf.retention : existing?.retention,
       childSlots: { ...existing?.childSlots, ...childSlots },
       externalSlots: { ...existing?.externalSlots, ...externalSlots },
       compensableStepSlots: {
@@ -464,7 +450,6 @@ export function buildStorageSchemaCatalog(
         s.identity?.deriveIdempotencyKey ?? existing?.deriveIdempotencyKey,
       expression: s.expression ?? existing?.expression,
       timezone: s.timezone ?? existing?.timezone,
-      retention: s.retention !== undefined ? s.retention : existing?.retention,
       start: s.start ?? existing?.start,
     });
   };

@@ -1,8 +1,7 @@
-import type { Kysely } from "kysely";
 import type { RequestCancellationReason, RequestEscalation } from "natalia";
 import type { BackendContext } from "./context";
 import { jsonb, notify, run } from "./kysely";
-import { requestDb, type RequestTables } from "./schema";
+import { nataliaDb, type NataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { heldByWorker } from "./workers";
 
@@ -48,19 +47,22 @@ export function compLookupKey(lookup: CompensationLookup) {
 export async function lockLiveRequest<TRaw>(
   ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
+  requestName: string,
   requestId: string,
 ) {
   const res = await run(
     exec,
     db
-      .selectFrom("live")
+      .selectFrom("requests_live")
       .select((eb) => [
         "id",
         "attempt_count",
         eb.and([eb("status", "=", "claimed"), heldByWorker(ctx, "lease_owner")]).as("held"),
       ])
       .where("id", "=", requestId)
+      .where("kind", "=", "request")
+      .where("definition_name", "=", requestName)
       .forUpdate(),
   );
   return res.rows[0];
@@ -70,18 +72,21 @@ export async function lockLiveRequest<TRaw>(
 export async function lockLiveComp<TRaw>(
   ctx: BackendContext<TRaw>,
   exec: SqlExecutor,
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
+  requestName: string,
   lookup: CompensationLookup,
 ) {
   const [column, value] = compLookupKey(lookup);
   const res = await run(
     exec,
     db
-      .selectFrom("comp_live")
+      .selectFrom("requests_live")
       .select((eb) => [
         "id",
         eb.and([eb("status", "=", "running"), heldByWorker(ctx, "lease_owner")]).as("held"),
       ])
+      .where("kind", "=", "compensation")
+      .where("definition_name", "=", requestName)
       .where(column, "=", value)
       .forUpdate(),
   );
@@ -94,16 +99,17 @@ export async function lockLiveComp<TRaw>(
  */
 export async function lockHeldRequest(
   exec: SqlExecutor,
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
   requestId: string,
   attemptNumber: number,
 ): Promise<boolean> {
   const res = await run(
     exec,
     db
-      .selectFrom("live")
+      .selectFrom("requests_live")
       .select("id")
       .where("id", "=", requestId)
+      .where("kind", "=", "request")
       .where("status", "=", "claimed")
       .where("attempt_count", "=", attemptNumber)
       .forUpdate(),
@@ -114,16 +120,17 @@ export async function lockHeldRequest(
 /** Like {@link lockHeldRequest}, for a request compensation. */
 export async function lockHeldComp(
   exec: SqlExecutor,
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
   compId: string,
   attemptNumber: number,
 ): Promise<boolean> {
   const res = await run(
     exec,
     db
-      .selectFrom("comp_live")
+      .selectFrom("requests_live")
       .select("id")
       .where("id", "=", compId)
+      .where("kind", "=", "compensation")
       .where("status", "=", "running")
       .where("attempt_count", "=", attemptNumber)
       .forUpdate(),
@@ -144,15 +151,16 @@ export async function queueSignal<TRaw>(
   targetId: string,
   signal: RequestSignal | CompSignal,
 ): Promise<void> {
-  const db = requestDb(ctx, requestName);
+  const db = nataliaDb(ctx);
   await run(
     exec,
     db
-      .insertInto("inbox")
-      .columns(["target", "target_id", "kind", "payload"])
+      .insertInto("request_inbox")
+      .columns(["definition_name", "target", "target_id", "kind", "payload"])
       .expression(
         db
           .selectNoFrom((eb) => [
+            eb.val(requestName).as("definition_name"),
             eb.val(target).as("target"),
             eb.val(targetId).as("target_id"),
             eb.val(signal.kind).as("kind"),
@@ -161,7 +169,7 @@ export async function queueSignal<TRaw>(
           .where(({ not, exists, selectFrom }) =>
             not(
               exists(
-                selectFrom("inbox")
+                selectFrom("request_inbox")
                   .select("seq")
                   .where("target", "=", target)
                   .where("target_id", "=", targetId)
@@ -181,14 +189,14 @@ export async function queueSignal<TRaw>(
 /** Empty the inbox of `targetId`, returning its signals in arrival order. */
 export async function takeSignals<TSignal extends RequestSignal | CompSignal>(
   exec: SqlExecutor,
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
   target: InboxTarget,
   targetId: string,
 ): Promise<TSignal[]> {
   const taken = await run(
     exec,
     db
-      .deleteFrom("inbox")
+      .deleteFrom("request_inbox")
       .where("target", "=", target)
       .where("target_id", "=", targetId)
       .returning(["seq", "payload"]),

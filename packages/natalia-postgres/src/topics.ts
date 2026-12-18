@@ -1,7 +1,4 @@
-import {
-  sql,
-  type ExpressionBuilder,
-} from "kysely";
+import { sql, type ExpressionBuilder } from "kysely";
 import type {
   AttemptInterruption,
   TopicConsumerStatus,
@@ -22,11 +19,8 @@ import type { BackendContext } from "./context";
 import type { PostgresEventHub } from "./event-hub";
 import { faultJsonb, notify, now, run } from "./kysely";
 import { sanitizePgTextOrNull } from "./pg-storable";
-import {
-  compilePredicate,
-  type TableColumnMap,
-} from "./predicate-compiler";
-import { topicDb, type TopicTables } from "./schema";
+import { compilePredicate, type TableColumnMap } from "./predicate-compiler";
+import { nataliaDb, type NataliaDatabase, type NataliaDb } from "./schema";
 import {
   applyConsumerSignals,
   consumerHeld,
@@ -39,7 +33,6 @@ import {
   takeConsumerSignals,
   xid8,
   type ConsumerSignal,
-  type TopicDb,
 } from "./topic-inbox";
 import { topicQueryMethods } from "./topic-queries";
 
@@ -78,22 +71,26 @@ function topicAttemptEndingColumns(ending: TopicAttemptEnding) {
 
 /** End a consumer's latest attempt, if it is still running. */
 function endLatestAttempt(
-  db: TopicDb,
+  db: NataliaDb,
+  topicName: string,
   consumerName: string,
   ending: TopicAttemptEnding,
   attemptNumber?: number,
 ) {
   let latest = db
-    .selectFrom("consumers")
+    .selectFrom("topic_consumers")
     .select("attempt_id")
+    .where("topic_name", "=", topicName)
     .where("name", "=", consumerName);
   if (attemptNumber !== undefined) {
     latest = latest.where("attempt_number", "=", attemptNumber);
   }
   return db
-    .updateTable("attempts")
+    .updateTable("topic_attempts")
     .set(topicAttemptEndingColumns(ending))
-    .where("id", "=", (eb) => eb.selectFrom(latest.as("l")).select("l.attempt_id"))
+    .where("id", "=", (eb) =>
+      eb.selectFrom(latest.as("l")).select("l.attempt_id"),
+    )
     .where("status", "=", "running");
 }
 
@@ -121,7 +118,9 @@ function pgCursorBefore(xid: string, id: number): PgTopicCursor {
   return { xid, id: Math.max(0, id - 1) };
 }
 
-function consumerStateColumns(eb: ExpressionBuilder<TopicTables, "consumers">) {
+function consumerStateColumns(
+  eb: ExpressionBuilder<NataliaDatabase, "topic_consumers">,
+) {
   return [
     "name",
     "lock_id",
@@ -251,13 +250,18 @@ export function topicMethods<TRaw>(
       );
       const res = await run(
         ctx.transport,
-        topicDb(ctx, topicName)
-          .insertInto("consumers")
-          .values({ name: consumerName, lock_id: lockId, updated_at: now })
+        nataliaDb(ctx)
+          .insertInto("topic_consumers")
+          .values({
+            topic_name: topicName,
+            name: consumerName,
+            lock_id: lockId,
+            updated_at: now,
+          })
           // A no-op update, so that RETURNING yields the existing row too.
           .onConflict((oc) =>
             oc
-              .column("name")
+              .columns(["topic_name", "name"])
               .doUpdateSet((eb) => ({ name: eb.ref("excluded.name") })),
           )
           .returning(consumerStateColumns),
@@ -278,18 +282,21 @@ export function topicMethods<TRaw>(
         // A standby instance of the consumer can take over now. A holder
         // that dies releases the lock with its connection, unannounced:
         // standbys find that on their fallback wake.
-        await notify(ctx.transport, ctx.channels.topic(topicName), "released").catch(
-          () => undefined,
-        );
+        await notify(
+          ctx.transport,
+          ctx.channels.topic(topicName),
+          "released",
+        ).catch(() => undefined);
       };
     },
 
     async fetchTopicConsumerState(topicName, consumerName) {
       const res = await run(
         ctx.transport,
-        topicDb(ctx, topicName)
-          .selectFrom("consumers")
+        nataliaDb(ctx)
+          .selectFrom("topic_consumers")
           .select(consumerStateColumns)
+          .where("topic_name", "=", topicName)
           .where("name", "=", consumerName)
           .limit(1),
       );
@@ -301,18 +308,16 @@ export function topicMethods<TRaw>(
      * it read them, and apply `policy`: move the cursor past the gap, or stop
      * the consumer as `offset_expired`.
      */
-    async checkAndHandleTopicOffsetExpiry(
-      topicName,
-      consumerName,
-      policy,
-    ) {
-      const db = topicDb(ctx, topicName);
+    async checkAndHandleTopicOffsetExpiry(topicName, consumerName, policy) {
+      const db = nataliaDb(ctx);
       return ctx.transport.transaction(async (_raw, tx) => {
         const checked = await run(
           tx,
           db
-            .selectFrom("consumers as c")
-            .leftJoin("meta as m", (join) => join.on("m.singleton", "=", true))
+            .selectFrom("topic_consumers as c")
+            .leftJoin("topic_meta as m", (join) =>
+              join.onRef("m.topic_name", "=", "c.topic_name"),
+            )
             .select((eb) => [
               "c.status",
               eb.cast<string>("c.last_xid", "text").as("last_xid"),
@@ -328,6 +333,7 @@ export function topicMethods<TRaw>(
                 ])
                 .as("is_behind_purged"),
             ])
+            .where("c.topic_name", "=", topicName)
             .where("c.name", "=", consumerName)
             .where(holdsConsumerLock("c.lock_id"))
             .forUpdate("c"),
@@ -351,7 +357,10 @@ export function topicMethods<TRaw>(
 
         // Resume just before the oldest surviving record, or at the purge
         // watermark when that is further along.
-        const oldest = await run(tx, oldestRecord(db, targetXid, targetId));
+        const oldest = await run(
+          tx,
+          oldestRecord(db, topicName, targetXid, targetId),
+        );
         if (oldest.rows[0]?.starts_after) {
           targetXid = oldest.rows[0].xid_text;
           targetId = Math.max(0, Number(oldest.rows[0].id) - 1);
@@ -361,8 +370,9 @@ export function topicMethods<TRaw>(
           await run(
             tx,
             db
-              .updateTable("consumers")
+              .updateTable("topic_consumers")
               .set(resumeAt(targetXid, targetId))
+              .where("topic_name", "=", topicName)
               .where("name", "=", consumerName),
           );
           return {
@@ -376,6 +386,7 @@ export function topicMethods<TRaw>(
           tx,
           haltConsumer(
             db,
+            topicName,
             consumerName,
             "offset_expired",
             {
@@ -406,7 +417,7 @@ export function topicMethods<TRaw>(
       // One extra row tells whether more matches remain below the ceiling.
       const limitPlusOne = Math.max(1, input.limit) + 1;
 
-      const query = topicDb(ctx, input.topicName)
+      const query = nataliaDb(ctx)
         .with("snap", (qb) =>
           qb.selectNoFrom(
             sql<string>`pg_snapshot_xmin(pg_current_snapshot())`.as("xmin"),
@@ -414,11 +425,12 @@ export function topicMethods<TRaw>(
         )
         .with("ceiling", (qb) =>
           qb
-            .selectFrom(["records", "snap"])
+            .selectFrom(["topic_records", "snap"])
             .select((eb) => [
               eb.cast<string>("xid", "text").as("max_xid"),
               "id as max_id",
             ])
+            .where("topic_name", "=", input.topicName)
             .whereRef("xid", "<", "snap.xmin")
             .where((eb) => eb(eb.refTuple("xid", "id"), ">", after))
             .orderBy("xid", "desc")
@@ -427,7 +439,7 @@ export function topicMethods<TRaw>(
         )
         .with("matched", (qb) =>
           qb
-            .selectFrom(["records as r", "snap"])
+            .selectFrom(["topic_records as r", "snap"])
             .select((eb) => [
               eb.cast<string>("r.xid", "text").as("xid"),
               "r.id",
@@ -436,6 +448,7 @@ export function topicMethods<TRaw>(
               "r.metadata",
               eb("r.metadata", "is", null).as("metadata_is_null"),
             ])
+            .where("r.topic_name", "=", input.topicName)
             .whereRef("r.xid", "<", "snap.xmin")
             .where((eb) => eb(eb.refTuple("r.xid", "r.id"), ">", after))
             .where(compilePredicate(input.filter, TOPIC_RECORD_COLUMNS))
@@ -448,8 +461,9 @@ export function topicMethods<TRaw>(
             eb
               .exists(
                 eb
-                  .selectFrom(["records", "snap"])
+                  .selectFrom(["topic_records", "snap"])
                   .select(eb.lit(1).as("one"))
+                  .where("topic_name", "=", input.topicName)
                   .whereRef("xid", ">=", "snap.xmin")
                   .where((wb) => wb(wb.refTuple("xid", "id"), ">", after)),
               )
@@ -501,7 +515,10 @@ export function topicMethods<TRaw>(
       }
 
       const hasMore = matched.length > input.limit;
-      recordHeldBack(input.topicName, hasMore ? false : Boolean(first.held_back));
+      recordHeldBack(
+        input.topicName,
+        hasMore ? false : Boolean(first.held_back),
+      );
       return {
         records: hasMore ? matched.slice(0, input.limit) : matched,
         ceilingCursor: {
@@ -513,15 +530,21 @@ export function topicMethods<TRaw>(
     },
 
     /** Advance an active consumer's cursor; it never moves backwards. */
-    async commitTopicConsumerCursor(topicName, consumerName, cursor, succeededAttempt) {
+    async commitTopicConsumerCursor(
+      topicName,
+      consumerName,
+      cursor,
+      succeededAttempt,
+    ) {
       const { xid, id } = cursor;
-      const db = topicDb(ctx, topicName);
+      const db = nataliaDb(ctx);
       if (succeededAttempt === null) {
         const res = await run(
           ctx.transport,
           db
-            .updateTable("consumers")
+            .updateTable("topic_consumers")
             .set({ last_xid: xid8(xid), last_id: id, updated_at: now })
+            .where("topic_name", "=", topicName)
             .where("name", "=", consumerName)
             .where("status", "=", "active")
             .where(holdsConsumerLock("lock_id"))
@@ -538,8 +561,9 @@ export function topicMethods<TRaw>(
         db
           .with("advanced", (qb) =>
             qb
-              .updateTable("consumers")
+              .updateTable("topic_consumers")
               .set({ last_xid: xid8(xid), last_id: id, updated_at: now })
+              .where("topic_name", "=", topicName)
               .where("name", "=", consumerName)
               .where("status", "=", "active")
               .where(holdsConsumerLock("lock_id"))
@@ -550,7 +574,7 @@ export function topicMethods<TRaw>(
           )
           .with("ended_attempt", (qb) =>
             qb
-              .updateTable("attempts")
+              .updateTable("topic_attempts")
               .set(topicAttemptEndingColumns({ status: "succeeded" }))
               .where("id", "in", (eb) =>
                 eb
@@ -574,7 +598,7 @@ export function topicMethods<TRaw>(
      * starting one. Returns `null` if the consumer no longer exists.
      */
     async startTopicConsumerAttempt(input) {
-      const db = topicDb(ctx, input.topicName);
+      const db = nataliaDb(ctx);
       const maxAttempts = input.limits.maxAttempts;
       const totalTimeoutMs =
         input.limits.totalTimeoutSeconds === null
@@ -587,7 +611,7 @@ export function topicMethods<TRaw>(
           db
             .with("cur", (qb) =>
               qb
-                .selectFrom("consumers")
+                .selectFrom("topic_consumers")
                 .select((eb) => [
                   "name",
                   "attempt_id",
@@ -603,6 +627,7 @@ export function topicMethods<TRaw>(
                     "raw_elapsed_ms",
                   ),
                 ])
+                .where("topic_name", "=", input.topicName)
                 .where("name", "=", input.consumerName)
                 .where(holdsConsumerLock("lock_id"))
                 .forUpdate(),
@@ -629,7 +654,7 @@ export function topicMethods<TRaw>(
             )
             .with("abandoned", (qb) =>
               qb
-                .updateTable("attempts")
+                .updateTable("topic_attempts")
                 .set(
                   topicAttemptEndingColumns({
                     status: "interrupted",
@@ -646,8 +671,9 @@ export function topicMethods<TRaw>(
             )
             .with("inserted", (qb) =>
               qb
-                .insertInto("attempts")
+                .insertInto("topic_attempts")
                 .columns([
+                  "topic_name",
                   "consumer_name",
                   "from_xid",
                   "from_id",
@@ -661,6 +687,7 @@ export function topicMethods<TRaw>(
                   eb
                     .selectFrom("decision")
                     .select([
+                      eb.cast<string>(eb.val(input.topicName), "text").as("topic_name"),
                       "name as consumer_name",
                       xid8(input.fromCursor.xid).as("from_xid"),
                       eb.val(input.fromCursor.id).as("from_id"),
@@ -676,7 +703,7 @@ export function topicMethods<TRaw>(
             )
             .with("updated", (qb) =>
               qb
-                .updateTable("consumers as c")
+                .updateTable("topic_consumers as c")
                 .from(["decision as d", "inserted as i"])
                 .set((eb) => ({
                   attempt_from_xid: xid8(input.fromCursor.xid),
@@ -687,6 +714,7 @@ export function topicMethods<TRaw>(
                   first_attempt_at: sql<Date>`case when d.same_position then coalesce(c.first_attempt_at, now()) else now() end`,
                   attempt_id: eb.ref("i.id"),
                 }))
+                .where("c.topic_name", "=", input.topicName)
                 .whereRef("c.name", "=", "d.name"),
             )
             .selectFrom("decision as d")
@@ -706,11 +734,13 @@ export function topicMethods<TRaw>(
             tx,
             input.onRetriesExhausted === "skip"
               ? db
-                  .updateTable("consumers")
+                  .updateTable("topic_consumers")
                   .set(resumeAt(input.toCursor.xid, input.toCursor.id))
+                  .where("topic_name", "=", input.topicName)
                   .where("name", "=", input.consumerName)
               : haltConsumer(
                   db,
+                  input.topicName,
                   input.consumerName,
                   "halted",
                   RETRY_LIMIT_ERROR,
@@ -735,17 +765,18 @@ export function topicMethods<TRaw>(
      * Returns `false` if the consumer no longer exists.
      */
     async endTopicConsumerAttempt(input) {
-      const db = topicDb(ctx, input.topicName);
+      const db = nataliaDb(ctx);
       return ctx.transport.transaction(async (_raw, tx) => {
         const found = await run(
           tx,
           db
-            .selectFrom("consumers")
+            .selectFrom("topic_consumers")
             .select((eb) => [
               "attempt_number",
               eb.cast<string | null>("attempt_to_xid", "text").as("to_xid"),
               "attempt_to_id",
             ])
+            .where("topic_name", "=", input.topicName)
             .where("name", "=", input.consumerName)
             .where(holdsConsumerLock("lock_id"))
             .forUpdate(),
@@ -755,7 +786,13 @@ export function topicMethods<TRaw>(
 
         await run(
           tx,
-          endLatestAttempt(db, input.consumerName, input.ending, input.attemptNumber),
+          endLatestAttempt(
+            db,
+            input.topicName,
+            input.consumerName,
+            input.ending,
+            input.attemptNumber,
+          ),
         );
 
         const batchEnd =
@@ -768,8 +805,9 @@ export function topicMethods<TRaw>(
           await run(
             tx,
             db
-              .updateTable("consumers")
+              .updateTable("topic_consumers")
               .set(resumeAt(batchEnd.xid, batchEnd.id))
+              .where("topic_name", "=", input.topicName)
               .where("name", "=", input.consumerName),
           );
         } else if (batchEnd && input.disposition === "halt") {
@@ -777,13 +815,15 @@ export function topicMethods<TRaw>(
             tx,
             haltConsumer(
               db,
+              input.topicName,
               input.consumerName,
               "halted",
               input.ending.status === "failed"
                 ? {
                     type: input.ending.errorType,
                     message: input.ending.message,
-                    details: input.ending.details as WorkflowErrorEnvelope["details"],
+                    details: input.ending
+                      .details as WorkflowErrorEnvelope["details"],
                   }
                 : RETRY_LIMIT_ERROR,
               batchEnd.xid,
@@ -797,32 +837,44 @@ export function topicMethods<TRaw>(
 
     async skipTopicConsumer(raw, topicName, consumerName) {
       return ctx.atomic(raw, async (exec) => {
-        const db = topicDb(ctx, topicName);
-        const consumer = await lockConsumer(exec, db, consumerName);
+        const db = nataliaDb(ctx);
+        const consumer = await lockConsumer(exec, db, topicName, consumerName);
         if (!consumer) return { status: "not_found" };
         if (await consumerHeld(exec, consumer.lock_id)) {
           await queueConsumerSignal(ctx, exec, topicName, consumerName, "skip");
           return { status: "signalled" };
         }
-        const exists = await applyConsumerSignals(ctx, exec, topicName, consumerName, [
-          ...(await takeConsumerSignals(exec, db, consumerName)),
-          "skip",
-        ]);
+        const exists = await applyConsumerSignals(
+          ctx,
+          exec,
+          topicName,
+          consumerName,
+          [
+            ...(await takeConsumerSignals(exec, db, topicName, consumerName)),
+            "skip",
+          ],
+        );
         return exists ? { status: "skipped" } : { status: "not_found" };
       });
     },
 
     async deleteTopicConsumer(raw, topicName, consumerName) {
       return ctx.atomic(raw, async (exec) => {
-        const db = topicDb(ctx, topicName);
-        const consumer = await lockConsumer(exec, db, consumerName);
+        const db = nataliaDb(ctx);
+        const consumer = await lockConsumer(exec, db, topicName, consumerName);
         if (!consumer) return { status: "not_found" };
         if (await consumerHeld(exec, consumer.lock_id)) {
-          await queueConsumerSignal(ctx, exec, topicName, consumerName, "delete");
+          await queueConsumerSignal(
+            ctx,
+            exec,
+            topicName,
+            consumerName,
+            "delete",
+          );
           return { status: "signalled" };
         }
         await applyConsumerSignals(ctx, exec, topicName, consumerName, [
-          ...(await takeConsumerSignals(exec, db, consumerName)),
+          ...(await takeConsumerSignals(exec, db, topicName, consumerName)),
           "delete",
         ]);
         return { status: "deleted" };
@@ -830,22 +882,24 @@ export function topicMethods<TRaw>(
     },
 
     async applyTopicConsumerInbox(topicName, consumerName) {
-      const db = topicDb(ctx, topicName);
+      const db = nataliaDb(ctx);
       return ctx.transport.transaction(async (_raw, tx) => {
         const res = await run(
           tx,
           db
             .with("locked", (qb) =>
               qb
-                .selectFrom("consumers")
+                .selectFrom("topic_consumers")
                 .select(consumerStateColumns)
+                .where("topic_name", "=", topicName)
                 .where("name", "=", consumerName)
                 .where(holdsConsumerLock("lock_id"))
                 .forUpdate(),
             )
             .with("taken", (qb) =>
               qb
-                .deleteFrom("inbox")
+                .deleteFrom("topic_inbox")
+                .where("topic_name", "=", topicName)
                 .where("consumer_name", "in", (eb) =>
                   eb.selectFrom("locked").select("name"),
                 )
@@ -871,14 +925,23 @@ export function topicMethods<TRaw>(
         if (signals.length === 0) {
           return toConsumerState(row);
         }
-        if (!(await applyConsumerSignals(ctx, tx, topicName, consumerName, signals))) {
+        if (
+          !(await applyConsumerSignals(
+            ctx,
+            tx,
+            topicName,
+            consumerName,
+            signals,
+          ))
+        ) {
           return null;
         }
         const refreshed = await run(
           tx,
           db
-            .selectFrom("consumers")
+            .selectFrom("topic_consumers")
             .select(consumerStateColumns)
+            .where("topic_name", "=", topicName)
             .where("name", "=", consumerName),
         );
         return refreshed.rows[0] ? toConsumerState(refreshed.rows[0]) : null;
@@ -886,21 +949,28 @@ export function topicMethods<TRaw>(
     },
 
     async settleTopicConsumerInbox(topicName, consumerName) {
-      const db = topicDb(ctx, topicName);
+      const db = nataliaDb(ctx);
       return ctx.transport.transaction(async (_raw, tx) => {
-        const consumer = await lockConsumer(tx, db, consumerName);
+        const consumer = await lockConsumer(tx, db, topicName, consumerName);
         const waiting = await run(
           tx,
-          db.selectFrom("inbox").select("seq").where("consumer_name", "=", consumerName).limit(1),
+          db
+            .selectFrom("topic_inbox")
+            .select("seq")
+            .where("topic_name", "=", topicName)
+            .where("consumer_name", "=", consumerName)
+            .limit(1),
         );
         if (waiting.rows.length === 0) return true;
-        if (consumer && (await consumerHeld(tx, consumer.lock_id))) return false;
+        if (consumer && (await consumerHeld(tx, consumer.lock_id))) {
+          return false;
+        }
         await applyConsumerSignals(
           ctx,
           tx,
           topicName,
           consumerName,
-          await takeConsumerSignals(tx, db, consumerName),
+          await takeConsumerSignals(tx, db, topicName, consumerName),
         );
         return true;
       });

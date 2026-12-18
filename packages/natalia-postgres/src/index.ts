@@ -1,19 +1,19 @@
 import type { ClientBase, ClientConfig, PoolConfig } from "pg";
-import type { BackendStorageDriver, RuntimeClock } from "natalia/driver";
+import {
+  resolveRetentionPolicy,
+  type BackendStorageDriver,
+  type RetentionConfig,
+  type RuntimeClock,
+} from "natalia/driver";
 import { createPgTransport } from "./pg-transport";
 import { createSqlStorageDriver } from "./postgres-backend";
 import { createSyncedClock, type SyncedClock } from "./synced-clock";
-import type { TableNameOverrides } from "./table-names";
 import type { PgTopicCursor } from "./topics";
 
 export { CommitOutcomeUnknownError } from "./pg-transport";
 export { UnstorableValueError } from "./pg-storable";
+export { NATALIA_TABLES, type NataliaTableKey } from "./ddl";
 export type { PgTopicCursor } from "./topics";
-export {
-  InvalidTableNameError,
-  TableNaming,
-  type TableNameOverrides,
-} from "./table-names";
 
 const DEFAULT_RECONCILE_INTERVAL_MS = 10_000;
 
@@ -34,8 +34,11 @@ export interface PostgresDriverConfig {
   readonly operator?: PoolConfig;
   /** Target PostgreSQL schema for Natalia tables (default: `"workflows"`). */
   readonly schemaName?: string;
-  /** Table names for definitions whose own name cannot be used as one. */
-  readonly tableNames?: TableNameOverrides;
+  /**
+   * Storage-wide retention policy for archive tables, topic records, and
+   * dead-lettered queue messages. Defaults to keeping everything indefinitely.
+   */
+  readonly retention?: RetentionConfig;
   /**
    * How a worker's liveness is enforced. `timeoutMs` (default 30 s, at least
    * 3 s) bounds how long the driver's connection may go without a sign of
@@ -79,6 +82,7 @@ export type PostgresStorageDriver = BackendStorageDriver<ClientBase, PgTopicCurs
 export function createPostgresDriver(
   config: PostgresDriverConfig,
 ): PostgresStorageDriver {
+  const retention = resolveRetentionPolicy(config.retention);
   const reconcileIntervalMs =
     config.reconcileIntervalMs === undefined
       ? DEFAULT_RECONCILE_INTERVAL_MS
@@ -94,7 +98,7 @@ export function createPostgresDriver(
     return createSqlStorageDriver(
       transport,
       config.schemaName ?? "workflows",
-      config.tableNames,
+      retention,
       config.clock,
       reconcileIntervalMs,
     );
@@ -115,7 +119,7 @@ export function createPostgresDriver(
   return createSqlStorageDriver(
     transport,
     config.schemaName ?? "workflows",
-    config.tableNames,
+    retention,
     clock,
     reconcileIntervalMs,
   );

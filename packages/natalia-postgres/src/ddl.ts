@@ -1,12 +1,51 @@
-import type { RetentionValue } from "natalia";
-import type { StorageSchemaCatalog } from "natalia/driver";
-import { quotePgIdentifier, type TableNaming } from "./table-names";
+import type { ResolvedRetentionPolicy, RetentionValue } from "natalia/driver";
+import type { SqlExecutor } from "./sql-transport";
 import {
   WORKER_ALIVE_FUNCTION,
   WORKERS_LOCK_KEY_SEQUENCE,
   WORKERS_TABLE,
 } from "./workers";
-import type { SqlExecutor } from "./sql-transport";
+
+/** Every physical table owned by the PostgreSQL driver inside `schemaName`. */
+export const NATALIA_TABLES = {
+  workers: WORKERS_TABLE,
+  workflows_live: "workflows_live",
+  workflows_archive: "workflows_archive",
+  workflow_keys: "workflow_keys",
+  workflow_events_live: "workflow_events_live",
+  workflow_events_archive: "workflow_events_archive",
+  workflow_halts_live: "workflow_halts_live",
+  workflow_halts_archive: "workflow_halts_archive",
+  workflow_channels_live: "workflow_channels_live",
+  workflow_inbox: "workflow_inbox",
+  requests_live: "requests_live",
+  requests_archive: "requests_archive",
+  request_attempts_live: "request_attempts_live",
+  request_attempts_archive: "request_attempts_archive",
+  request_inbox: "request_inbox",
+  queue_messages_live: "queue_messages_live",
+  queue_messages_archive: "queue_messages_archive",
+  queue_dead_letters: "queue_dead_letters",
+  queue_attempts_live: "queue_attempts_live",
+  queue_attempts_archive: "queue_attempts_archive",
+  topic_records: "topic_records",
+  topic_consumers: "topic_consumers",
+  topic_meta: "topic_meta",
+  topic_attempts: "topic_attempts",
+  topic_inbox: "topic_inbox",
+  schedules_live: "schedules_live",
+  schedules_archive: "schedules_archive",
+  schedule_keys: "schedule_keys",
+} as const;
+
+export type NataliaTableKey = keyof typeof NATALIA_TABLES;
+
+export function quotePgIdentifier(identifier: string): string {
+  if (identifier.length === 0 || identifier.includes("\0")) {
+    throw new Error(`Invalid PostgreSQL identifier: ${JSON.stringify(identifier)}`);
+  }
+  return `"${identifier.replaceAll('"', '""')}"`;
+}
 
 export function qualifiedTable(schemaName: string, tableName: string): string {
   return `${quotePgIdentifier(schemaName)}.${quotePgIdentifier(tableName)}`;
@@ -45,99 +84,31 @@ RETURNS BOOLEAN LANGUAGE sql VOLATILE AS ${quotedBody};
 `;
 }
 
-function buildWorkflowDdl(schemaName: string, naming: TableNaming, wfName: string): string {
-  const t = naming.workflowTableNames(wfName);
+function buildWorkflowsDdl(schemaName: string): string {
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
+  const wfLive = q(NATALIA_TABLES.workflows_live);
+  const wfArchive = q(NATALIA_TABLES.workflows_archive);
+  const wfKeys = q(NATALIA_TABLES.workflow_keys);
+  const evLive = q(NATALIA_TABLES.workflow_events_live);
+  const evArchive = q(NATALIA_TABLES.workflow_events_archive);
+  const haltsLive = q(NATALIA_TABLES.workflow_halts_live);
+  const haltsArchive = q(NATALIA_TABLES.workflow_halts_archive);
+  const chLive = q(NATALIA_TABLES.workflow_channels_live);
+  const inbox = q(NATALIA_TABLES.workflow_inbox);
 
   return `
-CREATE TABLE IF NOT EXISTS ${q(t.live)} (
-  id                TEXT PRIMARY KEY,
-  idempotency_key   TEXT NOT NULL UNIQUE,
-  status            TEXT NOT NULL,
-  sigterm_requested BOOLEAN NOT NULL DEFAULT FALSE,
-  lease_owner       TEXT,
-  lease_epoch       BIGINT NOT NULL DEFAULT 0,
-  wake_at           TIMESTAMPTZ,
-  last_seq          INT NOT NULL DEFAULT 0,
-  seed              TEXT,
-  args              JSONB,
-  metadata          JSONB,
-  attributes        JSONB NOT NULL DEFAULT '{}'::jsonb,
-  events            JSONB NOT NULL DEFAULT '{}'::jsonb,
-  patches           JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  started_at        TIMESTAMPTZ,
-  scheduled_at      TIMESTAMPTZ,
-  deadline_at       TIMESTAMPTZ
-) WITH (fillfactor = 70);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_created_idx`)} ON ${q(t.live)} (created_at DESC, id ASC);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_deadline_idx`)} ON ${q(t.live)} (deadline_at) WHERE deadline_at IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
-  finished_at         TIMESTAMPTZ NOT NULL,
-  id                  TEXT NOT NULL,
-  idempotency_key     TEXT NOT NULL,
-  status              TEXT NOT NULL,
-  result              JSONB,
-  result_defined      BOOLEAN NOT NULL DEFAULT FALSE,
-  error               JSONB,
-  termination_reason  TEXT,
-  seed                TEXT,
-  args                JSONB,
-  metadata            JSONB,
-  attributes          JSONB NOT NULL DEFAULT '{}'::jsonb,
-  events              JSONB NOT NULL DEFAULT '{}'::jsonb,
-  patches             JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at          TIMESTAMPTZ NOT NULL,
-  started_at          TIMESTAMPTZ,
-  completed_at        TIMESTAMPTZ,
-  failed_at           TIMESTAMPTZ,
-  terminated_at       TIMESTAMPTZ,
-  scheduled_at        TIMESTAMPTZ,
-  deadline_at         TIMESTAMPTZ
-);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON ${q(t.archive)} (finished_at);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_idem_idx`)} ON ${q(t.archive)} (idempotency_key, finished_at DESC);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.archive)} (id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_created_idx`)} ON ${q(t.archive)} (created_at DESC, id ASC);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_status_idx`)} ON ${q(t.archive)} (status, created_at DESC, id ASC);
-
-CREATE TABLE IF NOT EXISTS ${q(t.keys)} (
-  idempotency_key  TEXT PRIMARY KEY,
-  id               TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ${q(t.eventsLive)} (
-  workflow_id  TEXT NOT NULL,
-  seq          INT NOT NULL,
-  kind         TEXT NOT NULL,
-  slot         TEXT,
-  payload      JSONB,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsLive}_wf_seq_idx`)} ON ${q(t.eventsLive)} (workflow_id, seq);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsLive}_stream_idx`)} ON ${q(t.eventsLive)} (workflow_id, slot, ((payload->>'offset')::int)) WHERE kind = 'stream_written';
-
-CREATE TABLE IF NOT EXISTS ${q(t.eventsArchive)} (
-  finished_at  TIMESTAMPTZ NOT NULL,
-  workflow_id  TEXT NOT NULL,
-  seq          INT NOT NULL,
-  kind         TEXT NOT NULL,
-  slot         TEXT,
-  payload      JSONB,
-  created_at   TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsArchive}_wf_seq_idx`)} ON ${q(t.eventsArchive)} (workflow_id, seq);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsArchive}_stream_idx`)} ON ${q(t.eventsArchive)} (workflow_id, slot, ((payload->>'offset')::int)) WHERE kind = 'stream_written';
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.eventsArchive}_finished_idx`)} ON ${q(t.eventsArchive)} (finished_at);
-
-CREATE TABLE IF NOT EXISTS ${q(t.childrenLive)} (
+CREATE TABLE IF NOT EXISTS ${wfLive} (
   id                  TEXT PRIMARY KEY,
-  parent_id           TEXT NOT NULL,
-  parent_is_comp      BOOLEAN NOT NULL DEFAULT FALSE,
-  child_slot          TEXT NOT NULL,
+  kind                TEXT NOT NULL,
   definition_name     TEXT NOT NULL,
+  root_id             TEXT NOT NULL REFERENCES ${wfLive}(id),
+  root_definition_name TEXT NOT NULL,
+  parent_id           TEXT REFERENCES ${wfLive}(id),
+  parent_is_comp      BOOLEAN NOT NULL DEFAULT FALSE,
+  child_slot          TEXT,
+  idempotency_key     TEXT,
   status              TEXT NOT NULL,
+  sigterm_requested   BOOLEAN NOT NULL DEFAULT FALSE,
   lease_owner         TEXT,
   lease_epoch         BIGINT NOT NULL DEFAULT 0,
   wake_at             TIMESTAMPTZ,
@@ -145,6 +116,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.childrenLive)} (
   seed                TEXT,
   args                JSONB,
   metadata            JSONB,
+  info                JSONB,
   result              JSONB,
   result_defined      BOOLEAN NOT NULL DEFAULT FALSE,
   error               JSONB,
@@ -157,22 +129,34 @@ CREATE TABLE IF NOT EXISTS ${q(t.childrenLive)} (
   completed_at        TIMESTAMPTZ,
   failed_at           TIMESTAMPTZ,
   terminated_at       TIMESTAMPTZ,
+  halted_at           TIMESTAMPTZ,
+  skipped_at          TIMESTAMPTZ,
   scheduled_at        TIMESTAMPTZ,
   deadline_at         TIMESTAMPTZ
 ) WITH (fillfactor = 70);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.childrenLive}_parent_idx`)} ON ${q(t.childrenLive)} (parent_id, child_slot);
+CREATE UNIQUE INDEX IF NOT EXISTS workflows_live_def_idem_uidx ON ${wfLive} (definition_name, idempotency_key) WHERE kind = 'workflow';
+CREATE INDEX IF NOT EXISTS workflows_live_root_idx ON ${wfLive} (root_id);
+CREATE INDEX IF NOT EXISTS workflows_live_root_def_idx ON ${wfLive} (root_definition_name, kind, definition_name);
+CREATE INDEX IF NOT EXISTS workflows_live_parent_idx ON ${wfLive} (parent_id, child_slot) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS workflows_live_created_idx ON ${wfLive} (kind, definition_name, created_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS workflows_live_deadline_idx ON ${wfLive} (deadline_at) WHERE deadline_at IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS ${q(t.childrenArchive)} (
+CREATE TABLE IF NOT EXISTS ${wfArchive} (
   finished_at         TIMESTAMPTZ NOT NULL,
   id                  TEXT NOT NULL,
-  parent_id           TEXT NOT NULL,
-  parent_is_comp      BOOLEAN NOT NULL DEFAULT FALSE,
-  child_slot          TEXT NOT NULL,
+  kind                TEXT NOT NULL,
   definition_name     TEXT NOT NULL,
+  root_id             TEXT NOT NULL,
+  root_definition_name TEXT NOT NULL,
+  parent_id           TEXT,
+  parent_is_comp      BOOLEAN NOT NULL DEFAULT FALSE,
+  child_slot          TEXT,
+  idempotency_key     TEXT,
   status              TEXT NOT NULL,
   seed                TEXT,
   args                JSONB,
   metadata            JSONB,
+  info                JSONB,
   result              JSONB,
   result_defined      BOOLEAN NOT NULL DEFAULT FALSE,
   error               JSONB,
@@ -185,85 +169,57 @@ CREATE TABLE IF NOT EXISTS ${q(t.childrenArchive)} (
   completed_at        TIMESTAMPTZ,
   failed_at           TIMESTAMPTZ,
   terminated_at       TIMESTAMPTZ,
+  halted_at           TIMESTAMPTZ,
+  skipped_at          TIMESTAMPTZ,
   scheduled_at        TIMESTAMPTZ,
   deadline_at         TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.childrenArchive}_parent_idx`)} ON ${q(t.childrenArchive)} (parent_id, child_slot);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.childrenArchive}_finished_idx`)} ON ${q(t.childrenArchive)} (finished_at);
+CREATE INDEX IF NOT EXISTS workflows_archive_finished_idx ON ${wfArchive} (finished_at);
+CREATE INDEX IF NOT EXISTS workflows_archive_id_idx ON ${wfArchive} (id);
+CREATE INDEX IF NOT EXISTS workflows_archive_root_idx ON ${wfArchive} (root_id);
+CREATE INDEX IF NOT EXISTS workflows_archive_root_def_idx ON ${wfArchive} (root_definition_name, kind, definition_name);
+CREATE INDEX IF NOT EXISTS workflows_archive_parent_idx ON ${wfArchive} (parent_id, child_slot) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS workflows_archive_def_idem_idx ON ${wfArchive} (definition_name, idempotency_key, finished_at DESC) WHERE kind = 'workflow';
+CREATE INDEX IF NOT EXISTS workflows_archive_created_idx ON ${wfArchive} (kind, definition_name, created_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS workflows_archive_status_idx ON ${wfArchive} (kind, definition_name, status, created_at DESC, id ASC);
 
-CREATE TABLE IF NOT EXISTS ${q(t.linksLive)} (
-  workflow_id             TEXT NOT NULL,
-  slot                    TEXT NOT NULL,
-  target_definition_name  TEXT NOT NULL,
-  target_idempotency_key  TEXT NOT NULL,
-  target_workflow_id      TEXT NOT NULL,
-  created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+CREATE TABLE IF NOT EXISTS ${wfKeys} (
+  definition_name  TEXT NOT NULL,
+  idempotency_key  TEXT NOT NULL,
+  id               TEXT NOT NULL,
+  PRIMARY KEY (definition_name, idempotency_key)
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.linksLive}_wf_slot_idx`)} ON ${q(t.linksLive)} (workflow_id, slot);
 
-CREATE TABLE IF NOT EXISTS ${q(t.linksArchive)} (
-  finished_at             TIMESTAMPTZ NOT NULL,
-  workflow_id             TEXT NOT NULL,
-  slot                    TEXT NOT NULL,
-  target_definition_name  TEXT NOT NULL,
-  target_idempotency_key  TEXT NOT NULL,
-  target_workflow_id      TEXT NOT NULL,
-  created_at              TIMESTAMPTZ NOT NULL
+CREATE TABLE IF NOT EXISTS ${evLive} (
+  workflow_id  TEXT NOT NULL REFERENCES ${wfLive}(id),
+  seq          INT NOT NULL,
+  kind         TEXT NOT NULL,
+  slot         TEXT,
+  payload      JSONB,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.linksArchive}_wf_slot_idx`)} ON ${q(t.linksArchive)} (workflow_id, slot);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.linksArchive}_finished_idx`)} ON ${q(t.linksArchive)} (finished_at);
+CREATE INDEX IF NOT EXISTS workflow_events_live_wf_seq_idx ON ${evLive} (workflow_id, seq);
+CREATE INDEX IF NOT EXISTS workflow_events_live_stream_idx ON ${evLive} (workflow_id, slot, ((payload->>'offset')::int)) WHERE kind = 'stream_written';
+CREATE INDEX IF NOT EXISTS workflow_events_live_ext_link_idx ON ${evLive} (workflow_id, (payload->>'slot')) WHERE kind = 'outbound_command' AND (payload->>'cmdKind') = 'start_external';
 
-CREATE TABLE IF NOT EXISTS ${q(t.compLive)} (
-  id                TEXT PRIMARY KEY,
-  workflow_id       TEXT NOT NULL,
-  step_name         TEXT NOT NULL,
-  status            TEXT NOT NULL,
-  lease_owner       TEXT,
-  lease_epoch       BIGINT NOT NULL DEFAULT 0,
-  wake_at           TIMESTAMPTZ,
-  last_seq          INT NOT NULL DEFAULT 0,
-  args              JSONB,
-  result            JSONB,
-  result_defined    BOOLEAN NOT NULL DEFAULT FALSE,
-  info              JSONB,
-  attributes        JSONB NOT NULL DEFAULT '{}'::jsonb,
-  events            JSONB NOT NULL DEFAULT '{}'::jsonb,
-  patches           JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  started_at        TIMESTAMPTZ,
-  completed_at      TIMESTAMPTZ,
-  halted_at         TIMESTAMPTZ,
-  skipped_at        TIMESTAMPTZ
-) WITH (fillfactor = 70);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compLive}_wf_idx`)} ON ${q(t.compLive)} (workflow_id, step_name);
-
-CREATE TABLE IF NOT EXISTS ${q(t.compArchive)} (
-  finished_at     TIMESTAMPTZ NOT NULL,
-  id              TEXT NOT NULL,
-  workflow_id     TEXT NOT NULL,
-  step_name       TEXT NOT NULL,
-  status          TEXT NOT NULL,
-  args            JSONB,
-  result          JSONB,
-  result_defined  BOOLEAN NOT NULL DEFAULT FALSE,
-  info            JSONB,
-  attributes      JSONB NOT NULL DEFAULT '{}'::jsonb,
-  events          JSONB NOT NULL DEFAULT '{}'::jsonb,
-  patches         JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at      TIMESTAMPTZ NOT NULL,
-  started_at      TIMESTAMPTZ,
-  completed_at    TIMESTAMPTZ,
-  halted_at       TIMESTAMPTZ,
-  skipped_at      TIMESTAMPTZ
+CREATE TABLE IF NOT EXISTS ${evArchive} (
+  finished_at  TIMESTAMPTZ NOT NULL,
+  workflow_id  TEXT NOT NULL,
+  seq          INT NOT NULL,
+  kind         TEXT NOT NULL,
+  slot         TEXT,
+  payload      JSONB,
+  created_at   TIMESTAMPTZ NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_wf_idx`)} ON ${q(t.compArchive)} (workflow_id, step_name);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_id_idx`)} ON ${q(t.compArchive)} (id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_finished_idx`)} ON ${q(t.compArchive)} (finished_at);
+CREATE INDEX IF NOT EXISTS workflow_events_archive_wf_seq_idx ON ${evArchive} (workflow_id, seq);
+CREATE INDEX IF NOT EXISTS workflow_events_archive_stream_idx ON ${evArchive} (workflow_id, slot, ((payload->>'offset')::int)) WHERE kind = 'stream_written';
+CREATE INDEX IF NOT EXISTS workflow_events_archive_ext_link_idx ON ${evArchive} (workflow_id, (payload->>'slot')) WHERE kind = 'outbound_command' AND (payload->>'cmdKind') = 'start_external';
+CREATE INDEX IF NOT EXISTS workflow_events_archive_finished_idx ON ${evArchive} (finished_at);
 
-CREATE TABLE IF NOT EXISTS ${q(t.haltsLive)} (
+CREATE TABLE IF NOT EXISTS ${haltsLive} (
   id                INT NOT NULL,
-  workflow_id       TEXT NOT NULL,
-  comp_id           TEXT,
+  workflow_id       TEXT NOT NULL REFERENCES ${wfLive}(id),
+  comp_id           TEXT REFERENCES ${wfLive}(id),
   after_step_id     INT,
   status            TEXT NOT NULL,
   error_type        TEXT,
@@ -273,10 +229,10 @@ CREATE TABLE IF NOT EXISTS ${q(t.haltsLive)} (
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsLive}_wf_idx`)} ON ${q(t.haltsLive)} (workflow_id, id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsLive}_comp_idx`)} ON ${q(t.haltsLive)} (comp_id) WHERE comp_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS workflow_halts_live_wf_idx ON ${haltsLive} (workflow_id, id);
+CREATE INDEX IF NOT EXISTS workflow_halts_live_comp_idx ON ${haltsLive} (comp_id) WHERE comp_id IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS ${q(t.haltsArchive)} (
+CREATE TABLE IF NOT EXISTS ${haltsArchive} (
   finished_at       TIMESTAMPTZ NOT NULL,
   id                INT NOT NULL,
   workflow_id       TEXT NOT NULL,
@@ -290,36 +246,46 @@ CREATE TABLE IF NOT EXISTS ${q(t.haltsArchive)} (
   created_at        TIMESTAMPTZ NOT NULL,
   updated_at        TIMESTAMPTZ NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsArchive}_wf_idx`)} ON ${q(t.haltsArchive)} (workflow_id, id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.haltsArchive}_finished_idx`)} ON ${q(t.haltsArchive)} (finished_at);
+CREATE INDEX IF NOT EXISTS workflow_halts_archive_wf_idx ON ${haltsArchive} (workflow_id, id);
+CREATE INDEX IF NOT EXISTS workflow_halts_archive_comp_idx ON ${haltsArchive} (comp_id) WHERE comp_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS workflow_halts_archive_finished_idx ON ${haltsArchive} (finished_at);
 
-CREATE TABLE IF NOT EXISTS ${q(t.inbox)} (
-  seq               BIGSERIAL PRIMARY KEY,
-  workflow_id       TEXT NOT NULL,
-  kind              TEXT NOT NULL,
-  payload           JSONB
-);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.inbox}_wf_idx`)} ON ${q(t.inbox)} (workflow_id, seq);
-
-CREATE TABLE IF NOT EXISTS ${q(t.channelsLive)} (
+CREATE TABLE IF NOT EXISTS ${chLive} (
   seq          BIGSERIAL PRIMARY KEY,
+  root_id      TEXT NOT NULL REFERENCES ${wfLive}(id) ON DELETE CASCADE,
   target_id    TEXT NOT NULL,
   channel      TEXT NOT NULL,
   payload      JSONB,
   consumed     BOOLEAN NOT NULL DEFAULT FALSE,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
-) WITH (fillfactor = 70);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.channelsLive}_target_idx`)} ON ${q(t.channelsLive)} (target_id, channel, seq);
+);
+CREATE INDEX IF NOT EXISTS workflow_channels_live_target_idx ON ${chLive} (target_id, channel, seq) WHERE NOT consumed;
+CREATE INDEX IF NOT EXISTS workflow_channels_live_root_idx ON ${chLive} (root_id);
+
+CREATE TABLE IF NOT EXISTS ${inbox} (
+  seq          BIGSERIAL PRIMARY KEY,
+  workflow_id  TEXT NOT NULL REFERENCES ${wfLive}(id) ON DELETE CASCADE,
+  kind         TEXT NOT NULL,
+  payload      JSONB
+);
+CREATE INDEX IF NOT EXISTS workflow_inbox_wf_idx ON ${inbox} (workflow_id, seq);
 `;
 }
 
-function buildRequestDdl(schemaName: string, naming: TableNaming, reqName: string): string {
-  const t = naming.requestTableNames(reqName);
+function buildRequestsDdl(schemaName: string): string {
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
+  const reqLive = q(NATALIA_TABLES.requests_live);
+  const reqArchive = q(NATALIA_TABLES.requests_archive);
+  const attLive = q(NATALIA_TABLES.request_attempts_live);
+  const attArchive = q(NATALIA_TABLES.request_attempts_archive);
+  const inbox = q(NATALIA_TABLES.request_inbox);
 
   return `
-CREATE TABLE IF NOT EXISTS ${q(t.live)} (
+CREATE TABLE IF NOT EXISTS ${reqLive} (
   id                    TEXT PRIMARY KEY,
+  kind                  TEXT NOT NULL,
+  definition_name       TEXT NOT NULL,
+  request_id            TEXT,
   workflow_id           TEXT,
   workflow_definition   TEXT,
   status                TEXT NOT NULL,
@@ -328,6 +294,7 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   lease_owner           TEXT,
   eligible_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   payload               JSONB,
+  forward_info          JSONB,
   response              JSONB,
   response_defined      BOOLEAN NOT NULL DEFAULT FALSE,
   cancelled_reason      TEXT,
@@ -339,19 +306,24 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   deadline_at           TIMESTAMPTZ,
   escalation            JSONB
 ) WITH (fillfactor = 70);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_wf_idx`)} ON ${q(t.live)} (workflow_id) WHERE workflow_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_order_idx`)} ON ${q(t.live)} (priority DESC, created_at ASC, id ASC);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_deadline_idx`)} ON ${q(t.live)} (deadline_at) WHERE deadline_at IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS requests_live_comp_req_uidx ON ${reqLive} (request_id) WHERE kind = 'compensation';
+CREATE INDEX IF NOT EXISTS requests_live_wf_idx ON ${reqLive} (workflow_id) WHERE workflow_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS requests_live_order_idx ON ${reqLive} (kind, definition_name, priority DESC, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS requests_live_deadline_idx ON ${reqLive} (deadline_at) WHERE deadline_at IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
+CREATE TABLE IF NOT EXISTS ${reqArchive} (
   finished_at           TIMESTAMPTZ NOT NULL,
   id                    TEXT NOT NULL,
+  kind                  TEXT NOT NULL,
+  definition_name       TEXT NOT NULL,
+  request_id            TEXT,
   workflow_id           TEXT,
   workflow_definition   TEXT,
   status                TEXT NOT NULL,
   priority              INT NOT NULL DEFAULT 0,
   attempt_count         INT NOT NULL DEFAULT 0,
   payload               JSONB,
+  forward_info          JSONB,
   response              JSONB,
   response_defined      BOOLEAN NOT NULL DEFAULT FALSE,
   cancelled_reason      TEXT,
@@ -363,14 +335,17 @@ CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
   deadline_at           TIMESTAMPTZ,
   escalation            JSONB
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.archive)} (id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON ${q(t.archive)} (finished_at);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_order_idx`)} ON ${q(t.archive)} (priority DESC, created_at ASC, id ASC);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_status_idx`)} ON ${q(t.archive)} (status, priority DESC, created_at ASC, id ASC);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_wf_idx`)} ON ${q(t.archive)} (workflow_id) WHERE workflow_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS requests_archive_finished_idx ON ${reqArchive} (finished_at);
+CREATE INDEX IF NOT EXISTS requests_archive_id_idx ON ${reqArchive} (id);
+CREATE INDEX IF NOT EXISTS requests_archive_req_idx ON ${reqArchive} (request_id) WHERE request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS requests_archive_wf_idx ON ${reqArchive} (workflow_id) WHERE workflow_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS requests_archive_order_idx ON ${reqArchive} (kind, definition_name, priority DESC, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS requests_archive_status_idx ON ${reqArchive} (kind, definition_name, status, priority DESC, created_at ASC, id ASC);
 
-CREATE TABLE IF NOT EXISTS ${q(t.attemptsLive)} (
+CREATE TABLE IF NOT EXISTS ${attLive} (
+  target_id       TEXT NOT NULL REFERENCES ${reqLive}(id),
   request_id      TEXT NOT NULL,
+  kind            TEXT NOT NULL,
   attempt_number  INT NOT NULL,
   manual          BOOLEAN NOT NULL DEFAULT FALSE,
   code            TEXT,
@@ -383,11 +358,14 @@ CREATE TABLE IF NOT EXISTS ${q(t.attemptsLive)} (
   interruption    TEXT,
   cancel_reason   TEXT
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsLive}_req_idx`)} ON ${q(t.attemptsLive)} (request_id, attempt_number);
+CREATE INDEX IF NOT EXISTS request_attempts_live_target_idx ON ${attLive} (target_id, attempt_number);
+CREATE INDEX IF NOT EXISTS request_attempts_live_req_kind_idx ON ${attLive} (request_id, kind, attempt_number);
 
-CREATE TABLE IF NOT EXISTS ${q(t.attemptsArchive)} (
+CREATE TABLE IF NOT EXISTS ${attArchive} (
   finished_at     TIMESTAMPTZ NOT NULL,
+  target_id       TEXT NOT NULL,
   request_id      TEXT NOT NULL,
+  kind            TEXT NOT NULL,
   attempt_number  INT NOT NULL,
   manual          BOOLEAN NOT NULL DEFAULT FALSE,
   code            TEXT,
@@ -400,112 +378,35 @@ CREATE TABLE IF NOT EXISTS ${q(t.attemptsArchive)} (
   interruption    TEXT,
   cancel_reason   TEXT
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsArchive}_req_idx`)} ON ${q(t.attemptsArchive)} (request_id, attempt_number);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsArchive}_finished_idx`)} ON ${q(t.attemptsArchive)} (finished_at);
+CREATE INDEX IF NOT EXISTS request_attempts_archive_target_idx ON ${attArchive} (target_id, attempt_number);
+CREATE INDEX IF NOT EXISTS request_attempts_archive_req_kind_idx ON ${attArchive} (request_id, kind, attempt_number);
+CREATE INDEX IF NOT EXISTS request_attempts_archive_finished_idx ON ${attArchive} (finished_at);
 
-CREATE TABLE IF NOT EXISTS ${q(t.compLive)} (
-  id                    TEXT PRIMARY KEY,
-  request_id            TEXT NOT NULL UNIQUE,
-  workflow_id           TEXT,
-  workflow_definition   TEXT,
-  status                TEXT NOT NULL,
-  attempt_count         INT NOT NULL DEFAULT 0,
-  lease_owner           TEXT,
-  eligible_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  payload               JSONB,
-  forward_info          JSONB,
-  result                JSONB,
-  result_defined        BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  started_at            TIMESTAMPTZ,
-  completed_at          TIMESTAMPTZ,
-  manual_at             TIMESTAMPTZ,
-  skipped_at            TIMESTAMPTZ,
-  escalation            JSONB
-) WITH (fillfactor = 70);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compLive}_wf_idx`)} ON ${q(t.compLive)} (workflow_id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compLive}_c_idx`)} ON ${q(t.compLive)} (created_at DESC, id ASC);
-
-CREATE TABLE IF NOT EXISTS ${q(t.compArchive)} (
-  finished_at           TIMESTAMPTZ NOT NULL,
-  id                    TEXT NOT NULL,
-  request_id            TEXT NOT NULL,
-  workflow_id           TEXT,
-  workflow_definition   TEXT,
-  status                TEXT NOT NULL,
-  attempt_count         INT NOT NULL DEFAULT 0,
-  payload               JSONB,
-  forward_info          JSONB,
-  result                JSONB,
-  result_defined        BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at            TIMESTAMPTZ NOT NULL,
-  started_at            TIMESTAMPTZ,
-  completed_at          TIMESTAMPTZ,
-  manual_at             TIMESTAMPTZ,
-  skipped_at            TIMESTAMPTZ,
-  escalation            JSONB
+CREATE TABLE IF NOT EXISTS ${inbox} (
+  seq              BIGSERIAL PRIMARY KEY,
+  definition_name  TEXT NOT NULL,
+  target           TEXT NOT NULL,
+  target_id        TEXT NOT NULL REFERENCES ${reqLive}(id) ON DELETE CASCADE,
+  kind             TEXT NOT NULL,
+  payload          JSONB NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_id_idx`)} ON ${q(t.compArchive)} (id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_req_idx`)} ON ${q(t.compArchive)} (request_id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_wf_idx`)} ON ${q(t.compArchive)} (workflow_id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_finished_idx`)} ON ${q(t.compArchive)} (finished_at);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_c_idx`)} ON ${q(t.compArchive)} (created_at DESC, id ASC);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compArchive}_st_idx`)} ON ${q(t.compArchive)} (status, created_at DESC, id ASC);
-
-CREATE TABLE IF NOT EXISTS ${q(t.compAttemptsLive)} (
-  comp_id         TEXT NOT NULL,
-  request_id      TEXT NOT NULL,
-  attempt_number  INT NOT NULL,
-  manual          BOOLEAN NOT NULL DEFAULT FALSE,
-  code            TEXT,
-  message         TEXT,
-  error_type      TEXT,
-  details         JSONB,
-  started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  status          TEXT NOT NULL DEFAULT 'running',
-  ended_at        TIMESTAMPTZ,
-  interruption    TEXT,
-  cancel_reason   TEXT
-);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compAttemptsLive}_comp_idx`)} ON ${q(t.compAttemptsLive)} (comp_id, attempt_number);
-
-CREATE TABLE IF NOT EXISTS ${q(t.compAttemptsArchive)} (
-  finished_at     TIMESTAMPTZ NOT NULL,
-  comp_id         TEXT NOT NULL,
-  request_id      TEXT NOT NULL,
-  attempt_number  INT NOT NULL,
-  manual          BOOLEAN NOT NULL DEFAULT FALSE,
-  code            TEXT,
-  message         TEXT,
-  error_type      TEXT,
-  details         JSONB,
-  started_at      TIMESTAMPTZ NOT NULL,
-  status          TEXT NOT NULL DEFAULT 'running',
-  ended_at        TIMESTAMPTZ,
-  interruption    TEXT,
-  cancel_reason   TEXT
-);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compAttemptsArchive}_comp_idx`)} ON ${q(t.compAttemptsArchive)} (comp_id, attempt_number);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.compAttemptsArchive}_finished_idx`)} ON ${q(t.compAttemptsArchive)} (finished_at);
-
-CREATE TABLE IF NOT EXISTS ${q(t.inbox)} (
-  seq         BIGSERIAL PRIMARY KEY,
-  target      TEXT NOT NULL,
-  target_id   TEXT NOT NULL,
-  kind        TEXT NOT NULL,
-  payload     JSONB NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.inbox}_target_idx`)} ON ${q(t.inbox)} (target, target_id, seq);
+CREATE INDEX IF NOT EXISTS request_inbox_target_idx ON ${inbox} (target, target_id, seq);
+CREATE INDEX IF NOT EXISTS request_inbox_def_target_idx ON ${inbox} (definition_name, target, target_id);
 `;
 }
 
-function buildQueueDdl(schemaName: string, naming: TableNaming, queueName: string): string {
-  const t = naming.queueTableNames(queueName);
+function buildQueuesDdl(schemaName: string): string {
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
+  const live = q(NATALIA_TABLES.queue_messages_live);
+  const archive = q(NATALIA_TABLES.queue_messages_archive);
+  const dead = q(NATALIA_TABLES.queue_dead_letters);
+  const attLive = q(NATALIA_TABLES.queue_attempts_live);
+  const attArchive = q(NATALIA_TABLES.queue_attempts_archive);
 
   return `
-CREATE TABLE IF NOT EXISTS ${q(t.live)} (
+CREATE TABLE IF NOT EXISTS ${live} (
   id                    TEXT PRIMARY KEY,
+  queue_name            TEXT NOT NULL,
   payload               JSONB,
   priority              INT NOT NULL DEFAULT 0,
   attempt_count         INT NOT NULL DEFAULT 0,
@@ -516,20 +417,24 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   original_window_secs  DOUBLE PRECISION,
   created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 ) WITH (fillfactor = 70);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.live}_exp_idx`)} ON ${q(t.live)} (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS queue_messages_live_order_idx ON ${live} (queue_name, priority DESC, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS queue_messages_live_exp_idx ON ${live} (expires_at) WHERE expires_at IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
+CREATE TABLE IF NOT EXISTS ${archive} (
   finished_at    TIMESTAMPTZ NOT NULL,
   id             TEXT NOT NULL,
+  queue_name     TEXT NOT NULL,
   payload        JSONB,
   priority       INT NOT NULL DEFAULT 0,
   attempt_count  INT NOT NULL DEFAULT 0,
   created_at     TIMESTAMPTZ NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON ${q(t.archive)} (finished_at);
+CREATE INDEX IF NOT EXISTS queue_messages_archive_finished_idx ON ${archive} (finished_at);
+CREATE INDEX IF NOT EXISTS queue_messages_archive_queue_idx ON ${archive} (queue_name, created_at DESC, id ASC);
 
-CREATE TABLE IF NOT EXISTS ${q(t.deadLetters)} (
+CREATE TABLE IF NOT EXISTS ${dead} (
   id                    TEXT PRIMARY KEY,
+  queue_name            TEXT NOT NULL,
   payload               JSONB,
   reason                TEXT NOT NULL,
   priority              INT NOT NULL DEFAULT 0,
@@ -538,10 +443,11 @@ CREATE TABLE IF NOT EXISTS ${q(t.deadLetters)} (
   dead_lettered_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at            TIMESTAMPTZ NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.deadLetters}_dl_at_idx`)} ON ${q(t.deadLetters)} (dead_lettered_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS queue_dead_letters_queue_idx ON ${dead} (queue_name, dead_lettered_at DESC, id ASC);
 
-CREATE TABLE IF NOT EXISTS ${q(t.attemptsLive)} (
+CREATE TABLE IF NOT EXISTS ${attLive} (
   message_id      TEXT NOT NULL,
+  queue_name      TEXT NOT NULL,
   attempt_number  INT NOT NULL,
   dead_letter     BOOLEAN NOT NULL DEFAULT FALSE,
   code            TEXT,
@@ -554,11 +460,12 @@ CREATE TABLE IF NOT EXISTS ${q(t.attemptsLive)} (
   interruption    TEXT,
   cancel_reason   TEXT
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsLive}_msg_idx`)} ON ${q(t.attemptsLive)} (message_id, attempt_number);
+CREATE INDEX IF NOT EXISTS queue_attempts_live_msg_idx ON ${attLive} (message_id, attempt_number);
 
-CREATE TABLE IF NOT EXISTS ${q(t.attemptsArchive)} (
+CREATE TABLE IF NOT EXISTS ${attArchive} (
   finished_at     TIMESTAMPTZ NOT NULL,
   message_id      TEXT NOT NULL,
+  queue_name      TEXT NOT NULL,
   attempt_number  INT NOT NULL,
   dead_letter     BOOLEAN NOT NULL DEFAULT FALSE,
   code            TEXT,
@@ -571,54 +478,61 @@ CREATE TABLE IF NOT EXISTS ${q(t.attemptsArchive)} (
   interruption    TEXT,
   cancel_reason   TEXT
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsArchive}_msg_idx`)} ON ${q(t.attemptsArchive)} (message_id, attempt_number);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attemptsArchive}_finished_idx`)} ON ${q(t.attemptsArchive)} (finished_at);
+CREATE INDEX IF NOT EXISTS queue_attempts_archive_msg_idx ON ${attArchive} (message_id, attempt_number);
+CREATE INDEX IF NOT EXISTS queue_attempts_archive_finished_idx ON ${attArchive} (finished_at);
 `;
 }
 
-function buildTopicDdl(schemaName: string, naming: TableNaming, topicName: string): string {
-  const t = naming.topicTableNames(topicName);
+function buildTopicsDdl(schemaName: string): string {
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
+  const records = q(NATALIA_TABLES.topic_records);
+  const consumers = q(NATALIA_TABLES.topic_consumers);
+  const meta = q(NATALIA_TABLES.topic_meta);
+  const attempts = q(NATALIA_TABLES.topic_attempts);
+  const inbox = q(NATALIA_TABLES.topic_inbox);
 
   return `
-CREATE TABLE IF NOT EXISTS ${q(t.records)} (
+CREATE TABLE IF NOT EXISTS ${records} (
+  topic_name  TEXT NOT NULL,
   xid         xid8 NOT NULL DEFAULT pg_current_xact_id(),
   id          BIGSERIAL NOT NULL,
   record      JSONB,
   metadata    JSONB,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.records}_xid_id_idx`)} ON ${q(t.records)} (xid, id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.records}_created_idx`)} ON ${q(t.records)} (created_at);
+CREATE INDEX IF NOT EXISTS topic_records_topic_xid_id_idx ON ${records} (topic_name, xid, id);
+CREATE INDEX IF NOT EXISTS topic_records_created_idx ON ${records} (created_at);
 
-CREATE TABLE IF NOT EXISTS ${q(t.consumers)} (
-  name           TEXT PRIMARY KEY,
-  lock_id        INT NOT NULL UNIQUE,
-  status         TEXT NOT NULL DEFAULT 'active',
-  last_xid       xid8 NOT NULL DEFAULT '0'::xid8,
-  last_id        BIGINT NOT NULL DEFAULT 0,
-  halted_to_xid  xid8,
-  halted_to_id   BIGINT,
-  last_error     JSONB,
-  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+CREATE TABLE IF NOT EXISTS ${consumers} (
+  topic_name          TEXT NOT NULL,
+  name                TEXT NOT NULL,
+  lock_id             INT NOT NULL UNIQUE,
+  status              TEXT NOT NULL DEFAULT 'active',
+  last_xid            xid8 NOT NULL DEFAULT '0'::xid8,
+  last_id             BIGINT NOT NULL DEFAULT 0,
+  halted_to_xid       xid8,
+  halted_to_id        BIGINT,
+  last_error          JSONB,
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   attempt_from_xid    xid8,
   attempt_from_id     BIGINT,
   attempt_to_xid      xid8,
   attempt_to_id       BIGINT,
   attempt_number      INT NOT NULL DEFAULT 0,
   first_attempt_at    TIMESTAMPTZ,
-  attempt_id          BIGINT
+  attempt_id          BIGINT,
+  PRIMARY KEY (topic_name, name)
 ) WITH (fillfactor = 50);
 
-CREATE TABLE IF NOT EXISTS ${q(t.meta)} (
-  singleton   BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+CREATE TABLE IF NOT EXISTS ${meta} (
+  topic_name  TEXT PRIMARY KEY,
   purged_xid  xid8 NOT NULL DEFAULT '0'::xid8,
   purged_id   BIGINT NOT NULL DEFAULT 0
 ) WITH (fillfactor = 50);
-INSERT INTO ${q(t.meta)} (singleton) VALUES (TRUE) ON CONFLICT DO NOTHING;
 
-CREATE TABLE IF NOT EXISTS ${q(t.attempts)} (
+CREATE TABLE IF NOT EXISTS ${attempts} (
   id              BIGSERIAL PRIMARY KEY,
+  topic_name      TEXT NOT NULL,
   consumer_name   TEXT NOT NULL,
   from_xid        xid8 NOT NULL,
   from_id         BIGINT NOT NULL,
@@ -631,27 +545,33 @@ CREATE TABLE IF NOT EXISTS ${q(t.attempts)} (
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   status          TEXT NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
-  interruption    TEXT
+  interruption    TEXT,
+  FOREIGN KEY (topic_name, consumer_name) REFERENCES ${consumers}(topic_name, name) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.attempts}_consumer_idx`)} ON ${q(t.attempts)} (consumer_name, attempt_number);
+CREATE INDEX IF NOT EXISTS topic_attempts_consumer_idx ON ${attempts} (topic_name, consumer_name, attempt_number);
 
-CREATE TABLE IF NOT EXISTS ${q(t.inbox)} (
+CREATE TABLE IF NOT EXISTS ${inbox} (
   seq            BIGSERIAL PRIMARY KEY,
+  topic_name     TEXT NOT NULL,
   consumer_name  TEXT NOT NULL,
-  kind           TEXT NOT NULL
+  kind           TEXT NOT NULL,
+  FOREIGN KEY (topic_name, consumer_name) REFERENCES ${consumers}(topic_name, name) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.inbox}_consumer_idx`)} ON ${q(t.inbox)} (consumer_name, seq);
+CREATE INDEX IF NOT EXISTS topic_inbox_consumer_idx ON ${inbox} (topic_name, consumer_name, seq);
 `;
 }
 
-function buildScheduleDdl(schemaName: string, naming: TableNaming, schedName: string): string {
-  const t = naming.scheduleTableNames(schedName);
+function buildSchedulesDdl(schemaName: string): string {
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
+  const live = q(NATALIA_TABLES.schedules_live);
+  const archive = q(NATALIA_TABLES.schedules_archive);
+  const keys = q(NATALIA_TABLES.schedule_keys);
 
   return `
-CREATE TABLE IF NOT EXISTS ${q(t.live)} (
+CREATE TABLE IF NOT EXISTS ${live} (
   id                TEXT PRIMARY KEY,
-  idempotency_key   TEXT NOT NULL UNIQUE,
+  definition_name   TEXT NOT NULL,
+  idempotency_key   TEXT NOT NULL,
   status            TEXT NOT NULL,
   params            JSONB,
   metadata          JSONB,
@@ -663,11 +583,13 @@ CREATE TABLE IF NOT EXISTS ${q(t.live)} (
   next_tick_at      TIMESTAMPTZ,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 ) WITH (fillfactor = 70);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.base}_live_c_idx`)} ON ${q(t.live)} (created_at DESC, id ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS schedules_live_def_idem_uidx ON ${live} (definition_name, idempotency_key);
+CREATE INDEX IF NOT EXISTS schedules_live_created_idx ON ${live} (definition_name, created_at DESC, id ASC);
 
-CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
+CREATE TABLE IF NOT EXISTS ${archive} (
   finished_at      TIMESTAMPTZ NOT NULL,
   id               TEXT NOT NULL,
+  definition_name  TEXT NOT NULL,
   idempotency_key  TEXT NOT NULL,
   status           TEXT NOT NULL,
   params           JSONB,
@@ -680,14 +602,16 @@ CREATE TABLE IF NOT EXISTS ${q(t.archive)} (
   created_at       TIMESTAMPTZ NOT NULL,
   deleted_at       TIMESTAMPTZ NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_idem_idx`)} ON ${q(t.archive)} (idempotency_key, finished_at DESC);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_finished_idx`)} ON ${q(t.archive)} (finished_at);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.archive}_id_idx`)} ON ${q(t.archive)} (id);
-CREATE INDEX IF NOT EXISTS ${quotePgIdentifier(`${t.base}_arc_c_idx`)} ON ${q(t.archive)} (created_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS schedules_archive_def_idem_idx ON ${archive} (definition_name, idempotency_key, finished_at DESC);
+CREATE INDEX IF NOT EXISTS schedules_archive_finished_idx ON ${archive} (finished_at);
+CREATE INDEX IF NOT EXISTS schedules_archive_id_idx ON ${archive} (id);
+CREATE INDEX IF NOT EXISTS schedules_archive_created_idx ON ${archive} (definition_name, created_at DESC, id ASC);
 
-CREATE TABLE IF NOT EXISTS ${q(t.keys)} (
-  idempotency_key  TEXT PRIMARY KEY,
-  id               TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS ${keys} (
+  definition_name  TEXT NOT NULL,
+  idempotency_key  TEXT NOT NULL,
+  id               TEXT NOT NULL,
+  PRIMARY KEY (definition_name, idempotency_key)
 );
 `;
 }
@@ -699,7 +623,7 @@ async function attachTimescalePolicyIfApplicable(
   timeColumn: string,
   retention: RetentionValue | undefined,
 ): Promise<void> {
-  const regTarget = `${quotePgIdentifier(schemaName)}.${quotePgIdentifier(tableName)}`;
+  const regTarget = qualifiedTable(schemaName, tableName);
   await exec.query(
     "SELECT create_hypertable($1::regclass, $2::name, if_not_exists => TRUE)",
     [regTarget, timeColumn],
@@ -717,109 +641,81 @@ async function attachTimescalePolicyIfApplicable(
 }
 
 /**
- * Idempotently provision the schema and all per-definition tables for `catalog`.
+ * Idempotently provision the static PostgreSQL schema and all Natalia tables,
+ * indexes, foreign keys, and optional TimescaleDB hypertables/retention policies.
  */
-export async function ensurePostgresCatalogSchema(
+export async function ensurePostgresSchema(
   exec: SqlExecutor,
   schemaName: string,
-  naming: TableNaming,
-  catalog: StorageSchemaCatalog,
+  retention: ResolvedRetentionPolicy,
 ): Promise<{ readonly timescaleDbEnabled: boolean }> {
-  const statements: string[] = [
+  const ddl = [
     `CREATE SCHEMA IF NOT EXISTS ${quotePgIdentifier(schemaName)};`,
     buildWorkersDdl(schemaName),
-  ];
+    buildWorkflowsDdl(schemaName),
+    buildRequestsDdl(schemaName),
+    buildQueuesDdl(schemaName),
+    buildTopicsDdl(schemaName),
+    buildSchedulesDdl(schemaName),
+  ].join("\n");
 
-  for (const wf of catalog.workflowsByName.values()) {
-    statements.push(buildWorkflowDdl(schemaName, naming, wf.name));
-  }
-  for (const req of catalog.requestsByName.values()) {
-    statements.push(buildRequestDdl(schemaName, naming, req.name));
-  }
-  for (const q of catalog.queuesByName.values()) {
-    statements.push(buildQueueDdl(schemaName, naming, q.name));
-  }
-  for (const topic of catalog.topicsByName.values()) {
-    statements.push(buildTopicDdl(schemaName, naming, topic.name));
-  }
-  for (const sched of catalog.schedulesByName.values()) {
-    statements.push(buildScheduleDdl(schemaName, naming, sched.name));
-  }
-
-  await exec.execMulti(statements.join("\n"));
+  await exec.execMulti(ddl);
 
   const timescaleDbEnabled = await detectTimescaleDb(exec);
   if (timescaleDbEnabled) {
-    for (const wf of catalog.workflowsByName.values()) {
-      const t = naming.workflowTableNames(wf.name);
-      for (const tbl of [
-        t.archive,
-        t.eventsArchive,
-        t.childrenArchive,
-        t.linksArchive,
-        t.compArchive,
-        t.haltsArchive,
-      ]) {
-        await attachTimescalePolicyIfApplicable(
-          exec,
-          schemaName,
-          tbl,
-          "finished_at",
-          wf.retention,
-        );
-      }
+    for (const tbl of [
+      NATALIA_TABLES.workflows_archive,
+      NATALIA_TABLES.workflow_events_archive,
+      NATALIA_TABLES.workflow_halts_archive,
+    ]) {
+      await attachTimescalePolicyIfApplicable(
+        exec,
+        schemaName,
+        tbl,
+        "finished_at",
+        retention.workflows,
+      );
     }
-    for (const req of catalog.requestsByName.values()) {
-      const t = naming.requestTableNames(req.name);
-      for (const tbl of [
-        t.archive,
-        t.attemptsArchive,
-        t.compArchive,
-        t.compAttemptsArchive,
-      ]) {
-        await attachTimescalePolicyIfApplicable(
-          exec,
-          schemaName,
-          tbl,
-          "finished_at",
-          req.retention,
-        );
-      }
+    for (const tbl of [
+      NATALIA_TABLES.requests_archive,
+      NATALIA_TABLES.request_attempts_archive,
+    ]) {
+      await attachTimescalePolicyIfApplicable(
+        exec,
+        schemaName,
+        tbl,
+        "finished_at",
+        retention.requests,
+      );
     }
-    for (const q of catalog.queuesByName.values()) {
-      const t = naming.queueTableNames(q.name);
-      for (const tbl of [t.archive, t.attemptsArchive]) {
-        await attachTimescalePolicyIfApplicable(
-          exec,
-          schemaName,
-          tbl,
-          "finished_at",
-          q.retention,
-        );
-      }
+    for (const tbl of [
+      NATALIA_TABLES.queue_messages_archive,
+      NATALIA_TABLES.queue_attempts_archive,
+    ]) {
+      await attachTimescalePolicyIfApplicable(
+        exec,
+        schemaName,
+        tbl,
+        "finished_at",
+        retention.queues,
+      );
     }
     // Topic records get no chunk-drop policy: dropping chunks would not
     // advance the purge watermark, so the batched sweep removes them instead.
-    for (const topic of catalog.topicsByName.values()) {
-      const t = naming.topicTableNames(topic.name);
-      await attachTimescalePolicyIfApplicable(
-        exec,
-        schemaName,
-        t.records,
-        "created_at",
-        null,
-      );
-    }
-    for (const sched of catalog.schedulesByName.values()) {
-      const t = naming.scheduleTableNames(sched.name);
-      await attachTimescalePolicyIfApplicable(
-        exec,
-        schemaName,
-        t.archive,
-        "finished_at",
-        sched.retention,
-      );
-    }
+    await attachTimescalePolicyIfApplicable(
+      exec,
+      schemaName,
+      NATALIA_TABLES.topic_records,
+      "created_at",
+      null,
+    );
+    await attachTimescalePolicyIfApplicable(
+      exec,
+      schemaName,
+      NATALIA_TABLES.schedules_archive,
+      "finished_at",
+      retention.schedules,
+    );
   }
 
   return { timescaleDbEnabled };

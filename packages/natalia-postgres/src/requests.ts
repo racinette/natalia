@@ -17,7 +17,6 @@ import {
   jsonb,
   notify,
   now,
-  queryBuilder,
   run,
   secondsFromNow,
   timestampOrNull,
@@ -43,12 +42,7 @@ import {
   REQUEST_STATE_COLUMNS,
   settledRequestStatus,
 } from "./request-settlement";
-import {
-  requestDb,
-  type RequestTables,
-  type WorkflowInboxTable,
-  type WorkflowLiveTable,
-} from "./schema";
+import { nataliaDb } from "./schema";
 import { freeOfWorkers } from "./workers";
 
 export { isNull, REQUEST_ATTEMPT_COLUMNS, type SubqueryRow } from "./request-queries";
@@ -81,11 +75,6 @@ type RequestMethods<TRaw> = Pick<
   | "subscribeRequestAbort"
 >;
 
-interface CompleteAttemptTables extends RequestTables {
-  wf_live: WorkflowLiveTable;
-  wf_inbox: WorkflowInboxTable;
-}
-
 const REQUEST_STATE_SELECT = [
   "id",
   "status",
@@ -109,25 +98,28 @@ export function requestMethods<TRaw>(
      * return its current state. A new request is announced to workers.
      */
     async upsertRequest(input) {
-      const db = requestDb(ctx, input.requestName);
+      const db = nataliaDb(ctx);
       const ntrChannel = ctx.channels.request("ntr", input.requestName);
 
       const attempt = db
         .with("arch_before", (qb) =>
           qb
-            .selectFrom("archive")
+            .selectFrom("requests_archive")
             .select(REQUEST_STATE_COLUMNS)
             .where("id", "=", input.requestId)
+            .where("kind", "=", "request")
             .orderBy("finished_at", "desc")
             .limit(1),
         )
         .with("inserted", (qb) =>
           qb
-            .insertInto("live")
+            .insertInto("requests_live")
             .columns([
               "created_at",
               "eligible_at",
               "id",
+              "kind",
+              "definition_name",
               "workflow_id",
               "workflow_definition",
               "status",
@@ -141,6 +133,10 @@ export function requestMethods<TRaw>(
                   now.as("created_at"),
                   now.as("eligible_at"),
                   eb.cast<string>(eb.val(input.requestId), "text").as("id"),
+                  eb.cast<string>(eb.val("request"), "text").as("kind"),
+                  eb
+                    .cast<string>(eb.val(input.requestName), "text")
+                    .as("definition_name"),
                   eb
                     .cast<string | null>(eb.val(input.workflowId), "text")
                     .as("workflow_id"),
@@ -168,9 +164,10 @@ export function requestMethods<TRaw>(
         )
         .with("live_existing", (qb) =>
           qb
-            .selectFrom("live")
+            .selectFrom("requests_live")
             .select(REQUEST_STATE_COLUMNS)
             .where("id", "=", input.requestId)
+            .where("kind", "=", "request")
             .where((eb) =>
               eb.not(
                 eb.exists(
@@ -204,25 +201,23 @@ export function requestMethods<TRaw>(
         if (row) {
           if (!row.created) return mapRequestStateSnapshot(row);
 
-          // A separate statement gets a fresh READ COMMITTED snapshot: if the
-          // insert waited for a transaction settling the same request and then
-          // succeeded, the archived row is visible now; revert the duplicate
-          // insert, otherwise announce the new request to workers.
           const check = await run(
             tx,
             db
               .with("settled", (qb) =>
                 qb
-                  .selectFrom("archive")
+                  .selectFrom("requests_archive")
                   .select(REQUEST_STATE_COLUMNS)
                   .where("id", "=", input.requestId)
+                  .where("kind", "=", "request")
                   .orderBy("finished_at", "desc")
                   .limit(1),
               )
               .with("reverted", (qb) =>
                 qb
-                  .deleteFrom("live")
+                  .deleteFrom("requests_live")
                   .where("id", "=", input.requestId)
+                  .where("kind", "=", "request")
                   .where((eb) =>
                     eb.exists(
                       eb.selectFrom("settled").select(eb.lit(1).as("one")),
@@ -260,23 +255,23 @@ export function requestMethods<TRaw>(
           return mapRequestStateSnapshot(row);
         }
 
-        // Another session inserted or settled the row while ON CONFLICT waited,
-        // invisible in the first statement's snapshot.
         const fallback = await run(
           tx,
           db
             .with("live_row", (qb) =>
               qb
-                .selectFrom("live")
+                .selectFrom("requests_live")
                 .select(REQUEST_STATE_COLUMNS)
                 .where("id", "=", input.requestId)
+                .where("kind", "=", "request")
                 .limit(1),
             )
             .with("arch_row", (qb) =>
               qb
-                .selectFrom("archive")
+                .selectFrom("requests_archive")
                 .select(REQUEST_STATE_COLUMNS)
                 .where("id", "=", input.requestId)
+                .where("kind", "=", "request")
                 .where((eb) =>
                   eb.not(
                     eb.exists(
@@ -300,22 +295,26 @@ export function requestMethods<TRaw>(
     },
 
     async fetchRequestState(requestName, requestId) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.transport,
         db
           .with("live_row", (qb) =>
             qb
-              .selectFrom("live")
+              .selectFrom("requests_live")
               .select(REQUEST_STATE_COLUMNS)
               .where("id", "=", requestId)
+              .where("kind", "=", "request")
+              .where("definition_name", "=", requestName)
               .limit(1),
           )
           .with("arch_row", (qb) =>
             qb
-              .selectFrom("archive")
+              .selectFrom("requests_archive")
               .select(REQUEST_STATE_COLUMNS)
               .where("id", "=", requestId)
+              .where("kind", "=", "request")
+              .where("definition_name", "=", requestName)
               .where((eb) =>
                 eb.not(
                   eb.exists(
@@ -341,13 +340,15 @@ export function requestMethods<TRaw>(
      */
     async claimEligibleRequests(requestName, workerId, limit, limits) {
       if (limit <= 0) return [];
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
 
       const claim = db
         .with("candidates", (qb) =>
           qb
-            .selectFrom("live")
+            .selectFrom("requests_live")
             .select("id")
+            .where("kind", "=", "request")
+            .where("definition_name", "=", requestName)
             .where((eb) =>
               eb.or([
                 eb.and([
@@ -370,7 +371,7 @@ export function requestMethods<TRaw>(
             .forUpdate()
             .skipLocked(),
         )
-        .updateTable("live as r")
+        .updateTable("requests_live as r")
         .from("candidates")
         .set((eb) => ({
           status: "claimed",
@@ -396,8 +397,6 @@ export function requestMethods<TRaw>(
         const claimed = await run(tx, claim);
         if (claimed.rows.length === 0) return [];
 
-        // An attempt still running on a claimed row was abandoned: its worker
-        // was lost. Rows on their first attempt have no prior attempt to mark.
         const retriedIds = claimed.rows
           .filter((row) => Number(row.attempt_count) > 1)
           .map((row) => row.id);
@@ -405,20 +404,18 @@ export function requestMethods<TRaw>(
           await run(
             tx,
             db
-              .updateTable("attempts_live")
+              .updateTable("request_attempts_live")
               .set(
                 attemptEndingColumns({
                   status: "interrupted",
                   interruption: "worker_lost",
                 }),
               )
-              .where("request_id", "in", retriedIds)
+              .where("target_id", "in", retriedIds)
               .where("status", "=", "running"),
           );
         }
 
-        // A request whose earlier attempts used up the limits goes to manual
-        // without another attempt.
         const exhausted = claimed.rows.filter((row) =>
           limitsReached(
             limits,
@@ -431,7 +428,7 @@ export function requestMethods<TRaw>(
           await run(
             tx,
             db
-              .updateTable("live")
+              .updateTable("requests_live")
               .set((eb) => ({
                 status: "manual",
                 attempt_count: eb("attempt_count", "-", 1),
@@ -447,9 +444,11 @@ export function requestMethods<TRaw>(
 
         await run(
           tx,
-          db.insertInto("attempts_live").values(
+          db.insertInto("request_attempts_live").values(
             started.map((row) => ({
+              target_id: row.id,
               request_id: row.id,
+              kind: "request" as const,
               attempt_number: Number(row.attempt_count),
               manual: false,
               started_at: now,
@@ -486,20 +485,17 @@ export function requestMethods<TRaw>(
       response,
       responseDefined,
     ) {
-      const db = requestDb(ctx, requestName);
-      const reqTables = ctx.naming.requestTableNames(requestName);
+      const db = nataliaDb(ctx);
       const ntrsChannel = ctx.channels.request("ntrs", requestName);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        // Acquire the row lock first so the CTE below takes a fresh READ
-        // COMMITTED snapshot guaranteed to observe any signal an outsider
-        // queued under the same lock.
         const locked = await run(
           tx,
           db
-            .selectFrom("live")
+            .selectFrom("requests_live")
             .select(["id", "workflow_id", "workflow_definition"])
             .where("id", "=", requestId)
+            .where("kind", "=", "request")
             .where("status", "=", "claimed")
             .where("attempt_count", "=", attemptNumber)
             .forUpdate(),
@@ -509,26 +505,12 @@ export function requestMethods<TRaw>(
 
         const wfDef = held.workflow_definition;
         const wfId = held.workflow_id;
-        const wfTables = wfDef ? ctx.naming.workflowTableNames(wfDef) : null;
-        const cdb = queryBuilder<CompleteAttemptTables>(ctx.schemaName, {
-          live: reqTables.live,
-          archive: reqTables.archive,
-          attempts_live: reqTables.attemptsLive,
-          attempts_archive: reqTables.attemptsArchive,
-          comp_live: reqTables.compLive,
-          comp_archive: reqTables.compArchive,
-          comp_attempts_live: reqTables.compAttemptsLive,
-          comp_attempts_archive: reqTables.compAttemptsArchive,
-          inbox: reqTables.inbox,
-          wf_live: wfTables?.live ?? "",
-          wf_inbox: wfTables?.inbox ?? "",
-        });
-
         const finishedAt = now;
-        const base = cdb
+
+        const base = db
           .with("taken_inbox", (qb) =>
             qb
-              .deleteFrom("inbox")
+              .deleteFrom("request_inbox")
               .where("target", "=", "request")
               .where("target_id", "=", requestId)
               .returning(["seq", "payload"]),
@@ -544,8 +526,9 @@ export function requestMethods<TRaw>(
           )
           .with("deleted_req", (qb) =>
             qb
-              .deleteFrom("live")
+              .deleteFrom("requests_live")
               .where("id", "=", requestId)
+              .where("kind", "=", "request")
               .where("status", "=", "claimed")
               .where("attempt_count", "=", attemptNumber)
               .where((eb) =>
@@ -559,7 +542,7 @@ export function requestMethods<TRaw>(
           )
           .with("archived_req", (qb) =>
             qb
-              .insertInto("archive")
+              .insertInto("requests_archive")
               .columns([...REQUEST_ARCHIVE_COLUMNS])
               .expression((eb) =>
                 eb
@@ -567,12 +550,16 @@ export function requestMethods<TRaw>(
                   .select([
                     finishedAt.as("finished_at"),
                     "id",
+                    "kind",
+                    "definition_name",
+                    "request_id",
                     "workflow_id",
                     "workflow_definition",
                     text("resolved").as("status"),
                     "priority",
                     "attempt_count",
                     "payload",
+                    "forward_info",
                     jsonb(response).as("response"),
                     boolean(responseDefined).as("response_defined"),
                     text(null).as("cancelled_reason"),
@@ -589,20 +576,22 @@ export function requestMethods<TRaw>(
           )
           .with("moved_attempts", (qb) =>
             qb
-              .deleteFrom("attempts_live")
-              .where("request_id", "in", (eb) =>
+              .deleteFrom("request_attempts_live")
+              .where("target_id", "in", (eb) =>
                 eb.selectFrom("archived_req").select("id"),
               )
               .returningAll(),
           )
           .with("archived_attempts", (qb) =>
             qb
-              .insertInto("attempts_archive")
+              .insertInto("request_attempts_archive")
               .columns(["finished_at", ...REQUEST_ATTEMPT_ROW])
               .expression((eb) =>
                 eb.selectFrom("moved_attempts").select([
                   finishedAt.as("finished_at"),
+                  "target_id",
                   "request_id",
+                  "kind",
                   "manual",
                   "attempt_number",
                   sql<string>`case when status = 'running' then 'succeeded' else status end`.as(
@@ -633,20 +622,22 @@ export function requestMethods<TRaw>(
                 base
                   .with("woken_wf", (qb) =>
                     qb
-                      .insertInto("wf_inbox")
+                      .insertInto("workflow_inbox")
                       .columns(["workflow_id", "kind"])
                       .expression(
                         qb
-                          .selectFrom("wf_live")
+                          .selectFrom("workflows_live")
                           .select((eb) => ["id", eb.val("wake").as("kind")])
                           .where("id", "=", wfId)
+                          .where("kind", "=", "workflow")
                           .where((eb) =>
                             eb.exists(
                               eb
                                 .selectFrom("archived_req")
                                 .select(eb.lit(1).as("one")),
                             ),
-                          ),
+                          )
+                          .forKeyShare(),
                       ),
                   )
                   .selectFrom("inbox_list as i")
@@ -692,7 +683,7 @@ export function requestMethods<TRaw>(
      * `false` if the request is no longer claimed on that attempt.
      */
     async endRequestAttempt(input) {
-      const db = requestDb(ctx, input.requestName);
+      const db = nataliaDb(ctx);
       const manual = input.escalation !== null;
       const delaySecs =
         !manual && input.retryAfterSeconds !== null && input.retryAfterSeconds > 0
@@ -700,7 +691,7 @@ export function requestMethods<TRaw>(
           : null;
 
       const release = db
-        .updateTable("live")
+        .updateTable("requests_live")
         .set((eb) => ({
           status: manual ? "manual" : "pending",
           lease_owner: null,
@@ -711,14 +702,15 @@ export function requestMethods<TRaw>(
           }),
         }))
         .where("id", "=", input.requestId)
+        .where("kind", "=", "request")
         .where("status", "=", "claimed")
         .where("attempt_count", "=", input.attemptNumber)
         .returning("id");
 
       const endAttempt = db
-        .updateTable("attempts_live")
+        .updateTable("request_attempts_live")
         .set({ ...attemptEndingColumns(input.ending), manual })
-        .where("request_id", "=", input.requestId)
+        .where("target_id", "=", input.requestId)
         .where("attempt_number", "=", input.attemptNumber)
         .where("status", "=", "running");
 
@@ -745,7 +737,6 @@ export function requestMethods<TRaw>(
         const released = await run(tx, release);
         if (released.rowCount === 0) return false;
         await run(tx, endAttempt);
-        // Eligible at once: tell the workers rather than leave it to a poll.
         if (!manual && delaySecs === null) {
           await notify(
             tx,
@@ -758,7 +749,7 @@ export function requestMethods<TRaw>(
     },
 
     async applyRequestInbox(requestName, requestId, attemptNumber) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       return ctx.transport.transaction(async (_raw, tx) => {
         if (!(await lockHeldRequest(tx, db, requestId, attemptNumber))) return false;
         const left = await takeSignals<RequestSignal>(tx, db, "request", requestId);
@@ -774,7 +765,7 @@ export function requestMethods<TRaw>(
      * already settled.
      */
     async cancelRequest(requestName, requestId, reason) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const taken = await actOnRequest(ctx, tx, requestName, requestId, {
@@ -786,7 +777,7 @@ export function requestMethods<TRaw>(
           return { status: "cancelled", attemptCount: taken.attemptCount };
         }
 
-        const arch = await run(tx, archivedRequestState(db, requestId));
+        const arch = await run(tx, archivedRequestState(db, requestName, requestId));
         const settled = arch.rows[0];
         if (!settled) return { status: "not_found" };
         if (settled.status === "resolved") {
@@ -814,7 +805,7 @@ export function requestMethods<TRaw>(
      * one is left the resolve.
      */
     async resolveRequest(raw, requestName, requestId, response, responseDefined) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       return ctx.atomic(raw, async (exec) => {
         const taken = await actOnRequest(ctx, exec, requestName, requestId, {
           kind: "resolve",
@@ -823,7 +814,7 @@ export function requestMethods<TRaw>(
         });
         if (taken.status === "signalled") return { status: "signalled" };
         if (taken.status === "applied") return { status: "resolved" };
-        return settledRequestStatus(exec, db, requestId);
+        return settledRequestStatus(exec, db, requestName, requestId);
       });
     },
 
@@ -833,7 +824,7 @@ export function requestMethods<TRaw>(
      * the escalation. An already-manual request keeps its first escalation.
      */
     async escalateRequestToManual(raw, requestName, requestId, escalation) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       return ctx.atomic(raw, async (exec) => {
         const taken = await actOnRequest(ctx, exec, requestName, requestId, {
           kind: "escalate",
@@ -841,7 +832,7 @@ export function requestMethods<TRaw>(
         });
         if (taken.status === "signalled") return { status: "signalled" };
         if (taken.status === "applied") return { status: "manual" };
-        return settledRequestStatus(exec, db, requestId);
+        return settledRequestStatus(exec, db, requestName, requestId);
       });
     },
 

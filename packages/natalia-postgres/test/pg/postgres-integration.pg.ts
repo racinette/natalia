@@ -15,17 +15,11 @@ import {
 } from "natalia";
 import { getStorageBackend } from "natalia/driver";
 import {
-  TableNaming,
+  NATALIA_TABLES,
   UnstorableValueError,
   createPostgresDriver,
 } from "../../src";
 import { workerLockNamespace } from "../../src/workers";
-
-const naming = new TableNaming();
-const queueTableNames = (name: string) => naming.queueTableNames(name);
-const scheduleTableNames = (name: string) => naming.scheduleTableNames(name);
-const topicTableNames = (name: string) => naming.topicTableNames(name);
-const workflowTableNames = (name: string) => naming.workflowTableNames(name);
 
 const CONNECTION_STRING =
   process.env.NATALIA_TEST_PG_URL ??
@@ -73,15 +67,12 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       name: "pg-jobs",
       message: z.object({ idx: z.number() }),
       defaultTtl: 60,
-      retention: 3600,
-      deadLetterRetention: 3600,
     });
 
     const calcRequest = defineRequest({
       name: "pg-calc",
       payload: z.object({ n: z.number() }),
       response: z.object({ doubled: z.number() }),
-      retention: 3600,
     });
 
     const workerWf = defineWorkflow({
@@ -97,7 +88,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       steps: { countStep },
       queues: { jobs: jobsQueue },
       requests: { calc: calcRequest },
-      retention: 3600,
       async execute(ctx) {
         await ctx.steps.countStep({ key: ctx.args.key });
         ctx.queues.jobs.enqueue({ idx: ctx.args.n });
@@ -367,7 +357,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     const auditTopic = defineTopic({
       name: "pgAudit",
       record: z.object({ label: z.string() }),
-      retention: 3600,
     });
 
     const pubWf = defineWorkflow({
@@ -445,14 +434,12 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       assert.deepEqual(seenA, ["warmup"]);
       assert.equal(seenB.length, 0);
 
-      const tTables = topicTableNames("pgAudit");
-
       // Open an uncommitted write transaction T_old holding back `pg_snapshot_xmin`!
       const olderClient = await adminPool.connect();
       try {
         await olderClient.query("BEGIN");
         await olderClient.query(
-          `INSERT INTO "${schemaName}"."${tTables.records}" (record) VALUES ($1::jsonb)`,
+          `INSERT INTO "${schemaName}"."${NATALIA_TABLES.topic_records}" (topic_name, record) VALUES ('pgAudit', $1::jsonb)`,
           [JSON.stringify({ label: "T_old_slow" })],
         );
 
@@ -512,13 +499,10 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       name: "ts-q",
       message: z.object({ v: z.number() }),
       defaultTtl: 60,
-      retention: 86400,
-      deadLetterRetention: 86400,
     });
     const topic = defineTopic({
       name: "ts-topic",
       record: z.object({ v: z.number() }),
-      retention: 86400,
     });
     const wf = defineWorkflow({
       name: "ts-wf",
@@ -532,7 +516,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       },
       queues: { q },
       topics: { topic },
-      retention: 86400,
       async execute() {
         return { ok: true };
       },
@@ -548,14 +531,24 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         deriveIdempotencyKey: (id) => `ts-sched:${id.id}`,
       },
       expression: "0 0 * * *",
-      retention: 86400,
       start: ({ params }) => ({
         args: { id: params.id },
         metadata: undefined,
       }),
     });
 
-    const driver = createPostgresDriver({ connection: CONNECTION_STRING, schemaName });
+    const driver = createPostgresDriver({
+      connection: CONNECTION_STRING,
+      schemaName,
+      retention: {
+        workflows: 86400,
+        requests: 86400,
+        queues: 86400,
+        deadLetters: 86400,
+        topics: 86400,
+        schedules: 86400,
+      },
+    });
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
@@ -578,11 +571,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         );
       }
 
-      const wfTables = workflowTableNames("ts-wf");
-      const qTables = queueTableNames("ts-q");
-      const topicTables = topicTableNames("ts-topic");
-      const schedTables = scheduleTableNames("ts-sched");
-
       if (hasTimescale) {
         const hypertables = await pool.query<{ hypertable_name: string }>(
           `SELECT hypertable_name
@@ -591,11 +579,11 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
           [schemaName],
         );
         const names = new Set(hypertables.rows.map((r) => r.hypertable_name));
-        assert.ok(names.has(wfTables.archive));
-        assert.ok(names.has(wfTables.eventsArchive));
-        assert.ok(names.has(qTables.archive));
-        assert.ok(names.has(topicTables.records));
-        assert.ok(names.has(schedTables.archive));
+        assert.ok(names.has(NATALIA_TABLES.workflows_archive));
+        assert.ok(names.has(NATALIA_TABLES.workflow_events_archive));
+        assert.ok(names.has(NATALIA_TABLES.queue_messages_archive));
+        assert.ok(names.has(NATALIA_TABLES.topic_records));
+        assert.ok(names.has(NATALIA_TABLES.schedules_archive));
 
         const jobs = await pool.query<{ hypertable_name: string }>(
           `SELECT hypertable_name
@@ -605,10 +593,10 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
           [schemaName],
         );
         const policyTables = new Set(jobs.rows.map((r) => r.hypertable_name));
-        assert.ok(policyTables.has(wfTables.archive));
-        assert.ok(policyTables.has(qTables.archive));
-        assert.ok(policyTables.has(schedTables.archive));
-        assert.equal(policyTables.has(topicTables.records), false);
+        assert.ok(policyTables.has(NATALIA_TABLES.workflows_archive));
+        assert.ok(policyTables.has(NATALIA_TABLES.queue_messages_archive));
+        assert.ok(policyTables.has(NATALIA_TABLES.schedules_archive));
+        assert.equal(policyTables.has(NATALIA_TABLES.topic_records), false);
       } else {
         // Vanilla PG fallback: complete a workflow, backdate finished_at, verify GC sweep deletes it!
         const res = await engine.workflows.wf.execute(
@@ -618,7 +606,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         assert.equal(res.ok, true);
 
         await pool.query(
-          `UPDATE "${schemaName}"."${wfTables.archive}"
+          `UPDATE "${schemaName}"."${NATALIA_TABLES.workflows_archive}"
            SET finished_at = NOW() - INTERVAL '2 days'`,
         );
         const deleted = await engine.runGarbageCollection();

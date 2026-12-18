@@ -1,4 +1,4 @@
-import { sql, type AliasedSelectQueryBuilder, type Kysely } from "kysely";
+import { sql, type AliasedSelectQueryBuilder } from "kysely";
 import type {
   RequestAttemptCancelReason,
   RequestCancellationReason,
@@ -34,7 +34,7 @@ import {
   type TableBranchSelection,
   type TableColumnMap,
 } from "./predicate-compiler";
-import { requestDb, type RequestTables } from "./schema";
+import { nataliaDb, type NataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 
 type FieldSelection = Readonly<Record<string, true | undefined>>;
@@ -116,36 +116,40 @@ export function text<T extends string | null>(value: T) {
 
 /** Live and archived requests of one definition as subquery `r`. */
 function requestRows(
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
   requestName: string,
   branch: TableBranchSelection,
 ) {
-  const columns = [
-    "id",
-    text(requestName).as("request_name"),
-    "workflow_id",
-    "workflow_definition",
-    "status",
-    "priority",
-    "payload",
-    isNull("payload").as("payload_is_null"),
-    "response",
-    isNull("response").as("response_is_null"),
-    "response_defined",
-    "cancelled_reason",
-    "created_at",
-    "claimed_at",
-    "resolved_at",
-    "manual_at",
-    "cancelled_at",
-    "deadline_at",
-    "escalation",
-  ] as const;
-  const live = db.selectFrom("live").select(columns);
-  const archive = db.selectFrom("archive").select(columns);
-  if (branch === "live_only") return live.as("r");
-  if (branch === "archive_only") return archive.as("r");
-  return live.unionAll(archive).as("r");
+  const from = (table: "requests_live" | "requests_archive") =>
+    db
+      .selectFrom(table)
+      .select([
+        "id",
+        "definition_name as request_name",
+        "workflow_id",
+        "workflow_definition",
+        "status",
+        "priority",
+        "payload",
+        isNull("payload").as("payload_is_null"),
+        "response",
+        isNull("response").as("response_is_null"),
+        "response_defined",
+        "cancelled_reason",
+        "created_at",
+        "claimed_at",
+        "resolved_at",
+        "manual_at",
+        "cancelled_at",
+        "deadline_at",
+        "escalation",
+      ])
+      .where("kind", "=", "request")
+      .where("definition_name", "=", requestName);
+
+  if (branch === "live_only") return from("requests_live").as("r");
+  if (branch === "archive_only") return from("requests_archive").as("r");
+  return from("requests_live").unionAll(from("requests_archive")).as("r");
 }
 
 function mapRequestRow(
@@ -186,10 +190,7 @@ interface RequestAttemptOwner {
  * Live and archived attempts as subquery `r`: those of a request, or those of
  * a request compensation given by its id or by the request it compensates.
  */
-function requestAttemptRows(
-  db: Kysely<RequestTables>,
-  owner: RequestAttemptOwner,
-) {
+function requestAttemptRows(db: NataliaDb, owner: RequestAttemptOwner) {
   const columns = [
     "request_id",
     "manual",
@@ -201,31 +202,35 @@ function requestAttemptRows(
   if (owner.requestId !== undefined) {
     const requestId = owner.requestId;
     return db
-      .selectFrom("attempts_live")
+      .selectFrom("request_attempts_live")
       .select(columns)
-      .where("request_id", "=", requestId)
+      .where("target_id", "=", requestId)
+      .where("kind", "=", "request")
       .unionAll(
         db
-          .selectFrom("attempts_archive")
+          .selectFrom("request_attempts_archive")
           .select(columns)
-          .where("request_id", "=", requestId),
+          .where("target_id", "=", requestId)
+          .where("kind", "=", "request"),
       )
       .as("r");
   }
 
   const [ownerColumn, ownerId] =
     owner.compId !== undefined
-      ? (["comp_id", owner.compId] as const)
+      ? (["target_id", owner.compId] as const)
       : (["request_id", owner.compByRequestId ?? ""] as const);
   return db
-    .selectFrom("comp_attempts_live")
+    .selectFrom("request_attempts_live")
     .select(columns)
     .where(ownerColumn, "=", ownerId)
+    .where("kind", "=", "compensation")
     .unionAll(
       db
-        .selectFrom("comp_attempts_archive")
+        .selectFrom("request_attempts_archive")
         .select(columns)
-        .where(ownerColumn, "=", ownerId),
+        .where(ownerColumn, "=", ownerId)
+        .where("kind", "=", "compensation"),
     )
     .as("r");
 }
@@ -234,7 +239,6 @@ function mapRequestAttemptRow(
   row: SubqueryRow<ReturnType<typeof requestAttemptRows>>,
   fields?: FieldSelection,
 ): Partial<RequestHandlerAttempt> {
-  // The shape of `error.details` depends on the request's declared errors.
   const full = {
     ...attemptRowBase(row),
     manual: Boolean(row.manual),
@@ -259,7 +263,7 @@ export function requestQueryMethods<TRaw>(
 ): RequestQueryMethods<TRaw> {
   return {
     async fetchRequestRow(raw, requestName, requestId, fields) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
@@ -272,7 +276,7 @@ export function requestQueryMethods<TRaw>(
     },
 
     async findRequests(raw, requestName, query) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       const branch = selectLiveArchiveBranch(
         query.where,
         REQ_LIVE_STATUSES,
@@ -301,7 +305,7 @@ export function requestQueryMethods<TRaw>(
     },
 
     async countRequests(raw, requestName, where) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       const branch = selectLiveArchiveBranch(
         where,
         REQ_LIVE_STATUSES,
@@ -319,12 +323,12 @@ export function requestQueryMethods<TRaw>(
 
     async fetchRequestAttemptRow(
       raw,
-      requestName,
+      _requestName,
       owner,
       attemptNumber,
       fields,
     ) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
@@ -336,8 +340,8 @@ export function requestQueryMethods<TRaw>(
       return res.rows[0] ? mapRequestAttemptRow(res.rows[0], fields) : undefined;
     },
 
-    async findRequestAttempts(raw, requestName, owner, query) {
-      const db = requestDb(ctx, requestName);
+    async findRequestAttempts(raw, _requestName, owner, query) {
+      const db = nataliaDb(ctx);
       const sort = compileSort(query.sort, REQUEST_ATTEMPT_COLUMNS);
 
       let rows = db
@@ -357,8 +361,8 @@ export function requestQueryMethods<TRaw>(
       }));
     },
 
-    async countRequestAttempts(raw, requestName, owner, where) {
-      const db = requestDb(ctx, requestName);
+    async countRequestAttempts(raw, _requestName, owner, where) {
+      const db = nataliaDb(ctx);
       const res = await run(
         ctx.readFor(raw),
         db
@@ -427,34 +431,38 @@ const REQ_COMP_ARCHIVE_STATUSES = new Set(["completed", "skipped"]);
 
 /** Live and archived request compensations of one definition as subquery `r`. */
 function requestCompRows(
-  db: Kysely<RequestTables>,
+  db: NataliaDb,
   requestName: string,
   branch: TableBranchSelection,
 ) {
-  const columns = [
-    "id",
-    "request_id",
-    sql<string>`${requestName}::text`.as("request_name"),
-    "workflow_id",
-    "workflow_definition",
-    "status",
-    "payload",
-    isNull("payload").as("payload_is_null"),
-    "result",
-    isNull("result").as("result_is_null"),
-    "result_defined",
-    "created_at",
-    "started_at",
-    "completed_at",
-    "manual_at",
-    "skipped_at",
-    "escalation",
-  ] as const;
-  const live = db.selectFrom("comp_live").select(columns);
-  const archive = db.selectFrom("comp_archive").select(columns);
-  if (branch === "live_only") return live.as("r");
-  if (branch === "archive_only") return archive.as("r");
-  return live.unionAll(archive).as("r");
+  const from = (table: "requests_live" | "requests_archive") =>
+    db
+      .selectFrom(table)
+      .select([
+        "id",
+        "request_id",
+        "definition_name as request_name",
+        "workflow_id",
+        "workflow_definition",
+        "status",
+        "payload",
+        isNull("payload").as("payload_is_null"),
+        "response as result",
+        isNull("response").as("result_is_null"),
+        "response_defined as result_defined",
+        "created_at",
+        "claimed_at as started_at",
+        "resolved_at as completed_at",
+        "manual_at",
+        "cancelled_at as skipped_at",
+        "escalation",
+      ])
+      .where("kind", "=", "compensation")
+      .where("definition_name", "=", requestName);
+
+  if (branch === "live_only") return from("requests_live").as("r");
+  if (branch === "archive_only") return from("requests_archive").as("r");
+  return from("requests_live").unionAll(from("requests_archive")).as("r");
 }
 
 function mapRequestCompRow(
@@ -495,7 +503,7 @@ export function requestCompensationQueryMethods<TRaw>(
 ): RequestCompensationQueryMethods<TRaw> {
   return {
     async fetchRequestCompensationRow(raw, requestName, lookup, fields) {
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       const [column, value] = lookup.compId
         ? (["r.id", lookup.compId] as const)
         : (["r.request_id", lookup.requestId ?? ""] as const);
@@ -513,7 +521,7 @@ export function requestCompensationQueryMethods<TRaw>(
 
     async findRequestCompensations(raw, requestName, query, parentFilter) {
       const exec = ctx.readFor(raw);
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       const branch = selectLiveArchiveBranch(
         query.where,
         REQ_COMP_LIVE_STATUSES,
@@ -550,7 +558,7 @@ export function requestCompensationQueryMethods<TRaw>(
 
     async countRequestCompensations(raw, requestName, where, parentFilter) {
       const exec = ctx.readFor(raw);
-      const db = requestDb(ctx, requestName);
+      const db = nataliaDb(ctx);
       const branch = selectLiveArchiveBranch(
         where,
         REQ_COMP_LIVE_STATUSES,

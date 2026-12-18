@@ -8,11 +8,8 @@ import {
   defineStep,
   defineWorkflow,
 } from "natalia";
-import { TableNaming } from "../src";
+import { NATALIA_TABLES } from "../src";
 import { createPgliteDriver } from "../src/pglite";
-
-const naming = new TableNaming();
-const scheduleTableNames = (name: string) => naming.scheduleTableNames(name);
 
 async function waitForCondition(
   predicate: () => Promise<boolean> | boolean,
@@ -200,7 +197,6 @@ describe("Slice 5: Schedules and ctx.ticks", () => {
       assert.ok(initialRow!.nextTickAt!.getTime() > Date.now() - 1000);
 
       // Backdate `next_tick_at` to the most recent past 06:00 UTC slot so exactly ONE tick is due!
-      const schedTables = scheduleTableNames("account-billing");
       const nowUtc = new Date();
       const candidateSlot = new Date(
         Date.UTC(
@@ -221,9 +217,9 @@ describe("Slice 5: Schedules and ctx.ticks", () => {
         candidateSlot.getTime() + 86_400_000,
       ).toISOString();
       await db.query(
-        `UPDATE "s5_schedules"."${schedTables.live}"
+        `UPDATE "s5_schedules"."${NATALIA_TABLES.schedules_live}"
          SET next_tick_at = $1::timestamptz
-         WHERE idempotency_key = $2`,
+         WHERE definition_name = 'account-billing' AND idempotency_key = $2`,
         [nominalSlot, "acct-billing:acct-42"],
       );
 
@@ -259,9 +255,9 @@ describe("Slice 5: Schedules and ctx.ticks", () => {
         candidateSlot.getTime() - 86_400_000,
       ).toISOString();
       await db.query(
-        `UPDATE "s5_schedules"."${schedTables.live}"
+        `UPDATE "s5_schedules"."${NATALIA_TABLES.schedules_live}"
          SET next_tick_at = $1::timestamptz
-         WHERE idempotency_key = $2`,
+         WHERE definition_name = 'account-billing' AND idempotency_key = $2`,
         [pausedSlot, "acct-billing:acct-42"],
       );
       await new Promise((r) => setTimeout(r, 120));

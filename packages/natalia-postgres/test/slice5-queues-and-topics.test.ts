@@ -14,11 +14,7 @@ import {
   getNextCronTick,
   parseCronExpression,
 } from "natalia/driver";
-import { TableNaming } from "../src";
-
-const naming = new TableNaming();
-const queueTableNames = (name: string) => naming.queueTableNames(name);
-const topicTableNames = (name: string) => naming.topicTableNames(name);
+import { NATALIA_TABLES } from "../src";
 
 async function waitForCondition(
   predicate: () => Promise<boolean> | boolean,
@@ -125,6 +121,7 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
     const driver = createPgliteDriver({
       db,
       schemaName: "s5_queues",
+      retention: { queues: 3600, deadLetters: 3600 },
       reconcileIntervalMs: 100,
     });
 
@@ -139,8 +136,6 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
         ProviderRejected: z.object({ code: z.string() }),
       },
       defaultTtl: 60,
-      retention: 3600,
-      deadLetterRetention: 3600,
     });
 
     const enqueueWf = defineWorkflow({
@@ -366,10 +361,9 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
       assert.equal(await engine.queues.notifications.deadLetters.count(), 0);
 
       // Verify `invalid_payload` dead-letter reason when malformed payload exists in DB
-      const qTables = queueTableNames("notifications");
       await db.query(
-        `INSERT INTO "s5_queues"."${qTables.live}" (id, payload, priority)
-         VALUES ($1, $2::jsonb, 0)`,
+        `INSERT INTO "s5_queues"."${NATALIA_TABLES.queue_messages_live}" (id, queue_name, payload, priority)
+         VALUES ($1, 'notifications', $2::jsonb, 0)`,
         ["corrupt-msg-1", JSON.stringify({ id: 999, template: "bad_enum" })],
       );
 
@@ -391,7 +385,11 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
 
   it("3. Topics: xid8 watermarks, SQL filter, single & batch consumers, retry/skip/halt, operator skip/delete, active-standby lock & onOffsetExpired", async () => {
     const db = new PGlite();
-    const driver = createPgliteDriver({ db, schemaName: "s5_topics" });
+    const driver = createPgliteDriver({
+      db,
+      schemaName: "s5_topics",
+      retention: { topics: 1 },
+    });
 
     const orderEvents = defineTopic({
       name: "orderEvents",
@@ -406,7 +404,6 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
         tenantId: z.string(),
         region: z.enum(["eu", "us"]),
       }),
-      retention: 1,
     });
 
     const publishWf = defineWorkflow({
@@ -672,10 +669,10 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
         { metadata: undefined },
       );
 
-      const tTables = topicTableNames("orderEvents");
       await db.query(
-        `UPDATE "s5_topics"."${tTables.records}"
-         SET created_at = NOW() - INTERVAL '10 seconds'`,
+        `UPDATE "s5_topics"."${NATALIA_TABLES.topic_records}"
+         SET created_at = NOW() - INTERVAL '10 seconds'
+         WHERE topic_name = 'orderEvents'`,
       );
       const swept = await engine.runGarbageCollection();
       assert.equal(swept, 9);

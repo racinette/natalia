@@ -17,6 +17,7 @@ describe("Driver conformance", () => {
         db,
         schemaName: `conformance_${++schemaCount}`,
         clock: options?.clock,
+        retention: options?.retention,
       }),
   });
 });

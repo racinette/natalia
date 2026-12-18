@@ -6,44 +6,48 @@ Postgres schema, `xid8` transaction-watermark ordering, queries, and client-side
 
 ## Overview
 
-Each `defineTopic({ name })` persists to its own append-only log table `topic_<name>` (a TimescaleDB hypertable partitioned on `created_at` when TimescaleDB is available, or a standard table with an indexed `(created_at)` sweeper). Each named consumer keeps a durable composite cursor `(last_xid, last_id)` in `topic_<name>_consumers`. Filters compile to SQL and run in Postgres — the client does not re-filter fetched rows.
+All topics persist to the shared append-only log table `topic_records`, scoped by `topic_name` (a TimescaleDB hypertable partitioned on `created_at` when TimescaleDB is available, or a standard table with an indexed `(created_at)` sweeper). Each named consumer keeps a durable composite cursor `(last_xid, last_id)` in `topic_consumers`. Filters compile to SQL and run in Postgres — the client does not re-filter fetched rows.
 
-On the client, one **fetcher** coroutine per connection owns `LISTEN`, watermark snapshotting, and batched fetches across eligible consumers. Each registered consumer runs as its own coroutine with an in-memory buffer and size/timer flush rules.
+On the client, each registered consumer subscribes through the driver's event hub and runs its own fetch/buffer loop with size and timer flush rules.
 
 ```
 publish (workflow commit) → lock-free INSERT (with pg_current_xact_id()) + NOTIFY
                                      ↓
-fetcher: NOTIFY / poll → xid < pg_snapshot_xmin watermark SELECT → dispatch rows
+consumer loop: NOTIFY / wake → xid < pg_snapshot_xmin watermark SELECT → buffer rows
                                      ↓
-consumer coroutines: buffer → handler on buffer.length >= maxRecords OR intervalSeconds timer
+handler invoked on buffer.length >= maxRecords OR intervalSeconds timer
 ```
 
 ---
 
-## Schema (Per Topic `<name>`)
+## Static Schema
 
-No foreign keys are used so `topic_<name>` can drop expired TimescaleDB chunks or run batched retention deletes cleanly, and `topic_<name>_consumers` uses `fillfactor = 50` with no secondary indexes on cursor columns so every offset commit executes as a Postgres HOT update.
+`topic_records` has no foreign keys so it can run as a TimescaleDB hypertable or run batched retention deletes cleanly. `topic_attempts` and `topic_inbox` carry `ON DELETE CASCADE` foreign keys to `topic_consumers(topic_name, name)`. `topic_consumers` and `topic_meta` use `fillfactor = 50` with no secondary indexes on cursor columns so every offset commit executes as a Postgres HOT update.
 
 ```sql
-CREATE TABLE topic_audit (
+CREATE TABLE topic_records (
+  topic_name TEXT NOT NULL,
   xid        xid8 NOT NULL DEFAULT pg_current_xact_id(),
   id         BIGSERIAL NOT NULL,
-  record     JSONB NOT NULL,
+  record     JSONB,
   metadata   JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX ON topic_audit (xid, id);
-CREATE INDEX ON topic_audit (created_at);
+CREATE INDEX topic_records_topic_xid_id_idx ON topic_records (topic_name, xid, id);
+CREATE INDEX topic_records_created_idx ON topic_records (created_at);
 
-CREATE TABLE topic_audit_consumers (
-  name           TEXT PRIMARY KEY,
-  lock_id        INT NOT NULL UNIQUE,   -- stable int4 for pg_advisory_lock(2, lock_id)
-  status         TEXT NOT NULL DEFAULT 'active', -- 'active' | 'halted' | 'offset_expired'
-  last_xid       xid8 NOT NULL DEFAULT '0'::xid8,
-  last_id        BIGINT NOT NULL DEFAULT 0,
-  last_error     JSONB,
-  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+CREATE TABLE topic_consumers (
+  topic_name          TEXT NOT NULL,
+  name                TEXT NOT NULL,
+  lock_id             INT NOT NULL UNIQUE,       -- stable int4 for pg_advisory_lock(2, lock_id)
+  status              TEXT NOT NULL DEFAULT 'active', -- 'active' | 'halted' | 'offset_expired'
+  last_xid            xid8 NOT NULL DEFAULT '0'::xid8,
+  last_id             BIGINT NOT NULL DEFAULT 0,
+  halted_to_xid       xid8,
+  halted_to_id        BIGINT,
+  last_error          JSONB,
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   -- The latest attempt, written before its handler runs:
   attempt_from_xid    xid8,     -- position of the batch's first record
   attempt_from_id     BIGINT,
@@ -51,11 +55,19 @@ CREATE TABLE topic_audit_consumers (
   attempt_to_id       BIGINT,
   attempt_number      INT NOT NULL DEFAULT 0,
   first_attempt_at    TIMESTAMPTZ,  -- first attempt at this position
-  attempt_id          BIGINT        -- its row in topic_<name>_attempts
+  attempt_id          BIGINT,       -- its row in topic_attempts
+  PRIMARY KEY (topic_name, name)
 ) WITH (fillfactor = 50);
 
-CREATE TABLE topic_audit_attempts (
+CREATE TABLE topic_meta (
+  topic_name  TEXT PRIMARY KEY,
+  purged_xid  xid8 NOT NULL DEFAULT '0'::xid8,
+  purged_id   BIGINT NOT NULL DEFAULT 0
+) WITH (fillfactor = 50);
+
+CREATE TABLE topic_attempts (
   id              BIGSERIAL PRIMARY KEY,
+  topic_name      TEXT NOT NULL,
   consumer_name   TEXT NOT NULL,
   from_xid        xid8 NOT NULL,
   from_id         BIGINT NOT NULL,
@@ -68,11 +80,12 @@ CREATE TABLE topic_audit_attempts (
   error_type      TEXT,          -- set on a failed attempt
   error_message   TEXT,
   error_details   JSONB,
-  interruption    TEXT           -- set on an interrupted attempt
+  interruption    TEXT,          -- set on an interrupted attempt
+  FOREIGN KEY (topic_name, consumer_name) REFERENCES topic_consumers(topic_name, name) ON DELETE CASCADE
 );
 ```
 
-Before each attempt the worker inserts its row into `topic_<name>_attempts` with `status = 'running'` and points the consumer row at it. Attempts at the same position are numbered on from `attempt_number`, by whichever worker holds the consumer. If the latest attempt is still running when the next one starts, the worker that made it died without recording an outcome: it is first ended as `interrupted` with `interruption = 'worker_lost'`. If the attempts at the position already reached the worker's limits, no attempt starts; the consumer is skipped past the batch or halted, as `onRetriesExhausted` says. A successful attempt is marked `succeeded` when the cursor commit moves past its batch.
+Before each attempt the worker inserts its row into `topic_attempts` with `status = 'running'` and points the consumer row at it. Attempts at the same position are numbered on from `attempt_number`, by whichever worker holds the consumer. If the latest attempt is still running when the next one starts, the worker that made it died without recording an outcome: it is first ended as `interrupted` with `interruption = 'worker_lost'`. If the attempts at the position already reached the worker's limits, no attempt starts; the consumer is skipped past the batch or halted, as `onRetriesExhausted` says. A successful attempt is marked `succeeded` when the cursor commit moves past its batch.
 
 ---
 
@@ -82,15 +95,16 @@ Sequence values (`BIGSERIAL`) are assigned at `INSERT` time rather than `COMMIT`
 
 1. **Publish commit (lock-free):**
    ```sql
-   INSERT INTO topic_audit (record, metadata) VALUES ($record, $metadata);
-   NOTIFY natalia_topic_audit;
+   INSERT INTO topic_records (topic_name, record, metadata) VALUES ($topic, $record, $metadata);
+   SELECT pg_notify($topic_channel, 'published');
    ```
    Publishers never block each other.
 
 2. **Safe visibility watermark on fetch:**
    Consumers only read rows whose inserting transaction `xid` is strictly older than `pg_snapshot_xmin(pg_current_snapshot())` (the oldest currently running transaction in the database), ordered by `(xid, id) ASC`:
    ```sql
-   WHERE (xid, id) > ($ghost_xid, $ghost_id)
+   WHERE topic_name = $topic
+     AND (xid, id) > ($ghost_xid, $ghost_id)
      AND xid < pg_snapshot_xmin(pg_current_snapshot())
    ORDER BY xid ASC, id ASC
    ```
@@ -105,7 +119,7 @@ Sequence values (`BIGSERIAL`) are assigned at `INSERT` time rather than `COMMIT`
 
 ## Consumer Singleton Lock
 
-Only one client process may actively run a named consumer for a topic at a time, enforced via a session-level advisory lock on `topic_<name>_consumers.lock_id`:
+Only one client process may actively run a named consumer for a topic at a time, enforced via a session-level advisory lock on `topic_consumers.lock_id` (derived deterministically from `(schemaName, topicName, consumerName)`):
 
 ```sql
 SELECT pg_try_advisory_lock(2, $lock_id);
@@ -121,7 +135,7 @@ Each consumer tracks three positions using composite `(xid, id)` cursors:
 
 | Position | Storage | Meaning |
 | --- | --- | --- |
-| **Committed** (`(last_xid, last_id)`) | `topic_<name>_consumers` | Safe crash-recovery resume point |
+| **Committed** (`(last_xid, last_id)`) | `topic_consumers` | Safe crash-recovery resume point |
 | **Ghost** (`ghost_cursor`) | In-memory | Highest `(xid, id)` scanned from SQL; drives the next fetch query |
 | **Buffer** | In-memory | Matched rows awaiting handler completion (`maxRecords` / `intervalSeconds`) |
 
@@ -135,7 +149,7 @@ committed_cursor < buffer[0].cursor ≤ buffer[last].cursor ≤ ghost_cursor
 
 ### Committed cursor formula
 
-Whenever persisting progress — whether after a batch succeeds **or** when leapfrogging a non-matching row fetched on behalf of another consumer on the same topic — compute the persisted cursor as:
+Whenever persisting progress — whether after a batch succeeds **or** when leapfrogging non-matching records — compute the persisted cursor as:
 
 ```
 committed_cursor = buffer.empty
@@ -155,45 +169,13 @@ committed_cursor = buffer.empty
   1. `buffer.length >= maxRecords` (size trigger), or
   2. The oldest row in `buffer` has waited `intervalSeconds` (timer trigger, preventing low-traffic topics from stalling indefinitely).
 
-While a consumer's handler is in flight (including retries), that consumer is excluded from fetch queries so its buffer does not grow mid-attempt.
+While a consumer's handler is in flight (including retries), that consumer does not fetch further records so its buffer does not grow mid-attempt.
 
 ---
 
-## Multi-Consumer Topic Fetch Query
+## Topic Fetch Query
 
-For a given topic with eligible (non-in-flight, `active`) consumers, one query evaluates all consumer filters in SQL and tags matching consumers in `affected_consumers`:
-
-```sql
-WITH snap AS (
-  SELECT pg_snapshot_xmin(pg_current_snapshot()) AS xmin
-)
-SELECT
-  r.xid,
-  r.id,
-  r.record,
-  r.metadata,
-  jsonb_build_object(
-    'analytics',
-      ((r.xid, r.id) > ($g1_xid, $g1_id)
-       AND r.metadata->>'tenantId' = 'acme'
-       AND r.record->>'type' = 'booking.confirmed'),
-    'warehouseSync',
-      ((r.xid, r.id) > ($g2_xid, $g2_id)
-       AND r.metadata->>'tenantId' = 'acme')
-  ) AS affected_consumers
-FROM topic_audit r, snap
-WHERE r.xid < snap.xmin
-  AND (
-    ((r.xid, r.id) > ($g1_xid, $g1_id)
-     AND r.metadata->>'tenantId' = 'acme'
-     AND r.record->>'type' = 'booking.confirmed')
-    OR
-    ((r.xid, r.id) > ($g2_xid, $g2_id)
-     AND r.metadata->>'tenantId' = 'acme')
-  )
-ORDER BY r.xid ASC, r.id ASC
-LIMIT $limit;
-```
+Each fetch evaluates the consumer's compiled SQL filter against `topic_records` under one `pg_snapshot_xmin(pg_current_snapshot())` snapshot, returning the matching rows, the ceiling cursor `(max_xid, max_id)` of all visible records past `afterCursor`, and whether any committed records are currently held back at `xid >= xmin`.
 
 ### Predicate compilation
 
@@ -209,11 +191,11 @@ Consumer `filter: ({ record, metadata }) => ...` predicates use the functional `
 
 ---
 
-## Per-Topic Retention & Expired Offsets
+## Retention & Expired Offsets
 
-Topic retention is purely time-based per `defineTopic({ retention })` (`number` seconds or `null` to keep forever) and has **no consumer awareness**:
-- The garbage-collection sweeper deletes rows where `created_at < NOW() - make_interval(secs => $retention)` in bounded batches and records the highest deleted `(xid, id)` as the topic's purge watermark (`topic_<name>_meta`). This holds on TimescaleDB too: `topic_<name>` is a hypertable there but gets no chunk-drop retention policy, because dropping chunks would not advance the watermark.
+Topic retention is purely time-based via the storage driver's `retention` policy (`retention.topics`, `number` seconds or `null` to keep forever) and has **no consumer awareness**:
+- The garbage-collection sweeper deletes rows where `created_at < NOW() - make_interval(secs => $retention)` in bounded batches and upserts the highest deleted `(xid, id)` per `topic_name` into `topic_meta`. This holds on TimescaleDB too: `topic_records` is a hypertable there but gets no chunk-drop retention policy, because dropping chunks would not advance `topic_meta`.
 
-When a consumer's `(last_xid, last_id)` is behind the purge watermark (and `last_id > 0`), records it never read have been removed: the engine detects an **expired offset** and applies the consumer's `onOffsetExpired` policy. A consumer that had read everything before the sweep is at or past the watermark and keeps going, however long it was idle:
+When a consumer's `(last_xid, last_id)` is behind its topic's purge watermark in `topic_meta` (and `last_id > 0`), records it never read have been removed: the engine detects an **expired offset** and applies the consumer's `onOffsetExpired` policy. A consumer that had read everything before the sweep is at or past the watermark and keeps going, however long it was idle:
 - `"skip"` (default): advance `(last_xid, last_id)` to just before the oldest surviving row and resume consumption.
-- `"halt"`: transition `topic_<name>_consumers.status` to `'offset_expired'` and stop until an operator calls `consumer.skip()` or `consumer.delete()`.
+- `"halt"`: transition `topic_consumers.status` to `'offset_expired'` and stop until an operator calls `consumer.skip()` or `consumer.delete()`.

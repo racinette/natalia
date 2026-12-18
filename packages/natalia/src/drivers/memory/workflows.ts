@@ -3,7 +3,6 @@ import { MS_PER_SECOND } from "../../internal/clock";
 import type {
   ClaimedWorkflowSnapshot,
   StorageBackend,
-  StorageSchemaCatalog,
 } from "../../internal/storage-backend";
 import { earliestAfter } from "./messaging-shared";
 import {
@@ -442,17 +441,15 @@ export function createWorkflowOps(store: MemoryStore): WorkflowOps {
  */
 export function sweepExpiredWorkflowRows(
   store: MemoryStore,
-  catalog: StorageSchemaCatalog,
   batchSize: number,
 ): number {
+  const retention = store.retention.workflows;
+  if (typeof retention !== "number" || retention <= 0) return 0;
   const nowMs = store.nowMs();
+  const cutoffMs = nowMs - retention * MS_PER_SECOND;
   let total = 0;
 
-  for (const wf of catalog.workflowsByName.values()) {
-    const retention = wf.retention;
-    if (typeof retention !== "number" || retention <= 0) continue;
-    const cutoffMs = nowMs - retention * MS_PER_SECOND;
-    const t = workflowTables(store, wf.name);
+  for (const t of store.statesByPrefix<ReturnType<typeof workflowTables>>("wf:")) {
 
     const takeExpired = <T extends { finishedAt: Date }>(
       rows: Iterable<T>,

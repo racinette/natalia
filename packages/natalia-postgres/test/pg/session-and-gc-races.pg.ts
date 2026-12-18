@@ -11,14 +11,12 @@ import {
   defineWorkflow,
 } from "natalia";
 import { eq } from "natalia/search";
-import { TableNaming, createPostgresDriver } from "../../src";
+import { NATALIA_TABLES, createPostgresDriver } from "../../src";
 
 const CONNECTION_STRING =
   process.env.NATALIA_TEST_PG_URL ??
   process.env.DATABASE_URL ??
   "postgres://postgres:postgres@127.0.0.1:5432/postgres";
-
-const naming = new TableNaming();
 
 function uniqueSchema(prefix: string): string {
   return `nt_edge_${prefix}_${randomUUID().slice(0, 8)}`;
@@ -464,14 +462,35 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
         assert.equal(out.status, "failed");
       }
 
-      const wfTbl = naming.workflowTableNames("edge_sess_wf");
-      const reqTbl = naming.requestTableNames("edge_sess_gate");
-      assert.equal(await queryCount(adminPool, schemaName, wfTbl.live), 0);
-      assert.equal(await queryCount(adminPool, schemaName, wfTbl.eventsLive), 0);
-      assert.equal(await queryCount(adminPool, schemaName, wfTbl.channelsLive), 0);
-      assert.equal(await queryCount(adminPool, schemaName, reqTbl.live), 0);
-      assert.equal(await queryCount(adminPool, schemaName, reqTbl.compLive), 0);
-      assert.equal(await queryCount(adminPool, schemaName, wfTbl.archive), 16);
+      assert.equal(
+        await queryCount(adminPool, schemaName, NATALIA_TABLES.workflows_live),
+        0,
+      );
+      assert.equal(
+        await queryCount(adminPool, schemaName, NATALIA_TABLES.workflow_events_live),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.workflow_channels_live,
+        ),
+        0,
+      );
+      assert.equal(
+        await queryCount(adminPool, schemaName, NATALIA_TABLES.requests_live),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.workflows_archive,
+          "WHERE kind = 'workflow' AND definition_name = 'edge_sess_wf'",
+        ),
+        16,
+      );
     } finally {
       for (const u of unregs) u();
       await Promise.allSettled(engines.map((e) => e.shutdown()));
@@ -489,15 +508,12 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
     const gcTopic = defineTopic({
       name: "edge_gc_topic",
       record: z.object({ seq: z.number() }),
-      retention: 60,
     });
 
     const gcQueue = defineQueue({
       name: "edge_gc_queue",
       message: z.object({ tag: z.string(), fail: z.boolean() }),
       defaultTtl: 60,
-      retention: 60,
-      deadLetterRetention: 60,
     });
 
     const gcWf = defineWorkflow({
@@ -515,7 +531,6 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
         deriveIdentity: ({ args }) => ({ id: args.id }),
         deriveIdempotencyKey: ({ id }) => `edge_gc:${id}`,
       },
-      retention: 60,
       topics: { events: gcTopic },
       queues: { work: gcQueue },
       async execute(ctx) {
@@ -531,14 +546,24 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
       },
     });
 
+    const gcRetention = {
+      workflows: 60,
+      requests: 60,
+      queues: 60,
+      deadLetters: 60,
+      topics: 60,
+      schedules: 60,
+    };
     const driverA = createPostgresDriver({
       connection: CONNECTION_STRING,
       schemaName,
+      retention: gcRetention,
       reconcileIntervalMs: 100,
     });
     const driverB = createPostgresDriver({
       connection: CONNECTION_STRING,
       schemaName,
+      retention: gcRetention,
       reconcileIntervalMs: 100,
     });
     const engA = new WorkflowEngine({
@@ -646,37 +671,39 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
         }),
       );
 
-      const wfTbl = naming.workflowTableNames("edge_gc_wf");
-      const qTbl = naming.queueTableNames("edge_gc_queue");
-      const topicTbl = naming.topicTableNames("edge_gc_topic");
-
       await waitForCondition(
         async () =>
           queueOkCount === 4 &&
-          (await queryCount(adminPool, schemaName, qTbl.deadLetters)) === 4,
+          (await queryCount(
+            adminPool,
+            schemaName,
+            NATALIA_TABLES.queue_dead_letters,
+            "WHERE queue_name = 'edge_gc_queue'",
+          )) === 4,
       );
 
       // Backdate old-0..3 archive rows for GC; delete old-4..7 directly from archive
       // (keeping keys) to simulate a TimescaleDB chunk drop.
       await adminPool.query(
-        `UPDATE "${schemaName}"."${wfTbl.archive}"
+        `UPDATE "${schemaName}"."${NATALIA_TABLES.workflows_archive}"
          SET finished_at = NOW() - INTERVAL '120 seconds'
          WHERE id = ANY($1::text[])`,
         [oldIds.slice(0, 4).map((id) => firstRunIds.get(id)!)],
       );
       await adminPool.query(
-        `DELETE FROM "${schemaName}"."${wfTbl.archive}"
+        `DELETE FROM "${schemaName}"."${NATALIA_TABLES.workflows_archive}"
          WHERE id = ANY($1::text[])`,
         [oldIds.slice(4, 8).map((id) => firstRunIds.get(id)!)],
       );
       await adminPool.query(
-        `UPDATE "${schemaName}"."${qTbl.deadLetters}"
-         SET dead_lettered_at = NOW() - INTERVAL '120 seconds'`,
+        `UPDATE "${schemaName}"."${NATALIA_TABLES.queue_dead_letters}"
+         SET dead_lettered_at = NOW() - INTERVAL '120 seconds'
+         WHERE queue_name = 'edge_gc_queue'`,
       );
       await adminPool.query(
-        `UPDATE "${schemaName}"."${topicTbl.records}"
+        `UPDATE "${schemaName}"."${NATALIA_TABLES.topic_records}"
          SET created_at = NOW() - INTERVAL '120 seconds'
-         WHERE (record->>'seq')::int IN (2, 3)`,
+         WHERE topic_name = 'edge_gc_topic' AND (record->>'seq')::int IN (2, 3)`,
       );
 
       // Race concurrent GC on both engines against stale-key takeover restarts and fresh runs.
@@ -748,11 +775,29 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
         }
       }
 
-      assert.equal(await queryCount(adminPool, schemaName, qTbl.deadLetters), 0);
-      assert.equal(await queryCount(adminPool, schemaName, qTbl.attemptsLive), 0);
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.queue_dead_letters,
+          "WHERE queue_name = 'edge_gc_queue'",
+        ),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.queue_attempts_live,
+          "WHERE queue_name = 'edge_gc_queue'",
+        ),
+        0,
+      );
 
       const metaRes = await adminPool.query<{ purged_id: string }>(
-        `SELECT purged_id::text AS purged_id FROM "${schemaName}"."${topicTbl.meta}"`,
+        `SELECT purged_id::text AS purged_id
+         FROM "${schemaName}"."${NATALIA_TABLES.topic_meta}"
+         WHERE topic_name = 'edge_gc_topic'`,
       );
       assert.ok(BigInt(metaRes.rows[0]?.purged_id ?? "0") > 0n);
       await waitForCondition(() => seenActive.includes(6));

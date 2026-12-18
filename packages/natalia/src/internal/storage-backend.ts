@@ -33,7 +33,6 @@ import type {
   StepCompensationFinalizeInput,
   StepCompensationHaltInput,
   StepCompensationUpsertInput,
-  StorageSchemaCatalog,
   TryPopChannelAndCommitInput,
   TryPopChannelAndCommitResult,
   WorkerRegistration,
@@ -76,21 +75,11 @@ export interface StorageBackend<
   /** Storage-aligned clock owned by this backend. */
   readonly clock: RuntimeClock;
 
-  /**
-   * Record the definitions of a client or engine using this backend, so that
-   * terminating a workflow can reach the requests it owns. Synchronous; does
-   * no I/O.
-   */
-  registerDefinitions(catalog: StorageSchemaCatalog): void;
+  /** Idempotently provision storage tables, indexes, and optional retention policies. */
+  ensureSchema(raw?: TRaw): Promise<void>;
 
-  /** Idempotently provision tables, indexes, and optional retention policies for `catalog`. */
-  ensureSchema(catalog: StorageSchemaCatalog, raw?: TRaw): Promise<void>;
-
-  /** Sweep expired archive / topic / dead-letter rows according to `catalog` retentions. */
-  runGarbageCollection(
-    catalog: StorageSchemaCatalog,
-    batchSize?: number,
-  ): Promise<number>;
+  /** Sweep expired archive, topic, and dead-letter rows according to driver retention policy. */
+  runGarbageCollection(batchSize?: number): Promise<number>;
 
   // --- Workflows (root) ---
   startWorkflow(
@@ -434,7 +423,7 @@ export interface BackendStorageDriver<
   TCursor = OpaqueTopicCursor,
 > extends StorageDriver<TRaw> {
   readonly [STORAGE_BACKEND_SYMBOL]: StorageBackend<TRaw, TCursor>;
-  ensureSchema(catalog: StorageSchemaCatalog, session?: OperatorSession<TRaw>): Promise<void>;
+  ensureSchema(session?: OperatorSession<TRaw>): Promise<void>;
   close(): Promise<void>;
 }
 

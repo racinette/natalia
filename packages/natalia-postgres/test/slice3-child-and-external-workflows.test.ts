@@ -4,11 +4,8 @@ import { PGlite } from "@electric-sql/pglite";
 import { z } from "zod";
 import { WorkflowEngine, defineWorkflow } from "natalia";
 import { eq } from "natalia/search";
-import { TableNaming } from "../src";
+import { NATALIA_TABLES } from "../src";
 import { createPgliteDriver } from "../src/pglite";
-
-const naming = new TableNaming();
-const workflowTableNames = (name: string) => naming.workflowTableNames(name);
 
 describe("Slice 3 — Child workflows and external workflows", () => {
   let db: PGlite;
@@ -203,16 +200,19 @@ describe("Slice 3 — Child workflows and external workflows", () => {
         value: "got:APPROVE-42",
       });
 
-      // Verify _children_live and _events_live are completely drained into _archive!
-      const t = workflowTableNames("checkout-parent");
+      // Verify workflows_live and workflow_events_live are completely drained into archive!
       const liveChildren = await db.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${t.childrenLive}"`,
+        `SELECT COUNT(*)::int AS cnt
+         FROM "${schemaName}"."${NATALIA_TABLES.workflows_live}"
+         WHERE kind = 'child'`,
       );
       const archChildren = await db.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${t.childrenArchive}"`,
+        `SELECT COUNT(*)::int AS cnt
+         FROM "${schemaName}"."${NATALIA_TABLES.workflows_archive}"
+         WHERE kind = 'child'`,
       );
       const liveEvents = await db.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${t.eventsLive}"`,
+        `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${NATALIA_TABLES.workflow_events_live}"`,
       );
       assert.equal(liveChildren.rows[0]?.cnt, 0);
       assert.equal(archChildren.rows[0]?.cnt, 5);
@@ -338,13 +338,18 @@ describe("Slice 3 — Child workflows and external workflows", () => {
         data: { jobId: "spawned-c-99", kickoffFrom: "started-by-coord" },
       });
 
-      // Verify `links_live` moved cleanly to `links_archive` when coordinator finalized
-      const t = workflowTableNames("ext-coordinator");
+      // Verify `start_external` outbound event moved cleanly to `workflow_events_archive` when coordinator finalized
       const liveLinks = await db.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${t.linksLive}"`,
+        `SELECT COUNT(*)::int AS cnt
+         FROM "${schemaName}"."${NATALIA_TABLES.workflow_events_live}"
+         WHERE workflow_id = $1 AND kind = 'outbound_command' AND payload->>'cmdKind' = 'start_external'`,
+        [coordHandle.id],
       );
       const archLinks = await db.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${t.linksArchive}"`,
+        `SELECT COUNT(*)::int AS cnt
+         FROM "${schemaName}"."${NATALIA_TABLES.workflow_events_archive}"
+         WHERE workflow_id = $1 AND kind = 'outbound_command' AND payload->>'cmdKind' = 'start_external'`,
+        [coordHandle.id],
       );
       assert.equal(liveLinks.rows[0]?.cnt, 0);
       assert.equal(archLinks.rows[0]?.cnt, 1);

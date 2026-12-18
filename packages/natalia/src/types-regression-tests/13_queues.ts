@@ -24,7 +24,6 @@ import type {
   QueueHandlerRetryPolicy,
   QueueNamespaceExternal,
   QueueTerminalStatus,
-  RetentionValue,
   UnhandledHandlerAttemptError,
   Unsubscribe,
 } from "../types";
@@ -54,8 +53,6 @@ const emailQueue = defineQueue({
   },
   defaultTtl: 86400,
   defaultDelay: 0,
-  retention: 86400 * 7,
-  deadLetterRetention: null,
 });
 
 type _QueueNameLiteral = Assert<IsEqual<typeof emailQueue.name, "emailQueue">>;
@@ -420,18 +417,11 @@ noErrorsClient.queues.noErrorsQueue.registerHandler(
 );
 
 // =============================================================================
-// DECLARATIVE DEFINITION-LEVEL RETENTION (#24)
+// QUEUE TERMINAL STATUSES & HANDLER REGISTRATION
 // =============================================================================
 
 type _QueueTerminalStatuses = Assert<
   IsEqual<QueueTerminalStatus, "processed" | "dead_lettered">
->;
-
-type _QueueRetentionField = Assert<
-  IsEqual<typeof emailQueue.retention, RetentionValue | undefined>
->;
-type _QueueDeadLetterRetentionField = Assert<
-  IsEqual<typeof emailQueue.deadLetterRetention, RetentionValue | undefined>
 >;
 
 const _registrationShape: QueueHandlerRegistrationOptions = {

@@ -1,4 +1,4 @@
-import { sql, type Kysely, type QueryCreator } from "kysely";
+import { sql, type QueryCreator } from "kysely";
 import type {
   PrimitivePlaneTarget,
   StorageBackend,
@@ -11,8 +11,12 @@ import { decodeJsonbValue, toDate } from "./codec";
 import type { BackendContext } from "./context";
 import type { PostgresEventHub } from "./event-hub";
 import { jsonb, notify, now, run, timestamptz } from "./kysely";
-import { eventColumns, eventRows } from "./outbound-commands";
-import { workflowDb, type WorkflowTables } from "./schema";
+import {
+  enrichStartExternalEvents,
+  eventColumns,
+  eventRows,
+} from "./outbound-commands";
+import { nataliaDb, type NataliaDatabase, type NataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { wakeWorkflow } from "./workflow-wake";
 
@@ -25,14 +29,13 @@ export interface PrimitiveDeps {
   ): Promise<string | null>;
   insertWorkflowEvents(
     tx: SqlExecutor,
-    eventsLiveTable: string,
     workflowId: string,
     newEvents: readonly WorkflowNewEventInput[],
   ): Promise<void>;
   executeOutboundCommands(
     tx: SqlExecutor,
     commands: readonly WorkflowOutboundCommand[] | undefined,
-  ): Promise<void>;
+  ): Promise<string[]>;
   hasWatchRelevantEvents(newEvents: readonly WorkflowNewEventInput[]): boolean;
 }
 
@@ -67,45 +70,9 @@ function instanceState(row: { attributes: unknown; events: unknown }) {
   };
 }
 
-/** Walk up the live child chain from `childId` to the root workflow's id. */
-async function resolveOwningRootWorkflowIdForChild(
-  exec: SqlExecutor,
-  db: Kysely<WorkflowTables>,
-  childId: string,
-): Promise<string | null> {
-  const query = db
-    .withRecursive("ancestors", (qb) =>
-      qb
-        .selectFrom("children_live")
-        .select(["id", "parent_id"])
-        .where("id", "=", childId)
-        .unionAll(
-          qb
-            .selectFrom("children_live as c")
-            .innerJoin("ancestors as a", "c.id", "a.parent_id")
-            .select(["c.id", "c.parent_id"]),
-        ),
-    )
-    .selectFrom("ancestors as a")
-    .select("a.parent_id")
-    .where((eb) =>
-      eb.not(
-        eb.exists(
-          eb
-            .selectFrom("children_live as c")
-            .select(eb.lit(1).as("one"))
-            .whereRef("c.id", "=", "a.parent_id"),
-        ),
-      ),
-    )
-    .limit(1);
-  const res = await run(exec, query);
-  return res.rows[0]?.parent_id ?? null;
-}
-
 /**
  * Locate the workflow, child workflow or compensation block a primitive
- * operation addresses, in the live tables first and the archive second.
+ * operation addresses, in `workflows_live` first and `workflows_archive` second.
  */
 async function resolvePrimitiveTarget<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -113,8 +80,9 @@ async function resolvePrimitiveTarget<TRaw>(
   exec: SqlExecutor,
   target: PrimitivePlaneTarget,
 ): Promise<ResolvedPrimitiveTarget> {
+  const db = nataliaDb(ctx);
+
   if (target.kind === "workflow") {
-    const db = workflowDb(ctx, target.definitionName);
     const [column, value] = target.id
       ? (["id", target.id] as const)
       : (["idempotency_key", target.idempotencyKey ?? ""] as const);
@@ -124,25 +92,29 @@ async function resolvePrimitiveTarget<TRaw>(
       db
         .with("live_row", (qb) =>
           qb
-            .selectFrom("live")
+            .selectFrom("workflows_live")
             .select([
               sql<boolean>`true`.as("is_live"),
               "id",
               "attributes",
               "events",
             ])
+            .where("kind", "=", "workflow")
+            .where("definition_name", "=", target.definitionName)
             .where(column, "=", value)
             .limit(1),
         )
         .with("archive_row", (qb) =>
           qb
-            .selectFrom("archive")
+            .selectFrom("workflows_archive")
             .select([
               sql<boolean>`false`.as("is_live"),
               "id",
               "attributes",
               "events",
             ])
+            .where("kind", "=", "workflow")
+            .where("definition_name", "=", target.definitionName)
             .where(column, "=", value)
             .where((eb) =>
               eb.not(
@@ -169,7 +141,6 @@ async function resolvePrimitiveTarget<TRaw>(
   }
 
   if (target.kind === "child") {
-    const db = workflowDb(ctx, target.parentDefinitionName);
     const filterByParent =
       target.childSlot !== "" &&
       (target.parentId !== undefined ||
@@ -189,13 +160,22 @@ async function resolvePrimitiveTarget<TRaw>(
     }
 
     let liveQuery = db
-      .selectFrom("children_live")
-      .select(["id", "status", "attributes", "events"])
-      .where("id", "=", target.childId);
+      .selectFrom("workflows_live")
+      .select([
+        "id",
+        "root_id",
+        "root_definition_name",
+        "status",
+        "attributes",
+        "events",
+      ])
+      .where("id", "=", target.childId)
+      .where("kind", "=", "child");
     let archiveQuery = db
-      .selectFrom("children_archive")
-      .select(["id", "attributes", "events"])
-      .where("id", "=", target.childId);
+      .selectFrom("workflows_archive")
+      .select(["id", "root_definition_name", "attributes", "events"])
+      .where("id", "=", target.childId)
+      .where("kind", "=", "child");
     if (parentId !== null) {
       liveQuery = liveQuery
         .where("parent_id", "=", parentId)
@@ -218,10 +198,8 @@ async function resolvePrimitiveTarget<TRaw>(
         found: true,
         isTerminal,
         instanceId: row.id,
-        rootWorkflowId: isTerminal
-          ? null
-          : await resolveOwningRootWorkflowIdForChild(exec, db, row.id),
-        rootDefinitionName: target.parentDefinitionName,
+        rootWorkflowId: isTerminal ? null : row.root_id,
+        rootDefinitionName: row.root_definition_name,
         ...instanceState(row),
       };
     }
@@ -237,7 +215,7 @@ async function resolvePrimitiveTarget<TRaw>(
         isTerminal: true,
         instanceId: row.id,
         rootWorkflowId: null,
-        rootDefinitionName: target.parentDefinitionName,
+        rootDefinitionName: row.root_definition_name,
         ...instanceState(row),
       };
     }
@@ -246,13 +224,20 @@ async function resolvePrimitiveTarget<TRaw>(
   }
 
   // `kind === "comp"`
-  const db = workflowDb(ctx, target.workflowDefinitionName);
   const live = await run(
     exec,
     db
-      .selectFrom("comp_live")
-      .select(["id", "workflow_id", "status", "attributes", "events"])
+      .selectFrom("workflows_live")
+      .select([
+        "id",
+        "root_id",
+        "root_definition_name",
+        "status",
+        "attributes",
+        "events",
+      ])
       .where("id", "=", target.compId)
+      .where("kind", "=", "step_compensation")
       .limit(1),
   );
   if (live.rows[0]) {
@@ -261,8 +246,8 @@ async function resolvePrimitiveTarget<TRaw>(
       found: true,
       isTerminal: row.status === "completed" || row.status === "skipped",
       instanceId: row.id,
-      rootWorkflowId: row.workflow_id,
-      rootDefinitionName: target.workflowDefinitionName,
+      rootWorkflowId: row.root_id,
+      rootDefinitionName: row.root_definition_name,
       ...instanceState(row),
     };
   }
@@ -270,9 +255,10 @@ async function resolvePrimitiveTarget<TRaw>(
   const archive = await run(
     exec,
     db
-      .selectFrom("comp_archive")
-      .select(["id", "workflow_id", "attributes", "events"])
+      .selectFrom("workflows_archive")
+      .select(["id", "root_id", "root_definition_name", "attributes", "events"])
       .where("id", "=", target.compId)
+      .where("kind", "=", "step_compensation")
       .orderBy("finished_at", "desc")
       .limit(1),
   );
@@ -282,8 +268,8 @@ async function resolvePrimitiveTarget<TRaw>(
       found: true,
       isTerminal: true,
       instanceId: row.id,
-      rootWorkflowId: row.workflow_id,
-      rootDefinitionName: target.workflowDefinitionName,
+      rootWorkflowId: row.root_id,
+      rootDefinitionName: row.root_definition_name,
       ...instanceState(row),
     };
   }
@@ -303,27 +289,38 @@ export async function sendChannelMessage<TRaw>(
   channel: string,
   payload: unknown,
 ): Promise<ChannelSendResult> {
-  // Fast single-statement CTE for root workflow targets: resolves live vs
-  // archive, inserts the channel message and deduped wake inbox entry, and
-  // emits both notifications atomically.
+  const db = nataliaDb(ctx);
+
+  // Fast single-statement CTE for root workflow targets: locks live row
+  // `FOR KEY SHARE` (never blocking normal progress updates and safely
+  // yielding 0 rows if archived concurrently), inserts the channel message
+  // and deduped wake inbox entry, and emits both notifications atomically.
   if (target.kind === "workflow") {
-    const db = workflowDb(ctx, target.definitionName);
     const [column, value] = target.id
       ? (["id", target.id] as const)
       : (["idempotency_key", target.idempotencyKey ?? ""] as const);
     const enginePrefix = `ch:${target.definitionName}:`;
-    const msgChannel = ctx.channels.workflowChannelMessage(target.definitionName);
+    const msgChannel = ctx.channels.workflowChannelMessage;
 
     const res = await run(
       exec,
       db
         .with("live_row", (qb) =>
-          qb.selectFrom("live").select("id").where(column, "=", value).limit(1),
+          qb
+            .selectFrom("workflows_live")
+            .select("id")
+            .where("kind", "=", "workflow")
+            .where("definition_name", "=", target.definitionName)
+            .where(column, "=", value)
+            .limit(1)
+            .forKeyShare(),
         )
         .with("archive_row", (qb) =>
           qb
-            .selectFrom("archive")
+            .selectFrom("workflows_archive")
             .select("id")
+            .where("kind", "=", "workflow")
+            .where("definition_name", "=", target.definitionName)
             .where(column, "=", value)
             .where((eb) =>
               eb.not(
@@ -335,13 +332,14 @@ export async function sendChannelMessage<TRaw>(
         )
         .with("ins_msg", (qb) =>
           qb
-            .insertInto("channels_live")
-            .columns(["created_at", "target_id", "channel", "payload"])
+            .insertInto("workflow_channels_live")
+            .columns(["created_at", "root_id", "target_id", "channel", "payload"])
             .expression((eb) =>
               eb
                 .selectFrom("live_row")
                 .select([
                   now.as("created_at"),
+                  "id as root_id",
                   "id as target_id",
                   eb.cast<string>(eb.val(channel), "text").as("channel"),
                   jsonb(payload).as("payload"),
@@ -350,7 +348,7 @@ export async function sendChannelMessage<TRaw>(
         )
         .with("ins_wake", (qb) =>
           qb
-            .insertInto("inbox")
+            .insertInto("workflow_inbox")
             .columns(["workflow_id", "kind"])
             .expression((eb) =>
               eb
@@ -360,7 +358,7 @@ export async function sendChannelMessage<TRaw>(
                   wb.not(
                     wb.exists(
                       wb
-                        .selectFrom("inbox as i")
+                        .selectFrom("workflow_inbox as i")
                         .select(wb.lit(1).as("one"))
                         .whereRef("i.workflow_id", "=", "l.id")
                         .where("i.kind", "=", "wake"),
@@ -391,10 +389,27 @@ export async function sendChannelMessage<TRaw>(
           ),
         ]),
     );
-    if (!res.rows[0]) {
-      return { ok: false, status: "not_found" };
+    if (res.rows[0]) {
+      return { ok: true, status: "sent" };
     }
-    return { ok: true, status: "sent" };
+
+    // If a concurrent archive deleted the live row while `FOR KEY SHARE` waited,
+    // `archive_row` above read the pre-commit snapshot. Re-check archive once.
+    const racedArchive = await run(
+      exec,
+      db
+        .selectFrom("workflows_archive")
+        .select("id")
+        .where("kind", "=", "workflow")
+        .where("definition_name", "=", target.definitionName)
+        .where(column, "=", value)
+        .orderBy("finished_at", "desc")
+        .limit(1),
+    );
+    if (racedArchive.rows[0]) {
+      return { ok: true, status: "sent" };
+    }
+    return { ok: false, status: "not_found" };
   }
 
   const resolved = await resolvePrimitiveTarget(ctx, deps, exec, target);
@@ -403,42 +418,44 @@ export async function sendChannelMessage<TRaw>(
   }
 
   // A terminal instance accepts the send as a no-op; nothing will read it.
-  if (resolved.isTerminal) {
+  if (resolved.isTerminal || !resolved.rootWorkflowId) {
     return { ok: true, status: "sent" };
   }
 
-  const db = workflowDb(ctx, resolved.rootDefinitionName);
-  await run(
+  const inserted = await run(
     exec,
-    db.insertInto("channels_live").values({
-      created_at: now,
-      target_id: resolved.instanceId,
-      channel,
-      payload: jsonb(payload),
-    }),
+    db
+      .insertInto("workflow_channels_live")
+      .columns(["created_at", "root_id", "target_id", "channel", "payload"])
+      .expression((eb) =>
+        eb
+          .selectFrom("workflows_live")
+          .select([
+            now.as("created_at"),
+            "id as root_id",
+            eb.cast<string>(eb.val(resolved.instanceId), "text").as("target_id"),
+            eb.cast<string>(eb.val(channel), "text").as("channel"),
+            jsonb(payload).as("payload"),
+          ])
+          .where("id", "=", resolved.rootWorkflowId!)
+          .where("kind", "=", "workflow")
+          .forKeyShare(),
+      ),
   );
-
-  if (resolved.rootWorkflowId) {
-    // A root workflow running in memory is woken by the channel notification
-    // below; a passivated one has to be made claimable again.
-    await wakeWorkflow(
-      ctx,
-      exec,
-      resolved.rootDefinitionName,
-      resolved.rootWorkflowId,
-    );
-    await notify(
-      exec,
-      ctx.channels.engine,
-      `ch:${resolved.rootDefinitionName}:${resolved.rootWorkflowId}`,
-    );
+  if (inserted.rowCount === 0) {
+    // Root archived concurrently: terminal send is a no-op.
+    return { ok: true, status: "sent" };
   }
 
+  // A root workflow running in memory is woken by the channel notification
+  // below; a passivated one has to be made claimable again.
+  await wakeWorkflow(ctx, exec, resolved.rootWorkflowId);
   await notify(
     exec,
-    ctx.channels.workflowChannelMessage(resolved.rootDefinitionName),
-    resolved.instanceId,
+    ctx.channels.engine,
+    `ch:${resolved.rootDefinitionName}:${resolved.rootWorkflowId}`,
   );
+  await notify(exec, ctx.channels.workflowChannelMessage, resolved.instanceId);
 
   return { ok: true, status: "sent" };
 }
@@ -451,10 +468,9 @@ export async function sendChannelMessage<TRaw>(
 async function commitPopBatch<TRaw>(
   ctx: BackendContext<TRaw>,
   tx: SqlExecutor,
-  db: Kysely<WorkflowTables>,
+  db: NataliaDb,
   input: TryPopChannelAndCommitInput,
   ids: {
-    readonly rootDefName: string;
     readonly rootWorkflowId: string;
     readonly instanceId: string;
   },
@@ -480,44 +496,28 @@ async function commitPopBatch<TRaw>(
       : {}),
   };
 
-  type PopUpdatedDb = WorkflowTables & { updated: { id: string } };
+  type PopUpdatedDb = NataliaDatabase & { updated: { id: string } };
   let q: QueryCreator<PopUpdatedDb>;
   if (input.target.kind === "workflow") {
     q = db.with("updated", (qb) =>
       qb
-        .updateTable("live")
+        .updateTable("workflows_live")
         .set({ ...state, ...leaseSet })
         .where("id", "=", ids.rootWorkflowId)
         .returning("id"),
     ) as unknown as QueryCreator<PopUpdatedDb>;
-  } else if (input.target.kind === "child") {
-    q = db
-      .with("updated_root", (qb) =>
-        qb
-          .updateTable("live")
-          .set(leaseSet)
-          .where("id", "=", ids.rootWorkflowId)
-          .returning("id"),
-      )
-      .with("updated", (qb) =>
-        qb
-          .updateTable("children_live")
-          .set(state)
-          .where("id", "=", ids.instanceId)
-          .returning("id"),
-      ) as unknown as QueryCreator<PopUpdatedDb>;
   } else {
     q = db
       .with("updated_root", (qb) =>
         qb
-          .updateTable("live")
+          .updateTable("workflows_live")
           .set(leaseSet)
           .where("id", "=", ids.rootWorkflowId)
           .returning("id"),
       )
       .with("updated", (qb) =>
         qb
-          .updateTable("comp_live")
+          .updateTable("workflows_live")
           .set(state)
           .where("id", "=", ids.instanceId)
           .returning("id"),
@@ -527,7 +527,7 @@ async function commitPopBatch<TRaw>(
   if (finalEvents.length > 0) {
     q = q.with("appended", (qb) =>
       qb
-        .insertInto("events_live")
+        .insertInto("workflow_events_live")
         .columns(["workflow_id", "created_at", "seq", "kind", "slot", "payload"])
         .expression((eb) =>
           eb
@@ -543,7 +543,7 @@ async function commitPopBatch<TRaw>(
   if (resolveHalts) {
     q = q.with("resolved", (qb) =>
       qb
-        .updateTable("halts_live")
+        .updateTable("workflow_halts_live")
         .set({ status: "resolved", updated_at: now })
         .where("workflow_id", "=", ids.instanceId)
         .where("comp_id", "is", null)
@@ -564,7 +564,7 @@ async function commitPopBatch<TRaw>(
       .select("id")
       .$if(notifyWatch, (qb) =>
         qb.select(
-          sql<void>`pg_notify(${ctx.channels.workflowWatch(ids.rootDefName)}::text, ${ids.instanceId}::text)`.as(
+          sql<void>`pg_notify(${ctx.channels.workflowWatch}::text, ${ids.instanceId}::text)`.as(
             "notified",
           ),
         ),
@@ -598,12 +598,12 @@ export function primitiveMethods<TRaw>(
         return { ok: false, status: "not_found" };
       }
 
-      const db = workflowDb(ctx, resolved.rootDefinitionName);
+      const db = nataliaDb(ctx);
       const atOffset = sql<boolean>`(${sql.ref("payload")}->>'offset')::int = ${offset}::int`;
       let written = await run(
         exec,
         db
-          .selectFrom("events_live")
+          .selectFrom("workflow_events_live")
           .select("payload")
           .where("workflow_id", "=", resolved.instanceId)
           .where("kind", "=", "stream_written")
@@ -615,7 +615,7 @@ export function primitiveMethods<TRaw>(
         written = await run(
           exec,
           db
-            .selectFrom("events_archive")
+            .selectFrom("workflow_events_archive")
             .select("payload")
             .where("workflow_id", "=", resolved.instanceId)
             .where("kind", "=", "stream_written")
@@ -695,17 +695,17 @@ export function primitiveMethods<TRaw>(
       return { ok: false, status: "not_set", instanceId: resolved.instanceId };
     },
 
-    subscribePrimitiveWatch(rootDefinitionName, targetId, callback) {
+    subscribePrimitiveWatch(_rootDefinitionName, targetId, callback) {
       return events.subscribeTarget(
-        ctx.channels.workflowWatch(rootDefinitionName),
+        ctx.channels.workflowWatch,
         targetId,
         callback,
       );
     },
 
-    subscribeWorkflowChannel(rootDefinitionName, instanceId, callback) {
+    subscribeWorkflowChannel(_rootDefinitionName, instanceId, callback) {
       return events.subscribeTarget(
-        ctx.channels.workflowChannelMessage(rootDefinitionName),
+        ctx.channels.workflowChannelMessage,
         instanceId,
         callback,
       );
@@ -718,10 +718,6 @@ export function primitiveMethods<TRaw>(
      */
     async tryPopChannelAndCommitBatch(input) {
       const { target } = input;
-      const rootDefName =
-        target.kind === "workflow"
-          ? target.definitionName
-          : target.rootDefinitionName;
       const rootWorkflowId =
         target.kind === "workflow" ? target.workflowId : target.rootWorkflowId;
       const rootExpectedLeaseEpoch =
@@ -735,8 +731,8 @@ export function primitiveMethods<TRaw>(
             ? target.childId
             : target.compId;
 
-      const db = workflowDb(ctx, rootDefName);
-      const ids = { rootDefName, rootWorkflowId, instanceId };
+      const db = nataliaDb(ctx);
+      const ids = { rootWorkflowId, instanceId };
 
       return ctx.transport.transaction(async (_raw, tx) => {
         // Statement 1: fence & lock the root row, read database now(), and
@@ -754,9 +750,10 @@ export function primitiveMethods<TRaw>(
           const fenced = await run(
             tx,
             db
-              .selectFrom("live")
+              .selectFrom("workflows_live")
               .select(["id", now.as("db_now")])
               .where("id", "=", rootWorkflowId)
+              .where("kind", "=", "workflow")
               .where("lease_epoch", "=", rootExpectedLeaseEpoch)
               .where("lease_owner", "is not", null)
               .forUpdate(),
@@ -769,16 +766,17 @@ export function primitiveMethods<TRaw>(
             db
               .with("fenced", (qb) =>
                 qb
-                  .selectFrom("live")
+                  .selectFrom("workflows_live")
                   .select(["id", now.as("db_now")])
                   .where("id", "=", rootWorkflowId)
+                  .where("kind", "=", "workflow")
                   .where("lease_epoch", "=", rootExpectedLeaseEpoch)
                   .where("lease_owner", "is not", null)
                   .forUpdate(),
               )
               .with("candidate", (qb) =>
                 qb
-                  .selectFrom("channels_live")
+                  .selectFrom("workflow_channels_live")
                   .select("seq")
                   .where((eb) =>
                     eb.exists(eb.selectFrom("fenced").select("fenced.id")),
@@ -798,7 +796,7 @@ export function primitiveMethods<TRaw>(
               )
               .with("popped", (qb) =>
                 qb
-                  .deleteFrom("channels_live")
+                  .deleteFrom("workflow_channels_live")
                   .where("seq", "in", (eb) =>
                     eb.selectFrom("candidate").select("seq"),
                   )
@@ -832,7 +830,16 @@ export function primitiveMethods<TRaw>(
           }
         }
 
-        const finalEvents: WorkflowNewEventInput[] = [...input.precedingEvents];
+        // Root is already fenced and locked FOR UPDATE above; execute outbound
+        // commands before inserting events so `start_external` events carry
+        // their `targetWorkflowId`.
+        const startedIds = await deps.executeOutboundCommands(
+          tx,
+          input.outboundCommands,
+        );
+        const finalEvents: WorkflowNewEventInput[] = [
+          ...enrichStartExternalEvents(input.precedingEvents, startedIds),
+        ];
         let newLastSeq = input.currentSeq;
 
         if (msgRow) {
@@ -849,7 +856,6 @@ export function primitiveMethods<TRaw>(
             }),
           );
 
-          // Statement 2: persist state, events, halt resolution, and watch notify.
           await commitPopBatch(
             ctx,
             tx,
@@ -865,7 +871,6 @@ export function primitiveMethods<TRaw>(
             true,
             deps.hasWatchRelevantEvents(finalEvents),
           );
-          await deps.executeOutboundCommands(tx, input.outboundCommands);
 
           return {
             fenced: false,
@@ -900,7 +905,6 @@ export function primitiveMethods<TRaw>(
           false,
           deps.hasWatchRelevantEvents(finalEvents),
         );
-        await deps.executeOutboundCommands(tx, input.outboundCommands);
 
         return {
           fenced: false,

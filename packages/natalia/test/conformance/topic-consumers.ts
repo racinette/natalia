@@ -531,7 +531,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.deepEqual(seqs, [1, 4]);
         assert.equal((await consumer.fetchRow())?.status, "active");
       });
-    });
+    }, { retention: { topics: 0.05 } });
 
     scenario("parks a returning consumer at offset_expired under onOffsetExpired: halt until an operator skips", async (driver) => {
       await withEngine(driver, async (engine) => {
@@ -575,7 +575,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.deepEqual(seqs, [1, 4]);
         assert.equal((await consumer.fetchRow())?.status, "active");
       });
-    });
+    }, { retention: { topics: 0.05 } });
 
     scenario("keeps a caught-up consumer active when the records it already consumed expire", async (driver) => {
       await withEngine(driver, async (engine) => {
@@ -605,7 +605,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.deepEqual(seqs, [1, 2, 3]);
         assert.equal((await consumer.fetchRow())?.status, "active");
       });
-    });
+    }, { retention: { topics: 0.05 } });
 
     scenario("keeps a caught-up consumer active when a record arrives after it idled past the retention", async (driver) => {
       await withEngine(driver, async (engine) => {
@@ -631,7 +631,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.deepEqual(seqs, [1, 2]);
         assert.equal((await consumer.fetchRow())?.status, "active");
       });
-    });
+    }, { retention: { topics: 0.05 } });
 
     scenario("starts a new consumer at the oldest surviving record without treating it as expired", async (driver) => {
       await withEngine(driver, async (engine) => {
@@ -653,6 +653,6 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         const consumer = engine.topics[SHORT_LIVED].consumers.get("newcomer");
         assert.equal((await consumer.fetchRow())?.status, "active");
       });
-    });
+    }, { retention: { topics: 0.05 } });
   });
 }

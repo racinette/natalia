@@ -148,7 +148,7 @@ import { WorkflowEngine, defineStep, defineWorkflow, createWorkflowClient, ensur
 import { eq, and } from "natalia/search";
 import { STORAGE_BACKEND_SYMBOL, SYSTEM_CLOCK, buildStorageSchemaCatalog } from "natalia/driver";
 import { createMemoryDriver, createTestHarness } from "natalia/testing";
-import { createPostgresDriver, TableNaming, CommitOutcomeUnknownError } from "natalia-postgres";
+import { createPostgresDriver, NATALIA_TABLES, CommitOutcomeUnknownError } from "natalia-postgres";
 import { createPgliteDriver } from "natalia-postgres/pglite";
 
 assert.equal(typeof createWorkflowClient, "function");
@@ -158,7 +158,7 @@ assert.equal(typeof STORAGE_BACKEND_SYMBOL, "symbol");
 assert.equal(typeof SYSTEM_CLOCK.now, "function");
 assert.equal(typeof buildStorageSchemaCatalog, "function");
 assert.equal(typeof createPostgresDriver, "function");
-assert.equal(typeof TableNaming, "function");
+assert.equal(typeof NATALIA_TABLES.workflows_live, "string");
 assert.equal(typeof CommitOutcomeUnknownError, "function");
 
 const isoDateCodec = z.codec(z.iso.datetime(), z.date(), {
@@ -287,7 +287,7 @@ import { WorkflowEngine, createWorkflowClient, defineStep, defineWorkflow, ensur
 import { and, eq } from "natalia/search";
 import { STORAGE_BACKEND_SYMBOL, SYSTEM_CLOCK, type StorageBackend } from "natalia/driver";
 import { createMemoryDriver, createTestHarness, type MemoryTopicCursor } from "natalia/testing";
-import { CommitOutcomeUnknownError, TableNaming, createPostgresDriver, type PgTopicCursor, type PostgresStorageDriver } from "natalia-postgres";
+import { CommitOutcomeUnknownError, NATALIA_TABLES, createPostgresDriver, type PgTopicCursor, type PostgresStorageDriver } from "natalia-postgres";
 import { createPgliteDriver, type PgliteDatabaseLike, type PgliteStorageDriver } from "natalia-postgres/pglite";
 
 const step = defineStep({
@@ -317,15 +317,15 @@ export async function verify(): Promise<void> {
   const _backend: StorageBackend<unknown, MemoryTopicCursor> = mem[STORAGE_BACKEND_SYMBOL];
   const _pgBackend: StorageBackend<unknown, PgTopicCursor> = pg[STORAGE_BACKEND_SYMBOL];
   const _now: number = SYSTEM_CLOCK.now();
-  const _naming = new TableNaming();
+  const _wfTable: string = NATALIA_TABLES.workflows_live;
   const _err = new CommitOutcomeUnknownError("x");
   const engine = new WorkflowEngine({ driver: pg, workflows: { wf } });
   const client = createWorkflowClient({ wf }, pglite);
-  await ensureClientSchema({ wf }, pglite);
+  await ensureClientSchema(pglite);
   await client.workflows.wf.find((w) => and(eq(w.args.id, "1"), eq(w.metadata.env, "prod")));
   const h = createTestHarness(wf, { steps: { step: ({ args }) => ({ out: args.n }) } });
   await h.execute({ id: "t", n: 1 }, { metadata: { env: "test" } });
-  void engine; void _backend; void _pgBackend; void _now; void _naming; void _err;
+  void engine; void _backend; void _pgBackend; void _now; void _wfTable; void _err;
 }
 `,
   );

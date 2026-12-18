@@ -159,7 +159,6 @@ const reportWorkflow = defineWorkflow({
     }),
     deriveIdempotencyKey: (id) => `${id.tenantId}:${id.periodIso}`,
   },
-  retention: 86400 * 30,
   async execute() {
     return { sent: true };
   },
@@ -186,7 +185,6 @@ const tenantReportSchedule = defineSchedule({
   },
   expression: ({ params }) => `0 ${params.cronHour} * * *`,
   timezone: "UTC",
-  retention: 86400 * 90,
   start: ({ tick, params }) => ({
     args: {
       tenantId: params.tenantId,
@@ -278,13 +276,11 @@ const orderEventsTopic = defineTopic({
     kind: z.enum(["created", "shipped"]),
   }),
   metadata: z.object({ region: z.string() }),
-  retention: 86400 * 14,
 });
 
 const standaloneMetricTopic = defineTopic({
   name: "standaloneMetricTopic",
   record: z.object({ metric: z.string(), value: z.number() }),
-  retention: null,
 });
 
 const combinedClient = createTestWorkflowClient(

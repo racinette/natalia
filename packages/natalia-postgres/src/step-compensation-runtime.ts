@@ -14,9 +14,14 @@ import { decodeJsonbValue, decodeSettledResult, toDate } from "./codec";
 import { rootLeaseIsCurrent } from "./child-workflow-runtime";
 import type { BackendContext } from "./context";
 import { recordPendingHalt } from "./halts";
-import { jsonb, notify, now, run } from "./kysely";
-import { eventColumns, eventRows } from "./outbound-commands";
-import { workflowDb } from "./schema";
+import { anyOf, jsonb, notify, now, run } from "./kysely";
+import {
+  enrichStartExternalEvents,
+  eventColumns,
+  eventRows,
+  hasStartExternalCommands,
+} from "./outbound-commands";
+import { nataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import {
   applyCompSkip,
@@ -28,14 +33,13 @@ import {
 export interface StepCompensationRuntimeDeps {
   insertWorkflowEvents(
     tx: SqlExecutor,
-    eventsLiveTable: string,
     workflowId: string,
     newEvents: readonly WorkflowNewEventInput[],
   ): Promise<void>;
   executeOutboundCommands(
     tx: SqlExecutor,
     commands: readonly WorkflowOutboundCommand[] | undefined,
-  ): Promise<void>;
+  ): Promise<string[]>;
   hasWatchRelevantEvents(newEvents: readonly WorkflowNewEventInput[]): boolean;
 }
 
@@ -52,8 +56,8 @@ const TERMINAL_STATUSES = ["completed", "skipped"] as const;
 
 const COMP_SNAPSHOT_COLUMNS = [
   "id",
-  "workflow_id",
-  "step_name",
+  "root_id",
+  "definition_name",
   "status",
   "last_seq",
   "args",
@@ -71,8 +75,8 @@ const COMP_SNAPSHOT_COLUMNS = [
 
 const COMP_SNAPSHOT_SELECT = [
   "id",
-  "workflow_id",
-  "step_name",
+  "root_id",
+  "definition_name",
   "status",
   "last_seq",
   "args",
@@ -98,13 +102,10 @@ export function stepCompensationRuntimeMethods<TRaw>(
   ctx: BackendContext<TRaw>,
   deps: StepCompensationRuntimeDeps,
 ): StepCompensationRuntimeMethods<TRaw> {
-  const eventsLiveTable = (rootDefinitionName: string) =>
-    ctx.naming.workflowTableNames(rootDefinitionName).eventsLive;
-
   return {
     /** Create the block if it does not exist yet and load it with its history. */
     async upsertStepCompensation(input) {
-      const db = workflowDb(ctx, input.rootDefinitionName);
+      const db = nataliaDb(ctx);
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const upserted = await run(
@@ -112,19 +113,23 @@ export function stepCompensationRuntimeMethods<TRaw>(
           db
             .with("lease_ok", (qb) =>
               qb
-                .selectFrom("live")
+                .selectFrom("workflows_live")
                 .select("id")
                 .where("id", "=", input.rootWorkflowId)
+                .where("kind", "=", "workflow")
                 .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
             )
             .with("inserted", (qb) =>
               qb
-                .insertInto("comp_live")
+                .insertInto("workflows_live")
                 .columns([
                   "created_at",
                   "id",
-                  "workflow_id",
-                  "step_name",
+                  "kind",
+                  "definition_name",
+                  "root_id",
+                  "root_definition_name",
+                  "parent_id",
                   "status",
                   "args",
                   "info",
@@ -137,11 +142,20 @@ export function stepCompensationRuntimeMethods<TRaw>(
                       now.as("created_at"),
                       eb.cast<string>(eb.val(input.compId), "text").as("id"),
                       eb
-                        .cast<string>(eb.val(input.rootWorkflowId), "text")
-                        .as("workflow_id"),
+                        .cast<string>(eb.val("step_compensation"), "text")
+                        .as("kind"),
                       eb
                         .cast<string>(eb.val(input.stepName), "text")
-                        .as("step_name"),
+                        .as("definition_name"),
+                      eb
+                        .cast<string>(eb.val(input.rootWorkflowId), "text")
+                        .as("root_id"),
+                      eb
+                        .cast<string>(eb.val(input.rootDefinitionName), "text")
+                        .as("root_definition_name"),
+                      eb
+                        .cast<string>(eb.val(input.rootWorkflowId), "text")
+                        .as("parent_id"),
                       eb.cast<string>(eb.val("running"), "text").as("status"),
                       jsonb(input.args).as("args"),
                       jsonb(input.info).as("info"),
@@ -153,9 +167,10 @@ export function stepCompensationRuntimeMethods<TRaw>(
             )
             .with("existing", (qb) =>
               qb
-                .selectFrom("comp_live")
+                .selectFrom("workflows_live")
                 .select(COMP_SNAPSHOT_COLUMNS)
                 .where("id", "=", input.compId)
+                .where("kind", "=", "step_compensation")
                 .where((eb) =>
                   eb.exists(
                     eb.selectFrom("lease_ok").select(eb.lit(1).as("one")),
@@ -193,7 +208,7 @@ export function stepCompensationRuntimeMethods<TRaw>(
           const evRes = await run(
             tx,
             db
-              .selectFrom("events_live")
+              .selectFrom("workflow_events_live")
               .select((eb) => [
                 "seq",
                 "kind",
@@ -216,8 +231,8 @@ export function stepCompensationRuntimeMethods<TRaw>(
 
         return {
           id: row.id,
-          workflowId: row.workflow_id as WorkflowId,
-          stepName: row.step_name,
+          workflowId: row.root_id as WorkflowId,
+          stepName: row.definition_name,
           status: row.status as CompensationBlockStatus,
           lastSeq: Number(row.last_seq),
           args: decodeJsonbValue(row.args, Boolean(row.args_is_null)),
@@ -243,88 +258,145 @@ export function stepCompensationRuntimeMethods<TRaw>(
      * the pending halts the block has now progressed past.
      */
     async commitStepCompensationBatch(input) {
-      const db = workflowDb(ctx, input.rootDefinitionName);
+      const db = nataliaDb(ctx);
+      const hasExternalStart = hasStartExternalCommands(input.outboundCommands);
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        if (!hasExternalStart) {
+          const updated = await run(
+            tx,
+            db
+              .with("updated", (qb) =>
+                qb
+                  .updateTable("workflows_live")
+                  .set({
+                    last_seq: input.newLastSeq,
+                    attributes: jsonb(input.attributes),
+                    events: jsonb(input.events),
+                    patches: jsonb(input.patches),
+                  })
+                  .where("id", "=", input.compId)
+                  .where("kind", "=", "step_compensation")
+                  .where("status", "not in", TERMINAL_STATUSES)
+                  .where((eb) =>
+                    eb.exists(
+                      eb
+                        .selectFrom("workflows_live")
+                        .select(eb.lit(1).as("one"))
+                        .where("id", "=", input.rootWorkflowId)
+                        .where("kind", "=", "workflow")
+                        .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
+                    ),
+                  )
+                  .returning("id"),
+              )
+              .with("appended", (qb) =>
+                qb
+                  .insertInto("workflow_events_live")
+                  .columns([
+                    "workflow_id",
+                    "created_at",
+                    "seq",
+                    "kind",
+                    "slot",
+                    "payload",
+                  ])
+                  .expression((eb) =>
+                    eb
+                      .selectFrom(["updated", eventRows(input.newEvents)])
+                      .select(["updated.id", ...eventColumns]),
+                  ),
+              )
+              .with("resolved", (qb) =>
+                qb
+                  .updateTable("workflow_halts_live")
+                  .set({ status: "resolved", updated_at: now })
+                  .where("comp_id", "in", (eb) =>
+                    eb.selectFrom("updated").select("updated.id"),
+                  )
+                  .where("status", "=", "pending")
+                  .where((eb) =>
+                    eb.or([
+                      eb("after_step_id", "is", null),
+                      eb("after_step_id", "<", input.newLastSeq),
+                    ]),
+                  ),
+              )
+              .selectFrom("updated")
+              .select("id")
+              .$if(deps.hasWatchRelevantEvents(input.newEvents), (qb) =>
+                qb.select(
+                  sql<void>`pg_notify(${ctx.channels.workflowWatch}::text, updated.id)`.as(
+                    "notified",
+                  ),
+                ),
+              ),
+          );
+          if (updated.rowCount === 0) return false;
+          await deps.executeOutboundCommands(tx, input.outboundCommands);
+          return true;
+        }
+
         const updated = await run(
           tx,
           db
-            .with("updated", (qb) =>
-              qb
-                .updateTable("comp_live")
-                .set({
-                  last_seq: input.newLastSeq,
-                  attributes: jsonb(input.attributes),
-                  events: jsonb(input.events),
-                  patches: jsonb(input.patches),
-                })
-                .where("id", "=", input.compId)
-                .where("status", "not in", TERMINAL_STATUSES)
-                .where((eb) =>
-                  eb.exists(
-                    eb
-                      .selectFrom("live")
-                      .select(eb.lit(1).as("one"))
-                      .where("id", "=", input.rootWorkflowId)
-                      .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
-                  ),
-                )
-                .returning("id"),
-            )
-            .with("appended", (qb) =>
-              qb
-                .insertInto("events_live")
-                .columns([
-                  "workflow_id",
-                  "created_at",
-                  "seq",
-                  "kind",
-                  "slot",
-                  "payload",
-                ])
-                .expression((eb) =>
-                  eb
-                    .selectFrom(["updated", eventRows(input.newEvents)])
-                    .select(["updated.id", ...eventColumns]),
-                ),
-            )
-            .with("resolved", (qb) =>
-              qb
-                .updateTable("halts_live")
-                .set({ status: "resolved", updated_at: now })
-                .where("comp_id", "in", (eb) =>
-                  eb.selectFrom("updated").select("updated.id"),
-                )
-                .where("status", "=", "pending")
-                .where((eb) =>
-                  eb.or([
-                    eb("after_step_id", "is", null),
-                    eb("after_step_id", "<", input.newLastSeq),
-                  ]),
-                ),
-            )
-            .selectFrom("updated")
-            .select("id")
-            .$if(deps.hasWatchRelevantEvents(input.newEvents), (qb) =>
-              qb.select(
-                sql<void>`pg_notify(${ctx.channels.workflowWatch(input.rootDefinitionName)}::text, updated.id)`.as(
-                  "notified",
-                ),
+            .updateTable("workflows_live")
+            .set({
+              last_seq: input.newLastSeq,
+              attributes: jsonb(input.attributes),
+              events: jsonb(input.events),
+              patches: jsonb(input.patches),
+            })
+            .where("id", "=", input.compId)
+            .where("kind", "=", "step_compensation")
+            .where("status", "not in", TERMINAL_STATUSES)
+            .where((eb) =>
+              eb.exists(
+                eb
+                  .selectFrom("workflows_live")
+                  .select(eb.lit(1).as("one"))
+                  .where("id", "=", input.rootWorkflowId)
+                  .where("kind", "=", "workflow")
+                  .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
               ),
+            )
+            .returning("id"),
+        );
+        if (updated.rowCount === 0) return false;
+
+        const startedIds = await deps.executeOutboundCommands(
+          tx,
+          input.outboundCommands,
+        );
+        const enrichedEvents = enrichStartExternalEvents(
+          input.newEvents,
+          startedIds,
+        );
+        await deps.insertWorkflowEvents(tx, input.compId, enrichedEvents);
+        await run(
+          tx,
+          db
+            .updateTable("workflow_halts_live")
+            .set({ status: "resolved", updated_at: now })
+            .where("comp_id", "=", input.compId)
+            .where("status", "=", "pending")
+            .where((eb) =>
+              eb.or([
+                eb("after_step_id", "is", null),
+                eb("after_step_id", "<", input.newLastSeq),
+              ]),
             ),
         );
-        if (updated.rowCount === 0) {
-          return false;
+        if (deps.hasWatchRelevantEvents(enrichedEvents)) {
+          await notify(tx, ctx.channels.workflowWatch, input.compId);
         }
-
-        await deps.executeOutboundCommands(tx, input.outboundCommands);
         return true;
       });
     },
 
     /** Mark the block halted and open a pending halt record for its error. */
     async haltStepCompensation(input) {
-      const db = workflowDb(ctx, input.rootDefinitionName);
+      const db = nataliaDb(ctx);
 
       return ctx.transport.transaction(async (_raw, tx) => {
         if (!(await rootLeaseIsCurrent(tx, db, input))) {
@@ -334,7 +406,7 @@ export function stepCompensationRuntimeMethods<TRaw>(
         const updated = await run(
           tx,
           db
-            .updateTable("comp_live")
+            .updateTable("workflows_live")
             .set({
               status: "halted",
               last_seq: input.lastSeq,
@@ -344,6 +416,7 @@ export function stepCompensationRuntimeMethods<TRaw>(
               patches: jsonb(input.patches),
             })
             .where("id", "=", input.compId)
+            .where("kind", "=", "step_compensation")
             .where("status", "not in", TERMINAL_STATUSES)
             .returning("id"),
         );
@@ -351,29 +424,26 @@ export function stepCompensationRuntimeMethods<TRaw>(
           return false;
         }
 
-        await deps.insertWorkflowEvents(
+        const startedIds = await deps.executeOutboundCommands(
           tx,
-          eventsLiveTable(input.rootDefinitionName),
-          input.compId,
-          input.newEvents,
+          input.outboundCommands,
         );
-        await deps.executeOutboundCommands(tx, input.outboundCommands);
+        const enrichedEvents = enrichStartExternalEvents(
+          input.newEvents,
+          startedIds,
+        );
+        await deps.insertWorkflowEvents(tx, input.compId, enrichedEvents);
 
         await recordPendingHalt(
           ctx,
           tx,
-          input.rootDefinitionName,
           { workflowId: input.rootWorkflowId, compId: input.compId },
           input.lastSeq,
           input,
         );
 
-        if (deps.hasWatchRelevantEvents(input.newEvents)) {
-          await notify(
-            tx,
-            ctx.channels.workflowWatch(input.rootDefinitionName),
-            input.compId,
-          );
+        if (deps.hasWatchRelevantEvents(enrichedEvents)) {
+          await notify(tx, ctx.channels.workflowWatch, input.compId);
         }
 
         return true;
@@ -385,16 +455,40 @@ export function stepCompensationRuntimeMethods<TRaw>(
      * its unread channel messages.
      */
     async finalizeStepCompensation(input) {
-      const db = workflowDb(ctx, input.rootDefinitionName);
-      const watchChannel = ctx.channels.workflowWatch(input.rootDefinitionName);
+      const db = nataliaDb(ctx);
+      const watchChannel = ctx.channels.workflowWatch;
+      const hasExternalStart = hasStartExternalCommands(input.outboundCommands);
 
       return ctx.transport.transaction(async (_raw, tx) => {
+        let finalEvents = input.newEvents;
+        if (hasExternalStart) {
+          if (!(await rootLeaseIsCurrent(tx, db, input))) {
+            return false;
+          }
+          const aliveComp = await run(
+            tx,
+            db
+              .selectFrom("workflows_live")
+              .select("id")
+              .where("id", "=", input.compId)
+              .where("kind", "=", "step_compensation")
+              .where("status", "not in", TERMINAL_STATUSES)
+              .forUpdate(),
+          );
+          if (!aliveComp.rows[0]) return false;
+          const startedIds = await deps.executeOutboundCommands(
+            tx,
+            input.outboundCommands,
+          );
+          finalEvents = enrichStartExternalEvents(input.newEvents, startedIds);
+        }
+
         const updated = await run(
           tx,
           db
             .with("updated", (qb) =>
               qb
-                .updateTable("comp_live")
+                .updateTable("workflows_live")
                 .set({
                   status: "completed",
                   result: jsonb(input.result),
@@ -405,13 +499,15 @@ export function stepCompensationRuntimeMethods<TRaw>(
                   completed_at: now,
                 })
                 .where("id", "=", input.compId)
+                .where("kind", "=", "step_compensation")
                 .where("status", "not in", TERMINAL_STATUSES)
                 .where((eb) =>
                   eb.exists(
                     eb
-                      .selectFrom("live")
+                      .selectFrom("workflows_live")
                       .select(eb.lit(1).as("one"))
                       .where("id", "=", input.rootWorkflowId)
+                      .where("kind", "=", "workflow")
                       .where("lease_epoch", "=", input.rootExpectedLeaseEpoch),
                   ),
                 )
@@ -419,7 +515,7 @@ export function stepCompensationRuntimeMethods<TRaw>(
             )
             .with("appended", (qb) =>
               qb
-                .insertInto("events_live")
+                .insertInto("workflow_events_live")
                 .columns([
                   "workflow_id",
                   "created_at",
@@ -430,13 +526,13 @@ export function stepCompensationRuntimeMethods<TRaw>(
                 ])
                 .expression((eb) =>
                   eb
-                    .selectFrom(["updated", eventRows(input.newEvents)])
+                    .selectFrom(["updated", eventRows(finalEvents)])
                     .select(["updated.id", ...eventColumns]),
                 ),
             )
             .with("resolved", (qb) =>
               qb
-                .updateTable("halts_live")
+                .updateTable("workflow_halts_live")
                 .set({ status: "resolved", updated_at: now })
                 .where("comp_id", "in", (eb) =>
                   eb.selectFrom("updated").select("updated.id"),
@@ -445,7 +541,7 @@ export function stepCompensationRuntimeMethods<TRaw>(
             )
             .with("dropped_channels", (qb) =>
               qb
-                .deleteFrom("channels_live")
+                .deleteFrom("workflow_channels_live")
                 .where("target_id", "in", (eb) =>
                   eb.selectFrom("updated").select("updated.id"),
                 ),
@@ -462,7 +558,9 @@ export function stepCompensationRuntimeMethods<TRaw>(
           return false;
         }
 
-        await deps.executeOutboundCommands(tx, input.outboundCommands);
+        if (!hasExternalStart) {
+          await deps.executeOutboundCommands(tx, input.outboundCommands);
+        }
         return true;
       });
     },
@@ -471,8 +569,7 @@ export function stepCompensationRuntimeMethods<TRaw>(
      * Operator action: settle an unfinished block as skipped with the given
      * result, terminate the children it spawned and wake its root workflow.
      * When the root workflow is held, the skip goes to its inbox for its
-     * owner to apply. The block is looked up in each of
-     * `workflowDefinitionNames` in turn.
+     * owner to apply.
      */
     async skipStepCompensation(
       raw,
@@ -482,69 +579,92 @@ export function stepCompensationRuntimeMethods<TRaw>(
       result,
       resultDefined,
     ) {
+      if (workflowDefinitionNames.length === 0) {
+        return { status: "not_found" };
+      }
       const exec = ctx.execFor(raw);
+      const db = nataliaDb(ctx);
       const skip = { compId, stepName, result, resultDefined };
 
-      for (const wfName of workflowDefinitionNames) {
-        const db = workflowDb(ctx, wfName);
+      const liveRow = (
+        await run(
+          exec,
+          db
+            .selectFrom("workflows_live")
+            .select(["root_id", "root_definition_name", "status"])
+            .where("id", "=", compId)
+            .where("kind", "=", "step_compensation")
+            .where("definition_name", "=", stepName)
+            .where("root_definition_name", "=", anyOf(workflowDefinitionNames))
+            .limit(1),
+        )
+      ).rows[0];
 
-        const unfinished = (
-          await run(
-            exec,
-            db
-              .selectFrom("comp_live")
-              .select("workflow_id")
-              .where("id", "=", compId)
-              .where("step_name", "=", stepName)
-              .where("status", "not in", TERMINAL_STATUSES),
+      if (liveRow) {
+        if (
+          !TERMINAL_STATUSES.includes(
+            liveRow.status as StepCompensationTerminalStatus,
           )
-        ).rows[0];
-
-        if (unfinished) {
-          const rootWfId = unfinished.workflow_id;
+        ) {
           const accepted = await ctx.atomic(raw, async (tx) => {
-            const root = await lockLiveRoot(ctx, tx, wfName, rootWfId);
+            const root = await lockLiveRoot(ctx, tx, liveRow.root_id);
             if (!root) return false;
             if (root.held) {
-              return queueWorkflowSignal(ctx, tx, wfName, rootWfId, "comp_skip", skip);
+              return queueWorkflowSignal(
+                ctx,
+                tx,
+                liveRow.root_definition_name,
+                liveRow.root_id,
+                "comp_skip",
+                skip,
+              );
             }
-            return applyCompSkip(ctx, tx, wfName, skip);
+            return applyCompSkip(ctx, tx, liveRow.root_definition_name, skip);
           });
           if (accepted) return { status: "skipped" };
-        }
 
-        const liveTerm = await run(
-          exec,
-          db
-            .selectFrom("comp_live")
-            .select("status")
-            .where("id", "=", compId)
-            .where("step_name", "=", stepName)
-            .limit(1),
-        );
-        if (liveTerm.rows[0]) {
+          const refreshed = (
+            await run(
+              exec,
+              db
+                .selectFrom("workflows_live")
+                .select("status")
+                .where("id", "=", compId)
+                .where("kind", "=", "step_compensation")
+                .limit(1),
+            )
+          ).rows[0];
+          if (refreshed) {
+            return {
+              status: "already_terminal",
+              current: refreshed.status as StepCompensationTerminalStatus,
+            };
+          }
+        } else {
           return {
             status: "already_terminal",
-            current: liveTerm.rows[0].status as StepCompensationTerminalStatus,
+            current: liveRow.status as StepCompensationTerminalStatus,
           };
         }
+      }
 
-        const archTerm = await run(
-          exec,
-          db
-            .selectFrom("comp_archive")
-            .select("status")
-            .where("id", "=", compId)
-            .where("step_name", "=", stepName)
-            .orderBy("finished_at", "desc")
-            .limit(1),
-        );
-        if (archTerm.rows[0]) {
-          return {
-            status: "already_terminal",
-            current: archTerm.rows[0].status as StepCompensationTerminalStatus,
-          };
-        }
+      const archTerm = await run(
+        exec,
+        db
+          .selectFrom("workflows_archive")
+          .select("status")
+          .where("id", "=", compId)
+          .where("kind", "=", "step_compensation")
+          .where("definition_name", "=", stepName)
+          .where("root_definition_name", "=", anyOf(workflowDefinitionNames))
+          .orderBy("finished_at", "desc")
+          .limit(1),
+      );
+      if (archTerm.rows[0]) {
+        return {
+          status: "already_terminal",
+          current: archTerm.rows[0].status as StepCompensationTerminalStatus,
+        };
       }
 
       return { status: "not_found" };

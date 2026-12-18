@@ -35,7 +35,6 @@ import { WORKFLOW_HEADER_LOCKED_IN_EXTEND } from "../types/definitions/workflow-
 import {
   validateErrorDefinitions,
   validateIdentityBlock,
-  validateRetentionValue,
   validateSchemaMap,
 } from "./define-primitives";
 import { defineWorkflow } from "./define-workflow";
@@ -719,7 +718,6 @@ export function defineWorkflowInterface<
       }
     }
   }
-  validateRetentionValue(config.retention, "Workflow retention");
   if (config.evictAfterSeconds !== undefined && config.evictAfterSeconds !== null) {
     if (typeof config.evictAfterSeconds !== "number" || config.evictAfterSeconds <= 0) {
       throw new Error("evictAfterSeconds must be a positive number or null");

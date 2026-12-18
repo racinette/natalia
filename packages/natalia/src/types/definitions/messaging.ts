@@ -1,7 +1,7 @@
 import type { JsonSchemaConstraint } from "../json-input";
 import type { ErrorDefinitions } from "./errors";
 import type { QueueHandlerRetryPolicy } from "./handlers";
-import type { RetentionValue, TimeBoundary } from "./policies";
+import type { TimeBoundary } from "./policies";
 
 /**
  * Workflow-side queue enqueue options (buffered; no operator session).
@@ -57,10 +57,6 @@ export interface QueueDefinition<
   readonly defaultDelay?: TimeBoundary;
   /** Default message TTL. Omit at definition time = enqueue must pass `ttl`. */
   readonly defaultTtl?: TDefaultTtl;
-  /** Archive retention in seconds for `processed` messages, or `null` to keep forever. */
-  readonly retention?: RetentionValue;
-  /** Retention in seconds for `dead_lettered` messages, or `null` to keep forever. */
-  readonly deadLetterRetention?: RetentionValue;
 }
 
 /**
@@ -91,8 +87,6 @@ export interface TopicDefinition<
   readonly record: TRecordSchema;
   /** Optional metadata schema attached to published records. */
   readonly metadata?: TMetadataSchema;
-  /** Per-topic record retention in seconds from publish, or `null` to keep forever. */
-  readonly retention?: RetentionValue;
 }
 
 /**

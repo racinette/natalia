@@ -1,112 +1,117 @@
 # PostgreSQL & TimescaleDB Storage Architecture
 
-Physical table layout, write paths, HOT-update discipline, fencing, and retention mechanics for Natalia on PostgreSQL (with optional TimescaleDB acceleration).
+Physical table layout, foreign-key invariants, write paths, HOT-update discipline, fencing, and retention mechanics for Natalia on PostgreSQL (with optional TimescaleDB acceleration).
 
 ---
 
 ## Design Principles
 
-1. **Per-definition table isolation (except steps):** Every top-level workflow, queue, request, topic, and schedule definition owns its own table family. Steps and replay operations are internal to a workflow run and stay grouped per *workflow* definition so replaying an instance reads one sequential log.
+1. **Fixed static schema (28 tables total):** Every primitive shares a fixed, definition-independent set of tables (`NATALIA_TABLES`) scoped by `definition_name` / `queue_name` / `topic_name`. Adding workflows, requests, queues, topics, or schedules requires zero schema migrations or dynamic DDL.
 2. **Active working set (`_live`) separated from terminal history (`_archive`):** Running entities live in compact `_live` tables sized to active concurrency rather than historical volume. On terminal settlement, rows and their replay logs move atomically into append-only `_archive` tables.
-3. **No foreign keys:** Eliminating cross-table FK checks removes trigger lock contention on `_live` writes and permits `_archive` and `topic_<name>` tables to run as partitioned tables or TimescaleDB hypertables.
-4. **HOT updates on mutable control rows:** `_live` tables use lowered `fillfactor` and avoid secondary indexes on frequently mutated columns so state heartbeats and cursor advances execute as Postgres Heap-Only Tuple (HOT) updates.
-5. **Append-only workflow event log without `UNIQUE` constraints:** Replay history (`wf_<name>_events_*`) never updates rows in place and carries no unique index; single-writer safety is enforced by fencing `lease_epoch` on the workflow's `_live` control row.
+3. **Real foreign keys on `_live`, zero foreign keys on `_archive`:** `_live` tables enforce referential integrity with PostgreSQL foreign keys (and `ON DELETE CASCADE` on inbox / live channel tables so orphan inbox rows cannot exist). `_archive` tables and `topic_records` carry no foreign keys so they can run as partitioned tables or TimescaleDB hypertables with `drop_chunks` retention.
+4. **Unified execution tables:** Root workflows (`kind = 'workflow'`), attached child workflows (`kind = 'child'`), and step compensation blocks (`kind = 'step_compensation'`) all live in `workflows_live` / `workflows_archive`, tied to their root via `root_id`. Requests (`kind = 'request'`) and request compensations (`kind = 'compensation'`) similarly share `requests_live` / `requests_archive`, `request_attempts_*`, and `request_inbox`. External workflow lineage is recorded directly on the caller's existing `"outbound_command"` (`start_external`) event rather than in separate link tables.
+5. **HOT updates on mutable control rows:** `_live` tables use lowered `fillfactor` and avoid secondary indexes on frequently mutated columns so state commits and cursor advances execute as Postgres Heap-Only Tuple (HOT) updates.
+6. **Append-only workflow event log without `UNIQUE` constraints:** Replay history (`workflow_events_*`) never updates rows in place and carries no unique index; single-writer safety is enforced by fencing `lease_epoch` on the workflow's `workflows_live` control row.
 
 ---
 
 ## Table Topology
 
-| Entity | Live tables (working set) | Archive / log tables (append-only) |
+| Subsystem | Live tables (working set) | Archive / log tables (append-only) |
 | --- | --- | --- |
-| **Workflow (`<wf>`)** | `wf_<wf>_live`, `wf_<wf>_events_live`, `wf_<wf>_children_live`, `wf_<wf>_links_live`, `wf_<wf>_comp_live`, `wf_<wf>_halts_live`, `wf_<wf>_channels_live`, `wf_<wf>_inbox`, `wf_<wf>_keys` | `wf_<wf>_archive`, `wf_<wf>_events_archive`, `wf_<wf>_children_archive`, `wf_<wf>_links_archive`, `wf_<wf>_comp_archive`, `wf_<wf>_halts_archive` |
-| **Queue (`<q>`)** | `queue_<q>_live` (active/delayed), `queue_<q>_dead_letters`, `queue_<q>_attempts_live` | `queue_<q>_archive` (`processed`), `queue_<q>_attempts_archive` |
-| **Request (`<req>`)** | `req_<req>_live` (`pending` / `manual`), `req_<req>_attempts_live`, `req_<req>_comp_live`, `req_<req>_inbox` | `req_<req>_archive` (`resolved` / `cancelled`), `req_<req>_attempts_archive`, `req_<req>_comp_archive` |
-| **Topic (`<topic>`)** | `topic_<topic>_consumers` (`fillfactor = 50`), `topic_<topic>_attempts`, `topic_<topic>_inbox` | `topic_<topic>` (append-only record log) |
-| **Schedule (`<sched>`)** | `sched_<sched>_live` (`active` / `paused`), `sched_<sched>_keys` | `sched_<sched>_archive` (`deleted`) |
+| **Workers** | `natalia_workers` | — |
+| **Workflows** | `workflows_live`, `workflow_events_live`, `workflow_halts_live`, `workflow_channels_live`, `workflow_inbox`, `workflow_keys` | `workflows_archive`, `workflow_events_archive`, `workflow_halts_archive` |
+| **Requests** | `requests_live`, `request_attempts_live`, `request_inbox` | `requests_archive`, `request_attempts_archive` |
+| **Queues** | `queue_messages_live`, `queue_dead_letters`, `queue_attempts_live` | `queue_messages_archive`, `queue_attempts_archive` |
+| **Topics** | `topic_consumers` (`fillfactor = 50`), `topic_meta`, `topic_attempts`, `topic_inbox` | `topic_records` (append-only record log) |
+| **Schedules** | `schedules_live`, `schedule_keys` | `schedules_archive` |
 
-### Table names
+Provisioning runs in one transaction under an advisory lock on the schema name (`natalia:ddl:<schema>`), so engines starting together on an empty database create the schema and static tables one at a time. Client-only processes provision the same fixed schema via `ensureClientSchema(driver)`.
 
-Each definition's tables are named after the definition: the name is lower-cased and every run of characters other than letters and digits becomes `_`. A workflow named `ship-order` uses `wf_ship_order_live`, `wf_ship_order_archive`, and so on.
+### Foreign keys on `_live` tables
 
-Provisioning runs in one transaction under an advisory lock on the schema name, so engines that start together on an empty database create the schema and tables one at a time.
+- `workflows_live.root_id` and `workflows_live.parent_id` reference `workflows_live(id)`.
+- `workflow_events_live.workflow_id` and `workflow_halts_live.workflow_id` / `comp_id` reference `workflows_live(id)`.
+- `workflow_channels_live.root_id` and `workflow_inbox.workflow_id` reference `workflows_live(id) ON DELETE CASCADE`. (Parent-to-child channel sends inside `ctx.scope` may be written before the child row is inserted, so `workflow_channels_live` anchors its FK to `root_id` while routing by `target_id`.)
+- `request_attempts_live.target_id` references `requests_live(id)`, and `request_inbox.target_id` references `requests_live(id) ON DELETE CASCADE`.
+- `topic_attempts.(topic_name, consumer_name)` and `topic_inbox.(topic_name, consumer_name)` reference `topic_consumers(topic_name, name) ON DELETE CASCADE`.
+- `queue_attempts_live` intentionally has no FK because dead-lettered messages move from `queue_messages_live` to `queue_dead_letters` while keeping their attempts in `queue_attempts_live` until retry or purge.
 
-The driver checks names when it provisions the schema and throws `InvalidTableNameError` when:
-
-- two definitions of the same kind map to the same table name (for example `ship-order` and `ship_order`), or
-- a table name would exceed PostgreSQL's 63-byte identifier limit.
-
-Give such a definition its own table name through the driver's `tableNames` option. The value replaces the name part and must be lower-case letters, digits, and `_`, starting with a letter:
-
-```typescript
-const driver = createPostgresDriver({
-  connection,
-  tableNames: {
-    workflows: { ship_order: "ship_order_v2" }, // -> wf_ship_order_v2_live, ...
-    queues: { "customer-notification-delivery-retries-eu-west": "notify_retries_eu" },
-  },
-});
-```
-
-`tableNames` accepts `workflows`, `requests`, `queues`, `topics`, and `schedules`, each keyed by definition name.
-
-### Why step entries group by workflow definition
-
-- **Single-scan replay:** Replaying a workflow instance reads `SELECT * FROM wf_<wf>_events_live WHERE workflow_id = $1 ORDER BY seq ASC`. Splitting by step definition would scatter one workflow's history across $N$ step tables and require an $N$-way `UNION` on every wake.
-- **No cross-workflow step queries:** The client exposes per-definition namespaces for workflows, queues, requests, topics, and schedules, never `client.steps.<name>`.
-- **Aligned retention:** Step history shares the lifetime of its workflow instance. Partitioning `wf_<wf>_events_archive` by the workflow's `finished_at` timestamp drops workflow rows and their event logs together without orphans.
+Concurrent wakes and channel sends (`workflow-wake.ts`, `primitives.ts`, `request-settlement.ts`) insert into `workflow_inbox` / `workflow_channels_live` using `INSERT ... SELECT ... FROM workflows_live ... FOR KEY SHARE`. `FOR KEY SHARE` does not conflict with `FOR NO KEY UPDATE` (normal workflow commits), preserves HOT updates, and safely yields zero rows instead of raising `23503` if a concurrent archive deletes the workflow row.
 
 ---
 
 ## Workflow Live Control Row & Zombie-Worker Fencing
 
 ```sql
-CREATE TABLE wf_order_live (
-  id                TEXT PRIMARY KEY,
-  idempotency_key   TEXT NOT NULL UNIQUE,
-  status            TEXT NOT NULL,          -- 'pending' | 'running' | 'halted'
-  sigterm_requested BOOLEAN NOT NULL DEFAULT FALSE,
-  lease_owner       TEXT,
-  lease_epoch       BIGINT NOT NULL DEFAULT 0,
-  wake_at           TIMESTAMPTZ,
-  last_seq          INT NOT NULL DEFAULT 0,
-  seed              TEXT,
-  args              JSONB,
-  metadata          JSONB,
-  attributes        JSONB NOT NULL DEFAULT '{}'::jsonb,
-  events            JSONB NOT NULL DEFAULT '{}'::jsonb,
-  patches           JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  started_at        TIMESTAMPTZ,
-  scheduled_at      TIMESTAMPTZ,
-  deadline_at       TIMESTAMPTZ
+CREATE TABLE workflows_live (
+  id                   TEXT PRIMARY KEY,
+  kind                 TEXT NOT NULL,          -- 'workflow' | 'child' | 'step_compensation'
+  definition_name      TEXT NOT NULL,
+  root_id              TEXT NOT NULL REFERENCES workflows_live(id),
+  root_definition_name TEXT NOT NULL,
+  parent_id            TEXT REFERENCES workflows_live(id),
+  parent_is_comp       BOOLEAN NOT NULL DEFAULT FALSE,
+  child_slot           TEXT,
+  idempotency_key      TEXT,
+  status               TEXT NOT NULL,          -- 'pending' | 'running' | 'halted'
+  sigterm_requested    BOOLEAN NOT NULL DEFAULT FALSE,
+  lease_owner          TEXT,
+  lease_epoch          BIGINT NOT NULL DEFAULT 0,
+  wake_at              TIMESTAMPTZ,
+  last_seq             INT NOT NULL DEFAULT 0,
+  seed                 TEXT,
+  args                 JSONB,
+  metadata             JSONB,
+  info                 JSONB,
+  result               JSONB,
+  result_defined       BOOLEAN NOT NULL DEFAULT FALSE,
+  error                JSONB,
+  termination_reason   TEXT,
+  attributes           JSONB NOT NULL DEFAULT '{}'::jsonb,
+  events               JSONB NOT NULL DEFAULT '{}'::jsonb,
+  patches              JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  started_at           TIMESTAMPTZ,
+  completed_at         TIMESTAMPTZ,
+  failed_at            TIMESTAMPTZ,
+  terminated_at        TIMESTAMPTZ,
+  halted_at            TIMESTAMPTZ,
+  skipped_at           TIMESTAMPTZ,
+  scheduled_at         TIMESTAMPTZ,
+  deadline_at          TIMESTAMPTZ
 ) WITH (fillfactor = 70);
 ```
 
 ### Append-only replay event log (no `UNIQUE` index)
 
 ```sql
-CREATE TABLE wf_order_events_live (
-  workflow_id  TEXT NOT NULL,
+CREATE TABLE workflow_events_live (
+  workflow_id  TEXT NOT NULL REFERENCES workflows_live(id),
   seq          INT NOT NULL,
-  kind         TEXT NOT NULL,     -- 'step_attempt_started' | 'step_settled' | 'stream_written' | 'event_set' | 'patch_recorded' | ...
+  kind         TEXT NOT NULL,     -- 'step_attempt_started' | 'step_settled' | 'outbound_command' | 'stream_written' | ...
   slot         TEXT,
   payload      JSONB,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- Non-unique read index for replay sequential scans:
-CREATE INDEX ON wf_order_events_live (workflow_id, seq);
+CREATE INDEX workflow_events_live_wf_seq_idx ON workflow_events_live (workflow_id, seq);
+-- Partial index for external workflow lineage queries (`caller.externalWorkflows.<slot>`):
+CREATE INDEX workflow_events_live_ext_link_idx
+  ON workflow_events_live (workflow_id, (payload->>'slot'))
+  WHERE kind = 'outbound_command' AND (payload->>'cmdKind') = 'start_external';
 ```
 
 ### Batch commit & lease-epoch fencing
 
-A single worker owns an active workflow run at a time. When claiming a batch of runnable workflows, the engine skips reading `wf_<wf>_events_live` for rows with `last_seq = 0` and loads all non-empty replay histories for the batch in a single `WHERE workflow_id = ANY($ids)` query.
+A single worker owns an active workflow run at a time. When claiming a batch of runnable workflows, the engine skips reading `workflow_events_live` for rows with `last_seq = 0` and loads all non-empty replay histories for the batch in a single `WHERE workflow_id = ANY($ids)` query.
 
 To prevent a stalled worker that was reaped (see [Worker registration](#worker-registration)) from appending duplicate `seq` entries after a new worker has taken over, every batch commit fences on `lease_epoch` in a single data-modifying CTE statement:
 
 ```sql
 WITH updated AS (
-  UPDATE wf_order_live
+  UPDATE workflows_live
   SET last_seq = $new_seq,
       lease_owner = $lease_owner,
       wake_at = $wake_at,
@@ -114,17 +119,18 @@ WITH updated AS (
       events = $events,
       patches = $patches
   WHERE id = $workflow_id
+    AND kind = 'workflow'
     AND lease_epoch = $expected_epoch
     AND lease_owner IS NOT NULL
   RETURNING id
 ),
 appended AS (
-  INSERT INTO wf_order_events_live (workflow_id, created_at, seq, kind, slot, payload)
+  INSERT INTO workflow_events_live (workflow_id, created_at, seq, kind, slot, payload)
   SELECT updated.id, NOW(), (e->>'seq')::int, e->>'kind', e->>'slot', e->'payload'
   FROM updated, jsonb_array_elements($new_events::jsonb) AS e
 ),
 resolved AS (
-  UPDATE wf_order_halts_live
+  UPDATE workflow_halts_live
   SET status = 'resolved', updated_at = NOW()
   WHERE workflow_id IN (SELECT id FROM updated)
     AND comp_id IS NULL
@@ -135,9 +141,9 @@ SELECT id -- plus pg_notify on the watch channel when watch-relevant events are 
 FROM updated;
 ```
 
-Because `UPDATE wf_order_live` acquires the row lock and validates `lease_epoch`, two transactions can never concurrently append events for the same `workflow_id`; when `updated` is empty, `appended` and `resolved` write nothing and any outbound commands in the batch are skipped. No `UNIQUE (workflow_id, seq)` constraint is needed on either `_events_live` or `_events_archive`.
+Because `UPDATE workflows_live` acquires the row lock and validates `lease_epoch`, two transactions can never concurrently append events for the same `workflow_id`; when `updated` is empty, `appended` and `resolved` write nothing and any outbound commands in the batch are skipped. When a batch includes `start_external` outbound commands, the commit locks and fences `workflows_live` first, executes the outbound starts to obtain each `targetWorkflowId`, stamps `targetWorkflowId` onto the `"outbound_command"` events, and inserts them into `workflow_events_live`. No `UNIQUE (workflow_id, seq)` constraint is needed on either `workflow_events_live` or `workflow_events_archive`.
 
-Queue messages, requests and request compensations are fenced the same way on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose worker was reaped first ends the attempt still running on it with `status = 'interrupted'` and `interruption = 'worker_lost'`. If the claiming worker's retry limits are already used up, the same transaction exhausts the row instead of starting an attempt: it moves a message to the dead letters, or a request or compensation to `manual` with an `escalation` of source `retry_limit`.
+Queue messages, requests, and request compensations are fenced the same way on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose worker was reaped first ends the attempt still running on it with `status = 'interrupted'` and `interruption = 'worker_lost'`. If the claiming worker's retry limits are already used up, the same transaction exhausts the row instead of starting an attempt: it moves a message to `queue_dead_letters`, or a request or compensation to `manual` with an `escalation` of source `retry_limit`.
 
 ### The driver's connection
 
@@ -170,58 +176,53 @@ Postgres executes an `UPDATE` as a **Heap-Only Tuple (HOT)** update — bypassin
 2. Free space exists on the same 8 KB heap page.
 
 To preserve HOT updates on `_live` tables:
-- Keep `_live` secondary indexes restricted to immutable columns: primary/idempotency keys (`id`, `idempotency_key`), default-order columns (`created_at`, `priority`), immutable parent/owner keys (`workflow_id`, `comp_id`), and partial expiry indexes (`deadline_at WHERE deadline_at IS NOT NULL`, `expires_at WHERE expires_at IS NOT NULL`). Because `_live` holds only active instances and avoids secondary indexes on mutable columns (`status`, `last_seq`, `lease_owner`, `lease_epoch`, `wake_at`, `eligible_at`, `next_tick_at`, `attributes`, `events`, `patches`), batch commits and lease transitions stay eligible for HOT updates.
-- Configure `fillfactor = 70` on `_live` tables (`fillfactor = 50` on `topic_<name>_consumers`, where `(last_xid, last_id)` updates on every batch/leapfrog and has zero secondary indexes).
+- Keep `_live` secondary indexes restricted to immutable columns: primary/idempotency keys (`id`, `definition_name`, `idempotency_key`), default-order columns (`created_at`, `priority`), immutable parent/owner keys (`root_id`, `parent_id`, `workflow_id`, `comp_id`, `queue_name`, `topic_name`), and partial expiry indexes (`deadline_at WHERE deadline_at IS NOT NULL`, `expires_at WHERE expires_at IS NOT NULL`). Because `_live` holds only active instances and avoids secondary indexes on mutable columns (`status`, `last_seq`, `lease_owner`, `lease_epoch`, `wake_at`, `eligible_at`, `next_tick_at`, `attributes`, `events`, `patches`, `consumed`), batch commits and lease transitions stay eligible for HOT updates.
+- Configure `fillfactor = 70` on `_live` tables (`fillfactor = 50` on `topic_consumers` and `topic_meta`, where `(last_xid, last_id)` / `(purged_xid, purged_id)` update frequently and have no secondary indexes).
 
 ---
 
 ## Live-to-Archive Finalization
 
-Keeping live events in `wf_<wf>_events_live` until the workflow settles ensures long-running workflows (e.g. waiting weeks on a human request) never lose early replay events to archive chunk expiration.
+Keeping live events in `workflow_events_live` until the workflow settles ensures long-running workflows (e.g. waiting weeks on a human request) never lose early replay events to archive chunk expiration.
 
-When a workflow reaches a terminal status (`completed`, `failed`, or `terminated`), finalization moves the control row, its event log, attached descendants (walked with a recursive CTE over `wf_<wf>_children_live`), halts, lineage links (`wf_<wf>_links_*`), and compensation rows into `_archive`, deletes live channels and inbox entries, and emits watch and settlement notifications — stamping every archived row with the workflow's `finished_at`.
-
-For completions and failures whose outbound commands do not write to the workflow's own live tables, the entire move runs in **one data-modifying CTE statement**, appending any final unpersisted events straight into `wf_<wf>_events_archive` without writing and deleting them in `wf_<wf>_events_live`. Workflows without attached children or step compensations use a non-recursive variant that omits `descendants`, `children_*`, and `comp_*` (and skips `events_live` / `links_live` when unused); nested workflows walk descendants with `WITH RECURSIVE`:
+Because every root workflow, attached child workflow, and step compensation block in an execution tree shares the root's `root_id`, finalization needs **no recursive CTE**: deleting `WHERE root_id = $root_id` from `workflows_live` collects the entire execution tree in one flat statement. PostgreSQL evaluates `NO ACTION` foreign keys at end-of-statement, so deleting `workflows_live`, `workflow_events_live`, `workflow_halts_live`, `workflow_channels_live`, and `workflow_inbox` together in a single CTE statement is atomic and FK-safe:
 
 ```sql
-WITH RECURSIVE deleted_wf AS (
-  DELETE FROM wf_order_live
-  WHERE id = $workflow_id AND lease_epoch = $expected_epoch AND lease_owner IS NOT NULL
+WITH fenced AS (
+  SELECT id FROM workflows_live
+  WHERE id = $root_id AND kind = 'workflow'
+    AND lease_epoch = $expected_epoch AND lease_owner IS NOT NULL
+  FOR UPDATE
+),
+deleted_tree AS (
+  DELETE FROM workflows_live
+  WHERE root_id IN (SELECT id FROM fenced)
   RETURNING *
 ),
-root AS (
-  INSERT INTO wf_order_archive (finished_at, id, idempotency_key, status, result, ...)
-  SELECT $finished_at, id, idempotency_key, $terminal_status, $result, ...
-  FROM deleted_wf
-  RETURNING id
-),
-descendants(id) AS (
-  SELECT id FROM wf_order_children_live
-  WHERE parent_id IN (SELECT id FROM root)
-     OR parent_id IN (SELECT id FROM wf_order_comp_live WHERE workflow_id IN (SELECT id FROM root))
-  UNION ALL
-  SELECT c.id FROM wf_order_children_live c JOIN descendants d ON c.parent_id = d.id
-),
-scope AS (
-  SELECT id FROM root
-  UNION ALL SELECT id FROM wf_order_comp_live WHERE workflow_id IN (SELECT id FROM root)
-  UNION ALL SELECT id FROM descendants
+archived_tree AS (
+  INSERT INTO workflows_archive (finished_at, id, kind, definition_name, root_id, ...)
+  SELECT $finished_at, id, kind, definition_name, root_id, ...
+  FROM deleted_tree
+  RETURNING id, kind
 ),
 moved_events AS (
-  DELETE FROM wf_order_events_live WHERE workflow_id IN (SELECT id FROM scope) RETURNING *
+  DELETE FROM workflow_events_live
+  WHERE workflow_id IN (SELECT id FROM deleted_tree)
+  RETURNING *
 ),
 archived_events AS (
-  INSERT INTO wf_order_events_archive (finished_at, workflow_id, seq, kind, slot, payload, created_at)
+  INSERT INTO workflow_events_archive (finished_at, workflow_id, seq, kind, slot, payload, created_at)
   SELECT $finished_at, workflow_id, seq, kind, slot, payload, created_at FROM moved_events
   UNION ALL
-  SELECT $finished_at, root.id, (e->>'seq')::int, e->>'kind', e->>'slot', e->'payload', NOW()
-  FROM root, jsonb_array_elements($final_events::jsonb) AS e
+  SELECT $finished_at, $root_id, (e->>'seq')::int, e->>'kind', e->>'slot', e->'payload', NOW()
+  FROM fenced, jsonb_array_elements($final_events::jsonb) AS e
 )
--- plus CTEs moving children, halts, links, compensations, and clearing channels & inbox
-SELECT id, pg_notify($settlement_channel, $idempotency_key) FROM root;
+-- plus CTEs moving workflow_halts_live -> workflow_halts_archive, clearing workflow_channels_live & workflow_inbox
+SELECT id, pg_notify($settlement_channel, $settlement_key)
+FROM archived_tree WHERE kind = 'workflow';
 ```
 
-When a workflow is terminated (which must cancel live owned requests before archiving) or has outbound commands targeting its own live tables (`start_external`, `channel_send_child`), the fenced move to `wf_<wf>_archive` runs first, outbound commands and request cancellations execute, and then the archive CTE (flat or recursive depending on whether the workflow can own nested instances) moves owned live rows to `_archive` within the same transaction.
+When a workflow is terminated (which cancels all live owned requests in one query across `requests_live`) or has outbound commands, those operations execute inside the same transaction after fencing the root row.
 
 ---
 
@@ -229,87 +230,56 @@ When a workflow is terminated (which must cancel live owned requests before arch
 
 ### Duplicate `start` and `create`
 
-A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Each idempotency key of a workflow or schedule is therefore recorded in `wf_<wf>_keys` or `sched_<sched>_keys` (`idempotency_key` primary key, `id` of the record it started), written in the same transaction as the record.
+A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Each idempotency key of a workflow or schedule is therefore recorded in `workflow_keys` or `schedule_keys` (`PRIMARY KEY (definition_name, idempotency_key)`, `id` of the record it started), written in the same transaction as the record.
 
-On the common path, starting a workflow (or creating a schedule with a known `nextTickAt`) runs in one CTE statement that claims the key, inserts the live row, checks any already-committed duplicate, and notifies the engine or schedule channel when a new record was created:
-
-```sql
-WITH inserted_key AS (
-  INSERT INTO wf_<wf>_keys (idempotency_key, id) VALUES ($key, $new_id)
-  ON CONFLICT (idempotency_key) DO NOTHING
-  RETURNING id
-),
-inserted_live AS (
-  INSERT INTO wf_<wf>_live (created_at, id, idempotency_key, status, wake_at, ...)
-  SELECT NOW(), inserted_key.id, $key, 'pending', $wake_at, ...
-  FROM inserted_key
-  RETURNING id
-),
-outcome AS (
-  SELECT id, true AS created, true AS kept FROM inserted_live
-  UNION ALL
-  SELECT k.id, false AS created,
-         EXISTS (SELECT 1 FROM wf_<wf>_live l WHERE l.id = k.id)
-         OR EXISTS (SELECT 1 FROM wf_<wf>_archive a WHERE a.id = k.id) AS kept
-  FROM wf_<wf>_keys k
-  WHERE k.idempotency_key = $key
-    AND NOT EXISTS (SELECT 1 FROM inserted_live)
-)
-SELECT id, created, kept,
-       CASE WHEN created THEN pg_notify($engine_channel, $payload) END
-FROM outcome;
-```
-
-A start racing another start with the same key waits on the conflicting insert until that transaction ends; when the winner commits after this statement's snapshot (or when a stale key's record was removed outside the sweep, such as by a TimescaleDB chunk drop), a fallback query reads the key and either attaches to the winner or takes over the stale key with a compare-and-set on `id`. Workflow lookups by key read the same table.
+On the common path, starting a workflow (or creating a schedule with a known `nextTickAt`) runs in one CTE statement that claims `(definition_name, idempotency_key)`, inserts the live row, checks any already-committed duplicate, and notifies the engine or schedule channel when a new record was created. A start racing another start with the same key waits on the conflicting insert until that transaction ends; when the winner commits after this statement's snapshot (or when a stale key's record was removed outside the sweep, such as by a TimescaleDB chunk drop), a fallback query reads the key and either attaches to the winner or takes over the stale key with a compare-and-set on `id`.
 
 A key is held while its record is live or archived. The sweeper deletes keys whose record is in neither table, so once retention purges the archived row the identity can be started again.
 
 ### Operator queries (`find`, `count`, `fetchRow`, wait snapshots)
 
-Each workflow, queue, request, and schedule exposes a `UNION ALL` read surface over `_live` and `_archive`:
+Each workflow, queue, request, and schedule exposes a `UNION ALL` read surface over `_live` and `_archive`, filtered by `definition_name` / `queue_name` / `kind`:
 - Predicates filtering purely active statuses (`status IN ('pending', 'running', 'halted')`) touch only `_live`.
 - Predicates filtering purely terminal statuses (`status IN ('completed', 'failed', 'terminated')`) touch only `_archive`.
 - Unfiltered queries read `_live UNION ALL _archive`.
-- Append-only `_archive` tables carry default-order indexes (`(created_at DESC, id ASC)` on workflows, schedules and request compensations; `(priority DESC, created_at ASC, id ASC)` on requests) plus status-prefixed composites (`(status, ...)`) and `workflow_id` partial indexes on requests, paired with matching immutable sort indexes on `_live` so `LIMIT`-bounded queries use `Index Scan` / `Merge Append` rather than full-table sorts.
-- Workflow wait snapshots (`fetchWorkflowWaitSnapshot`) query `_live` and `_archive` in a single CTE statement that short-circuits `_archive` with `WHERE NOT EXISTS (SELECT 1 FROM live_row)` so live workflows avoid touching the archive while still reading both tables from one snapshot. When `execute()` starts a brand-new workflow, it subscribes to workflow settlement notifications before starting and skips the initial snapshot read unless a settlement notification arrived during `startWorkflow`.
+- Append-only `_archive` tables carry default-order indexes (`(kind, definition_name, created_at DESC, id ASC)` on workflows; `(kind, definition_name, priority DESC, created_at ASC, id ASC)` on requests; `(definition_name, created_at DESC, id ASC)` on schedules) plus status-prefixed composites, paired with matching immutable sort indexes on `_live`.
+- Workflow wait snapshots (`fetchWorkflowWaitSnapshot`) query `workflows_live` and `workflows_archive` in a single CTE statement that short-circuits `workflows_archive` with `WHERE NOT EXISTS (SELECT 1 FROM live_row)`.
 
 ---
 
 ## Retention Execution: TimescaleDB vs. Plain PostgreSQL
 
-Every definition carries a flat declarative `retention?: number | null` (seconds, or `null` to retain indefinitely; queues also carry `deadLetterRetention?: number | null` on `queue_<q>_dead_letters`). Because retention is uniform per table rather than per row, archive and topic tables require no per-row `retention_deadline_at` column.
+Retention is configured globally on the storage driver via `retention?: RetentionConfig` — either a single number of seconds / `null` (which applies to workflow, request, queue, topic, and schedule history while keeping `deadLetters: null`), or a per-category object `{ workflows?, requests?, queues?, deadLetters?, topics?, schedules? }`. Omitting `retention` retains everything indefinitely.
 
 ### Mode A: TimescaleDB available
 
-- Convert `_archive` tables (partitioned on `finished_at`) and `topic_<name>` tables (partitioned on `created_at`) into hypertables via `create_hypertable(...)`.
-- When an `_archive` table's `retention` is a number, register `add_retention_policy('<table_name>', drop_after => make_interval(secs => $retention))` so expired history is reclaimed in $O(1)$ via `drop_chunks` without table bloat or vacuum write amplification. `topic_<name>` tables get no policy: their records are always removed by the sweeper, which maintains the purge watermark used to detect expired consumer offsets.
-- Enable columnar compression on `wf_<wf>_events_archive` (`timescaledb.compress_segmentby = 'workflow_id'`, `timescaledb.compress_orderby = 'seq ASC'`) for compact historical replay/audit storage.
+- Convert `_archive` tables (partitioned on `finished_at`) and `topic_records` (partitioned on `created_at`) into hypertables via `create_hypertable(...)`.
+- When a category's retention is a positive number of seconds, register `add_retention_policy('<table_name>', drop_after => make_interval(secs => $retention))` on its archive tables so expired history is reclaimed in $O(1)$ via `drop_chunks` without table bloat or vacuum write amplification. `topic_records` gets no chunk-drop policy: its records are always removed by the sweeper, which maintains per-topic purge watermarks in `topic_meta`.
 
 ### Mode B: Standard PostgreSQL fallback
 
-- Index `(finished_at)` on `_archive` tables (and `(created_at)` on `topic_<name>` tables).
-- A background sweeper periodically deletes expired batches (`DELETE FROM <table_name> WHERE ctid IN (SELECT ctid FROM <table_name> WHERE finished_at < NOW() - make_interval(secs => $retention) LIMIT 5000)`).
+- Index `(finished_at)` on `_archive` tables (and `(created_at)` on `topic_records`).
+- The background sweeper periodically deletes expired batches (`DELETE FROM <table> WHERE ctid IN (SELECT ctid FROM <table> WHERE finished_at < NOW() - make_interval(secs => $retention) LIMIT $batchSize)`), sweeps freed idempotency keys, purges expired `queue_dead_letters` (and their `queue_attempts_live`) when `retention.deadLetters` is configured, and purges expired `topic_records` while advancing per-topic watermarks in `topic_meta`.
+- Because `workflow_inbox`, `request_inbox`, `topic_inbox`, and `workflow_channels_live` all enforce `ON DELETE CASCADE` foreign keys, no orphaned inbox sweep is needed.
 
-### Leftover inbox entries (both modes)
-
-A workflow's inbox entry can race with the workflow settling and outlive it; the sweeper deletes `wf_<wf>_inbox` rows whose workflow is no longer in `wf_<wf>_live`, `req_<req>_inbox` rows whose request or compensation is no longer live, and `topic_<topic>_inbox` rows whose consumer was deleted.
+---
 
 ## Workflow Inbox
 
-A root workflow's row is written only by the engine that holds its lease. Anything else that has to reach the workflow goes through `wf_<wf>_inbox` (`seq`, `workflow_id`, `kind`, `payload`):
+A root workflow's row is written only by the engine that holds its lease. Anything else that has to reach the workflow goes through `workflow_inbox` (`seq`, `workflow_id`, `kind`, `payload`):
 
-- **Wakes.** A channel message, a settled request or any other change a workflow may be waiting on inserts a `wake` entry in the transaction that makes the change. The claim query treats a workflow with an inbox entry as due, so a parked workflow is claimed at once; the workflow's own row is never written.
+- **Wakes.** A channel message, a settled request or any other change a workflow may be waiting on inserts a `wake` entry in the transaction that makes the change (locking `workflows_live` `FOR KEY SHARE` so a concurrent archive safely drops the wake). The claim query treats a workflow with an inbox entry as due, so a parked workflow is claimed at once; the workflow's own row is never written.
 - **Signals.** `sigterm`, `sigkill` and a compensation skip lock the workflow's row with `FOR UPDATE`, waiting for a transaction that has it, and read under the lock whether a registered engine holds it. If none does, they apply the change directly. Otherwise they insert an entry (`sigterm`, `sigkill`, or `comp_skip` with the block, step name and result as payload) and notify the engine channel with `inbox:<definition>:<workflowId>`. Deciding under the lock means an owner letting go of the row cannot miss the entry: either it commits first and the signaller sees the row free, or it waits for the signaller and then finds the entry.
 
 The owner applies its inbox in three places, always while it holds the workflow: when the `inbox:` notification arrives (`applyWorkflowInbox`, which then interrupts the run, its unwind or the skipped compensation); in `haltWorkflow` before it lets go of the row, since a halted workflow is claimed by nobody (a skip of the block it would halt on, or a `sigterm`, turns the halt into a requeue); and in the claim, which takes the inboxes of the workflows it claims and applies them before returning them. An engine that receives an `inbox:` notification for a workflow it has not registered yet keeps its id and applies the inbox once the run is registered, so a signal that lands between a claim's snapshot and its commit is not missed.
 
-The passes an engine makes over all of a definition's workflows leave held ones alone too. The deadline sweep archives as `deadline_exceeded` only workflows nobody holds; an engine running one ends it itself when its deadline passes. The requeue of halted workflows at engine start runs in one transaction and skips the children and compensation blocks of roots another engine holds.
+The passes an engine makes over all of a definition's workflows leave held ones alone too. The deadline sweep archives as `deadline_exceeded` only workflows nobody holds; an engine running one ends it itself when its deadline passes. The requeue of halted workflows at engine start runs in one transaction and skips children and compensation blocks whose root another engine holds.
 
 ## Request Inbox
 
-A claimed request, or a running request compensation, is written only by the worker that holds it. An outsider's action on one goes through `req_<req>_inbox` (`seq`, `target` (`request` or `comp`), `target_id`, `kind`, `payload`), the same way as the workflow inbox:
+A claimed request, or a running request compensation, is written only by the worker that holds it. An outsider's action on one goes through `request_inbox` (`seq`, `definition_name`, `target` (`request` or `comp`), `target_id`, `kind`, `payload`), the same way as the workflow inbox:
 
-- **Outsiders.** A cancel (from the workflow that owns the request, including the cancels of a workflow that ends), an operator's resolve, skip or escalation to manual locks the row with `FOR UPDATE` and reads whether a registered worker holds it. If it is, the action is inserted as an entry (`cancel`, `resolve`, `skip` or `escalate`, the action itself as payload; nothing is inserted while an entry of the same kind waits) and the handler is told to abort on the request's abort channel; the call returns `signalled`. If it is not, the outsider ends the attempt a lost holder left running as `worker_lost`, applies whatever the holder left in the inbox, and then its own action.
+- **Outsiders.** A cancel (from the workflow that owns the request, including bulk cancels across all live owned requests in a single query on `requests_live` when a workflow ends), an operator's resolve, skip or escalation to manual locks the row with `FOR UPDATE` and reads whether a registered worker holds it. If it is, the action is inserted as an entry (`cancel`, `resolve`, `skip` or `escalate`, the action itself as payload; nothing is inserted while an entry of the same kind waits) and the handler is told to abort on the request's abort channel; the call returns `signalled`. If it is not, the outsider ends the attempt a lost holder left running as `worker_lost`, applies whatever the holder left in the inbox, and then its own action.
 - **The holder.** Completing or ending an attempt locks the row on that attempt and then takes the inbox; if anything was left, it is applied in arrival order instead of the worker's own outcome. A worker whose handler was aborted by something other than its own timeout or shutdown applies the inbox (`applyRequestInbox`, `applyRequestCompInbox`) and keeps the claim while nothing is there yet, as after a request's deadline, until its workflow's cancel arrives.
 - **Lost holders.** The claim first applies the inboxes of rows no registered worker holds, ending the abandoned attempt as `worker_lost`.
 
@@ -317,13 +287,13 @@ A cancel, resolve or skip settles the row, so later entries have nothing to act 
 
 ## Topic Consumer Inbox
 
-A topic consumer is written only by the worker holding its session advisory lock (namespace 2, the consumer's `lock_id`). An operator's `skip` or `delete` locks the consumer's row and then reads `pg_locks` for that lock; if nobody holds it, it takes the lock for its own transaction with `pg_try_advisory_xact_lock`, so no worker can start holding it before the change commits. (The lock table is read first because on a single shared connection, as with PGlite, taking a lock the session already holds succeeds.) A consumer nobody holds is changed at once, after anything left in its inbox. A held one gets an entry in `topic_<topic>_inbox` (`seq`, `consumer_name`, `kind`; nothing is added while one of the same kind waits) and `inbox:<consumer>` on the topic channel; the call returns `signalled`.
+A topic consumer is written only by the worker holding its session advisory lock (namespace 2, the consumer's `lock_id`). An operator's `skip` or `delete` locks the consumer's row in `topic_consumers` and then reads `pg_locks` for that lock; if nobody holds it, it takes the lock for its own transaction with `pg_try_advisory_xact_lock`, so no worker can start holding it before the change commits. (The lock table is read first because on a single shared connection, as with PGlite, taking a lock the session already holds succeeds.) A consumer nobody holds is changed at once, after anything left in its inbox. A held one gets an entry in `topic_inbox` (`seq`, `topic_name`, `consumer_name`, `kind`; nothing is added while one of the same kind waits) and `inbox:<consumer>` on the topic channel; the call returns `signalled`.
 
 The holder applies its inbox when acquiring leadership and whenever the driver delivers an `inbox` or `skipped` event for it, announcing `skipped:<consumer>` or `deleted:<consumer>`. An unbound client waits with `settleTopicConsumerInbox`, which reports whether anything still waits and applies it itself once nobody holds the lock any more, so a skip left for a worker that died is applied when its connection lets go of the lock.
 
 ## Notifications, Reconciliation, and Due Times
 
-A driver listens on its connection (`event-hub.ts`) with one PostgreSQL `LISTEN` per channel, multiplexing target-scoped subscriptions in memory and decoding `NOTIFY` payloads into typed domain events (`EngineWakeupEvent`, `TopicEvent`) at the driver boundary. A write that makes work available sends `pg_notify` in its transaction, so the notification is delivered when the write commits. If the connection is lost (a network fault, a server restart, `pg_terminate_backend`) while channels are listened on, the driver reconnects with a backoff from 100 ms to 5 s, issues `LISTEN` for every channel again, and reconciles internally — querying live inbox and consumer tables to synthesize any missed `inbox`, `deleted`, `skipped`, or request-abort events and waking targeted watchers without exposing reconnects to core.
+A driver listens on its connection (`event-hub.ts`) with one PostgreSQL `LISTEN` per channel, multiplexing target-scoped subscriptions in memory and decoding `NOTIFY` payloads into typed domain events (`EngineWakeupEvent`, `TopicEvent`) at the driver boundary. A write that makes work available sends `pg_notify` in its transaction, so the notification is delivered when the write commits. If the connection is lost (a network fault, a server restart, `pg_terminate_backend`) while channels are listened on, the driver reconnects with a backoff from 100 ms to 5 s, issues `LISTEN` for every channel again, and reconciles internally — querying `workflow_inbox`, `request_inbox`, `topic_inbox`, and `topic_consumers` to synthesize any missed `inbox`, `deleted`, `skipped`, or request-abort events and waking targeted watchers without exposing reconnects to core.
 
 While at least one subscriber is active (and `reconcileIntervalMs` is enabled, default `10_000` ms), the driver runs one background reconciliation loop that reaps crashed peer worker registrations and runs the same internal event synthesis pass. This bounds recovery time for missed notifications, silent session-lock drops from crashed peers or standby topic consumers, and out-of-band SQL writes.
 
@@ -331,10 +301,10 @@ Work that becomes due by time alone is found with `nextDueAt`: the earliest futu
 
 | Definition | Due times read |
 | --- | --- |
-| Workflow | `wake_at`, `deadline_at`, of `pending` and `running` rows |
-| Queue | `eligible_at`, `expires_at` |
-| Request | `eligible_at` of `pending` rows, in `req_<req>_live` and `req_<req>_comp_live` |
-| Schedule | `next_tick_at` of `active` rows |
+| Workflow | `wake_at`, `deadline_at`, of `pending` and `running` root rows in `workflows_live` |
+| Queue | `eligible_at`, `expires_at` in `queue_messages_live` |
+| Request | `eligible_at` of `pending` rows (`kind = 'request'` / `'compensation'`) in `requests_live` |
+| Schedule | `next_tick_at` of `active` rows in `schedules_live` |
 
 The session advisory lock that keeps a topic consumer single-instance ends with its connection. A clean release sends `pg_notify` on the topic's channel so a standby takes over at once; a holder that dies releases it unannounced, and standbys find out on the driver's next reconciliation tick.
 
@@ -353,7 +323,7 @@ A driver created with a virtual `clock` wraps its SQL transport so that storage 
 - **`now()` substitution.** Every time the driver writes or compares is `now()` in its SQL, never `current_timestamp` or `clock_timestamp()`, and every insert sets its timestamp columns rather than leaving them to their `DEFAULT now()`. The wrapper replaces `now()` in each statement with the clock's time as a `timestamptz` literal, fixed for the length of a transaction as PostgreSQL's `now()` is, and rejects a statement that reads another database clock.
 - **Wakes.** Under a virtual clock background reconciliation is disabled. After a statement that writes, or a transaction, the wrapper reads the earliest future value among the columns that hold a due time (`wake_at`, `scheduled_at`, `deadline_at`, `eligible_at`, `expires_at`, `next_tick_at`) across the schema's live tables, and sets a clock timer for it before returning the result. When the timer fires it sends `pg_notify` on each engine, queue, request, compensation, schedule and topic channel that is being listened on, then looks for the next due time.
 
-## 10. U+0000 (NUL) Character Handling
+## U+0000 (NUL) Character Handling
 
 PostgreSQL cannot store `U+0000` (NUL) in either `TEXT` or `JSONB` columns. `natalia-postgres` enforces this at its SQL encoding boundary:
 

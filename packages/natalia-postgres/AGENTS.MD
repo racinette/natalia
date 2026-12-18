@@ -16,8 +16,9 @@ Run `pnpm --filter natalia-postgres test` for in-process PGlite tests and `pnpm 
     ├─ src/                              PostgreSQL and PGlite driver
     │                                    implementation
     │  │
-    │  ├─ ddl.ts                         explicit schema/table provisioning
-    │  │                                 (`ensurePostgresCatalogSchema`)
+    │  ├─ ddl.ts                         static schema/table provisioning
+    │  │                                 (`NATALIA_TABLES`,
+    │  │                                 `ensurePostgresSchema`)
     │  │
     │  ├─ index.ts                       public `natalia-postgres` entry point
     │  │                                 exporting `createPostgresDriver`
@@ -44,9 +45,6 @@ Run `pnpm --filter natalia-postgres test` for in-process PGlite tests and `pnpm 
     │  │
     │  ├─ synced-clock.ts                monotonic-anchored remote database
     │  │                                 clock (`SyncedClock`)
-    │  │
-    │  ├─ table-names.ts                 `TableNaming` mapping definition names
-    │  │                                 to PostgreSQL table identifiers
     │  │
     │  ├─ virtual-time.ts                virtual-clock SQL rewriting (`now()`
     │  │                                 substitution) and clock guard

@@ -11,7 +11,7 @@ import {
   defineTopic,
   defineWorkflow,
 } from "natalia";
-import { createPostgresDriver } from "../../src";
+import { NATALIA_TABLES, createPostgresDriver } from "../../src";
 import { workerLockNamespace } from "../../src/workers";
 
 const CONNECTION_STRING =
@@ -267,34 +267,89 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
       }
 
       await waitForCondition(
-        async () => (await queryCount(adminPool, schemaName, "queue_chaos_q_archive")) === total,
+        async () =>
+          (await queryCount(
+            adminPool,
+            schemaName,
+            NATALIA_TABLES.queue_messages_archive,
+            "WHERE queue_name = 'chaos_q'",
+          )) === total,
         15_000,
       );
       assert.equal(queueSeen.size, total);
 
-      assert.equal(await queryCount(adminPool, schemaName, "wf_chaos_mix_live"), 0);
-      assert.equal(await queryCount(adminPool, schemaName, "wf_chaos_mix_archive"), total);
-      assert.equal(await queryCount(adminPool, schemaName, "wf_chaos_mix_children_live"), 0);
-      assert.equal(await queryCount(adminPool, schemaName, "wf_chaos_mix_events_live"), 0);
-      assert.equal(await queryCount(adminPool, schemaName, "req_chaos_req_live"), 0);
-      assert.equal(await queryCount(adminPool, schemaName, "req_chaos_req_archive"), total);
-      assert.equal(await queryCount(adminPool, schemaName, "req_chaos_req_attempts_live"), 0);
+      assert.equal(
+        await queryCount(adminPool, schemaName, NATALIA_TABLES.workflows_live),
+        0,
+      );
       assert.equal(
         await queryCount(
           adminPool,
           schemaName,
-          "req_chaos_req_attempts_archive",
+          NATALIA_TABLES.workflows_archive,
+          "WHERE kind = 'workflow' AND definition_name = 'chaos_mix'",
+        ),
+        total,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.workflow_events_live,
+        ),
+        0,
+      );
+      assert.equal(
+        await queryCount(adminPool, schemaName, NATALIA_TABLES.requests_live),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.requests_archive,
+          "WHERE kind = 'request' AND definition_name = 'chaos_req'",
+        ),
+        total,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.request_attempts_live,
+        ),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.request_attempts_archive,
           "WHERE status = 'running'",
         ),
         0,
       );
-      assert.equal(await queryCount(adminPool, schemaName, "queue_chaos_q_live"), 0);
-      assert.equal(await queryCount(adminPool, schemaName, "queue_chaos_q_attempts_live"), 0);
       assert.equal(
         await queryCount(
           adminPool,
           schemaName,
-          "queue_chaos_q_attempts_archive",
+          NATALIA_TABLES.queue_messages_live,
+        ),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.queue_attempts_live,
+        ),
+        0,
+      );
+      assert.equal(
+        await queryCount(
+          adminPool,
+          schemaName,
+          NATALIA_TABLES.queue_attempts_archive,
           "WHERE status = 'running'",
         ),
         0,
@@ -315,7 +370,6 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
     const streamTopic = defineTopic({
       name: "chaos_stream",
       record: z.object({ seq: z.number() }),
-      retention: 3600,
     });
 
     const pubWf = defineWorkflow({
@@ -408,10 +462,11 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
           const leaders = await adminPool.query<{ pid: number }>(
             `SELECT DISTINCT l.pid
              FROM pg_locks l
-             JOIN "${schemaName}"."topic_chaos_stream_consumers" c
+             JOIN "${schemaName}"."${NATALIA_TABLES.topic_consumers}" c
                ON l.objid = c.lock_id::oid
              WHERE l.locktype = 'advisory' AND l.granted
                AND l.classid = 2::oid AND l.objsubid = 2
+               AND c.topic_name = 'chaos_stream'
              ORDER BY l.pid`,
           );
           const victim = leaders.rows[0];
@@ -443,8 +498,8 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
           (await queryCount(
             adminPool,
             schemaName,
-            "topic_chaos_stream_attempts",
-            "WHERE status = 'running'",
+            NATALIA_TABLES.topic_attempts,
+            "WHERE topic_name = 'chaos_stream' AND status = 'running'",
           )) === 0,
         10_000,
       );
@@ -464,7 +519,6 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
     const skipTopic = defineTopic({
       name: "chaos_skip_topic",
       record: z.object({ label: z.string(), poison: z.boolean() }),
-      retention: 3600,
     });
 
     const pubWf = defineWorkflow({
@@ -552,10 +606,11 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
       const leader = await adminPool.query<{ pid: number }>(
         `SELECT l.pid
          FROM pg_locks l
-         JOIN "${schemaName}"."topic_chaos_skip_topic_consumers" c
+         JOIN "${schemaName}"."${NATALIA_TABLES.topic_consumers}" c
            ON l.objid = c.lock_id::oid
          WHERE l.locktype = 'advisory' AND l.granted
            AND l.classid = 2::oid AND l.objsubid = 2
+           AND c.topic_name = 'chaos_skip_topic'
            AND c.name = 'skip-cg'`,
       );
       assert.equal(leader.rows.length, 1);
@@ -587,7 +642,6 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
     const fenceTopic = defineTopic({
       name: "chaos_fence_topic",
       record: z.object({ seq: z.number() }),
-      retention: 3600,
     });
 
     const pubWf = defineWorkflow({
@@ -687,10 +741,11 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
       const leader = await adminPool.query<{ pid: number }>(
         `SELECT l.pid
          FROM pg_locks l
-         JOIN "${schemaName}"."topic_chaos_fence_topic_consumers" c
+         JOIN "${schemaName}"."${NATALIA_TABLES.topic_consumers}" c
            ON l.objid = c.lock_id::oid
          WHERE l.locktype = 'advisory' AND l.granted
            AND l.classid = 2::oid AND l.objsubid = 2
+           AND c.topic_name = 'chaos_fence_topic'
            AND c.name = 'fence-cg'`,
       );
       assert.equal(leader.rows.length, 1);

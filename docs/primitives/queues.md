@@ -4,7 +4,7 @@ A **queue** holds typed work items that workflows enqueue and competing client w
 
 ## Quick start
 
-Define the queue with `name`, `message` schema, optional `errors`, defaults, and declarative archive retentions:
+Define the queue with `name`, `message` schema, optional `errors`, and defaults:
 
 ```typescript
 import { z } from "zod";
@@ -22,8 +22,6 @@ const notifications = defineQueue({
     ProviderRejected: z.object({ code: z.string(), orderId: z.string() }),
   },
   defaultTtl: 3600,
-  retention: 86400 * 7,
-  deadLetterRetention: 86400 * 30,
 });
 ```
 
@@ -87,10 +85,10 @@ const unregister = client.queues.notifications.registerHandler(
 
 Handlers receive `{ message, signal, errors }`:
 
-- Returning normally marks the message `processed` and moves it to archive storage under `retention` (`number` seconds, or `null` to keep forever).
+- Returning normally marks the message `processed` and moves it to archive storage, retained per the storage driver's `retention` policy (`retention.queues`).
 - `throw ctx.errors.X(..., { deadLetter: true })` immediately transitions the message to `dead_lettered` (`reason: "handler_reject"`).
 - `throw ctx.errors.X(..., { deadLetter: false })` or any unhandled throw records a failed attempt and retries with backoff until the message's TTL runs out (`ttl_expired`). An optional `retryPolicy.maxAttempts` also caps the attempts (`max_attempts`); `retryPolicy` and its fields may all be omitted. See [Retries and limits](../retries.md).
-- Dead-lettered rows are retained according to `deadLetterRetention` on `defineQueue`.
+- Dead-lettered rows are retained according to `retention.deadLetters` on the storage driver (defaults to `null`, retaining dead letters indefinitely).
 - When the engine shuts down, a running handler's `signal` aborts and its attempt is recorded as `status: "interrupted"` with `interruption: "worker_shutdown"`. The message is eligible again at once, for the next engine, without backoff.
 - A claimed message stays with its engine for as long as the engine is alive, however long the handler runs. If the engine dies (the process crashed, or its database connection was lost), another engine finds it gone and claims the message again; the abandoned attempt is then recorded with `interruption: "worker_lost"`. Interrupted attempts count toward `maxAttempts` (see [Retries and limits](../retries.md)). Delivery is therefore at least once: a handler must tolerate seeing a message again.
 

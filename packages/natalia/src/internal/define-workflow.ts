@@ -2,7 +2,6 @@ import type {
   QueueDefinitions,
   TopicDefinitions,
   ScheduleDefinitions,
-  RetentionValue,
   AttributeDefinitions,
   ChannelDefinitions,
   StreamDefinitions,
@@ -25,7 +24,6 @@ import type {
 import {
   validateErrorDefinitions,
   validateIdentityBlock,
-  validateRetentionValue,
   validateSchemaMap,
 } from "./define-primitives";
 import { assertEncodableSchema } from "./zod-schema";
@@ -76,7 +74,6 @@ export function defineWorkflow<
   patches?: TPatches;
   rng?: TRng;
   errors?: TErrors;
-  retention?: RetentionValue;
   evictAfterSeconds?: number | null;
   execute: (
     ctx: WorkflowExecuteContext<
@@ -157,7 +154,6 @@ export function defineWorkflow<
   patches?: TPatches;
   rng?: TRng;
   errors?: TErrors;
-  retention?: RetentionValue;
   evictAfterSeconds?: number | null;
   execute: (
     ctx: WorkflowExecuteContext<
@@ -219,7 +215,6 @@ export function defineWorkflow(config: {
   patches?: PatchDefinitions;
   rng?: RngDefinitions;
   errors?: WorkflowErrorDefinitions;
-  retention?: RetentionValue;
   evictAfterSeconds?: number | null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- widened overload implementation ctx
   execute: (ctx: any) => Promise<unknown>;
@@ -408,8 +403,6 @@ export function defineWorkflow(config: {
       }
     }
   }
-
-  validateRetentionValue(config.retention, "Workflow retention");
 
   if (config.evictAfterSeconds !== undefined && config.evictAfterSeconds !== null) {
     if (

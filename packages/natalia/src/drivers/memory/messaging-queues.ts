@@ -2,7 +2,6 @@ import { MS_PER_SECOND } from "../../internal/clock";
 import type {
   ClaimedQueueTask,
   StorageBackend,
-  StorageSchemaCatalog,
   WorkflowOutboundCommand,
 } from "../../internal/storage-backend";
 import type {
@@ -528,17 +527,20 @@ export function createQueueOps(store: MemoryStore): QueueOps {
 
 export function sweepExpiredQueueRows(
   store: MemoryStore,
-  catalog: StorageSchemaCatalog,
   batchSize: number,
 ): number {
+  const queueRetention = store.retention.queues;
+  const deadLetterRetention = store.retention.deadLetters;
+  const sweepArchive = typeof queueRetention === "number" && queueRetention > 0;
+  const sweepDead = typeof deadLetterRetention === "number" && deadLetterRetention > 0;
+  if (!sweepArchive && !sweepDead) return 0;
+
   const now = store.nowMs();
   let total = 0;
 
-  for (const q of catalog.queuesByName.values()) {
-    const t = queueTables(store, q.name);
-
-    if (typeof q.retention === "number" && q.retention > 0) {
-      const cutoff = now - q.retention * MS_PER_SECOND;
+  for (const t of store.statesByPrefix<QueueTables>("queue:")) {
+    if (sweepArchive) {
+      const cutoff = now - queueRetention * MS_PER_SECOND;
       const archive = removeBatch(t.archive, (r) => r.finishedAt < cutoff, batchSize);
       t.archive = archive.kept;
       const attempts = removeBatch(
@@ -550,8 +552,8 @@ export function sweepExpiredQueueRows(
       total += archive.removed.length + attempts.removed.length;
     }
 
-    if (typeof q.deadLetterRetention === "number" && q.deadLetterRetention > 0) {
-      const cutoff = now - q.deadLetterRetention * MS_PER_SECOND;
+    if (sweepDead) {
+      const cutoff = now - deadLetterRetention * MS_PER_SECOND;
       const purged = new Set<string>();
       for (const dead of t.deadLetters.values()) {
         if (purged.size >= batchSize) break;

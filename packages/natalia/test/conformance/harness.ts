@@ -1,5 +1,5 @@
 import { describe, it } from "node:test";
-import type { StorageDriver } from "../../src";
+import type { RetentionConfig, StorageDriver } from "../../src";
 import type { RuntimeClock } from "../../src/internal/clock";
 
 /** A driver under test; `close` releases whatever storage it opened. */
@@ -15,7 +15,10 @@ export interface ConformanceTarget {
    * A driver over fresh, empty storage. Each scenario gets its own. With
    * `clock`, the driver keeps time by it rather than by the system clock.
    */
-  createDriver(options?: { readonly clock?: RuntimeClock }): Promise<ConformanceDriver>;
+  createDriver(options?: {
+    readonly clock?: RuntimeClock;
+    readonly retention?: RetentionConfig;
+  }): Promise<ConformanceDriver>;
 }
 
 export interface ScenarioOptions {
@@ -25,6 +28,8 @@ export interface ScenarioOptions {
    * fix shows up as an unexpected pass.
    */
   readonly knownFailures?: Readonly<Record<string, string>>;
+  /** Storage-wide retention policy for this scenario's driver. */
+  readonly retention?: RetentionConfig;
 }
 
 export type Scenario = (
@@ -46,7 +51,9 @@ export function scenarios(
     declare((title, body, options) => {
       const todo = options?.knownFailures?.[target.name];
       it(title, { todo }, async (t) => {
-        const driver = await target.createDriver();
+        const driver = await target.createDriver({
+          retention: options?.retention,
+        });
         t.after(() => driver.close());
         await body(driver);
       });

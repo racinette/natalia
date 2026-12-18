@@ -16,28 +16,28 @@ import type { PostgresEventHub } from "./event-hub";
 import { recordPendingHalt } from "./halts";
 import {
   anyOf,
-  faultJsonb,
   jsonb,
   notify,
   now,
   run,
-  timestampOrNull,
   timestamptz,
 } from "./kysely";
 import { freeOfWorkers, heldByWorker } from "./workers";
 import {
+  enrichStartExternalEvents,
   eventColumns,
   eventRows,
   executeOutboundCommands,
+  hasStartExternalCommands,
   hasWatchRelevantEvents,
   insertWorkflowEvents,
   type OutboundCommandDeps,
 } from "./outbound-commands";
-import { workflowDb } from "./schema";
+import { cancelRequestsOwnedBy } from "./requests";
+import { nataliaDb } from "./schema";
 import {
-  archiveAsTerminated,
+  archiveTreesAsTerminated,
   finalizeAndArchiveWorkflow,
-  moveLiveWorkflowChildrenToArchive,
 } from "./workflow-archive";
 import {
   applySigkill,
@@ -91,69 +91,52 @@ export function workflowRuntimeMethods<TRaw>(
 
     subscribeWorkflowSettlement(definitionName, idempotencyKey, callback) {
       return events.subscribeTarget(
-        ctx.channels.workflowSettlement(definitionName),
-        idempotencyKey,
+        ctx.channels.workflowSettlement,
+        ctx.channels.workflowSettlementKey(definitionName, idempotencyKey),
         callback,
       );
     },
 
     /**
-     * Put every halted instance of the definition back to running and make
-     * the halted root workflows claimable at once; returns how many roots.
+     * Put every halted instance owned by `definitionName` back to running and
+     * make the halted root workflows claimable at once; returns how many roots.
      * A halted root is held by nobody; children and compensation blocks of a
      * root an engine holds are left to that engine.
      */
     async requeueHaltedWorkflows(definitionName) {
-      const db = workflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
       const heldRoots = db
-        .selectFrom("live")
+        .selectFrom("workflows_live")
         .select("id")
+        .where("kind", "=", "workflow")
+        .where("definition_name", "=", definitionName)
         .where(heldByWorker(ctx, "lease_owner"));
       return ctx.transport.transaction(async (_raw, tx) => {
-        await run(
-          tx,
-          db
-            .withRecursive("owned(id)", (qb) =>
-              qb
-                .selectFrom("live")
-                .select("id")
-                .where("id", "in", heldRoots)
-                .union(
-                  qb.selectFrom("comp_live").select("id").where("workflow_id", "in", heldRoots),
-                )
-                .union(
-                  qb
-                    .selectFrom("children_live as c")
-                    .innerJoin("owned as o", "c.parent_id", "o.id")
-                    .select("c.id"),
-                ),
-            )
-            .updateTable("children_live")
-            .set({ status: "running" })
-            .where("status", "=", "halted")
-            .where("id", "not in", (eb) => eb.selectFrom("owned").select("id")),
-        );
-        await run(
-          tx,
-          db
-            .updateTable("comp_live")
-            .set({ status: "running" })
-            .where("status", "=", "halted")
-            .where("workflow_id", "not in", heldRoots),
-        );
         const requeued = await run(
           tx,
           db
-            .updateTable("live")
-            .set({
+            .updateTable("workflows_live")
+            .set((eb) => ({
               status: "running",
-              wake_at: now,
-              lease_owner: null,
-            })
+              wake_at: eb
+                .case()
+                .when("kind", "=", "workflow")
+                .then(now)
+                .else(eb.ref("wake_at"))
+                .end(),
+              lease_owner: eb
+                .case()
+                .when("kind", "=", "workflow")
+                .then(sql<string | null>`null::text`)
+                .else(eb.ref("lease_owner"))
+                .end(),
+            }))
+            .where("root_definition_name", "=", definitionName)
             .where("status", "=", "halted")
-            .returning("id"),
+            .where("root_id", "not in", heldRoots)
+            .returning("kind"),
         );
-        return requeued.rowCount;
+        return requeued.rows.filter((r) => r.kind === "workflow").length;
       });
     },
 
@@ -162,41 +145,34 @@ export function workflowRuntimeMethods<TRaw>(
      * with everything they own; returns their ids.
      */
     async expireOverdueWorkflows(definitionName) {
-      const db = workflowDb(ctx, definitionName);
-      const settlementChannel = ctx.channels.workflowSettlement(definitionName);
-
       return ctx.transport.transaction(async (_raw, tx) => {
         const finishedAt = now;
-        const overdue = await run(
+        const overdue = await archiveTreesAsTerminated(
+          ctx,
           tx,
-          archiveAsTerminated(
-            db,
-            // A workflow an engine holds is ended by that engine when its
-            // deadline passes.
-            (eb) =>
-              eb.and([
-                eb("deadline_at", "is not", null),
-                eb("deadline_at", "<=", now),
-                eb("status", "in", ["pending", "running"]),
-                freeOfWorkers(ctx, "lease_owner"),
-              ]),
-            "deadline_exceeded",
-            finishedAt,
-          ),
+          // A workflow an engine holds is ended by that engine when its
+          // deadline passes.
+          (eb) =>
+            eb.and([
+              eb("definition_name", "=", definitionName),
+              eb("deadline_at", "is not", null),
+              eb("deadline_at", "<=", now),
+              eb("status", "in", ["pending", "running"]),
+              freeOfWorkers(ctx, "lease_owner"),
+            ]),
+          "deadline_exceeded",
+          finishedAt,
         );
 
         const expiredIds: string[] = [];
-        for (const row of overdue.rows) {
+        for (const row of overdue) {
           expiredIds.push(row.id);
-          await moveLiveWorkflowChildrenToArchive(
-            ctx,
+          await cancelRequestsOwnedBy(ctx, tx, row.id, finishedAt);
+          await notify(
             tx,
-            definitionName,
-            row.id,
-            finishedAt,
-            true,
+            ctx.channels.workflowSettlement,
+            ctx.channels.workflowSettlementKey(definitionName, row.idempotency_key),
           );
-          await notify(tx, settlementChannel, row.idempotency_key);
         }
         return expiredIds;
       });
@@ -209,13 +185,15 @@ export function workflowRuntimeMethods<TRaw>(
      */
     async claimEligibleWorkflows(definitionName, executorId, limit) {
       if (limit <= 0) return [];
-      const db = workflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
 
       const claim = db
         .with("candidates", (qb) =>
           qb
-            .selectFrom("live")
+            .selectFrom("workflows_live")
             .select("id")
+            .where("kind", "=", "workflow")
+            .where("definition_name", "=", definitionName)
             .where("status", "in", ["pending", "running"])
             .where((eb) =>
               eb.or([
@@ -223,9 +201,9 @@ export function workflowRuntimeMethods<TRaw>(
                 eb("wake_at", "<=", now),
                 eb.exists(
                   eb
-                    .selectFrom("inbox")
-                    .select("inbox.workflow_id")
-                    .whereRef("inbox.workflow_id", "=", "live.id"),
+                    .selectFrom("workflow_inbox")
+                    .select("workflow_inbox.workflow_id")
+                    .whereRef("workflow_inbox.workflow_id", "=", "workflows_live.id"),
                 ),
               ]),
             )
@@ -241,7 +219,7 @@ export function workflowRuntimeMethods<TRaw>(
         )
         .with("claimed", (qb) =>
           qb
-            .updateTable("live as w")
+            .updateTable("workflows_live as w")
             .from("candidates")
             .set((eb) => ({
               status: "running",
@@ -272,7 +250,7 @@ export function workflowRuntimeMethods<TRaw>(
         )
         .with("taken_inbox", (qb) =>
           qb
-            .deleteFrom("inbox")
+            .deleteFrom("workflow_inbox")
             .where("workflow_id", "in", (eb) =>
               eb.selectFrom("claimed").select("id"),
             )
@@ -340,7 +318,7 @@ export function workflowRuntimeMethods<TRaw>(
           const history = await run(
             tx,
             db
-              .selectFrom("events_live")
+              .selectFrom("workflow_events_live")
               .select((eb) => [
                 "workflow_id",
                 "seq",
@@ -376,7 +354,7 @@ export function workflowRuntimeMethods<TRaw>(
         return alive.map(({ row, sigtermRequested }) => ({
           id: row.id as WorkflowId,
           definitionName,
-          idempotencyKey: row.idempotency_key,
+          idempotencyKey: row.idempotency_key ?? "",
           sigtermRequested,
           leaseEpoch: Number(row.lease_epoch),
           lastSeq: Number(row.last_seq),
@@ -400,13 +378,14 @@ export function workflowRuntimeMethods<TRaw>(
     },
 
     async releaseWorkflowLease(definitionName, workflowId, expectedLeaseEpoch) {
-      const db = workflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
       const released = await run(
         ctx.transport,
         db
-          .updateTable("live")
+          .updateTable("workflows_live")
           .set({ lease_owner: null, wake_at: now })
           .where("id", "=", workflowId)
+          .where("kind", "=", "workflow")
           .where("lease_epoch", "=", expectedLeaseEpoch)
           .where("lease_owner", "is not", null),
       );
@@ -425,68 +404,131 @@ export function workflowRuntimeMethods<TRaw>(
      * the caller no longer holds the lease epoch.
      */
     async commitWorkflowBatch(input) {
-      const db = workflowDb(ctx, input.definitionName);
+      const db = nataliaDb(ctx);
+      const hasExternalStart = hasStartExternalCommands(input.outboundCommands);
 
       return ctx.transport.transaction(async (_raw, tx) => {
-        // The update is fenced on the lease epoch; the events and the
-        // resolved halts are written only if it went through.
+        if (!hasExternalStart) {
+          // Fast path: fence, update state, append events, and resolve halts in one CTE.
+          const updated = await run(
+            tx,
+            db
+              .with("updated", (qb) =>
+                qb
+                  .updateTable("workflows_live")
+                  .set({
+                    last_seq: input.newLastSeq,
+                    lease_owner: input.leaseOwner,
+                    wake_at: timestamptz(input.wakeAt ? input.wakeAt : null),
+                    attributes: jsonb(input.attributes),
+                    events: jsonb(input.events),
+                    patches: jsonb(input.patches),
+                  })
+                  .where("id", "=", input.workflowId)
+                  .where("kind", "=", "workflow")
+                  .where("lease_epoch", "=", input.expectedLeaseEpoch)
+                  .where("lease_owner", "is not", null)
+                  .returning("id"),
+              )
+              .with("appended", (qb) =>
+                qb
+                  .insertInto("workflow_events_live")
+                  .columns([
+                    "workflow_id",
+                    "created_at",
+                    "seq",
+                    "kind",
+                    "slot",
+                    "payload",
+                  ])
+                  .expression((eb) =>
+                    eb
+                      .selectFrom(["updated", eventRows(input.newEvents)])
+                      .select(["updated.id", ...eventColumns]),
+                  ),
+              )
+              .with("resolved", (qb) =>
+                qb
+                  .updateTable("workflow_halts_live")
+                  .set({ status: "resolved", updated_at: now })
+                  .where("workflow_id", "in", (eb) =>
+                    eb.selectFrom("updated").select("updated.id"),
+                  )
+                  .where("comp_id", "is", null)
+                  .where("status", "=", "pending")
+                  .where((eb) =>
+                    eb.or([
+                      eb("after_step_id", "is", null),
+                      eb("after_step_id", "<", input.newLastSeq),
+                    ]),
+                  ),
+              )
+              .selectFrom("updated")
+              .select("id")
+              .$if(hasWatchRelevantEvents(input.newEvents), (qb) =>
+                qb.select(
+                  sql<void>`pg_notify(${ctx.channels.workflowWatch}::text, updated.id)`.as(
+                    "notified",
+                  ),
+                ),
+              ),
+          );
+          if (updated.rowCount === 0) return false;
+          await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
+          return true;
+        }
+
+        // External workflow starts must run after fencing so their started IDs
+        // can be stamped onto the matching `"outbound_command"` events.
         const updated = await run(
           tx,
           db
-            .with("updated", (qb) =>
-              qb
-                .updateTable("live")
-                .set({
-                  last_seq: input.newLastSeq,
-                  lease_owner: input.leaseOwner,
-                  wake_at: timestamptz(input.wakeAt ? input.wakeAt : null),
-                  attributes: jsonb(input.attributes),
-                  events: jsonb(input.events),
-                  patches: jsonb(input.patches),
-                })
-                .where("id", "=", input.workflowId)
-                .where("lease_epoch", "=", input.expectedLeaseEpoch)
-                .where("lease_owner", "is not", null)
-                .returning("id"),
-            )
-            .with("appended", (qb) =>
-              qb
-                .insertInto("events_live")
-                .columns(["workflow_id", "created_at", "seq", "kind", "slot", "payload"])
-                .expression((eb) =>
-                  eb
-                    .selectFrom(["updated", eventRows(input.newEvents)])
-                    .select(["updated.id", ...eventColumns]),
-                ),
-            )
-            // Progress past the step a halt was recorded after resolves that
-            // halt.
-            .with("resolved", (qb) =>
-              qb
-                .updateTable("halts_live")
-                .set({ status: "resolved", updated_at: now })
-                .where("workflow_id", "in", (eb) => eb.selectFrom("updated").select("updated.id"))
-                .where("comp_id", "is", null)
-                .where("status", "=", "pending")
-                .where((eb) =>
-                  eb.or([
-                    eb("after_step_id", "is", null),
-                    eb("after_step_id", "<", input.newLastSeq),
-                  ]),
-                ),
-            )
-            .selectFrom("updated")
-            .select("id")
-            .$if(hasWatchRelevantEvents(input.newEvents), (qb) =>
-              qb.select(
-                sql<void>`pg_notify(${ctx.channels.workflowWatch(input.definitionName)}::text, updated.id)`.as(
-                  "notified",
-                ),
-              ),
-            ),
+            .updateTable("workflows_live")
+            .set({
+              last_seq: input.newLastSeq,
+              lease_owner: input.leaseOwner,
+              wake_at: timestamptz(input.wakeAt ? input.wakeAt : null),
+              attributes: jsonb(input.attributes),
+              events: jsonb(input.events),
+              patches: jsonb(input.patches),
+            })
+            .where("id", "=", input.workflowId)
+            .where("kind", "=", "workflow")
+            .where("lease_epoch", "=", input.expectedLeaseEpoch)
+            .where("lease_owner", "is not", null)
+            .returning("id"),
         );
         if (updated.rowCount === 0) return false;
-        await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
+
+        const startedIds = await executeOutboundCommands(
+          ctx,
+          deps,
+          tx,
+          input.outboundCommands,
+        );
+        const enrichedEvents = enrichStartExternalEvents(
+          input.newEvents,
+          startedIds,
+        );
+        await insertWorkflowEvents(ctx, tx, input.workflowId, enrichedEvents);
+        await run(
+          tx,
+          db
+            .updateTable("workflow_halts_live")
+            .set({ status: "resolved", updated_at: now })
+            .where("workflow_id", "=", input.workflowId)
+            .where("comp_id", "is", null)
+            .where("status", "=", "pending")
+            .where((eb) =>
+              eb.or([
+                eb("after_step_id", "is", null),
+                eb("after_step_id", "<", input.newLastSeq),
+              ]),
+            ),
+        );
+        if (hasWatchRelevantEvents(enrichedEvents)) {
+          await notify(tx, ctx.channels.workflowWatch, input.workflowId);
+        }
         return true;
       });
     },
@@ -497,16 +539,16 @@ export function workflowRuntimeMethods<TRaw>(
      * longer holds the lease epoch.
      */
     async haltWorkflow(input) {
-      const db = workflowDb(ctx, input.definitionName);
-      const t = ctx.naming.workflowTableNames(input.definitionName);
+      const db = nataliaDb(ctx);
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const held = await run(
           tx,
           db
-            .selectFrom("live")
+            .selectFrom("workflows_live")
             .select("id")
             .where("id", "=", input.workflowId)
+            .where("kind", "=", "workflow")
             .where("lease_epoch", "=", input.expectedLeaseEpoch)
             .where("lease_owner", "is not", null)
             .forUpdate(),
@@ -515,9 +557,7 @@ export function workflowRuntimeMethods<TRaw>(
 
         // Signals that arrived while it ran are applied before it lets go:
         // a halted workflow is claimed by nobody, so none would see them.
-        const inboxes = await takeWorkflowInboxes(ctx, tx, input.definitionName, [
-          input.workflowId,
-        ]);
+        const inboxes = await takeWorkflowInboxes(ctx, tx, [input.workflowId]);
         const applied = await applyWorkflowInboxEntries(
           ctx,
           tx,
@@ -535,9 +575,10 @@ export function workflowRuntimeMethods<TRaw>(
           const block = await run(
             tx,
             db
-              .selectFrom("comp_live")
+              .selectFrom("workflows_live")
               .select("status")
               .where("id", "=", input.blockedOnCompId)
+              .where("kind", "=", "step_compensation")
               .forUpdate(),
           );
           unblocked = block.rows[0] !== undefined && block.rows[0].status !== "halted";
@@ -546,7 +587,7 @@ export function workflowRuntimeMethods<TRaw>(
         const updated = await run(
           tx,
           db
-            .updateTable("live")
+            .updateTable("workflows_live")
             .set({
               status: unblocked ? "running" : "halted",
               last_seq: input.lastSeq,
@@ -557,20 +598,24 @@ export function workflowRuntimeMethods<TRaw>(
               patches: jsonb(input.patches),
             })
             .where("id", "=", input.workflowId)
+            .where("kind", "=", "workflow")
             .where("lease_epoch", "=", input.expectedLeaseEpoch)
             .where("lease_owner", "is not", null)
             .returning("id"),
         );
         if (updated.rowCount === 0) return false;
 
-        await insertWorkflowEvents(
+        const startedIds = await executeOutboundCommands(
           ctx,
+          deps,
           tx,
-          t.eventsLive,
-          input.workflowId,
-          input.newEvents,
+          input.outboundCommands,
         );
-        await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
+        const enrichedEvents = enrichStartExternalEvents(
+          input.newEvents,
+          startedIds,
+        );
+        await insertWorkflowEvents(ctx, tx, input.workflowId, enrichedEvents);
 
         if (unblocked) {
           await notify(
@@ -584,18 +629,13 @@ export function workflowRuntimeMethods<TRaw>(
         await recordPendingHalt(
           ctx,
           tx,
-          input.definitionName,
           { workflowId: input.workflowId, compId: null },
           input.lastSeq,
           input,
         );
 
-        if (hasWatchRelevantEvents(input.newEvents)) {
-          await notify(
-            tx,
-            ctx.channels.workflowWatch(input.definitionName),
-            input.workflowId,
-          );
+        if (hasWatchRelevantEvents(enrichedEvents)) {
+          await notify(tx, ctx.channels.workflowWatch, input.workflowId);
         }
         return true;
       });
@@ -608,21 +648,19 @@ export function workflowRuntimeMethods<TRaw>(
      * no longer holds the lease epoch.
      */
     async finalizeWorkflow(input) {
-      const db = workflowDb(ctx, input.definitionName);
-      // Terminations must cancel live requests before archiving, and outbound
-      // commands that write to this workflow's own tables (`start_external`
-      // inserts into `links_live`, `channel_send_child` into `channels_live`)
-      // must run before those tables are moved to archive.
-      const writesOwnTables =
-        input.outboundCommands?.some(
+      const db = nataliaDb(ctx);
+      const needsPreArchive =
+        input.status === "terminated" ||
+        (input.outboundCommands?.some(
           (cmd) =>
             cmd.kind === "start_external" || cmd.kind === "channel_send_child",
-        ) ?? false;
+        ) ??
+          false);
 
       return ctx.transport.transaction(async (_raw, tx) => {
         const finishedAt = now;
 
-        if (input.status !== "terminated" && !writesOwnTables) {
+        if (!needsPreArchive) {
           const moved = await finalizeAndArchiveWorkflow(
             ctx,
             tx,
@@ -634,126 +672,38 @@ export function workflowRuntimeMethods<TRaw>(
           return true;
         }
 
-        const finished = now;
-        const settledAt = (status: WorkflowTerminalStatus) =>
-          timestampOrNull(input.status === status ? finishedAt : null);
-
-        // The lease epoch is checked by the move itself, and the events are
-        // written only if it went through, so a worker that lost its lease
-        // adds no events or outbound commands.
-        const moved = await run(
+        // Fence and lock the root row before executing outbound commands or
+        // request cancellations so a lost lease produces no side effects.
+        const held = await run(
           tx,
           db
-            .with("deleted_wf", (qb) =>
-              qb
-                .deleteFrom("live")
-                .where("id", "=", input.workflowId)
-                .where("lease_epoch", "=", input.expectedLeaseEpoch)
-                .where("lease_owner", "is not", null)
-                .returningAll(),
-            )
-            .with("archived", (qb) =>
-              qb
-                .insertInto("archive")
-                .columns([
-                  "finished_at",
-                  "id",
-                  "idempotency_key",
-                  "status",
-                  "result",
-                  "result_defined",
-                  "error",
-                  "termination_reason",
-                  "seed",
-                  "args",
-                  "metadata",
-                  "attributes",
-                  "events",
-                  "patches",
-                  "created_at",
-                  "started_at",
-                  "completed_at",
-                  "failed_at",
-                  "terminated_at",
-                  "scheduled_at",
-                  "deadline_at",
-                ])
-                .expression((eb) =>
-                  eb
-                    .selectFrom("deleted_wf")
-                    .select([
-                      finished.as("finished_at"),
-                      "id",
-                      "idempotency_key",
-                      eb.cast<string>(eb.val(input.status), "text").as("status"),
-                      jsonb(input.result).as("result"),
-                      eb
-                        .cast<boolean>(
-                          eb.val(Boolean(input.resultDefined)),
-                          "boolean",
-                        )
-                        .as("result_defined"),
-                      faultJsonb(input.error ? input.error : undefined).as("error"),
-                      eb
-                        .cast<string | null>(
-                          eb.val(input.terminationReason ?? null),
-                          "text",
-                        )
-                        .as("termination_reason"),
-                      "seed",
-                      "args",
-                      "metadata",
-                      jsonb(input.attributes).as("attributes"),
-                      jsonb(input.events).as("events"),
-                      jsonb(input.patches).as("patches"),
-                      "created_at",
-                      "started_at",
-                      settledAt("completed").as("completed_at"),
-                      settledAt("failed").as("failed_at"),
-                      settledAt("terminated").as("terminated_at"),
-                      "scheduled_at",
-                      "deadline_at",
-                    ]),
-                )
-                .returning("id"),
-            )
-            .with("appended", (qb) =>
-              qb
-                .insertInto("events_live")
-                .columns(["workflow_id", "created_at", "seq", "kind", "slot", "payload"])
-                .expression((eb) =>
-                  eb
-                    .selectFrom(["archived", eventRows(input.newEvents)])
-                    .select(["archived.id", ...eventColumns]),
-                ),
-            )
-            .selectFrom("archived")
-            .select([
-              "id",
-              sql<void>`pg_notify(${ctx.channels.workflowSettlement(input.definitionName)}::text, ${input.idempotencyKey}::text)`.as(
-                "notified",
-              ),
-            ]),
+            .selectFrom("workflows_live")
+            .select("id")
+            .where("id", "=", input.workflowId)
+            .where("kind", "=", "workflow")
+            .where("lease_epoch", "=", input.expectedLeaseEpoch)
+            .where("lease_owner", "is not", null)
+            .forUpdate(),
         );
-        if (moved.rowCount === 0) return false;
+        if (!held.rows[0]) return false;
 
-        await executeOutboundCommands(ctx, deps, tx, input.outboundCommands);
-        await moveLiveWorkflowChildrenToArchive(
+        if (input.status === "terminated") {
+          await cancelRequestsOwnedBy(ctx, tx, input.workflowId, finishedAt);
+        }
+        const startedIds = await executeOutboundCommands(
           ctx,
+          deps,
           tx,
-          input.definitionName,
-          input.workflowId,
-          finishedAt,
-          input.status === "terminated",
-          {
-            mayHaveNestedInstances: input.mayHaveNestedInstances,
-            mayHaveLiveEvents:
-              input.mayHaveLiveEvents !== false || input.newEvents.length > 0,
-            mayHaveExternalLinks:
-              input.mayHaveExternalLinks !== false || writesOwnTables,
-          },
+          input.outboundCommands,
         );
-        return true;
+        const enrichedInput =
+          startedIds.length > 0
+            ? {
+                ...input,
+                newEvents: enrichStartExternalEvents(input.newEvents, startedIds),
+              }
+            : input;
+        return finalizeAndArchiveWorkflow(ctx, tx, enrichedInput, finishedAt);
       });
     },
 
@@ -762,20 +712,21 @@ export function workflowRuntimeMethods<TRaw>(
      * holds under `expectedLeaseEpoch`.
      */
     async applyWorkflowInbox(definitionName, workflowId, expectedLeaseEpoch) {
-      const db = workflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
       return ctx.transport.transaction(async (_raw, tx) => {
         const held = await run(
           tx,
           db
-            .selectFrom("live")
+            .selectFrom("workflows_live")
             .select("id")
             .where("id", "=", workflowId)
+            .where("kind", "=", "workflow")
             .where("lease_epoch", "=", expectedLeaseEpoch)
             .where("lease_owner", "is not", null)
             .forUpdate(),
         );
         if (!held.rows[0]) return [];
-        const inboxes = await takeWorkflowInboxes(ctx, tx, definitionName, [workflowId]);
+        const inboxes = await takeWorkflowInboxes(ctx, tx, [workflowId]);
         return applyWorkflowInboxEntries(
           ctx,
           tx,
@@ -794,19 +745,25 @@ export function workflowRuntimeMethods<TRaw>(
      */
     async signalWorkflowTerminate(raw, definitionName, target, signalKind) {
       const exec = ctx.execFor(raw);
-      const db = workflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
       const { column, value } = targetFilter(target);
 
       const live = (
         await run(
           exec,
-          db.selectFrom("live").select("id").where(column, "=", value).limit(1),
+          db
+            .selectFrom("workflows_live")
+            .select("id")
+            .where("kind", "=", "workflow")
+            .where("definition_name", "=", definitionName)
+            .where(column, "=", value)
+            .limit(1),
         )
       ).rows[0];
       const taken =
         live &&
         (await ctx.atomic(raw, async (tx) => {
-          const root = await lockLiveRoot(ctx, tx, definitionName, live.id);
+          const root = await lockLiveRoot(ctx, tx, live.id);
           if (!root) return null;
           if (root.held) {
             const queued = await queueWorkflowSignal(
@@ -821,7 +778,7 @@ export function workflowRuntimeMethods<TRaw>(
           // A pending workflow with no history has nothing to compensate.
           const untouched = root.status === "pending" && Number(root.last_seq) === 0;
           if (signalKind === "sigterm" && !untouched) {
-            await applySigterm(ctx, tx, definitionName, live.id);
+            await applySigterm(ctx, tx, live.id);
             await notify(tx, ctx.channels.engine, `sigterm:${definitionName}:${live.id}`);
             return "terminated";
           }
@@ -834,8 +791,10 @@ export function workflowRuntimeMethods<TRaw>(
       const archived = await run(
         exec,
         db
-          .selectFrom("archive")
+          .selectFrom("workflows_archive")
           .select("status")
+          .where("kind", "=", "workflow")
+          .where("definition_name", "=", definitionName)
           .where(column, "=", value)
           .orderBy("finished_at", "desc")
           .limit(1),
@@ -852,7 +811,7 @@ export function workflowRuntimeMethods<TRaw>(
     /** Whether a root workflow is still live, settled (with its outcome), or unknown. */
     async fetchWorkflowWaitSnapshot(raw, definitionName, target) {
       const exec = ctx.readFor(raw);
-      const db = workflowDb(ctx, definitionName);
+      const db = nataliaDb(ctx);
       const { column, value } = targetFilter(target);
 
       // Single-statement lookup: short-circuits the archive scan when live,
@@ -862,7 +821,7 @@ export function workflowRuntimeMethods<TRaw>(
         db
           .with("live_row", (qb) =>
             qb
-              .selectFrom("live")
+              .selectFrom("workflows_live")
               .select([
                 sql<boolean>`true`.as("is_live"),
                 "id",
@@ -874,12 +833,14 @@ export function workflowRuntimeMethods<TRaw>(
                 sql<unknown>`null::jsonb`.as("error"),
                 sql<string | null>`null::text`.as("termination_reason"),
               ])
+              .where("kind", "=", "workflow")
+              .where("definition_name", "=", definitionName)
               .where(column, "=", value)
               .limit(1),
           )
           .with("archive_row", (qb) =>
             qb
-              .selectFrom("archive")
+              .selectFrom("workflows_archive")
               .select((eb) => [
                 sql<boolean>`false`.as("is_live"),
                 "id",
@@ -891,6 +852,8 @@ export function workflowRuntimeMethods<TRaw>(
                 "error",
                 "termination_reason",
               ])
+              .where("kind", "=", "workflow")
+              .where("definition_name", "=", definitionName)
               .where(column, "=", value)
               .where((eb) =>
                 eb.not(
@@ -911,14 +874,14 @@ export function workflowRuntimeMethods<TRaw>(
         return {
           state: "live",
           id: row.id as WorkflowId,
-          idempotencyKey: row.idempotency_key,
+          idempotencyKey: row.idempotency_key ?? "",
         };
       }
 
       return {
         state: "terminal",
         id: row.id as WorkflowId,
-        idempotencyKey: row.idempotency_key,
+        idempotencyKey: row.idempotency_key ?? "",
         status: row.status as WorkflowTerminalStatus,
         result: decodeSettledResult(
           row.result,
