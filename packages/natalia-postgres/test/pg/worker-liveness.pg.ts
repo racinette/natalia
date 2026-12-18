@@ -127,7 +127,6 @@ describe("Worker liveness on PostgreSQL", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { workflow },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {
@@ -191,13 +190,11 @@ describe("Worker liveness on PostgreSQL", () => {
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { workflow },
-      gcIntervalSeconds: null,
     });
     await engineA.start();
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { workflow },
-      gcIntervalSeconds: null,
     });
     try {
       await engineA.workflows.workflow.start({ id: "a" }, { metadata: undefined });
@@ -259,7 +256,6 @@ describe("Worker liveness on PostgreSQL", () => {
         new WorkflowEngine({
           driver,
           workflows: { enq: enqWorkflow },
-          gcIntervalSeconds: null,
         }),
     );
 
@@ -347,7 +343,6 @@ describe("Worker liveness on PostgreSQL", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { enq: enqWorkflow },
-      gcIntervalSeconds: null,
     });
     const backend = getStorageBackend(driver);
 

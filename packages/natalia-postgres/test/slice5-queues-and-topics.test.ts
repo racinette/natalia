@@ -189,7 +189,6 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { enqueueWf },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();
@@ -449,7 +448,6 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { publishWf },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();
@@ -674,7 +672,7 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
          SET created_at = NOW() - INTERVAL '10 seconds'
          WHERE topic_name = 'orderEvents'`,
       );
-      const swept = await engine.runGarbageCollection();
+      const swept = await driver.runGarbageCollection();
       assert.equal(swept, 9);
 
       await engine.workflows.publishWf.execute(

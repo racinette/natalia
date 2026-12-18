@@ -199,7 +199,7 @@ assert.deepEqual(await harness.execute({ id: "h1", n: 3, at: sampleDate }, { met
   ok: true, status: "completed", data: { out: 30, at: sampleDate },
 });
 
-const memEngine = new WorkflowEngine({ driver: createMemoryDriver(), workflows: { wf }, gcIntervalSeconds: null });
+const memEngine = new WorkflowEngine({ driver: createMemoryDriver(), workflows: { wf } });
 await memEngine.start();
 try {
   assert.deepEqual(await memEngine.workflows.wf.execute({ id: "m1", n: 7, at: sampleDate }, { metadata: undefined }), {
@@ -212,7 +212,7 @@ try {
 
 const db = new PGlite();
 const pgDriver = createPgliteDriver({ db, schemaName: "pack_esm" });
-const pgEngine = new WorkflowEngine({ driver: pgDriver, workflows: { wf }, gcIntervalSeconds: null });
+const pgEngine = new WorkflowEngine({ driver: pgDriver, workflows: { wf } });
 await pgEngine.start();
 try {
   assert.deepEqual(await pgEngine.workflows.wf.execute({ id: "p1", n: 21, at: sampleDate }, { metadata: undefined }), {
@@ -266,7 +266,7 @@ assert.equal(typeof createPgliteDriver, "function");
   assert.deepEqual(await h.execute({ id: "h", n: 1 }, { metadata: undefined }), {
     ok: true, status: "completed", data: { out: 6 },
   });
-  const engine = new WorkflowEngine({ driver: createMemoryDriver(), workflows: { wf }, gcIntervalSeconds: null });
+  const engine = new WorkflowEngine({ driver: createMemoryDriver(), workflows: { wf } });
   await engine.start();
   try {
     assert.deepEqual(await engine.workflows.wf.execute({ id: "c1", n: 9 }, { metadata: undefined }), {

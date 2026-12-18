@@ -110,7 +110,6 @@ export function createSearchEngine(driver: ConformanceDriver) {
   return new WorkflowEngine({
     driver,
     workflows: { catalog: catalogWorkflow, other: otherWorkflow },
-    gcIntervalSeconds: null,
   });
 }
 export type Engine = ReturnType<typeof createSearchEngine>;

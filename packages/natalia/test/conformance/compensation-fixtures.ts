@@ -16,7 +16,7 @@ export function identityById(prefix: string) {
 
 /** Engine options shared by the scenarios; add `workflows`. */
 export function engineOptions(driver: ConformanceDriver) {
-  return { driver, gcIntervalSeconds: null } as const;
+  return { driver } as const;
 }
 
 /** What a recording step saw, shared between a scenario and its steps. */

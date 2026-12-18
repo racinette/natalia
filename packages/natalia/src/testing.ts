@@ -40,6 +40,10 @@ export {
 export {
   createMemoryDriver,
   type MemoryDriverConfig,
+  type MemoryGcConfig,
+  type MemoryRetentionConfig,
+  type MemoryRetentionPolicy,
+  type MemoryRetentionValue,
   type MemoryStorageDriver,
   type MemoryTopicCursor,
   type MemoryTransaction,

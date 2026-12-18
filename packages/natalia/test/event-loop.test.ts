@@ -196,9 +196,13 @@ describe("WakeSignal", () => {
     assert.equal(await wake.waitSince(0, { clock }), "closed");
   });
 
-  it("schedules automatic engine GC on the backend clock (VirtualClock)", async () => {
+  it("schedules automatic driver GC on the driver clock (VirtualClock)", async () => {
     const clock = new VirtualClock(10_000);
-    const driver = createMemoryDriver({ clock, retention: { workflows: 30 } });
+    const driver = createMemoryDriver({
+      clock,
+      retention: { workflows: 30 },
+      gc: { intervalSeconds: 60 },
+    });
     const wf = defineWorkflow({
       name: "gc-virtual-clock",
       args: z.object({ id: z.string() }),
@@ -216,7 +220,6 @@ describe("WakeSignal", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: 60,
     });
     await engine.start();
     try {
@@ -382,7 +385,6 @@ describe("WorkflowEngine lifecycle, concurrency cap & inbox ordering", () => {
       driver,
       workflows: { wf },
       maxConcurrentExecutions: 2,
-      gcIntervalSeconds: null,
     });
     await engine.start();
     // Second start() is a no-op.
@@ -493,7 +495,6 @@ describe("WorkflowEngine lifecycle, concurrency cap & inbox ordering", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     const emitWakeup = wakeupCbs[0];

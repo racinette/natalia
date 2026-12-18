@@ -1,11 +1,11 @@
 import type { OperatorSession, SessionCapabilities } from "natalia";
 import {
+  MS_PER_SECOND,
   STORAGE_BACKEND_SYMBOL,
   SYSTEM_CLOCK,
   SessionClosedError,
-  resolveRetentionPolicy,
   type BackendStorageDriver,
-  type ResolvedRetentionPolicy,
+  type ClockTimerHandle,
   type RuntimeClock,
   type StorageBackend,
 } from "natalia/driver";
@@ -34,7 +34,12 @@ import {
 import { queueMethods } from "./queues";
 import { requestCompensationMethods } from "./request-compensations";
 import { requestMethods } from "./requests";
-import { sweepPostgresExpiredRows } from "./retention-sweep";
+import {
+  resolvePostgresRetentionPolicy,
+  sweepPostgresExpiredRows,
+  type PostgresGcConfig,
+  type ResolvedPostgresRetentionPolicy,
+} from "./retention-sweep";
 import {
   createSchedule,
   deleteSchedule,
@@ -104,15 +109,6 @@ function createBackend<TRaw>(
       }
     },
 
-    runGarbageCollection(batchSize = DEFAULT_GC_BATCH_SIZE) {
-      return sweepPostgresExpiredRows(
-        ctx.transport,
-        ctx.schemaName,
-        ctx.retention,
-        batchSize,
-      );
-    },
-
     async close() {
       for (const cleanup of [...ctx.onCloseCallbacks]) cleanup();
       ctx.onCloseCallbacks.clear();
@@ -160,13 +156,61 @@ function createGuardedOperatorSession<TRaw, TOrigin extends "engine" | "adopted"
   };
 }
 
+export interface SqlStorageDriver<TRaw>
+  extends BackendStorageDriver<TRaw, PgTopicCursor> {
+  /**
+   * Sweep expired archive rows, freed idempotency keys, topic records/attempts,
+   * and dead letters according to this driver's `retention` policy.
+   */
+  runGarbageCollection(batchSize?: number): Promise<number>;
+}
+
+function startPeriodicSqlGc(
+  clock: RuntimeClock,
+  intervalSeconds: number | null,
+  sweep: () => Promise<number>,
+  onError?: (error: unknown) => void,
+): () => void {
+  if (intervalSeconds === null || intervalSeconds <= 0) {
+    return () => undefined;
+  }
+  const intervalMs = intervalSeconds * MS_PER_SECOND;
+  let stopped = false;
+  let timer: ClockTimerHandle | null = null;
+
+  const scheduleNext = () => {
+    if (stopped) return;
+    timer = clock.setTimeout(() => {
+      timer = null;
+      if (stopped) return;
+      void sweep()
+        .catch((err) => {
+          onError?.(err);
+        })
+        .finally(() => {
+          scheduleNext();
+        });
+    }, intervalMs);
+    timer.unref();
+  };
+
+  scheduleNext();
+
+  return () => {
+    stopped = true;
+    timer?.cancel();
+    timer = null;
+  };
+}
+
 export function createSqlStorageDriver<TRaw>(
   baseTransport: SqlTransport<TRaw>,
   schemaName = "workflows",
-  retention: ResolvedRetentionPolicy = resolveRetentionPolicy(undefined),
+  retention: ResolvedPostgresRetentionPolicy = resolvePostgresRetentionPolicy(undefined),
   clock: RuntimeClock = SYSTEM_CLOCK,
   reconcileIntervalMs: number | null = null,
-): BackendStorageDriver<TRaw, PgTopicCursor> {
+  gc?: PostgresGcConfig,
+): SqlStorageDriver<TRaw> {
   const channels = new ChannelNames(schemaName);
   const transport = clock.isVirtual
     ? onVirtualTime(baseTransport, clock, schemaName, (channel) =>
@@ -183,8 +227,26 @@ export function createSqlStorageDriver<TRaw>(
   const backend = createBackend(ctx, clock);
   reconcile.setOnReap(() => backend.reapLostWorkers());
 
+  const defaultBatchSize = gc?.batchSize ?? DEFAULT_GC_BATCH_SIZE;
+  const runGarbageCollection = (batchSize = defaultBatchSize): Promise<number> =>
+    sweepPostgresExpiredRows(
+      ctx.transport,
+      ctx.schemaName,
+      ctx.retention,
+      batchSize,
+    );
+  const stopGc = startPeriodicSqlGc(
+    clock,
+    gc?.intervalSeconds ?? null,
+    () => runGarbageCollection(defaultBatchSize),
+    gc?.onError,
+  );
+  ctx.onCloseCallbacks.add(stopGc);
+
   return {
     [STORAGE_BACKEND_SYMBOL]: backend,
+
+    runGarbageCollection,
 
     async session<R>(
       fn: (session: OperatorSession<TRaw, "engine">) => Promise<R>,

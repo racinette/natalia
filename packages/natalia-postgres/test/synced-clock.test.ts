@@ -9,8 +9,9 @@ import {
   defineSchedule,
   defineWorkflow,
 } from "natalia";
-import { getStorageBackend, resolveRetentionPolicy } from "natalia/driver";
+import { getStorageBackend } from "natalia/driver";
 import { createSqlStorageDriver } from "../src/postgres-backend";
+import { resolvePostgresRetentionPolicy } from "../src/retention-sweep";
 import {
   createPgliteTransport,
   type SqlExecutor,
@@ -212,7 +213,7 @@ describe("End-to-end execution under ±60s database clock skew", () => {
       const driver = createSqlStorageDriver(
         skewedTransport,
         "workflows",
-        resolveRetentionPolicy(undefined),
+        resolvePostgresRetentionPolicy(undefined),
         syncedClock,
       );
 
@@ -272,7 +273,6 @@ describe("End-to-end execution under ±60s database clock skew", () => {
         driver,
         workflows: { sleepWf },
         schedules: { tickSchedule },
-        gcIntervalSeconds: null,
       });
 
       await engine.start();

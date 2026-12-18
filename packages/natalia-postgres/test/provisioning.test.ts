@@ -33,7 +33,6 @@ describe("Schema provisioning", () => {
       const engine = new WorkflowEngine({
         driver: createPgliteDriver({ db }),
         workflows: { greet },
-        gcIntervalSeconds: null,
       });
       await assert.rejects(
         engine.workflows.greet.start({ id: "a" }, { metadata: undefined }),

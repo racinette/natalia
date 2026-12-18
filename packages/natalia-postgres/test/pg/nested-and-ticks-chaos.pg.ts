@@ -254,7 +254,6 @@ describe("Multi-engine PostgreSQL nested-scope and ctx.ticks chaos recovery", ()
           driver,
           workflows: { parentWf },
           maxConcurrentExecutions: 6,
-          gcIntervalSeconds: null,
         }),
     );
 
@@ -427,7 +426,6 @@ describe("Multi-engine PostgreSQL nested-scope and ctx.ticks chaos recovery", ()
           driver,
           workflows: { tickerWf },
           maxConcurrentExecutions: 8,
-          gcIntervalSeconds: null,
         }),
     );
 

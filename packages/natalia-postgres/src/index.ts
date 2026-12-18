@@ -1,21 +1,31 @@
 import type { ClientBase, ClientConfig, PoolConfig } from "pg";
-import {
-  resolveRetentionPolicy,
-  type BackendStorageDriver,
-  type RetentionConfig,
-  type RuntimeClock,
-} from "natalia/driver";
+import type { RuntimeClock } from "natalia/driver";
 import { createPgTransport } from "./pg-transport";
-import { createSqlStorageDriver } from "./postgres-backend";
+import {
+  createSqlStorageDriver,
+  type SqlStorageDriver,
+} from "./postgres-backend";
+import {
+  hasConfiguredPostgresRetention,
+  resolvePostgresRetentionPolicy,
+  type PostgresGcConfig,
+  type PostgresRetentionConfig,
+} from "./retention-sweep";
 import { createSyncedClock, type SyncedClock } from "./synced-clock";
-import type { PgTopicCursor } from "./topics";
 
 export { CommitOutcomeUnknownError } from "./pg-transport";
 export { UnstorableValueError } from "./pg-storable";
 export { NATALIA_TABLES, type NataliaTableKey } from "./ddl";
 export type { PgTopicCursor } from "./topics";
+export type {
+  PostgresGcConfig,
+  PostgresRetentionConfig,
+  PostgresRetentionPolicy,
+  PostgresRetentionValue,
+} from "./retention-sweep";
 
 const DEFAULT_RECONCILE_INTERVAL_MS = 10_000;
+const DEFAULT_GC_INTERVAL_SECONDS = 3_600;
 
 export interface PostgresDriverConfig {
   /**
@@ -35,10 +45,17 @@ export interface PostgresDriverConfig {
   /** Target PostgreSQL schema for Natalia tables (default: `"workflows"`). */
   readonly schemaName?: string;
   /**
-   * Storage-wide retention policy for archive tables, topic records, and
-   * dead-lettered queue messages. Defaults to keeping everything indefinitely.
+   * PostgreSQL retention policy for archive tables, topic records/attempts,
+   * and dead-lettered queue messages. Defaults to keeping everything indefinitely.
    */
-  readonly retention?: RetentionConfig;
+  readonly retention?: PostgresRetentionConfig;
+  /**
+   * Background retention sweep configuration. When any `retention` duration is
+   * set on a real clock, `intervalSeconds` defaults to `3600` (1 hour); pass
+   * `{ intervalSeconds: null }` to disable background sweeping and call
+   * `driver.runGarbageCollection()` manually (or from an external cron job).
+   */
+  readonly gc?: PostgresGcConfig;
   /**
    * How a worker's liveness is enforced. `timeoutMs` (default 30 s, at least
    * 3 s) bounds how long the driver's connection may go without a sign of
@@ -71,7 +88,7 @@ export interface PostgresDriverConfig {
   readonly clock?: RuntimeClock;
 }
 
-export type PostgresStorageDriver = BackendStorageDriver<ClientBase, PgTopicCursor>;
+export type PostgresStorageDriver = SqlStorageDriver<ClientBase>;
 
 /**
  * Create a PostgreSQL storage driver.
@@ -82,13 +99,19 @@ export type PostgresStorageDriver = BackendStorageDriver<ClientBase, PgTopicCurs
 export function createPostgresDriver(
   config: PostgresDriverConfig,
 ): PostgresStorageDriver {
-  const retention = resolveRetentionPolicy(config.retention);
+  const retention = resolvePostgresRetentionPolicy(config.retention);
   const reconcileIntervalMs =
     config.reconcileIntervalMs === undefined
       ? DEFAULT_RECONCILE_INTERVAL_MS
       : config.reconcileIntervalMs;
 
   if (config.clock !== undefined) {
+    const gcIntervalSeconds =
+      config.gc?.intervalSeconds !== undefined
+        ? config.gc.intervalSeconds
+        : !config.clock.isVirtual && hasConfiguredPostgresRetention(retention)
+          ? DEFAULT_GC_INTERVAL_SECONDS
+          : null;
     const transport = createPgTransport({
       connection: config.connection,
       operator: config.operator,
@@ -101,9 +124,16 @@ export function createPostgresDriver(
       retention,
       config.clock,
       reconcileIntervalMs,
+      { ...config.gc, intervalSeconds: gcIntervalSeconds },
     );
   }
 
+  const gcIntervalSeconds =
+    config.gc?.intervalSeconds !== undefined
+      ? config.gc.intervalSeconds
+      : hasConfiguredPostgresRetention(retention)
+        ? DEFAULT_GC_INTERVAL_SECONDS
+        : null;
   let syncedClock: SyncedClock | null = null;
   const transport = createPgTransport({
     connection: config.connection,
@@ -122,5 +152,6 @@ export function createPostgresDriver(
     retention,
     clock,
     reconcileIntervalMs,
+    { ...config.gc, intervalSeconds: gcIntervalSeconds },
   );
 }

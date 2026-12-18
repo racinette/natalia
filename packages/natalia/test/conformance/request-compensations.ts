@@ -139,7 +139,6 @@ function createEngine(driver: ConformanceDriver, log: string[]) {
   return new WorkflowEngine({
     driver,
     workflows: defineBooking(log),
-    gcIntervalSeconds: null,
   });
 }
 

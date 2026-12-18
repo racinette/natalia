@@ -66,7 +66,6 @@ describe("PostgreSQL U+0000 (NUL) handling", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {
@@ -127,7 +126,6 @@ describe("PostgreSQL U+0000 (NUL) handling", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {
@@ -188,7 +186,6 @@ describe("PostgreSQL U+0000 (NUL) handling", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {

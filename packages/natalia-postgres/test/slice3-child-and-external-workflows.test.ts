@@ -141,7 +141,6 @@ describe("Slice 3 — Child workflows and external workflows", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { parentWorkflow },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();
@@ -284,7 +283,6 @@ describe("Slice 3 — Child workflows and external workflows", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { workerWorkflow, coordinatorWorkflow },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();

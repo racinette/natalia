@@ -737,7 +737,6 @@ export function childWorkflowLifecycleScenarios(target: ConformanceTarget): void
         new WorkflowEngine({
           driver,
           workflows: { signallerParent },
-          gcIntervalSeconds: null,
         }),
         async (engine) => {
           const { handle } = await engine.workflows.signallerParent.start(
@@ -760,7 +759,6 @@ export function childWorkflowLifecycleScenarios(target: ConformanceTarget): void
         new WorkflowEngine({
           driver,
           workflows: { signallerParent },
-          gcIntervalSeconds: null,
         }),
         async (engine) => {
           const { handle } = await engine.workflows.signallerParent.start(

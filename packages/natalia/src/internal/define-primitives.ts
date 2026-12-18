@@ -16,8 +16,6 @@ import type {
   ScheduleIdentityBlock,
   ScheduleTickStartPayload,
   ScheduleTick,
-  ResolvedRetentionPolicy,
-  RetentionConfig,
   RetryPolicyOptions,
   TimeBoundary,
   AttributeDefinitions,
@@ -41,55 +39,6 @@ import { assertEncodableSchema } from "./zod-schema";
 // =============================================================================
 // SHARED VALIDATION HELPERS
 // =============================================================================
-
-export function validateRetentionValue(retention: unknown, label: string): void {
-  if (retention === undefined || retention === null) {
-    return;
-  }
-  if (typeof retention !== "number" || !Number.isFinite(retention) || retention < 0) {
-    throw new Error(`${label} must be a non-negative number (seconds) or null`);
-  }
-}
-
-export function resolveRetentionPolicy(
-  config: RetentionConfig | undefined,
-): ResolvedRetentionPolicy {
-  if (config === undefined || config === null) {
-    return {
-      workflows: null,
-      requests: null,
-      queues: null,
-      deadLetters: null,
-      topics: null,
-      schedules: null,
-    };
-  }
-  if (typeof config === "number") {
-    validateRetentionValue(config, "Retention");
-    return {
-      workflows: config,
-      requests: config,
-      queues: config,
-      deadLetters: null,
-      topics: config,
-      schedules: config,
-    };
-  }
-  validateRetentionValue(config.workflows, "Workflow retention");
-  validateRetentionValue(config.requests, "Request retention");
-  validateRetentionValue(config.queues, "Queue retention");
-  validateRetentionValue(config.deadLetters, "Dead-letter retention");
-  validateRetentionValue(config.topics, "Topic retention");
-  validateRetentionValue(config.schedules, "Schedule retention");
-  return {
-    workflows: config.workflows ?? null,
-    requests: config.requests ?? null,
-    queues: config.queues ?? null,
-    deadLetters: config.deadLetters ?? null,
-    topics: config.topics ?? null,
-    schedules: config.schedules ?? null,
-  };
-}
 
 export function validateIdentityBlock(identity: unknown): void {
   if (!identity || typeof identity !== "object" || !("schema" in identity)) {

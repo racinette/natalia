@@ -79,7 +79,6 @@ export function findingWorkScenarios(target: ConformanceTarget): void {
       const engine = new WorkflowEngine({
         driver: counted.driver,
         workflows: { napper },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       try {

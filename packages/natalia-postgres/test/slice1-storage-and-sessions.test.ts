@@ -198,7 +198,6 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
         billing: billingExternalWorkflow,
       },
       schedules: { nightlyAudit: nightlyAuditSchedule },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();
@@ -354,7 +353,6 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
         order: orderWorkflow,
         audit: explicitKeyAuditWorkflow,
       },
-      gcIntervalSeconds: null,
     });
     await engine.start();
 
@@ -476,7 +474,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
 
     // Run GC (`retention: 30` seconds < 120 seconds age) -> purges the
     // archived row and frees its idempotency key.
-    const sweptCount = await engine.runGarbageCollection();
+    const sweptCount = await driver.runGarbageCollection();
     assert.equal(sweptCount, 2);
 
     const afterSweep = await engine.workflows.audit.start(undefined, {

@@ -170,7 +170,6 @@ describe("Slice 5: Schedules and ctx.ticks", () => {
       driver,
       workflows: { billingRun, onboardAccount, tickPollerWf },
       schedules: { accountBilling: accountBillingSchedule },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();

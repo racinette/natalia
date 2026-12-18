@@ -4,7 +4,6 @@ import { eventually } from "./harness";
 
 /** Engine options every child/external workflow scenario shares. */
 export const ENGINE_OPTIONS = {
-  gcIntervalSeconds: null,
 } as const;
 
 /** Args of every root workflow in these scenarios: just its identity. */

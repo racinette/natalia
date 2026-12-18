@@ -75,11 +75,8 @@ export interface StorageBackend<
   /** Storage-aligned clock owned by this backend. */
   readonly clock: RuntimeClock;
 
-  /** Idempotently provision storage tables, indexes, and optional retention policies. */
+  /** Idempotently provision storage schema and driver-level policies. */
   ensureSchema(raw?: TRaw): Promise<void>;
-
-  /** Sweep expired archive, topic, and dead-letter rows according to driver retention policy. */
-  runGarbageCollection(batchSize?: number): Promise<number>;
 
   // --- Workflows (root) ---
   startWorkflow(

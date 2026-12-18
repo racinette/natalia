@@ -239,12 +239,10 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
       const engine = new WorkflowEngine({
         driver,
         workflows: { workflow },
-        gcIntervalSeconds: null,
       });
       const peer = new WorkflowEngine({
         driver: reconcilingPeerDriver(driver, EAGER_PEER_RECONCILE_MS),
         workflows: { workflow },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       await peer.start();
@@ -276,7 +274,6 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
         new WorkflowEngine({
           driver: on,
           workflows: { workflow },
-          gcIntervalSeconds: null,
         });
       const claims = heldClaims(driver);
       const first = engineOn(claims.driver);
@@ -307,12 +304,10 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
       const engine = new WorkflowEngine({
         driver,
         workflows: { enqueueSlow },
-        gcIntervalSeconds: null,
       });
       const peer = new WorkflowEngine({
         driver: reconcilingPeerDriver(driver, EAGER_PEER_RECONCILE_MS),
         workflows: { enqueueSlow },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       await peer.start();
@@ -344,12 +339,10 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
       const engine = new WorkflowEngine({
         driver,
         workflows: { booking },
-        gcIntervalSeconds: null,
       });
       const peer = new WorkflowEngine({
         driver: reconcilingPeerDriver(driver, EAGER_PEER_RECONCILE_MS),
         workflows: { booking },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       await peer.start();
@@ -381,12 +374,10 @@ export function workerLivenessScenarios(target: ConformanceTarget): void {
       const engine = new WorkflowEngine({
         driver,
         workflows: { booking },
-        gcIntervalSeconds: null,
       });
       const peer = new WorkflowEngine({
         driver: reconcilingPeerDriver(driver, EAGER_PEER_RECONCILE_MS),
         workflows: { booking },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       await peer.start();

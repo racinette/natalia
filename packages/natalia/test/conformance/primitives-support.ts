@@ -21,7 +21,6 @@ export async function startEngine<W extends Record<string, TopLevelWorkflowDefin
   const engine = new WorkflowEngine({
     driver,
     workflows,
-    gcIntervalSeconds: null,
   });
   await engine.start();
   return engine;

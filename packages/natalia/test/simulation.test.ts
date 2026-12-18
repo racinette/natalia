@@ -290,7 +290,6 @@ async function runSimulationSeed(seed: number, actionsCount: number): Promise<Se
       topics: { orderTopic },
       maxConcurrentExecutions: 4,
       logger: SILENT_LOGGER,
-      gcIntervalSeconds: null,
     });
     engine.requests["sim-ship"].registerHandler(
       async ({ payload }) => {
@@ -468,7 +467,7 @@ async function runSimulationSeed(seed: number, actionsCount: number): Promise<Se
       engines[idx] = await spawnEngine();
     } else if (roll < 0.90) {
       // Run garbage collection mid-flight.
-      await engines[0]!.engine.runGarbageCollection();
+      await baseDriver.runGarbageCollection();
     } else {
       // Advance virtual clock by a random step.
       await clock.advance(0.1 + rng.next() * 2.5);
@@ -738,7 +737,6 @@ describe("Seeded randomized state-machine simulation", () => {
         workflows: { manualWf, pubWf },
         topics: { poisonTopic },
         logger: SILENT_LOGGER,
-        gcIntervalSeconds: null,
       });
       engine.requests["sim-manual-req"].registerHandler(
         async ({ payload }) => {

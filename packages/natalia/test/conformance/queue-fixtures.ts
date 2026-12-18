@@ -117,7 +117,6 @@ function createEngine(driver: ConformanceDriver, enqueue = enqueueWorkflow) {
   return new WorkflowEngine({
     driver,
     workflows: { enqueue, enqueueSlow: enqueueSlowWorkflow },
-    gcIntervalSeconds: null,
   });
 }
 export type Engine = ReturnType<typeof createEngine>;

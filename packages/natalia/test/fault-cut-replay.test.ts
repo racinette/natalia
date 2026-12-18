@@ -425,7 +425,6 @@ describe("Exhaustive fault-cut replay across every storage commit boundary", () 
           driver,
           workflows: { mainWf },
           logger: SILENT_LOGGER,
-          gcIntervalSeconds: null,
         });
         engine.requests["fc1-approve"].registerHandler(async ({ payload }) => ({
           approved: true,
@@ -631,7 +630,6 @@ describe("Exhaustive fault-cut replay across every storage commit boundary", () 
           driver,
           workflows: { sagaWf },
           logger: SILENT_LOGGER,
-          gcIntervalSeconds: null,
         });
         engine.requests["fc2-reserve"].registerHandler(
           async ({ payload }) => ({ holdId: `hold-${payload.item}` }),
@@ -832,7 +830,6 @@ describe("Exhaustive fault-cut replay across every storage commit boundary", () 
           schedules: { hourlySched },
           topics: { eventsTopic },
           logger: SILENT_LOGGER,
-          gcIntervalSeconds: null,
         });
         engine.queues["fc3-jobs"].registerHandler(async ({ message }) => {
           handledQueueIds.add(message.jobId);

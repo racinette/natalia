@@ -628,7 +628,6 @@ export async function launchRun<W>(
   const engine = new WorkflowEngine({
     driver,
     workflows: { workflow: mockedDef as never },
-    gcIntervalSeconds: null,
     logger: SILENT_LOGGER,
   });
   await engine.start();

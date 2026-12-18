@@ -86,7 +86,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
         new WorkflowEngine({
           driver,
           workflows: { wf },
-          gcIntervalSeconds: null,
         }),
     );
 
@@ -214,7 +213,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
         new WorkflowEngine({
           driver,
           workflows: { wf },
-          gcIntervalSeconds: null,
         }),
     );
 
@@ -419,7 +417,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
         new WorkflowEngine({
           driver,
           workflows: { parentWf },
-          gcIntervalSeconds: null,
         }),
     );
 
@@ -551,7 +548,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
         new WorkflowEngine({
           driver,
           workflows: { wf },
-          gcIntervalSeconds: null,
         }),
     );
 

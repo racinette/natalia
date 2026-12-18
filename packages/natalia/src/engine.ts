@@ -6,7 +6,6 @@ import type {
   TopLevelWorkflowDefinition,
 } from "./types";
 import { AbstractWorkflowClient } from "./client";
-import { MS_PER_SECOND } from "./internal/clock";
 import { EngineShutdownError } from "./internal/errors";
 import {
   createWakeSignal,
@@ -28,8 +27,6 @@ import {
 import { whenLost } from "./internal/worker-session";
 import { runClaimedWorkflow } from "./internal/workflow-runner";
 
-const DEFAULT_GC_INTERVAL_SECONDS = 3_600;
-const DEFAULT_GC_BATCH_SIZE = 1_000;
 const DEFAULT_MAX_CONCURRENT_EXECUTIONS = 10;
 const INBOX_BEFORE_RUN_TTL_MS = 30_000;
 
@@ -93,16 +90,6 @@ export interface WorkflowEngineConfig<
     error: (message: string, meta?: Record<string, unknown>) => void;
     debug: (message: string, meta?: Record<string, unknown>) => void;
   };
-
-  /**
-   * Garbage collection interval in seconds.
-   *
-   * - If a positive number: Run GC every N seconds.
-   * - If null or undefined: Disable automatic garbage collection.
-   *
-   * @default 3600 (1 hour)
-   */
-  gcIntervalSeconds?: number | null;
 
   /**
    * Default passivation threshold for workflow instances that do not specify
@@ -204,11 +191,6 @@ export class WorkflowEngine<
     if (this.isStarted) {
       return;
     }
-
-    const gcSecs =
-      this.config.gcIntervalSeconds === undefined
-        ? DEFAULT_GC_INTERVAL_SECONDS
-        : this.config.gcIntervalSeconds;
 
     const backend = tryGetStorageBackend(this.driver);
     if (backend) {
@@ -317,23 +299,10 @@ export class WorkflowEngine<
         inFlightInboxes,
         spawnApplyInbox,
         unlistenWakeup,
-        gcSecs && gcSecs > 0 ? gcSecs : null,
       );
     }
 
     this.isStarted = true;
-  }
-
-  /**
-   * Manually trigger archive retention sweep.
-   */
-  async runGarbageCollection(batchSize = DEFAULT_GC_BATCH_SIZE): Promise<number> {
-    this.assertNotShutdown();
-    const backend = tryGetStorageBackend(this.driver);
-    if (!backend) {
-      return 0;
-    }
-    return backend.runGarbageCollection(batchSize);
   }
 
   /**
@@ -381,17 +350,11 @@ export class WorkflowEngine<
     inFlightInboxes: Set<Promise<void>>,
     spawnApplyInbox: (workflowId: string) => void,
     unlistenWakeup: () => Promise<void>,
-    gcIntervalSeconds: number | null,
   ): Promise<void> {
     const maxConcurrent =
       this.config.maxConcurrentExecutions ?? DEFAULT_MAX_CONCURRENT_EXECUTIONS;
     const { clock } = backend;
 
-    const gcIntervalMs =
-      gcIntervalSeconds !== null ? gcIntervalSeconds * MS_PER_SECOND : null;
-    let nextGcAtMs: number | null =
-      gcIntervalMs !== null ? clock.monotonicNow() + gcIntervalMs : null;
-    let gcInFlight: Promise<void> | null = null;
     let errorDelayMs = 0;
 
     try {
@@ -401,30 +364,6 @@ export class WorkflowEngine<
         const staleBefore = clock.monotonicNow() - INBOX_BEFORE_RUN_TTL_MS;
         for (const [wfId, at] of inboxBeforeRun) {
           if (at < staleBefore) inboxBeforeRun.delete(wfId);
-        }
-
-        if (
-          nextGcAtMs !== null &&
-          gcIntervalMs !== null &&
-          !gcInFlight &&
-          !this.isShutdown &&
-          clock.monotonicNow() >= nextGcAtMs
-        ) {
-          nextGcAtMs = clock.monotonicNow() + gcIntervalMs;
-          gcInFlight = backend
-            .runGarbageCollection(DEFAULT_GC_BATCH_SIZE)
-            .then(() => undefined)
-            .catch((err) => {
-              this.config.logger?.error("Garbage collection failed", {
-                error: err,
-              });
-            })
-            .finally(() => {
-              gcInFlight = null;
-              if (nextGcAtMs !== null && clock.monotonicNow() >= nextGcAtMs) {
-                wake.notify();
-              }
-            });
         }
 
         let nextDueTargetMs: number | null = null;
@@ -556,7 +495,6 @@ export class WorkflowEngine<
           errorDelayMs > 0 ? clock.monotonicNow() + errorDelayMs : null;
         const nextTargetMs = earliestNumber([
           nextDueTargetMs,
-          gcInFlight ? null : nextGcAtMs,
           retryTargetMs,
         ]);
         await wake.waitSince(beforePass, {
@@ -572,7 +510,6 @@ export class WorkflowEngine<
       await Promise.allSettled([
         ...[...activeRuns.values()].map((r) => r.promise),
         ...inFlightInboxes,
-        ...(gcInFlight ? [gcInFlight] : []),
       ]);
     }
   }

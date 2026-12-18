@@ -53,7 +53,6 @@ export function workflowScenarios(target: ConformanceTarget): void {
       const engine = new WorkflowEngine({
         driver,
         workflows: { sumWorkflow },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       try {
@@ -75,7 +74,6 @@ export function workflowScenarios(target: ConformanceTarget): void {
       const engine = new WorkflowEngine({
         driver,
         workflows: { sumWorkflow },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       try {
@@ -102,7 +100,6 @@ export function workflowScenarios(target: ConformanceTarget): void {
       const engine = new WorkflowEngine({
         driver,
         workflows: { sumWorkflow },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       try {

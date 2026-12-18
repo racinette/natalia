@@ -77,7 +77,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
     const engine = new WorkflowEngine({
       driver,
       workflows: { invoice: invoiceWorkflow },
-      gcIntervalSeconds: null,
     });
     await engine.start();
 
@@ -208,7 +207,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
     const engine = new WorkflowEngine({
       driver,
       workflows: { retry: retryWorkflow },
-      gcIntervalSeconds: null,
     });
     await engine.start();
 
@@ -322,7 +320,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
       driver,
       workflows: { passivating: passivatingWorkflow },
       logger: customLogger,
-      gcIntervalSeconds: null,
     });
     await engine.start();
 
@@ -418,7 +415,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
     const engineV1 = new WorkflowEngine({
       driver,
       workflows: { checkout: makeCheckoutWorkflow(false) },
-      gcIntervalSeconds: null,
     });
     await engineV1.start();
 
@@ -482,7 +478,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
     const engineV2 = new WorkflowEngine({
       driver,
       workflows: { checkout: makeCheckoutWorkflow(true) },
-      gcIntervalSeconds: null,
     });
     await engineV2.start();
 
@@ -559,7 +554,6 @@ describe("Slice 2 — Core workflow runtime, replay, steps, errors/halts, passiv
     const engine = new WorkflowEngine({
       driver,
       workflows: { long: longWorkflow },
-      gcIntervalSeconds: null,
     });
     await engine.start();
 

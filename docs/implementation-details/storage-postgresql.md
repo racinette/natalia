@@ -246,7 +246,9 @@ Each workflow, queue, request, and schedule exposes a `UNION ALL` read surface o
 
 ## Retention Execution: TimescaleDB vs. Plain PostgreSQL
 
-Retention is configured globally on the storage driver via `retention?: RetentionConfig` — either a single number of seconds / `null` (which applies to workflow, request, queue, topic, and schedule history while keeping `deadLetters: null`), or a per-category object `{ workflows?, requests?, queues?, deadLetters?, topics?, schedules? }`. Omitting `retention` retains everything indefinitely.
+Retention and garbage collection are owned entirely by `natalia-postgres` (core `WorkflowEngine` and `StorageBackend` have no retention policy or GC loop). `createPostgresDriver` / `createPgliteDriver` accept `retention?: PostgresRetentionConfig` — either a scalar number of seconds / `null` (which applies to workflow, request, queue, topic, topic-attempt, and schedule history while keeping `deadLetters: null`), or a per-category object `{ workflows?, requests?, queues?, deadLetters?, topics?, topicAttempts?, schedules? }` (`topicAttempts` inherits `topics` when omitted). Omitting `retention` retains everything indefinitely.
+
+Background sweeping is configured via `gc?: PostgresGcConfig` (`{ intervalSeconds?, batchSize?, onError? }`): `createPostgresDriver` defaults `intervalSeconds` to `3600` (1 hour) when any finite retention is set on a real clock, and `null` otherwise (or on `createPgliteDriver`). Pass `gc: { intervalSeconds: null }` to disable background sweeps and invoke `await driver.runGarbageCollection(batchSize?)` manually (e.g. from a standalone cron job without spinning up a `WorkflowEngine`).
 
 ### Mode A: TimescaleDB available
 

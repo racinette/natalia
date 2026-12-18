@@ -491,7 +491,6 @@ describe("Adversarial StorageBackend wrapper tests", () => {
       schedules: { minSched },
       topics: { evTopic },
       logger: SILENT_LOGGER,
-      gcIntervalSeconds: null,
     });
     engine.requests["adv1-gate"].registerHandler(async () => ({ ok: true }));
     engine.queues["adv1-jobs"].registerHandler(async ({ message }) => {
@@ -624,7 +623,6 @@ describe("Adversarial StorageBackend wrapper tests", () => {
       workflows: { wfDef },
       topics: { tDef },
       logger: SILENT_LOGGER,
-      gcIntervalSeconds: null,
     });
     engine.requests["adv2-r"].registerHandler(async ({ payload }) => ({
       doubled: payload.n * 2,
@@ -816,7 +814,6 @@ describe("Adversarial StorageBackend wrapper tests", () => {
       schedules: { schedDef },
       topics: { tDef },
       logger: SILENT_LOGGER,
-      gcIntervalSeconds: null,
     });
     engine.requests["adv3-r"].registerHandler(async ({ payload, signal }) => {
       if (payload.id === "req-escalate") {
@@ -984,7 +981,6 @@ describe("Adversarial StorageBackend wrapper tests", () => {
         driver,
         workflows: { sleeper },
         logger: SILENT_LOGGER,
-        gcIntervalSeconds: null,
       });
       await engine.start();
 

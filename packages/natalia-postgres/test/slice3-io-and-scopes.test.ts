@@ -108,7 +108,6 @@ describe("Slice 3 — Instance I/O and structured concurrency", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { channelWorkflow },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();
@@ -233,7 +232,6 @@ describe("Slice 3 — Instance I/O and structured concurrency", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { ioWorkflow },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();
@@ -540,7 +538,6 @@ describe("Slice 3 — Instance I/O and structured concurrency", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { scopeWorkflow, collidingScopeWorkflow },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();
@@ -737,7 +734,6 @@ describe("Slice 3 — Instance I/O and structured concurrency", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { combinatorWorkflow },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();

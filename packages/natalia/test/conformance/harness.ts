@@ -1,9 +1,23 @@
 import { describe, it } from "node:test";
-import type { RetentionConfig, StorageDriver } from "../../src";
+import type { StorageDriver } from "../../src";
 import type { RuntimeClock } from "../../src/internal/clock";
+
+/**
+ * Per-category retention durations (in seconds, or `null` = keep forever)
+ * understood by drivers that participate in retention conformance scenarios.
+ */
+export interface ConformanceRetention {
+  readonly workflows?: number | null;
+  readonly requests?: number | null;
+  readonly queues?: number | null;
+  readonly deadLetters?: number | null;
+  readonly topics?: number | null;
+  readonly schedules?: number | null;
+}
 
 /** A driver under test; `close` releases whatever storage it opened. */
 export type ConformanceDriver = StorageDriver<unknown> & {
+  runGarbageCollection?(batchSize?: number): Promise<number>;
   close(): Promise<void>;
 };
 
@@ -17,7 +31,7 @@ export interface ConformanceTarget {
    */
   createDriver(options?: {
     readonly clock?: RuntimeClock;
-    readonly retention?: RetentionConfig;
+    readonly retention?: ConformanceRetention;
   }): Promise<ConformanceDriver>;
 }
 
@@ -28,8 +42,8 @@ export interface ScenarioOptions {
    * fix shows up as an unexpected pass.
    */
   readonly knownFailures?: Readonly<Record<string, string>>;
-  /** Storage-wide retention policy for this scenario's driver. */
-  readonly retention?: RetentionConfig;
+  /** Storage retention policy for this scenario's driver. */
+  readonly retention?: ConformanceRetention;
 }
 
 export type Scenario = (

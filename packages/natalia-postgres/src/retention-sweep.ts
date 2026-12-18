@@ -1,4 +1,3 @@
-import type { ResolvedRetentionPolicy, RetentionValue } from "natalia/driver";
 import {
   NATALIA_TABLES,
   detectTimescaleDb,
@@ -14,16 +13,155 @@ import type { SqlExecutor } from "./sql-transport";
 
 const DEFAULT_RETENTION_BATCH_SIZE = 1_000;
 
+// =============================================================================
+// POSTGRES RETENTION & GC CONFIGURATION
+// =============================================================================
+
+/** Retention duration in seconds for PostgreSQL tables, or `null` to retain indefinitely. */
+export type PostgresRetentionValue = number | null;
+
+/**
+ * Per-category PostgreSQL retention durations (in seconds, or `null` to retain
+ * indefinitely). Any omitted category defaults to `null`, except `topicAttempts`,
+ * which inherits `topics` when omitted.
+ */
+export interface PostgresRetentionPolicy {
+  /** Archive retention in seconds for terminal workflows, events, and halts (`null` = forever). */
+  readonly workflows?: PostgresRetentionValue;
+  /** Archive retention in seconds for terminal requests, compensations, and attempts (`null` = forever). */
+  readonly requests?: PostgresRetentionValue;
+  /** Archive retention in seconds for processed queue messages and attempts (`null` = forever). */
+  readonly queues?: PostgresRetentionValue;
+  /** Retention in seconds for dead-lettered queue messages (`null` = forever). */
+  readonly deadLetters?: PostgresRetentionValue;
+  /** Retention in seconds for topic records from publish (`null` = forever). */
+  readonly topics?: PostgresRetentionValue;
+  /**
+   * Retention in seconds for settled topic consumer attempts (`undefined`
+   * inherits `topics`; `null` keeps consumer attempts until the consumer is deleted).
+   */
+  readonly topicAttempts?: PostgresRetentionValue;
+  /** Archive retention in seconds for deleted schedules (`null` = forever). */
+  readonly schedules?: PostgresRetentionValue;
+}
+
+/**
+ * PostgreSQL driver retention configuration:
+ * - A scalar duration sets `workflows`, `requests`, `queues`, `topics`,
+ *   `topicAttempts`, and `schedules` while keeping `deadLetters` indefinitely.
+ * - An object sets each category independently.
+ */
+export type PostgresRetentionConfig =
+  | PostgresRetentionValue
+  | PostgresRetentionPolicy;
+
+/** Normalized PostgreSQL retention policy with every category resolved to `number | null`. */
+export interface ResolvedPostgresRetentionPolicy {
+  readonly workflows: PostgresRetentionValue;
+  readonly requests: PostgresRetentionValue;
+  readonly queues: PostgresRetentionValue;
+  readonly deadLetters: PostgresRetentionValue;
+  readonly topics: PostgresRetentionValue;
+  readonly topicAttempts: PostgresRetentionValue;
+  readonly schedules: PostgresRetentionValue;
+}
+
+/** Background retention sweep configuration for PostgreSQL / PGlite drivers. */
+export interface PostgresGcConfig {
+  /**
+   * Interval in seconds between automatic retention sweeps, or `null` to
+   * disable background sweeping (e.g. when running `driver.runGarbageCollection()`
+   * from an external cron job or relying purely on TimescaleDB chunk policies).
+   *
+   * Defaults to `3600` (1 hour) on `createPostgresDriver` when any retention
+   * policy is configured and not using a virtual clock, and `null` otherwise.
+   */
+  readonly intervalSeconds?: number | null;
+  /** Maximum expired rows deleted per table per sweep pass (default: `1000`). */
+  readonly batchSize?: number;
+  /** Optional callback invoked if a background sweep fails. */
+  readonly onError?: (error: unknown) => void;
+}
+
+function validatePostgresRetentionValue(value: unknown, label: string): void {
+  if (value === undefined || value === null) return;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative number (seconds) or null`);
+  }
+}
+
+export function resolvePostgresRetentionPolicy(
+  config: PostgresRetentionConfig | undefined,
+): ResolvedPostgresRetentionPolicy {
+  if (config === undefined || config === null) {
+    return {
+      workflows: null,
+      requests: null,
+      queues: null,
+      deadLetters: null,
+      topics: null,
+      topicAttempts: null,
+      schedules: null,
+    };
+  }
+  if (typeof config === "number") {
+    validatePostgresRetentionValue(config, "Retention");
+    return {
+      workflows: config,
+      requests: config,
+      queues: config,
+      deadLetters: null,
+      topics: config,
+      topicAttempts: config,
+      schedules: config,
+    };
+  }
+  validatePostgresRetentionValue(config.workflows, "Workflow retention");
+  validatePostgresRetentionValue(config.requests, "Request retention");
+  validatePostgresRetentionValue(config.queues, "Queue retention");
+  validatePostgresRetentionValue(config.deadLetters, "Dead-letter retention");
+  validatePostgresRetentionValue(config.topics, "Topic retention");
+  validatePostgresRetentionValue(config.topicAttempts, "Topic attempt retention");
+  validatePostgresRetentionValue(config.schedules, "Schedule retention");
+  const topics = config.topics ?? null;
+  const topicAttempts =
+    config.topicAttempts === undefined ? topics : config.topicAttempts;
+  return {
+    workflows: config.workflows ?? null,
+    requests: config.requests ?? null,
+    queues: config.queues ?? null,
+    deadLetters: config.deadLetters ?? null,
+    topics,
+    topicAttempts,
+    schedules: config.schedules ?? null,
+  };
+}
+
+/** Whether at least one retention category has a positive finite duration. */
+export function hasConfiguredPostgresRetention(
+  policy: ResolvedPostgresRetentionPolicy,
+): boolean {
+  return (
+    (typeof policy.workflows === "number" && policy.workflows > 0) ||
+    (typeof policy.requests === "number" && policy.requests > 0) ||
+    (typeof policy.queues === "number" && policy.queues > 0) ||
+    (typeof policy.deadLetters === "number" && policy.deadLetters > 0) ||
+    (typeof policy.topics === "number" && policy.topics > 0) ||
+    (typeof policy.topicAttempts === "number" && policy.topicAttempts > 0) ||
+    (typeof policy.schedules === "number" && policy.schedules > 0)
+  );
+}
+
 /**
  * Batched retention sweep across static Natalia tables: archive tables on
  * standard PostgreSQL (TimescaleDB drops their chunks instead), freed
  * idempotency keys, topic records everywhere (advancing per-topic purge
- * watermarks), and dead letters when `retention.deadLetters` is configured.
+ * watermarks), settled topic attempts, and dead letters when configured.
  */
 export async function sweepPostgresExpiredRows(
   exec: SqlExecutor,
   schemaName: string,
-  retention: ResolvedRetentionPolicy,
+  retention: ResolvedPostgresRetentionPolicy,
   batchSize = DEFAULT_RETENTION_BATCH_SIZE,
 ): Promise<number> {
   const timescaleDbEnabled = await detectTimescaleDb(exec);
@@ -32,7 +170,7 @@ export async function sweepPostgresExpiredRows(
   const sweepTable = async (
     tableName: string,
     timeCol: string,
-    seconds: RetentionValue,
+    seconds: PostgresRetentionValue,
   ): Promise<void> => {
     if (typeof seconds !== "number" || seconds <= 0) {
       return;
@@ -123,9 +261,14 @@ export async function sweepPostgresExpiredRows(
       [retention.topics, batchSize],
     );
     totalDeleted += Number(res.rows[0]?.cnt ?? 0);
+  }
 
-    // Sweep settled topic consumer attempts past retention, keeping any row
-    // still referenced as a consumer's current attempt (e.g. retrying/halted).
+  // Sweep settled topic consumer attempts past `retention.topicAttempts`,
+  // keeping any row still referenced as a consumer's current attempt.
+  if (
+    typeof retention.topicAttempts === "number" &&
+    retention.topicAttempts > 0
+  ) {
     const qTopicAttempts = qualifiedTable(schemaName, NATALIA_TABLES.topic_attempts);
     const qConsumers = qualifiedTable(schemaName, NATALIA_TABLES.topic_consumers);
     const attRes = await exec.query(
@@ -143,7 +286,7 @@ export async function sweepPostgresExpiredRows(
            )
          LIMIT $2::int
        )`,
-      [retention.topics, batchSize],
+      [retention.topicAttempts, batchSize],
     );
     totalDeleted += attRes.rowCount;
   }

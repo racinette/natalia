@@ -28,7 +28,6 @@ export function engineOn<W extends Record<string, TopLevelWorkflowDefinition>>(
   return new WorkflowEngine({
     driver,
     workflows,
-    gcIntervalSeconds: null,
     logger: quietLogger,
     ...overrides,
   });

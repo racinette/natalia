@@ -33,7 +33,6 @@ function createEngine(driver: ConformanceDriver) {
   return new WorkflowEngine({
     driver,
     workflows: { task: taskWorkflow },
-    gcIntervalSeconds: null,
   });
 }
 type Engine = ReturnType<typeof createEngine>;

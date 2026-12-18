@@ -146,7 +146,6 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
         new WorkflowEngine({
           driver,
           workflows: { wf },
-          gcIntervalSeconds: null,
         }),
     );
 
@@ -558,23 +557,23 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
       connection: CONNECTION_STRING,
       schemaName,
       retention: gcRetention,
+      gc: { intervalSeconds: null },
       reconcileIntervalMs: 100,
     });
     const driverB = createPostgresDriver({
       connection: CONNECTION_STRING,
       schemaName,
       retention: gcRetention,
+      gc: { intervalSeconds: null },
       reconcileIntervalMs: 100,
     });
     const engA = new WorkflowEngine({
       driver: driverA,
       workflows: { gcWf },
-      gcIntervalSeconds: null,
     });
     const engB = new WorkflowEngine({
       driver: driverB,
       workflows: { gcWf },
-      gcIntervalSeconds: null,
     });
 
     const unregs: (() => void)[] = [];
@@ -706,11 +705,11 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
          WHERE topic_name = 'edge_gc_topic' AND (record->>'seq')::int IN (2, 3)`,
       );
 
-      // Race concurrent GC on both engines against stale-key takeover restarts and fresh runs.
+      // Race concurrent GC on both drivers against stale-key takeover restarts and fresh runs.
       const gcLoop = Promise.all(
-        [engA, engB].map(async (eng) => {
+        [driverA, driverB].map(async (drv) => {
           for (let k = 0; k < 3; k++) {
-            await eng.runGarbageCollection();
+            await drv.runGarbageCollection();
             await sleep(10);
           }
         }),

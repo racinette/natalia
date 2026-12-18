@@ -223,7 +223,6 @@ function engineOn(driver: ConformanceDriver, log: StepLog) {
   return new WorkflowEngine({
     driver,
     workflows: defineWorkflows(log),
-    gcIntervalSeconds: null,
   });
 }
 type Engine = ReturnType<typeof engineOn>;
@@ -685,7 +684,6 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         new WorkflowEngine({
           driver: on,
           workflows: { publish: publishWorkflow },
-          gcIntervalSeconds: null,
         });
       const view = crashable(driver);
       const a = topicEngine(view.driver);
@@ -749,7 +747,6 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         new WorkflowEngine({
           driver: on,
           workflows: { publish: publishWorkflow },
-          gcIntervalSeconds: null,
         });
       const view = crashable(driver);
       const operator = reportingSignalled(driver, "skipTopicConsumer");
@@ -803,7 +800,6 @@ export function crashRecoveryScenarios(target: ConformanceTarget): void {
         new WorkflowEngine({
           driver: on,
           workflows: { publish: publishWorkflow },
-          gcIntervalSeconds: null,
         });
       const view = crashable(driver);
       const a = topicEngine(view.driver);

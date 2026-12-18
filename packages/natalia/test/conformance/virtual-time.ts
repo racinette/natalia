@@ -7,10 +7,14 @@ import {
   defineRequest,
   defineSchedule,
   defineWorkflow,
-  type RetentionConfig,
 } from "../../src";
 import { VirtualClock } from "../../src/internal/clock";
-import { eventually, type ConformanceDriver, type ConformanceTarget } from "./harness";
+import {
+  eventually,
+  type ConformanceDriver,
+  type ConformanceRetention,
+  type ConformanceTarget,
+} from "./harness";
 
 const START = new Date("2026-01-01T00:00:00.000Z");
 const HOUR = 3600;
@@ -113,7 +117,6 @@ function engineOn(driver: ConformanceDriver) {
     driver,
     workflows: { sleeper, slotRun, enqueueLater, charger },
     schedules: { hourly },
-    gcIntervalSeconds: null,
   });
 }
 type Engine = ReturnType<typeof engineOn>;
@@ -139,7 +142,7 @@ export function virtualTimeScenarios(target: ConformanceTarget): void {
     const scenario = (
       title: string,
       body: (clock: VirtualClock, driver: ConformanceDriver) => Promise<void>,
-      options?: { readonly retention?: RetentionConfig },
+      options?: { readonly retention?: ConformanceRetention },
     ) =>
       it(title, async (t) => {
         const clock = new VirtualClock(START);
@@ -286,11 +289,11 @@ export function virtualTimeScenarios(target: ConformanceTarget): void {
           const handle = engine.workflows.sleeper.get({ id: "kept" });
 
           await clock.advance(DAY);
-          await engine.runGarbageCollection();
+          await driver.runGarbageCollection?.();
           assert.equal((await handle.fetchRow())?.status, "completed");
 
           await clock.advance(1);
-          await engine.runGarbageCollection();
+          await driver.runGarbageCollection?.();
           assert.equal(await handle.fetchRow(), undefined);
         });
       },

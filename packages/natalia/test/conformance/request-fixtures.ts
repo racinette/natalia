@@ -196,7 +196,6 @@ function createEngine(driver: ConformanceDriver) {
       badPayloadWorkflow,
       childApprovalWorkflow,
     },
-    gcIntervalSeconds: null,
   });
 }
 

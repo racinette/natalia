@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
+import type { RuntimeClock } from "natalia/driver";
 import {
-  resolveRetentionPolicy,
-  type ResolvedRetentionPolicy,
-  type RuntimeClock,
-} from "natalia/driver";
+  resolvePostgresRetentionPolicy,
+  type ResolvedPostgresRetentionPolicy,
+} from "./retention-sweep";
 import type { SqlExecutor, SqlTransport } from "./sql-transport";
 
 const ENGINE_CHANNEL_HASH_LENGTH = 8;
@@ -86,7 +86,7 @@ export interface BackendContext<TRaw> {
   readonly transport: SqlTransport<TRaw>;
   readonly clock: RuntimeClock;
   readonly schemaName: string;
-  readonly retention: ResolvedRetentionPolicy;
+  readonly retention: ResolvedPostgresRetentionPolicy;
   readonly channels: ChannelNames;
   /** Cleanup callbacks invoked when the driver closes. */
   readonly onCloseCallbacks: Set<() => void>;
@@ -112,7 +112,7 @@ export function createBackendContext<TRaw>(
   baseTransport: SqlTransport<TRaw>,
   clock: RuntimeClock,
   schemaName: string,
-  retention: ResolvedRetentionPolicy = resolveRetentionPolicy(undefined),
+  retention: ResolvedPostgresRetentionPolicy = resolvePostgresRetentionPolicy(undefined),
   reconcileIntervalMs: number | null = null,
 ): { readonly ctx: BackendContext<TRaw>; readonly reconcile: ReconcileController } {
   const channels = new ChannelNames(schemaName);

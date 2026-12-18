@@ -93,7 +93,6 @@ describe("Multi-engine PostgreSQL schedule, external-workflow, and archive-FK ra
           driver,
           workflows: { tickWf },
           schedules: { fastSched },
-          gcIntervalSeconds: null,
         }),
     );
 
@@ -264,7 +263,6 @@ describe("Multi-engine PostgreSQL schedule, external-workflow, and archive-FK ra
           driver,
           workflows: { aggregatorWf, callerWf, deadlineWf },
           maxConcurrentExecutions: 8,
-          gcIntervalSeconds: null,
         }),
     );
 
@@ -416,7 +414,6 @@ describe("Multi-engine PostgreSQL schedule, external-workflow, and archive-FK ra
         new WorkflowEngine({
           driver,
           workflows: { wf },
-          gcIntervalSeconds: null,
         }),
     );
 

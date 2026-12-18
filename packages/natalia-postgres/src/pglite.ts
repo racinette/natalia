@@ -1,20 +1,28 @@
+import type { RuntimeClock } from "natalia/driver";
 import {
-  resolveRetentionPolicy,
-  type BackendStorageDriver,
-  type RetentionConfig,
-  type RuntimeClock,
-} from "natalia/driver";
+  createSqlStorageDriver,
+  type SqlStorageDriver,
+} from "./postgres-backend";
+import {
+  resolvePostgresRetentionPolicy,
+  type PostgresGcConfig,
+  type PostgresRetentionConfig,
+} from "./retention-sweep";
 import {
   createPgliteTransport,
   type PgliteDatabaseLike,
   type PgliteTransactionLike,
 } from "./sql-transport";
-import { createSqlStorageDriver } from "./postgres-backend";
-import type { PgTopicCursor } from "./topics";
 
 export { UnstorableValueError } from "./pg-storable";
 export { NATALIA_TABLES, type NataliaTableKey } from "./ddl";
 export type { PgTopicCursor } from "./topics";
+export type {
+  PostgresGcConfig,
+  PostgresRetentionConfig,
+  PostgresRetentionPolicy,
+  PostgresRetentionValue,
+} from "./retention-sweep";
 
 export type {
   PgliteDatabaseLike,
@@ -30,10 +38,16 @@ export interface PgliteDriverConfig<
   /** Target PostgreSQL schema for Natalia tables (default: `"workflows"`). */
   readonly schemaName?: string;
   /**
-   * Storage-wide retention policy for archive tables, topic records, and
-   * dead-lettered queue messages. Defaults to keeping everything indefinitely.
+   * PostgreSQL retention policy for archive tables, topic records/attempts,
+   * and dead-lettered queue messages. Defaults to keeping everything indefinitely.
    */
-  readonly retention?: RetentionConfig;
+  readonly retention?: PostgresRetentionConfig;
+  /**
+   * Optional background retention sweep settings. PGlite runs in-process, so
+   * background sweeping is disabled by default (`intervalSeconds: null`); call
+   * `driver.runGarbageCollection()` explicitly or set `intervalSeconds`.
+   */
+  readonly gc?: PostgresGcConfig;
   /**
    * Optional background reconciliation interval in milliseconds. PGlite runs
    * in-process with lossless notifications, so background reconciliation is
@@ -51,7 +65,7 @@ export interface PgliteDriverConfig<
 
 export type PgliteStorageDriver<
   TTx extends PgliteTransactionLike = PgliteTransactionLike,
-> = BackendStorageDriver<TTx, PgTopicCursor>;
+> = SqlStorageDriver<TTx>;
 
 /**
  * Create a PostgreSQL storage driver backed by an in-process `PGlite` instance.
@@ -61,7 +75,7 @@ export type PgliteStorageDriver<
 export function createPgliteDriver<
   TTx extends PgliteTransactionLike = PgliteTransactionLike,
 >(config: PgliteDriverConfig<TTx>): PgliteStorageDriver<TTx> {
-  const retention = resolveRetentionPolicy(config.retention);
+  const retention = resolvePostgresRetentionPolicy(config.retention);
   const transport = createPgliteTransport(config.db);
   return createSqlStorageDriver(
     transport,
@@ -69,5 +83,6 @@ export function createPgliteDriver<
     retention,
     config.clock,
     config.reconcileIntervalMs ?? null,
+    { ...config.gc, intervalSeconds: config.gc?.intervalSeconds ?? null },
   );
 }

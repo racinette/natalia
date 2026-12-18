@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { SYSTEM_CLOCK, type RuntimeClock } from "../../internal/clock";
 import { SessionClosedError } from "../../internal/errors";
-
-const WORKER_ID_SUFFIX_LENGTH = 8;
-import { resolveRetentionPolicy } from "../../internal/define-primitives";
 import {
   evaluatePredicateInMemory,
   projectRowFields,
@@ -20,10 +17,94 @@ import type {
 } from "../../internal/storage-backend";
 import type {
   Predicate,
-  ResolvedRetentionPolicy,
   SearchSort,
   WhereTemplateRecord,
 } from "../../types";
+
+const WORKER_ID_SUFFIX_LENGTH = 8;
+/** Timestamps at or beyond this are "parked forever" and never get a wake timer. */
+const FAR_FUTURE_THRESHOLD_MS = Date.UTC(9000, 0, 1);
+
+// =============================================================================
+// MEMORY RETENTION POLICY
+// =============================================================================
+
+/** Retention duration in seconds for the in-memory driver, or `null` to keep forever. */
+export type MemoryRetentionValue = number | null;
+
+/** Retention durations by entity category for the in-memory driver (seconds, or `null` = forever). */
+export interface MemoryRetentionPolicy {
+  readonly workflows?: MemoryRetentionValue;
+  readonly requests?: MemoryRetentionValue;
+  readonly queues?: MemoryRetentionValue;
+  readonly deadLetters?: MemoryRetentionValue;
+  readonly topics?: MemoryRetentionValue;
+  readonly schedules?: MemoryRetentionValue;
+}
+
+/**
+ * In-memory driver retention configuration:
+ * - A scalar duration sets `workflows`, `requests`, `queues`, `topics`, and
+ *   `schedules` while keeping `deadLetters` indefinitely.
+ * - An object configures each category independently.
+ */
+export type MemoryRetentionConfig = MemoryRetentionValue | MemoryRetentionPolicy;
+
+export interface ResolvedMemoryRetentionPolicy {
+  readonly workflows: MemoryRetentionValue;
+  readonly requests: MemoryRetentionValue;
+  readonly queues: MemoryRetentionValue;
+  readonly deadLetters: MemoryRetentionValue;
+  readonly topics: MemoryRetentionValue;
+  readonly schedules: MemoryRetentionValue;
+}
+
+function validateMemoryRetentionValue(value: unknown, label: string): void {
+  if (value === undefined || value === null) return;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative number (seconds) or null`);
+  }
+}
+
+export function resolveMemoryRetentionPolicy(
+  config: MemoryRetentionConfig | undefined,
+): ResolvedMemoryRetentionPolicy {
+  if (config === undefined || config === null) {
+    return {
+      workflows: null,
+      requests: null,
+      queues: null,
+      deadLetters: null,
+      topics: null,
+      schedules: null,
+    };
+  }
+  if (typeof config === "number") {
+    validateMemoryRetentionValue(config, "Retention");
+    return {
+      workflows: config,
+      requests: config,
+      queues: config,
+      deadLetters: null,
+      topics: config,
+      schedules: config,
+    };
+  }
+  validateMemoryRetentionValue(config.workflows, "Workflow retention");
+  validateMemoryRetentionValue(config.requests, "Request retention");
+  validateMemoryRetentionValue(config.queues, "Queue retention");
+  validateMemoryRetentionValue(config.deadLetters, "Dead-letter retention");
+  validateMemoryRetentionValue(config.topics, "Topic retention");
+  validateMemoryRetentionValue(config.schedules, "Schedule retention");
+  return {
+    workflows: config.workflows ?? null,
+    requests: config.requests ?? null,
+    queues: config.queues ?? null,
+    deadLetters: config.deadLetters ?? null,
+    topics: config.topics ?? null,
+    schedules: config.schedules ?? null,
+  };
+}
 
 // =============================================================================
 // MEMORY TRANSACTION — the adoptable raw session handle (`TRaw`)
@@ -103,9 +184,6 @@ export interface MemoryLinks {
   deleteScheduleRecord(scheduleName: string, idempotencyKey: string): void;
 }
 
-/** Timestamps at or beyond this are "parked forever" and never get a wake timer. */
-const FAR_FUTURE_THRESHOLD_MS = Date.UTC(9000, 0, 1);
-
 // =============================================================================
 // MEMORY STORE
 // =============================================================================
@@ -123,7 +201,7 @@ const FAR_FUTURE_THRESHOLD_MS = Date.UTC(9000, 0, 1);
  */
 export class MemoryStore {
   readonly clock: RuntimeClock;
-  readonly retention: ResolvedRetentionPolicy;
+  readonly retention: ResolvedMemoryRetentionPolicy;
   readonly links: Partial<MemoryLinks> = {};
 
   private data = new Map<string, unknown>();
@@ -135,7 +213,7 @@ export class MemoryStore {
 
   constructor(
     clock: RuntimeClock = SYSTEM_CLOCK,
-    retention: ResolvedRetentionPolicy = resolveRetentionPolicy(undefined),
+    retention: ResolvedMemoryRetentionPolicy = resolveMemoryRetentionPolicy(undefined),
   ) {
     this.clock = clock;
     this.retention = retention;

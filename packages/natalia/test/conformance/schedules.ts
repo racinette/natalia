@@ -201,7 +201,6 @@ function createEngine(driver: ConformanceDriver, ticker = tickerWorkflow) {
     driver,
     workflows: { run: runWorkflow, manage: manageWorkflow, ticker },
     schedules: { digest },
-    gcIntervalSeconds: null,
   });
 }
 type Engine = ReturnType<typeof createEngine>;
@@ -521,7 +520,7 @@ export function scheduleScenarios(target: ConformanceTarget): void {
           const first = await create();
           await first.handle.delete();
           await pause(120);
-          await engine.runGarbageCollection();
+          await driver.runGarbageCollection?.();
           assert.equal(await first.handle.fetchRow(), undefined);
           assert.deepEqual(await first.handle.pause(), { status: "not_found" });
 

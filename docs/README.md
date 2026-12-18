@@ -35,8 +35,10 @@ const driver = createPostgresDriver({
   liveness: { timeoutMs: 30_000 },
   // How long a statement waits for a row lock.
   lockTimeoutMs: 5_000,
-  // Storage-wide retention (seconds or null to retain indefinitely), scalar or per category.
+  // Driver-owned PostgreSQL retention (seconds or null to retain indefinitely), scalar or per category.
   retention: { workflows: 86_400 * 30, requests: 86_400 * 30, queues: 86_400 * 7, deadLetters: null, topics: 86_400 * 14, schedules: 86_400 * 90 },
+  // Optional background GC sweep settings (defaults to hourly when retention is configured; pass null to sweep via driver.runGarbageCollection()).
+  gc: { intervalSeconds: 3_600 },
   // Background peer-reaping and missed-notification reconciliation cadence.
   reconcileIntervalMs: 10_000,
 });

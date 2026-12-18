@@ -323,7 +323,6 @@ describe("Zod v4 bidirectional codecs", () => {
       const engine = new WorkflowEngine({
         driver,
         workflows: { mainWf },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       try {
@@ -493,7 +492,6 @@ describe("Zod v4 bidirectional codecs", () => {
         driver,
         workflows: { wf },
         schedules: { sched },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       try {
@@ -676,7 +674,6 @@ describe("Zod v4 bidirectional codecs", () => {
       const engine = new WorkflowEngine({
         driver,
         workflows: { wf },
-        gcIntervalSeconds: null,
       });
       await engine.start();
       try {

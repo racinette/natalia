@@ -38,6 +38,7 @@ describe("Driver conformance", () => {
         schemaName,
         clock: options?.clock,
         retention: options?.retention,
+        gc: { intervalSeconds: null },
         reconcileIntervalMs: null,
       });
       return {

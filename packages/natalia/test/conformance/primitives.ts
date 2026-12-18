@@ -692,7 +692,6 @@ export function primitiveScenarios(target: ConformanceTarget): void {
       const config = {
         driver,
         workflows: { ioWorkflow },
-        gcIntervalSeconds: null,
       };
       const first = new WorkflowEngine(config);
       const second = new WorkflowEngine(config);

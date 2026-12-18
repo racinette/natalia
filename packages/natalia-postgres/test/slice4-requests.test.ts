@@ -151,7 +151,6 @@ describe("Slice 4 — Requests and request compensations", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
 
@@ -482,7 +481,6 @@ describe("Slice 4 — Requests and request compensations", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
 

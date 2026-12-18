@@ -223,7 +223,6 @@ describe("Slice 4 — Compensations (steps and child sagas)", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
 
@@ -393,7 +392,6 @@ describe("Slice 4 — Compensations (steps and child sagas)", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { parentWf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
 
@@ -609,7 +607,6 @@ describe("Slice 4 — Compensations (steps and child sagas)", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
 
@@ -769,7 +766,6 @@ describe("Slice 4 — Compensations (steps and child sagas)", () => {
       const engine2 = new WorkflowEngine({
         driver,
         workflows: { wf },
-        gcIntervalSeconds: null,
       });
       await engine2.start();
       try {

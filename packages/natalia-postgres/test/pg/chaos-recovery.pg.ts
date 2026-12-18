@@ -166,7 +166,6 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
           driver,
           workflows: { mixWf },
           maxConcurrentExecutions: 6,
-          gcIntervalSeconds: null,
         }),
     );
     const unregs: (() => void)[] = [];
@@ -403,7 +402,6 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
         new WorkflowEngine({
           driver,
           workflows: { pubWf },
-          gcIntervalSeconds: null,
         }),
     );
     const unregs: (() => void)[] = [];
@@ -550,12 +548,10 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { pubWf },
-      gcIntervalSeconds: null,
     });
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { pubWf },
-      gcIntervalSeconds: null,
     });
 
     const seen: string[] = [];
@@ -673,12 +669,10 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { pubWf },
-      gcIntervalSeconds: null,
     });
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { pubWf },
-      gcIntervalSeconds: null,
     });
 
     let unsubA: (() => void) | undefined;

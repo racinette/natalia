@@ -446,7 +446,6 @@ export function queueScenarios(target: ConformanceTarget): void {
       const strictEngine = new WorkflowEngine({
         driver,
         workflows: { strict: strictWorkflow },
-        gcIntervalSeconds: null,
       });
       await strictEngine.start();
       try {

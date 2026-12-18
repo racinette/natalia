@@ -129,14 +129,12 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       driver: driverA,
       workflows: { workerWf, signalWf },
       maxConcurrentExecutions: 10,
-      gcIntervalSeconds: null,
     });
 
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { workerWf, signalWf },
       maxConcurrentExecutions: 10,
-      gcIntervalSeconds: null,
     });
 
     await engineA.start();
@@ -271,12 +269,10 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { simpleWf },
-      gcIntervalSeconds: null,
     });
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { simpleWf },
-      gcIntervalSeconds: null,
     });
 
     await engineA.start();
@@ -388,12 +384,10 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     const engineA = new WorkflowEngine({
       driver: driverA,
       workflows: { pubWf },
-      gcIntervalSeconds: null,
     });
     const engineB = new WorkflowEngine({
       driver: driverB,
       workflows: { pubWf },
-      gcIntervalSeconds: null,
     });
 
     await engineA.start();
@@ -548,12 +542,12 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         topics: 86400,
         schedules: 86400,
       },
+      gc: { intervalSeconds: null },
     });
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
       schedules: { sched },
-      gcIntervalSeconds: null,
     });
 
     await engine.start();
@@ -609,7 +603,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
           `UPDATE "${schemaName}"."${NATALIA_TABLES.workflows_archive}"
            SET finished_at = NOW() - INTERVAL '2 days'`,
         );
-        const deleted = await engine.runGarbageCollection();
+        const deleted = await driver.runGarbageCollection();
         assert.ok(deleted >= 1);
         assert.equal(
           await engine.workflows.wf.get({ id: "gc-1" }).fetchRow(),
@@ -654,7 +648,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     const engine = new WorkflowEngine({
       driver,
       workflows: { inboxWf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {
@@ -727,7 +720,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       const engine = new WorkflowEngine({
         driver,
         workflows: { unprovisioned },
-        gcIntervalSeconds: null,
       });
       await assert.rejects(
         engine.workflows.unprovisioned.start({ id: "a" }, { metadata: undefined }),
@@ -778,7 +770,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {
@@ -829,7 +820,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
     const engine = new WorkflowEngine({
       driver,
       workflows: {},
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {

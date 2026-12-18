@@ -142,7 +142,6 @@ describe("PostgreSQL live-table foreign key integrity", () => {
       const engine = new WorkflowEngine({
         driver,
         workflows: { parent: parentWf },
-        gcIntervalSeconds: null,
       });
       await engine.start();
 
@@ -235,7 +234,6 @@ describe("PostgreSQL live-table foreign key integrity", () => {
       const engine = new WorkflowEngine({
         driver,
         workflows: { caller: extCaller, target: extTarget },
-        gcIntervalSeconds: null,
       });
       await engine.start();
 
@@ -266,7 +264,7 @@ describe("PostgreSQL live-table foreign key integrity", () => {
            WHERE id = $1`,
           [firstTargetId],
         );
-        await engine.runGarbageCollection();
+        await driver.runGarbageCollection();
 
         // Recreate a brand-new workflow under the SAME idempotency key (`shared-k`, gen 2).
         const secondStart = await engine.workflows.target.start(

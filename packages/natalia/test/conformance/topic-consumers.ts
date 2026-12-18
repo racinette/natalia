@@ -517,7 +517,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         // Records 2 and 3 expire and are swept while the consumer is away.
         await publish(engine, "expire-2", [2, 3], "shortLived");
         await pause(120);
-        await engine.runGarbageCollection();
+        await driver.runGarbageCollection?.();
         await publish(engine, "expire-3", [4], "shortLived");
 
         engine.topics[SHORT_LIVED].registerConsumer(
@@ -557,7 +557,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
 
         await publish(engine, "expire-2", [2, 3], "shortLived");
         await pause(120);
-        await engine.runGarbageCollection();
+        await driver.runGarbageCollection?.();
         await publish(engine, "expire-3", [4], "shortLived");
 
         engine.topics[SHORT_LIVED].registerConsumer(
@@ -596,7 +596,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
 
         // Everything the consumer has read is swept; it missed nothing.
         await pause(120);
-        await engine.runGarbageCollection();
+        await driver.runGarbageCollection?.();
         await pause(100);
         assert.equal((await consumer.fetchRow())?.status, "active");
 
@@ -637,7 +637,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
       await withEngine(driver, async (engine) => {
         await publish(engine, "new-1", [1, 2], "shortLived");
         await pause(120);
-        await engine.runGarbageCollection();
+        await driver.runGarbageCollection?.();
         await publish(engine, "new-2", [3], "shortLived");
 
         const seqs: number[] = [];
@@ -675,7 +675,7 @@ export function topicConsumerScenarios(target: ConformanceTarget): void {
         assert.equal(await consumer.attempts.count(), 2);
 
         await pause(120);
-        await engine.runGarbageCollection();
+        await driver.runGarbageCollection?.();
 
         // The old succeeded attempt for seq=1 is swept, while the halted
         // consumer's current failed attempt for seq=2 is retained.

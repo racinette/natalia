@@ -66,7 +66,6 @@ describe("In-memory driver", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {
@@ -87,7 +86,7 @@ describe("In-memory driver", () => {
   it("sleeps and retries on virtual time", async () => {
     const clock = new VirtualClock(new Date("2026-06-01T00:00:00Z"));
     const driver = createMemoryDriver({ clock });
-    const engine = new WorkflowEngine({ driver, workflows: { wf }, gcIntervalSeconds: null });
+    const engine = new WorkflowEngine({ driver, workflows: { wf } });
     await engine.start();
     try {
       const { handle } = await engine.workflows.wf.start(
@@ -123,7 +122,7 @@ describe("In-memory driver", () => {
   it("rolls back session writes when the session callback or adopted transaction fails", async () => {
     const clock = new VirtualClock();
     const driver = createMemoryDriver({ clock });
-    const engine = new WorkflowEngine({ driver, workflows: { wf }, gcIntervalSeconds: null });
+    const engine = new WorkflowEngine({ driver, workflows: { wf } });
     await engine.start();
     try {
       await assert.rejects(
@@ -206,7 +205,6 @@ describe("In-memory driver", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { seqWf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {
@@ -284,7 +282,6 @@ describe("In-memory driver", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { parallelWf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {
@@ -351,7 +348,6 @@ describe("In-memory driver", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { simpleWf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {
@@ -404,7 +400,6 @@ describe("In-memory driver", () => {
     const engine = new WorkflowEngine({
       driver,
       workflows: { wf },
-      gcIntervalSeconds: null,
     });
     await engine.start();
     try {

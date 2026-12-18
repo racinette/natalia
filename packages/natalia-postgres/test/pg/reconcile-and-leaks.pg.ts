@@ -144,7 +144,6 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
       driver,
       workflows: { termWf, reqWf, pubWf },
       topics: { eventsTopic },
-      gcIntervalSeconds: null,
     });
 
     engine.requests["rec-slow-req"].registerHandler(async ({ signal }) => {
@@ -360,7 +359,6 @@ describe("PostgreSQL silent-NOTIFY reconciliation & listener/connection leak che
       workflows: { wfDef, tickWf },
       schedules: { schedDef },
       topics: { tDef },
-      gcIntervalSeconds: null,
     });
 
     let queueDone = 0;

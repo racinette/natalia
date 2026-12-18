@@ -1,4 +1,7 @@
-import type { ResolvedRetentionPolicy, RetentionValue } from "natalia/driver";
+import type {
+  PostgresRetentionValue,
+  ResolvedPostgresRetentionPolicy,
+} from "./retention-sweep";
 import type { SqlExecutor } from "./sql-transport";
 import {
   WORKER_ALIVE_FUNCTION,
@@ -603,7 +606,7 @@ async function attachTimescalePolicyIfApplicable(
   schemaName: string,
   tableName: string,
   timeColumn: string,
-  retention: RetentionValue | undefined,
+  retention: PostgresRetentionValue | undefined,
 ): Promise<void> {
   const regTarget = qualifiedTable(schemaName, tableName);
   await exec.query(
@@ -629,7 +632,7 @@ async function attachTimescalePolicyIfApplicable(
 export async function ensurePostgresSchema(
   exec: SqlExecutor,
   schemaName: string,
-  retention: ResolvedRetentionPolicy,
+  retention: ResolvedPostgresRetentionPolicy,
 ): Promise<{ readonly timescaleDbEnabled: boolean }> {
   const ddl = [
     `CREATE SCHEMA IF NOT EXISTS ${quotePgIdentifier(schemaName)};`,
