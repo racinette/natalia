@@ -32,7 +32,7 @@ import { createPostgresDriver } from "natalia-postgres";
 const driver = createPostgresDriver({
   connection: process.env.DATABASE_URL!,
   schemaName: "workflows",
-  retention: { workflows: 86_400 * 30, requests: 86_400 * 30, queues: 86_400 * 7, topics: 86_400 * 14, schedules: 86_400 * 90 },
+  retention: { workflows: 86_400 * 30, requests: 86_400 * 30, topics: 86_400 * 14, schedules: 86_400 * 90 },
   gc: { intervalSeconds: 3_600 }, // or null to invoke driver.runGarbageCollection() from a cron job
   operator: { max: 4, statement_timeout: 60_000 },
   liveness: { timeoutMs: 30_000 },

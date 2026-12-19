@@ -36,7 +36,6 @@ export type MemoryRetentionValue = number | null;
 export interface MemoryRetentionPolicy {
   readonly workflows?: MemoryRetentionValue;
   readonly requests?: MemoryRetentionValue;
-  readonly queues?: MemoryRetentionValue;
   readonly deadLetters?: MemoryRetentionValue;
   readonly topics?: MemoryRetentionValue;
   readonly schedules?: MemoryRetentionValue;
@@ -44,7 +43,7 @@ export interface MemoryRetentionPolicy {
 
 /**
  * In-memory driver retention configuration:
- * - A scalar duration sets `workflows`, `requests`, `queues`, `topics`, and
+ * - A scalar duration sets `workflows`, `requests`, `topics`, and
  *   `schedules` while keeping `deadLetters` indefinitely.
  * - An object configures each category independently.
  */
@@ -53,7 +52,6 @@ export type MemoryRetentionConfig = MemoryRetentionValue | MemoryRetentionPolicy
 export interface ResolvedMemoryRetentionPolicy {
   readonly workflows: MemoryRetentionValue;
   readonly requests: MemoryRetentionValue;
-  readonly queues: MemoryRetentionValue;
   readonly deadLetters: MemoryRetentionValue;
   readonly topics: MemoryRetentionValue;
   readonly schedules: MemoryRetentionValue;
@@ -73,7 +71,6 @@ export function resolveMemoryRetentionPolicy(
     return {
       workflows: null,
       requests: null,
-      queues: null,
       deadLetters: null,
       topics: null,
       schedules: null,
@@ -84,7 +81,6 @@ export function resolveMemoryRetentionPolicy(
     return {
       workflows: config,
       requests: config,
-      queues: config,
       deadLetters: null,
       topics: config,
       schedules: config,
@@ -92,14 +88,12 @@ export function resolveMemoryRetentionPolicy(
   }
   validateMemoryRetentionValue(config.workflows, "Workflow retention");
   validateMemoryRetentionValue(config.requests, "Request retention");
-  validateMemoryRetentionValue(config.queues, "Queue retention");
   validateMemoryRetentionValue(config.deadLetters, "Dead-letter retention");
   validateMemoryRetentionValue(config.topics, "Topic retention");
   validateMemoryRetentionValue(config.schedules, "Schedule retention");
   return {
     workflows: config.workflows ?? null,
     requests: config.requests ?? null,
-    queues: config.queues ?? null,
     deadLetters: config.deadLetters ?? null,
     topics: config.topics ?? null,
     schedules: config.schedules ?? null,

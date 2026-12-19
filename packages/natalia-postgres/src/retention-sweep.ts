@@ -25,8 +25,6 @@ export interface PostgresRetentionPolicy {
   readonly workflows?: PostgresRetentionValue;
   /** Archive retention in seconds for terminal requests, compensations, and attempts (`null` = forever). */
   readonly requests?: PostgresRetentionValue;
-  /** Archive retention in seconds for processed queue messages and attempts (`null` = forever). */
-  readonly queues?: PostgresRetentionValue;
   /** Retention in seconds for dead-lettered queue messages (`null` = forever). */
   readonly deadLetters?: PostgresRetentionValue;
   /** Retention in seconds for topic records from publish (`null` = forever). */
@@ -42,7 +40,7 @@ export interface PostgresRetentionPolicy {
 
 /**
  * PostgreSQL driver retention configuration:
- * - A scalar duration sets `workflows`, `requests`, `queues`, `topics`,
+ * - A scalar duration sets `workflows`, `requests`, `topics`,
  *   `topicAttempts`, and `schedules` while keeping `deadLetters` indefinitely.
  * - An object sets each category independently.
  */
@@ -54,7 +52,6 @@ export type PostgresRetentionConfig =
 export interface ResolvedPostgresRetentionPolicy {
   readonly workflows: PostgresRetentionValue;
   readonly requests: PostgresRetentionValue;
-  readonly queues: PostgresRetentionValue;
   readonly deadLetters: PostgresRetentionValue;
   readonly topics: PostgresRetentionValue;
   readonly topicAttempts: PostgresRetentionValue;
@@ -92,7 +89,6 @@ export function resolvePostgresRetentionPolicy(
     return {
       workflows: null,
       requests: null,
-      queues: null,
       deadLetters: null,
       topics: null,
       topicAttempts: null,
@@ -104,7 +100,6 @@ export function resolvePostgresRetentionPolicy(
     return {
       workflows: config,
       requests: config,
-      queues: config,
       deadLetters: null,
       topics: config,
       topicAttempts: config,
@@ -113,7 +108,6 @@ export function resolvePostgresRetentionPolicy(
   }
   validatePostgresRetentionValue(config.workflows, "Workflow retention");
   validatePostgresRetentionValue(config.requests, "Request retention");
-  validatePostgresRetentionValue(config.queues, "Queue retention");
   validatePostgresRetentionValue(config.deadLetters, "Dead-letter retention");
   validatePostgresRetentionValue(config.topics, "Topic retention");
   validatePostgresRetentionValue(config.topicAttempts, "Topic attempt retention");
@@ -124,7 +118,6 @@ export function resolvePostgresRetentionPolicy(
   return {
     workflows: config.workflows ?? null,
     requests: config.requests ?? null,
-    queues: config.queues ?? null,
     deadLetters: config.deadLetters ?? null,
     topics,
     topicAttempts,
@@ -139,7 +132,6 @@ export function hasConfiguredPostgresRetention(
   return (
     (typeof policy.workflows === "number" && policy.workflows > 0) ||
     (typeof policy.requests === "number" && policy.requests > 0) ||
-    (typeof policy.queues === "number" && policy.queues > 0) ||
     (typeof policy.deadLetters === "number" && policy.deadLetters > 0) ||
     (typeof policy.topics === "number" && policy.topics > 0) ||
     (typeof policy.topicAttempts === "number" && policy.topicAttempts > 0) ||
@@ -197,12 +189,6 @@ export async function sweepPostgresExpiredRows(
       NATALIA_TABLES.request_attempts_archive,
     ]) {
       await sweepTable(tbl, "finished_at", retention.requests);
-    }
-    for (const tbl of [
-      NATALIA_TABLES.queue_messages_archive,
-      NATALIA_TABLES.queue_attempts_archive,
-    ]) {
-      await sweepTable(tbl, "finished_at", retention.queues);
     }
     await sweepTable(
       NATALIA_TABLES.schedules_archive,
@@ -273,28 +259,21 @@ export async function sweepPostgresExpiredRows(
     totalDeleted += attRes.rowCount;
   }
 
-  // `queue_dead_letters` carries a primary key (`id`) and sweeps via `retention.deadLetters`.
+  // Dead-lettered rows in `queue_messages` sweep via `retention.deadLetters`;
+  // `queue_attempts` rows cascade via FK ON DELETE CASCADE.
   if (typeof retention.deadLetters === "number" && retention.deadLetters > 0) {
-    const qDl = qualifiedTable(schemaName, NATALIA_TABLES.queue_dead_letters);
-    const qAtt = qualifiedTable(schemaName, NATALIA_TABLES.queue_attempts_live);
-    const res = await exec.query<{ cnt: number }>(
-      `WITH deleted AS (
-         DELETE FROM ${qDl}
-         WHERE ctid IN (
-           SELECT ctid FROM ${qDl}
-           WHERE dead_lettered_at < NOW() - make_interval(secs => $1::double precision)
-           LIMIT $2::int
-         )
-         RETURNING id
-       ),
-       del_attempts AS (
-         DELETE FROM ${qAtt}
-         WHERE message_id IN (SELECT id FROM deleted)
-       )
-       SELECT COUNT(*)::int AS cnt FROM deleted`,
+    const qMsg = qualifiedTable(schemaName, NATALIA_TABLES.queue_messages);
+    const res = await exec.query(
+      `DELETE FROM ${qMsg}
+       WHERE ctid IN (
+         SELECT ctid FROM ${qMsg}
+         WHERE dead_lettered_at IS NOT NULL
+           AND dead_lettered_at < NOW() - make_interval(secs => $1::double precision)
+         LIMIT $2::int
+       )`,
       [retention.deadLetters, batchSize],
     );
-    totalDeleted += Number(res.rows[0]?.cnt ?? 0);
+    totalDeleted += res.rowCount;
   }
 
   return totalDeleted;

@@ -121,7 +121,7 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
     const driver = createPgliteDriver({
       db,
       schemaName: "s5_queues",
-      retention: { queues: 3600, deadLetters: 3600 },
+      retention: { deadLetters: 3600 },
       reconcileIntervalMs: 100,
     });
 
@@ -361,7 +361,7 @@ describe("Slice 5: Cron engine, Queues, and Topics", () => {
 
       // Verify `invalid_payload` dead-letter reason when malformed payload exists in DB
       await db.query(
-        `INSERT INTO "s5_queues"."${NATALIA_TABLES.queue_messages_live}" (id, queue_name, payload, priority)
+        `INSERT INTO "s5_queues"."${NATALIA_TABLES.queue_messages}" (id, queue_name, payload, priority)
          VALUES ($1, 'notifications', $2::jsonb, 0)`,
         ["corrupt-msg-1", JSON.stringify({ id: 999, template: "bad_enum" })],
       );

@@ -283,29 +283,28 @@ describe("Worker liveness on PostgreSQL", () => {
         const deadline = Date.now() + 15_000;
         while (Date.now() < deadline) {
           const res = await adminPool.query<{ cnt: number }>(
-            `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${NATALIA_TABLES.queue_messages_archive}" WHERE queue_name = 'race_q'`,
+            `SELECT COUNT(*)::int AS cnt FROM "${schemaName}"."${NATALIA_TABLES.queue_messages}" WHERE queue_name = 'race_q'`,
           );
-          if ((res.rows[0]?.cnt ?? 0) >= 200) break;
+          if (handled >= 200 && (res.rows[0]?.cnt ?? 0) === 0) break;
           await new Promise((resolve) => setTimeout(resolve, 15));
         }
       } finally {
         for (const unreg of unregisters) unreg();
       }
 
-      const arch = await adminPool.query<{ cnt: number; max_att: number }>(
-        `SELECT COUNT(*)::int AS cnt, COALESCE(MAX(attempt_count), 0)::int AS max_att
-         FROM "${schemaName}"."${NATALIA_TABLES.queue_messages_archive}"
+      const remaining = await adminPool.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt
+         FROM "${schemaName}"."${NATALIA_TABLES.queue_messages}"
          WHERE queue_name = 'race_q'`,
       );
-      const lostAttempts = await adminPool.query<{ cnt: number }>(
+      const remainingAttempts = await adminPool.query<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt
-         FROM "${schemaName}"."${NATALIA_TABLES.queue_attempts_archive}"
-         WHERE queue_name = 'race_q' AND interruption = 'worker_lost'`,
+         FROM "${schemaName}"."${NATALIA_TABLES.queue_attempts}"
+         WHERE queue_name = 'race_q'`,
       );
-      assert.equal(arch.rows[0]?.cnt, 200);
-      assert.equal(arch.rows[0]?.max_att, 1);
+      assert.equal(remaining.rows[0]?.cnt, 0);
+      assert.equal(remainingAttempts.rows[0]?.cnt, 0);
       assert.equal(handled, 200);
-      assert.equal(lostAttempts.rows[0]?.cnt, 0);
     } finally {
       await Promise.allSettled(engines.map((engine) => engine.shutdown()));
       await Promise.allSettled(drivers.map((driver) => driver.close()));
@@ -349,7 +348,7 @@ describe("Worker liveness on PostgreSQL", () => {
     try {
       await engine.start();
       await adminPool.query(
-        `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_messages_live}"
+        `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_messages}"
            (id, queue_name, payload, priority, attempt_count, cycle_attempts, eligible_at, expires_at)
          VALUES ('msg-1', 'epq_q', '{"n":1}'::jsonb, 0, 0, 0, NOW() - INTERVAL '5 seconds', NOW() - INTERVAL '1 second')`,
       );
@@ -361,7 +360,7 @@ describe("Worker liveness on PostgreSQL", () => {
       try {
         await blocker.query("BEGIN");
         await blocker.query(
-          `UPDATE "${schemaName}"."${NATALIA_TABLES.queue_messages_live}" SET attempt_count = 1 WHERE id = 'msg-1'`,
+          `UPDATE "${schemaName}"."${NATALIA_TABLES.queue_messages}" SET attempt_count = 1 WHERE id = 'msg-1'`,
         );
 
         const expirePromise = backend.expireOverdueQueueMessages("epq_q");
@@ -371,7 +370,7 @@ describe("Worker liveness on PostgreSQL", () => {
           `INSERT INTO "${schemaName}"."natalia_workers" (id, lock_key) VALUES ('worker-new', 99999)`,
         );
         await blocker.query(
-          `UPDATE "${schemaName}"."${NATALIA_TABLES.queue_messages_live}" SET lease_owner = 'worker-new' WHERE id = 'msg-1'`,
+          `UPDATE "${schemaName}"."${NATALIA_TABLES.queue_messages}" SET lease_owner = 'worker-new' WHERE id = 'msg-1'`,
         );
         await blocker.query("COMMIT");
 
@@ -381,10 +380,16 @@ describe("Worker liveness on PostgreSQL", () => {
         blocker.release();
       }
 
-      const live = await adminPool.query<{ id: string; lease_owner: string | null }>(
-        `SELECT id, lease_owner FROM "${schemaName}"."${NATALIA_TABLES.queue_messages_live}" WHERE id = 'msg-1'`,
+      const live = await adminPool.query<{
+        id: string;
+        lease_owner: string | null;
+        dead_lettered_at: Date | null;
+      }>(
+        `SELECT id, lease_owner, dead_lettered_at FROM "${schemaName}"."${NATALIA_TABLES.queue_messages}" WHERE id = 'msg-1'`,
       );
-      assert.deepEqual(live.rows, [{ id: "msg-1", lease_owner: "worker-new" }]);
+      assert.deepEqual(live.rows, [
+        { id: "msg-1", lease_owner: "worker-new", dead_lettered_at: null },
+      ]);
     } finally {
       await engine.shutdown();
       await driver.close();

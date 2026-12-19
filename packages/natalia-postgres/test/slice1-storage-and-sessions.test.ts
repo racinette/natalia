@@ -187,7 +187,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     await db.close();
   });
 
-  it("provisions the static 26-table schema with live FKs, composite live PKs, idempotency triggers, zero archive FKs/UNIQUE indexes, and HOT fillfactors", async () => {
+  it("provisions the static 23-table schema with live FKs, composite live PKs, idempotency triggers, zero archive FKs/UNIQUE indexes, and HOT fillfactors", async () => {
     const schemaName = "slice1_ddl";
     const driver = createPgliteDriver({ db, schemaName });
     const engine = new WorkflowEngine({
@@ -204,7 +204,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     // Idempotent second call:
     await ensureClientSchema(driver);
 
-    // 1. Verify exact set of 26 static tables exists in the schema.
+    // 1. Verify exact set of 23 static tables exists in the schema.
     const tablesRes = await db.query<{ tablename: string }>(
       `SELECT tablename FROM pg_tables WHERE schemaname = $1 ORDER BY tablename`,
       [schemaName],
@@ -214,7 +214,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
       Object.values(NATALIA_TABLES).sort(),
     );
 
-    // 2. Verify zero foreign keys on _archive tables, and real foreign keys on _live / inbox / topic child tables.
+    // 2. Verify zero foreign keys on _archive tables, and real foreign keys on _live / inbox / queue / topic child tables.
     const fkTablesRes = await db.query<{ tbl: string }>(
       `SELECT DISTINCT tbl.relname AS tbl
        FROM pg_constraint c
@@ -227,6 +227,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     assert.deepEqual(
       fkTablesRes.rows.map((r) => r.tbl),
       [
+        NATALIA_TABLES.queue_attempts,
         NATALIA_TABLES.request_attempts_live,
         NATALIA_TABLES.request_inbox,
         NATALIA_TABLES.topic_attempts,
@@ -284,7 +285,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     );
     assert.equal(topicVisible.rows.length, 1);
 
-    // 6. Verify HOT-update invariant: no mutable column is indexed on any _live table,
+    // 6. Verify HOT-update invariant: no mutable column is indexed on any live table,
     //    and immutable/archive read & expiry indexes are provisioned.
     const mutableLiveIndexes = await db.query<{
       tbl: string;
@@ -298,7 +299,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
        JOIN pg_namespace n ON n.oid = tbl.relnamespace
        JOIN pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = ANY(i.indkey)
        WHERE n.nspname = $1
-         AND tbl.relname LIKE '%_live'
+         AND (tbl.relname LIKE '%_live' OR tbl.relname = '${NATALIA_TABLES.queue_messages}')
          AND att.attname = ANY($2::text[])`,
       [
         schemaName,
@@ -326,7 +327,10 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
       "workflow_events_live_pkey",
       "workflow_halts_live_pkey",
       "request_attempts_live_pkey",
-      "queue_attempts_live_pkey",
+      "queue_attempts_pkey",
+      "queue_messages_order_idx",
+      "queue_messages_exp_idx",
+      "queue_messages_dead_idx",
       "workflow_events_live_ext_link_idx",
       "workflow_events_archive_ext_link_idx",
     ];

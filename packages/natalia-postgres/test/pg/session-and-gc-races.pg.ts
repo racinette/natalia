@@ -548,7 +548,6 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
     const gcRetention = {
       workflows: 60,
       requests: 60,
-      queues: 60,
       deadLetters: 60,
       topics: 60,
       schedules: 60,
@@ -676,8 +675,8 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
           (await queryCount(
             adminPool,
             schemaName,
-            NATALIA_TABLES.queue_dead_letters,
-            "WHERE queue_name = 'edge_gc_queue'",
+            NATALIA_TABLES.queue_messages,
+            "WHERE queue_name = 'edge_gc_queue' AND dead_lettered_at IS NOT NULL",
           )) === 4,
       );
 
@@ -695,9 +694,9 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
         [oldIds.slice(4, 8).map((id) => firstRunIds.get(id)!)],
       );
       await adminPool.query(
-        `UPDATE "${schemaName}"."${NATALIA_TABLES.queue_dead_letters}"
+        `UPDATE "${schemaName}"."${NATALIA_TABLES.queue_messages}"
          SET dead_lettered_at = NOW() - INTERVAL '120 seconds'
-         WHERE queue_name = 'edge_gc_queue'`,
+         WHERE queue_name = 'edge_gc_queue' AND dead_lettered_at IS NOT NULL`,
       );
       await adminPool.query(
         `UPDATE "${schemaName}"."${NATALIA_TABLES.topic_records}"
@@ -778,8 +777,8 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
         await queryCount(
           adminPool,
           schemaName,
-          NATALIA_TABLES.queue_dead_letters,
-          "WHERE queue_name = 'edge_gc_queue'",
+          NATALIA_TABLES.queue_messages,
+          "WHERE queue_name = 'edge_gc_queue' AND dead_lettered_at IS NOT NULL",
         ),
         0,
       );
@@ -787,7 +786,7 @@ describe("Multi-engine PostgreSQL session and garbage-collection races", () => {
         await queryCount(
           adminPool,
           schemaName,
-          NATALIA_TABLES.queue_attempts_live,
+          NATALIA_TABLES.queue_attempts,
           "WHERE queue_name = 'edge_gc_queue'",
         ),
         0,

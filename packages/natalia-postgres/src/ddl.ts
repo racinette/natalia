@@ -25,11 +25,8 @@ export const NATALIA_TABLES = {
   request_attempts_live: "request_attempts_live",
   request_attempts_archive: "request_attempts_archive",
   request_inbox: "request_inbox",
-  queue_messages_live: "queue_messages_live",
-  queue_messages_archive: "queue_messages_archive",
-  queue_dead_letters: "queue_dead_letters",
-  queue_attempts_live: "queue_attempts_live",
-  queue_attempts_archive: "queue_attempts_archive",
+  queue_messages: "queue_messages",
+  queue_attempts: "queue_attempts",
   topic_records: "topic_records",
   topic_consumers: "topic_consumers",
   topic_meta: "topic_meta",
@@ -421,14 +418,11 @@ CREATE INDEX IF NOT EXISTS request_inbox_req_idx ON ${inbox} (request_id, seq);
 
 function buildQueuesDdl(schemaName: string): string {
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
-  const live = q(NATALIA_TABLES.queue_messages_live);
-  const archive = q(NATALIA_TABLES.queue_messages_archive);
-  const dead = q(NATALIA_TABLES.queue_dead_letters);
-  const attLive = q(NATALIA_TABLES.queue_attempts_live);
-  const attArchive = q(NATALIA_TABLES.queue_attempts_archive);
+  const messages = q(NATALIA_TABLES.queue_messages);
+  const attempts = q(NATALIA_TABLES.queue_attempts);
 
   return `
-CREATE TABLE IF NOT EXISTS ${live} (
+CREATE TABLE IF NOT EXISTS ${messages} (
   id                    TEXT COLLATE "C" PRIMARY KEY,
   queue_name            TEXT COLLATE "C" NOT NULL,
   payload               JSONB,
@@ -439,38 +433,16 @@ CREATE TABLE IF NOT EXISTS ${live} (
   eligible_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   expires_at            TIMESTAMPTZ,
   original_window_secs  DOUBLE PRECISION,
+  dead_letter_reason    TEXT COLLATE "C",
+  dead_lettered_at      TIMESTAMPTZ,
   created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 ) WITH (fillfactor = 70);
-CREATE INDEX IF NOT EXISTS queue_messages_live_order_idx ON ${live} (queue_name, priority DESC, created_at ASC, id ASC);
-CREATE INDEX IF NOT EXISTS queue_messages_live_exp_idx ON ${live} (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS queue_messages_order_idx ON ${messages} (queue_name, priority DESC, created_at ASC, id ASC) WHERE dead_lettered_at IS NULL;
+CREATE INDEX IF NOT EXISTS queue_messages_exp_idx ON ${messages} (expires_at) WHERE dead_lettered_at IS NULL AND expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS queue_messages_dead_idx ON ${messages} (queue_name, dead_lettered_at DESC, id ASC) WHERE dead_lettered_at IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS ${archive} (
-  finished_at    TIMESTAMPTZ NOT NULL,
-  id             TEXT COLLATE "C" NOT NULL,
-  queue_name     TEXT COLLATE "C" NOT NULL,
-  payload        JSONB,
-  priority       INT NOT NULL DEFAULT 0,
-  attempt_count  INT NOT NULL DEFAULT 0,
-  created_at     TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS queue_messages_archive_finished_idx ON ${archive} (finished_at);
-CREATE INDEX IF NOT EXISTS queue_messages_archive_queue_idx ON ${archive} (queue_name, created_at DESC, id ASC);
-
-CREATE TABLE IF NOT EXISTS ${dead} (
-  id                    TEXT COLLATE "C" PRIMARY KEY,
-  queue_name            TEXT COLLATE "C" NOT NULL,
-  payload               JSONB,
-  reason                TEXT COLLATE "C" NOT NULL,
-  priority              INT NOT NULL DEFAULT 0,
-  attempt_count         INT NOT NULL DEFAULT 0,
-  original_window_secs  DOUBLE PRECISION,
-  dead_lettered_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  created_at            TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS queue_dead_letters_queue_idx ON ${dead} (queue_name, dead_lettered_at DESC, id ASC);
-
-CREATE TABLE IF NOT EXISTS ${attLive} (
-  message_id      TEXT COLLATE "C" NOT NULL,
+CREATE TABLE IF NOT EXISTS ${attempts} (
+  message_id      TEXT COLLATE "C" NOT NULL REFERENCES ${messages}(id) ON DELETE CASCADE,
   queue_name      TEXT COLLATE "C" NOT NULL,
   attempt_number  INT NOT NULL,
   dead_letter     BOOLEAN NOT NULL DEFAULT FALSE,
@@ -484,24 +456,6 @@ CREATE TABLE IF NOT EXISTS ${attLive} (
   interruption    TEXT COLLATE "C",
   PRIMARY KEY (message_id, attempt_number)
 );
-
-CREATE TABLE IF NOT EXISTS ${attArchive} (
-  finished_at     TIMESTAMPTZ NOT NULL,
-  message_id      TEXT COLLATE "C" NOT NULL,
-  queue_name      TEXT COLLATE "C" NOT NULL,
-  attempt_number  INT NOT NULL,
-  dead_letter     BOOLEAN NOT NULL DEFAULT FALSE,
-  error_code      TEXT COLLATE "C",
-  error_message   TEXT COLLATE "C",
-  error_type      TEXT COLLATE "C",
-  error_details   JSONB,
-  started_at      TIMESTAMPTZ NOT NULL,
-  status          TEXT COLLATE "C" NOT NULL DEFAULT 'running',
-  ended_at        TIMESTAMPTZ,
-  interruption    TEXT COLLATE "C"
-);
-CREATE INDEX IF NOT EXISTS queue_attempts_archive_msg_idx ON ${attArchive} (message_id, attempt_number);
-CREATE INDEX IF NOT EXISTS queue_attempts_archive_finished_idx ON ${attArchive} (finished_at);
 `;
 }
 
@@ -737,18 +691,6 @@ export async function ensurePostgresSchema(
         tbl,
         "finished_at",
         retention.requests,
-      );
-    }
-    for (const tbl of [
-      NATALIA_TABLES.queue_messages_archive,
-      NATALIA_TABLES.queue_attempts_archive,
-    ]) {
-      await attachTimescalePolicyIfApplicable(
-        exec,
-        schemaName,
-        tbl,
-        "finished_at",
-        retention.queues,
       );
     }
     // Topic records get no chunk-drop policy: dropping chunks would not

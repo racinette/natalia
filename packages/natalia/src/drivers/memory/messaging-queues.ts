@@ -17,7 +17,7 @@ import {
   type StoredAttemptColumns,
   type StoredAttemptEnding,
 } from "./attempts";
-import { compareText, earliestAfter, removeBatch } from "./messaging-shared";
+import { compareText, earliestAfter } from "./messaging-shared";
 import {
   countRows,
   jsonClone,
@@ -32,7 +32,7 @@ import {
 // TABLES (one set per queue; all timestamps are epoch milliseconds)
 // =============================================================================
 
-interface QueueLiveRow {
+interface QueueMessageRow {
   id: string;
   payload: unknown;
   priority: number;
@@ -42,51 +42,25 @@ interface QueueLiveRow {
   eligibleAt: number;
   expiresAt: number | null;
   originalWindowSecs: number | null;
-  createdAt: number;
-}
-
-interface QueueArchiveRow {
-  finishedAt: number;
-  id: string;
-  payload: unknown;
-  priority: number;
-  attemptCount: number;
-  createdAt: number;
-}
-
-interface QueueDeadLetterRow {
-  id: string;
-  payload: unknown;
-  reason: DeadLetterReason;
-  priority: number;
-  attemptCount: number;
-  originalWindowSecs: number | null;
-  deadLetteredAt: number;
+  deadLetterReason: DeadLetterReason | null;
+  deadLetteredAt: number | null;
   createdAt: number;
 }
 
 interface QueueAttemptRow extends StoredAttemptColumns {
-  /** Set only on rows of `attemptsArchive`. */
-  finishedAt: number | null;
   messageId: string;
   deadLetter: boolean;
 }
 
 interface QueueTables {
-  live: Map<string, QueueLiveRow>;
-  archive: QueueArchiveRow[];
-  deadLetters: Map<string, QueueDeadLetterRow>;
-  attemptsLive: QueueAttemptRow[];
-  attemptsArchive: QueueAttemptRow[];
+  messages: Map<string, QueueMessageRow>;
+  attempts: QueueAttemptRow[];
 }
 
 function queueTables(store: MemoryStore, queueName: string): QueueTables {
   return store.state<QueueTables>(`queue:${queueName}`, () => ({
-    live: new Map(),
-    archive: [],
-    deadLetters: new Map(),
-    attemptsLive: [],
-    attemptsArchive: [],
+    messages: new Map(),
+    attempts: [],
   }))();
 }
 
@@ -94,23 +68,27 @@ function queueTables(store: MemoryStore, queueName: string): QueueTables {
 // ROW MAPPING
 // =============================================================================
 
-function mapDeadLetterRow(queueName: string, row: QueueDeadLetterRow): DeadLetterRow {
+function mapDeadLetterRow(queueName: string, row: QueueMessageRow): DeadLetterRow {
   return {
     id: row.id as DeadLetterId,
     queueName,
     payload: jsonClone(row.payload),
-    reason: row.reason,
+    reason: row.deadLetterReason!,
     priority: row.priority,
     attemptCount: row.attemptCount,
-    deadLetteredAt: new Date(row.deadLetteredAt),
+    deadLetteredAt: new Date(row.deadLetteredAt!),
     createdAt: new Date(row.createdAt),
   };
 }
 
 function mappedDeadLetters(store: MemoryStore, queueName: string): DeadLetterRow[] {
-  return [...queueTables(store, queueName).deadLetters.values()].map((row) =>
-    mapDeadLetterRow(queueName, row),
-  );
+  const rows: DeadLetterRow[] = [];
+  for (const row of queueTables(store, queueName).messages.values()) {
+    if (row.deadLetteredAt !== null) {
+      rows.push(mapDeadLetterRow(queueName, row));
+    }
+  }
+  return rows;
 }
 
 function mapQueueAttemptRow(row: QueueAttemptRow): QueueHandlerAttempt {
@@ -121,15 +99,13 @@ function mapQueueAttemptRow(row: QueueAttemptRow): QueueHandlerAttempt {
   } as QueueHandlerAttempt;
 }
 
-/** `attempts_live UNION ALL attempts_archive` restricted to one message. */
 function attemptQueryRows(
   store: MemoryStore,
   queueName: string,
   messageId: string,
 ): QueueHandlerAttempt[] {
-  const t = queueTables(store, queueName);
-  return [...t.attemptsLive, ...t.attemptsArchive]
-    .filter((row) => row.messageId === messageId)
+  return queueTables(store, queueName)
+    .attempts.filter((row) => row.messageId === messageId)
     .map(mapQueueAttemptRow);
 }
 
@@ -141,7 +117,7 @@ function endQueueAttemptRow(
   ending: StoredAttemptEnding,
   now: number,
 ): void {
-  for (const att of t.attemptsLive) {
+  for (const att of t.attempts) {
     if (
       att.messageId === messageId &&
       att.attemptNumber === attemptNumber &&
@@ -152,17 +128,9 @@ function endQueueAttemptRow(
   }
 }
 
-/** Move a message's attempts to the archive, as the message settles. */
-function archiveQueueAttempts(t: QueueTables, messageId: string, now: number): void {
-  const remaining: QueueAttemptRow[] = [];
-  for (const att of t.attemptsLive) {
-    if (att.messageId === messageId) {
-      t.attemptsArchive.push({ ...att, finishedAt: now });
-    } else {
-      remaining.push(att);
-    }
-  }
-  t.attemptsLive = remaining;
+/** Delete a message's attempts (mirrors FK ON DELETE CASCADE). */
+function deleteQueueAttempts(t: QueueTables, messageId: string): void {
+  t.attempts = t.attempts.filter((att) => att.messageId !== messageId);
 }
 
 // =============================================================================
@@ -194,7 +162,7 @@ function enqueueQueueMessage(store: MemoryStore, cmd: QueueEnqueueCommand): void
   }
 
   const id = store.newId();
-  queueTables(store, cmd.queueName).live.set(id, {
+  queueTables(store, cmd.queueName).messages.set(id, {
     id,
     payload: jsonClone(cmd.payload),
     priority: cmd.priority,
@@ -204,6 +172,8 @@ function enqueueQueueMessage(store: MemoryStore, cmd: QueueEnqueueCommand): void
     eligibleAt,
     expiresAt,
     originalWindowSecs: windowSecs,
+    deadLetterReason: null,
+    deadLetteredAt: null,
     createdAt: now,
   });
 
@@ -224,25 +194,16 @@ function wakeAt(
   }
 }
 
-/** `DELETE FROM live ... INSERT INTO dead_letters ... ON CONFLICT (id) DO NOTHING`. */
-function moveToDeadLetters(
-  t: QueueTables,
-  msg: QueueLiveRow,
+/** Mark a live message dead-lettered in place. */
+function markDeadLettered(
+  msg: QueueMessageRow,
   reason: DeadLetterReason,
   now: number,
 ): boolean {
-  t.live.delete(msg.id);
-  if (t.deadLetters.has(msg.id)) return false;
-  t.deadLetters.set(msg.id, {
-    id: msg.id,
-    payload: msg.payload,
-    reason,
-    priority: msg.priority,
-    attemptCount: msg.attemptCount,
-    originalWindowSecs: msg.originalWindowSecs,
-    deadLetteredAt: now,
-    createdAt: msg.createdAt,
-  });
+  if (msg.deadLetteredAt !== null) return false;
+  msg.deadLetterReason = reason;
+  msg.deadLetteredAt = now;
+  msg.leaseOwner = null;
   return true;
 }
 
@@ -277,8 +238,10 @@ export function createQueueOps(store: MemoryStore): QueueOps {
 
     async fetchDeadLetterRow(raw, queueName, deadLetterId, fields) {
       await store.enter(raw);
-      const row = queueTables(store, queueName).deadLetters.get(deadLetterId);
-      return row ? projectRow(mapDeadLetterRow(queueName, row), fields) : undefined;
+      const row = queueTables(store, queueName).messages.get(deadLetterId);
+      return row && row.deadLetteredAt !== null
+        ? projectRow(mapDeadLetterRow(queueName, row), fields)
+        : undefined;
     },
 
     async findDeadLetters(raw, queueName, query) {
@@ -336,9 +299,10 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       const t = queueTables(store, queueName);
       const now = store.nowMs();
       let count = 0;
-      for (const msg of [...t.live.values()]) {
+      for (const msg of t.messages.values()) {
+        if (msg.deadLetteredAt !== null) continue;
         const expired = msg.expiresAt !== null && msg.expiresAt <= now;
-        if (expired && !store.holds(msg.leaseOwner) && moveToDeadLetters(t, msg, "ttl_expired", now)) {
+        if (expired && !store.holds(msg.leaseOwner) && markDeadLettered(msg, "ttl_expired", now)) {
           count++;
         }
       }
@@ -351,9 +315,10 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       const t = queueTables(store, queueName);
       const now = store.nowMs();
 
-      const candidates = [...t.live.values()]
+      const candidates = [...t.messages.values()]
         .filter(
           (m) =>
+            m.deadLetteredAt === null &&
             m.eligibleAt <= now &&
             (m.expiresAt === null || m.expiresAt > now) &&
             !store.holds(m.leaseOwner),
@@ -378,7 +343,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         );
         // Its earlier attempts (the last one interrupted) used up the limit.
         if (limits.maxAttempts !== null && msg.cycleAttempts >= limits.maxAttempts) {
-          moveToDeadLetters(t, msg, "max_attempts", now);
+          markDeadLettered(msg, "max_attempts", now);
           continue;
         }
         msg.attemptCount += 1;
@@ -386,9 +351,8 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         msg.leaseOwner = workerId;
 
         // Write-ahead attempt row before the handler executes.
-        t.attemptsLive.push({
+        t.attempts.push({
           ...runningAttemptColumns(msg.attemptCount, now),
-          finishedAt: null,
           messageId: msg.id,
           deadLetter: false,
         });
@@ -409,22 +373,13 @@ export function createQueueOps(store: MemoryStore): QueueOps {
     async completeQueueMessageAttempt(queueName, messageId, attemptNumber) {
       await store.enter();
       const t = queueTables(store, queueName);
-      const msg = t.live.get(messageId);
-      if (!msg || msg.attemptCount !== attemptNumber) return false;
+      const msg = t.messages.get(messageId);
+      if (!msg || msg.deadLetteredAt !== null || msg.attemptCount !== attemptNumber) {
+        return false;
+      }
 
-      const finishedAt = store.nowMs();
-      endQueueAttemptRow(t, messageId, attemptNumber, { status: "succeeded" }, finishedAt);
-      t.live.delete(messageId);
-      t.archive.push({
-        finishedAt,
-        id: msg.id,
-        payload: msg.payload,
-        priority: msg.priority,
-        attemptCount: msg.attemptCount,
-        createdAt: msg.createdAt,
-      });
-
-      archiveQueueAttempts(t, messageId, finishedAt);
+      t.messages.delete(messageId);
+      deleteQueueAttempts(t, messageId);
       return true;
     },
 
@@ -433,7 +388,7 @@ export function createQueueOps(store: MemoryStore): QueueOps {
       const t = queueTables(store, input.queueName);
       const now = store.nowMs();
 
-      for (const att of t.attemptsLive) {
+      for (const att of t.attempts) {
         if (
           att.messageId === input.messageId &&
           att.attemptNumber === input.attemptNumber &&
@@ -444,11 +399,13 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         }
       }
 
-      const msg = t.live.get(input.messageId);
-      if (!msg || msg.attemptCount !== input.attemptNumber) return false;
+      const msg = t.messages.get(input.messageId);
+      if (!msg || msg.deadLetteredAt !== null || msg.attemptCount !== input.attemptNumber) {
+        return false;
+      }
 
       if (input.deadLetterReason !== null) {
-        return moveToDeadLetters(t, msg, input.deadLetterReason, now);
+        return markDeadLettered(msg, input.deadLetterReason, now);
       }
 
       msg.leaseOwner = null;
@@ -465,8 +422,8 @@ export function createQueueOps(store: MemoryStore): QueueOps {
     async retryDeadLetter(raw, queueName, deadLetterId, spec) {
       await store.enter(raw);
       const t = queueTables(store, queueName);
-      const dead = t.deadLetters.get(deadLetterId);
-      if (!dead) return { status: "not_found" };
+      const dead = t.messages.get(deadLetterId);
+      if (!dead || dead.deadLetteredAt === null) return { status: "not_found" };
 
       const now = store.nowMs();
       let expiresAt: number | null = null;
@@ -486,19 +443,13 @@ export function createQueueOps(store: MemoryStore): QueueOps {
         windowSecs = dead.originalWindowSecs;
       }
 
-      t.deadLetters.delete(deadLetterId);
-      t.live.set(dead.id, {
-        id: dead.id,
-        payload: dead.payload,
-        priority: dead.priority,
-        attemptCount: dead.attemptCount,
-        cycleAttempts: 0,
-        leaseOwner: null,
-        eligibleAt: now,
-        expiresAt,
-        originalWindowSecs: windowSecs,
-        createdAt: dead.createdAt,
-      });
+      dead.deadLetterReason = null;
+      dead.deadLetteredAt = null;
+      dead.cycleAttempts = 0;
+      dead.leaseOwner = null;
+      dead.eligibleAt = now;
+      dead.expiresAt = expiresAt;
+      dead.originalWindowSecs = windowSecs;
 
       const channel = MEMORY_CHANNELS.queue(queueName);
       store.notify(channel, undefined);
@@ -509,8 +460,10 @@ export function createQueueOps(store: MemoryStore): QueueOps {
     async purgeDeadLetter(raw, queueName, deadLetterId) {
       await store.enter(raw);
       const t = queueTables(store, queueName);
-      if (!t.deadLetters.delete(deadLetterId)) return { status: "not_found" };
-      t.attemptsLive = t.attemptsLive.filter((att) => att.messageId !== deadLetterId);
+      const dead = t.messages.get(deadLetterId);
+      if (!dead || dead.deadLetteredAt === null) return { status: "not_found" };
+      t.messages.delete(deadLetterId);
+      deleteQueueAttempts(t, deadLetterId);
       return { status: "purged" };
     },
 
@@ -529,42 +482,28 @@ export function sweepExpiredQueueRows(
   store: MemoryStore,
   batchSize: number,
 ): number {
-  const queueRetention = store.retention.queues;
   const deadLetterRetention = store.retention.deadLetters;
-  const sweepArchive = typeof queueRetention === "number" && queueRetention > 0;
-  const sweepDead = typeof deadLetterRetention === "number" && deadLetterRetention > 0;
-  if (!sweepArchive && !sweepDead) return 0;
+  if (typeof deadLetterRetention !== "number" || deadLetterRetention <= 0) {
+    return 0;
+  }
 
   const now = store.nowMs();
+  const cutoff = now - deadLetterRetention * MS_PER_SECOND;
   let total = 0;
 
   for (const t of store.statesByPrefix<QueueTables>("queue:")) {
-    if (sweepArchive) {
-      const cutoff = now - queueRetention * MS_PER_SECOND;
-      const archive = removeBatch(t.archive, (r) => r.finishedAt < cutoff, batchSize);
-      t.archive = archive.kept;
-      const attempts = removeBatch(
-        t.attemptsArchive,
-        (r) => r.finishedAt !== null && r.finishedAt < cutoff,
-        batchSize,
-      );
-      t.attemptsArchive = attempts.kept;
-      total += archive.removed.length + attempts.removed.length;
-    }
-
-    if (sweepDead) {
-      const cutoff = now - deadLetterRetention * MS_PER_SECOND;
-      const purged = new Set<string>();
-      for (const dead of t.deadLetters.values()) {
-        if (purged.size >= batchSize) break;
-        if (dead.deadLetteredAt < cutoff) purged.add(dead.id);
+    const purged = new Set<string>();
+    for (const msg of t.messages.values()) {
+      if (purged.size >= batchSize) break;
+      if (msg.deadLetteredAt !== null && msg.deadLetteredAt < cutoff) {
+        purged.add(msg.id);
       }
-      for (const id of purged) t.deadLetters.delete(id);
-      if (purged.size > 0) {
-        t.attemptsLive = t.attemptsLive.filter((att) => !purged.has(att.messageId));
-      }
-      total += purged.size;
     }
+    for (const id of purged) t.messages.delete(id);
+    if (purged.size > 0) {
+      t.attempts = t.attempts.filter((att) => !purged.has(att.messageId));
+    }
+    total += purged.size;
   }
   return total;
 }
@@ -576,8 +515,8 @@ export function sweepExpiredQueueRows(
 export function nextQueueDueAt(store: MemoryStore, queueName: string): Date | null {
   const now = store.nowMs();
   const times: (number | null)[] = [];
-  for (const msg of queueTables(store, queueName).live.values()) {
-    if (store.holds(msg.leaseOwner)) continue;
+  for (const msg of queueTables(store, queueName).messages.values()) {
+    if (msg.deadLetteredAt !== null || store.holds(msg.leaseOwner)) continue;
     times.push(msg.eligibleAt, msg.expiresAt);
   }
   return earliestAfter(now, times);

@@ -231,7 +231,7 @@ export interface RequestInboxTable {
 // Queues
 // -----------------------------------------------------------------------------
 
-export interface QueueLiveTable {
+export interface QueueMessageTable {
   id: string;
   queue_name: string;
   payload: Jsonb;
@@ -242,44 +242,16 @@ export interface QueueLiveTable {
   eligible_at: TimestampDefaultNow;
   expires_at: NullableTimestamp;
   original_window_secs: Nullable<number>;
+  dead_letter_reason: Nullable<string>;
+  dead_lettered_at: NullableTimestamp;
   created_at: TimestampDefaultNow;
 }
 
-export interface QueueArchiveTable {
-  finished_at: Timestamp;
-  id: string;
-  queue_name: string;
-  payload: Jsonb;
-  priority: Defaulted<number>;
-  attempt_count: Defaulted<number>;
-  created_at: Timestamp;
-}
-
-export interface QueueDeadLetterTable {
-  id: string;
-  queue_name: string;
-  payload: Jsonb;
-  reason: string;
-  priority: Defaulted<number>;
-  attempt_count: Defaulted<number>;
-  original_window_secs: Nullable<number>;
-  dead_lettered_at: TimestampDefaultNow;
-  created_at: Timestamp;
-}
-
-export interface QueueAttemptLiveTable extends AttemptCommonColumns {
+export interface QueueAttemptTable extends AttemptCommonColumns {
   message_id: string;
   queue_name: string;
   dead_letter: Defaulted<boolean>;
   started_at: TimestampDefaultNow;
-}
-
-export interface QueueAttemptArchiveTable extends AttemptCommonColumns {
-  finished_at: Timestamp;
-  message_id: string;
-  queue_name: string;
-  dead_letter: Defaulted<boolean>;
-  started_at: Timestamp;
 }
 
 // -----------------------------------------------------------------------------
@@ -392,11 +364,8 @@ export interface NataliaDatabase {
   request_attempts_live: RequestAttemptLiveTable;
   request_attempts_archive: RequestAttemptArchiveTable;
   request_inbox: RequestInboxTable;
-  queue_messages_live: QueueLiveTable;
-  queue_messages_archive: QueueArchiveTable;
-  queue_dead_letters: QueueDeadLetterTable;
-  queue_attempts_live: QueueAttemptLiveTable;
-  queue_attempts_archive: QueueAttemptArchiveTable;
+  queue_messages: QueueMessageTable;
+  queue_attempts: QueueAttemptTable;
   topic_records: TopicRecordTable;
   topic_consumers: TopicConsumerTable;
   topic_meta: TopicMetaTable;
@@ -420,11 +389,8 @@ const NATALIA_DB_TABLE_MAP: Readonly<Record<keyof NataliaDatabase, string>> = {
   request_attempts_live: NATALIA_TABLES.request_attempts_live,
   request_attempts_archive: NATALIA_TABLES.request_attempts_archive,
   request_inbox: NATALIA_TABLES.request_inbox,
-  queue_messages_live: NATALIA_TABLES.queue_messages_live,
-  queue_messages_archive: NATALIA_TABLES.queue_messages_archive,
-  queue_dead_letters: NATALIA_TABLES.queue_dead_letters,
-  queue_attempts_live: NATALIA_TABLES.queue_attempts_live,
-  queue_attempts_archive: NATALIA_TABLES.queue_attempts_archive,
+  queue_messages: NATALIA_TABLES.queue_messages,
+  queue_attempts: NATALIA_TABLES.queue_attempts,
   topic_records: NATALIA_TABLES.topic_records,
   topic_consumers: NATALIA_TABLES.topic_consumers,
   topic_meta: NATALIA_TABLES.topic_meta,

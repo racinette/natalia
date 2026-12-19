@@ -537,7 +537,6 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
       retention: {
         workflows: 86400,
         requests: 86400,
-        queues: 86400,
         deadLetters: 86400,
         topics: 86400,
         schedules: 86400,
@@ -575,7 +574,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         const names = new Set(hypertables.rows.map((r) => r.hypertable_name));
         assert.ok(names.has(NATALIA_TABLES.workflows_archive));
         assert.ok(names.has(NATALIA_TABLES.workflow_events_archive));
-        assert.ok(names.has(NATALIA_TABLES.queue_messages_archive));
+        assert.ok(names.has(NATALIA_TABLES.requests_archive));
         assert.ok(names.has(NATALIA_TABLES.topic_records));
         assert.ok(names.has(NATALIA_TABLES.schedules_archive));
 
@@ -588,7 +587,7 @@ describe("Tier 2: Real PostgreSQL & TimescaleDB multi-connection integration", (
         );
         const policyTables = new Set(jobs.rows.map((r) => r.hypertable_name));
         assert.ok(policyTables.has(NATALIA_TABLES.workflows_archive));
-        assert.ok(policyTables.has(NATALIA_TABLES.queue_messages_archive));
+        assert.ok(policyTables.has(NATALIA_TABLES.requests_archive));
         assert.ok(policyTables.has(NATALIA_TABLES.schedules_archive));
         assert.equal(policyTables.has(NATALIA_TABLES.topic_records), false);
       } else {

@@ -558,15 +558,15 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
       ],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_dead_letters}"
-       (id, queue_name, payload, reason, priority, attempt_count, created_at)
-       VALUES ('dl-1', 'emailDispatch', $1::jsonb, 'max_attempts', 5, 3, NOW())`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_messages}"
+       (id, queue_name, payload, dead_letter_reason, dead_lettered_at, priority, attempt_count, created_at)
+       VALUES ('dl-1', 'emailDispatch', $1::jsonb, 'max_attempts', NOW(), 5, 3, NOW())`,
       [JSON.stringify({ recipient: "ops@acme.test", subject: "Alert" })],
     );
     await db.query(
-      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_attempts_archive}"
-       (finished_at, message_id, queue_name, attempt_number, status, ended_at, dead_letter, error_code, error_message, started_at)
-       VALUES (NOW(), 'dl-1', 'emailDispatch', 1, 'failed', NOW(), FALSE, NULL, 'socket hang up', NOW())`,
+      `INSERT INTO "${schemaName}"."${NATALIA_TABLES.queue_attempts}"
+       (message_id, queue_name, attempt_number, status, ended_at, dead_letter, error_code, error_message, started_at)
+       VALUES ('dl-1', 'emailDispatch', 1, 'failed', NOW(), FALSE, NULL, 'socket hang up', NOW())`,
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.topic_consumers}"

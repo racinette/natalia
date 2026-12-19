@@ -51,12 +51,13 @@ export function dueTimeMethods<TRaw>(
     const res = await run(
       ctx.transport,
       db
-        .selectFrom("queue_messages_live")
+        .selectFrom("queue_messages")
         .select([
           earliestAfterNow(sql.ref("eligible_at"), sql.ref("expires_at")).as("due"),
           now.as("db_now"),
         ])
         .where("queue_name", "=", name)
+        .where("dead_lettered_at", "is", null)
         .where(free),
     );
     const row = res.rows[0]!;

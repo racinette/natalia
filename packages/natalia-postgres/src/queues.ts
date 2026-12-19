@@ -66,19 +66,20 @@ const QUEUE_ATTEMPT_COLUMNS: TableColumnMap = {
 /** The dead letters of a queue. */
 function deadLetterRows(db: NataliaDb, queueName: string) {
   return db
-    .selectFrom("queue_dead_letters")
+    .selectFrom("queue_messages")
     .select((eb) => [
       "id",
       "queue_name",
       "payload",
       eb("payload", "is", null).as("payload_is_null"),
-      "reason",
+      eb.ref("dead_letter_reason").as("reason"),
       "priority",
       "attempt_count",
       "dead_lettered_at",
       "created_at",
     ])
-    .where("queue_name", "=", queueName);
+    .where("queue_name", "=", queueName)
+    .where("dead_lettered_at", "is not", null);
 }
 
 function mapDeadLetterRow(
@@ -92,7 +93,7 @@ function mapDeadLetterRow(
     reason: row.reason as DeadLetterReason,
     priority: Number(row.priority),
     attemptCount: Number(row.attempt_count),
-    deadLetteredAt: toDate(row.dead_lettered_at),
+    deadLetteredAt: toDate(row.dead_lettered_at!),
     createdAt: toDate(row.created_at),
   };
   return pickProjected(full, fields);
@@ -104,26 +105,16 @@ const QUEUE_ATTEMPT_ROW = [
   ...QUEUE_ATTEMPT_ROW_COLUMNS,
 ] as const;
 
-/** Every recorded attempt of a queue, for pending and finished messages alike. */
+/** Every recorded attempt of a queue's live or dead-lettered messages. */
 function queueAttemptRows(db: NataliaDb, queueName: string) {
   return db
-    .selectFrom("queue_attempts_live")
+    .selectFrom("queue_attempts")
     .select(QUEUE_ATTEMPT_ROW)
     .select((eb) => [
       eb("error_details", "is", null).as("error_details_is_null"),
       ATTEMPT_ERROR_JSONB.as("error"),
     ])
-    .where("queue_name", "=", queueName)
-    .unionAll(
-      db
-        .selectFrom("queue_attempts_archive")
-        .select(QUEUE_ATTEMPT_ROW)
-        .select((eb) => [
-          eb("error_details", "is", null).as("error_details_is_null"),
-          ATTEMPT_ERROR_JSONB.as("error"),
-        ])
-        .where("queue_name", "=", queueName),
-    );
+    .where("queue_name", "=", queueName);
 }
 
 function mapQueueAttemptRow(
@@ -139,9 +130,9 @@ function mapQueueAttemptRow(
 }
 
 /**
- * Move live messages to the dead letters for `reason`, with `attemptCount`
- * attempts behind them: `attempt_count` itself, or one fewer for messages
- * this transaction claimed and is handing straight on.
+ * Mark live messages dead-lettered for `reason`, with `attemptCount` attempts
+ * behind them: `attempt_count` itself, or one fewer for messages this
+ * transaction claimed and is handing straight on.
  */
 function deadLetterMessages(
   db: NataliaDb,
@@ -151,43 +142,18 @@ function deadLetterMessages(
   claimedInThisTransaction: boolean,
 ) {
   return db
-    .with("deleted", (qb) =>
-      qb
-        .deleteFrom("queue_messages_live")
-        .where("id", "in", ids)
-        .where("queue_name", "=", queueName)
-        .returningAll(),
-    )
-    .insertInto("queue_dead_letters")
-    .columns([
-      "id",
-      "queue_name",
-      "payload",
-      "reason",
-      "priority",
-      "attempt_count",
-      "original_window_secs",
-      "dead_lettered_at",
-      "created_at",
-    ])
-    .expression((eb) =>
-      eb
-        .selectFrom("deleted")
-        .select([
-          "id",
-          "queue_name",
-          "payload",
-          eb.cast<string>(eb.val(reason), "text").as("reason"),
-          "priority",
-          claimedInThisTransaction
-            ? eb("attempt_count", "-", 1).as("attempt_count")
-            : eb.ref("attempt_count").as("attempt_count"),
-          "original_window_secs",
-          now.as("dead_lettered_at"),
-          "created_at",
-        ]),
-    )
-    .onConflict((oc) => oc.column("id").doNothing());
+    .updateTable("queue_messages")
+    .set((eb) => ({
+      dead_letter_reason: reason,
+      dead_lettered_at: now,
+      lease_owner: null,
+      ...(claimedInThisTransaction
+        ? { attempt_count: eb("attempt_count", "-", 1) }
+        : {}),
+    }))
+    .where("id", "in", ids)
+    .where("queue_name", "=", queueName)
+    .where("dead_lettered_at", "is", null);
 }
 
 type QueueMethods<TRaw> = Pick<
@@ -212,55 +178,24 @@ export function queueMethods<TRaw>(
   ctx: BackendContext<TRaw>,
 ): QueueMethods<TRaw> {
   return {
-    /** Move unleased messages past their TTL to the dead letters; returns how many. */
+    /** Mark unleased live messages past their TTL as dead-lettered; returns how many. */
     async expireOverdueQueueMessages(queueName) {
       const query = nataliaDb(ctx)
-        .with("expired", (db) =>
-          db
-            .deleteFrom("queue_messages_live")
-            .where("queue_name", "=", queueName)
-            .where("expires_at", "is not", null)
-            .where("expires_at", "<=", now)
-            .where(freeOfWorkers(ctx, "lease_owner"))
-            .returningAll(),
-        )
-        .with("inserted", (db) =>
-          db
-            .insertInto("queue_dead_letters")
-            .columns([
-              "id",
-              "queue_name",
-              "payload",
-              "reason",
-              "priority",
-              "attempt_count",
-              "original_window_secs",
-              "dead_lettered_at",
-              "created_at",
-            ])
-            .expression((eb) =>
-              eb
-                .selectFrom("expired")
-                .select([
-                  "id",
-                  "queue_name",
-                  "payload",
-                  eb.val("ttl_expired").as("reason"),
-                  "priority",
-                  "attempt_count",
-                  "original_window_secs",
-                  now.as("dead_lettered_at"),
-                  "created_at",
-                ]),
-            )
-            .onConflict((oc) => oc.column("id").doNothing())
-            .returning("id"),
-        )
-        .selectFrom("inserted")
-        .select((eb) => eb.fn.countAll().as("count"));
+        .updateTable("queue_messages")
+        .set({
+          dead_letter_reason: "ttl_expired",
+          dead_lettered_at: now,
+          lease_owner: null,
+        })
+        .where("queue_name", "=", queueName)
+        .where("dead_lettered_at", "is", null)
+        .where("expires_at", "is not", null)
+        .where("expires_at", "<=", now)
+        .where(freeOfWorkers(ctx, "lease_owner"))
+        .returning("id");
 
       const res = await ctx.transport.transaction((_raw, tx) => run(tx, query));
-      return Number(res.rows[0]?.count ?? 0);
+      return res.rowCount;
     },
 
     /**
@@ -274,9 +209,10 @@ export function queueMethods<TRaw>(
       const claim = db
         .with("candidates", (qb) =>
           qb
-            .selectFrom("queue_messages_live")
+            .selectFrom("queue_messages")
             .select("id")
             .where("queue_name", "=", queueName)
+            .where("dead_lettered_at", "is", null)
             .where("eligible_at", "<=", now)
             .where((eb) =>
               eb.or([eb("expires_at", "is", null), eb("expires_at", ">", now)]),
@@ -289,7 +225,7 @@ export function queueMethods<TRaw>(
             .forUpdate()
             .skipLocked(),
         )
-        .updateTable("queue_messages_live as m")
+        .updateTable("queue_messages as m")
         .from("candidates")
         .set((eb) => ({
           attempt_count: eb("m.attempt_count", "+", 1),
@@ -321,7 +257,7 @@ export function queueMethods<TRaw>(
           await run(
             tx,
             db
-              .updateTable("queue_attempts_live")
+              .updateTable("queue_attempts")
               .set(
                 queueAttemptEndingColumns({
                   status: "interrupted",
@@ -334,7 +270,7 @@ export function queueMethods<TRaw>(
         }
 
         // A message whose earlier attempts (the last one interrupted) used up
-        // the limit goes to the dead letters without another attempt.
+        // the limit is dead-lettered without starting another attempt.
         const exhausted = claimed.rows.filter(
           (row) =>
             limits.maxAttempts !== null &&
@@ -357,7 +293,7 @@ export function queueMethods<TRaw>(
 
         await run(
           tx,
-          db.insertInto("queue_attempts_live").values(
+          db.insertInto("queue_attempts").values(
             started.map((row) => ({
               message_id: row.id,
               queue_name: queueName,
@@ -383,93 +319,20 @@ export function queueMethods<TRaw>(
 
     async completeQueueMessageAttempt(queueName, messageId, attemptNumber) {
       const db = nataliaDb(ctx);
-      const finishedAt = now;
-
-      const complete = db
-        .with("deleted", (qb) =>
-          qb
-            .deleteFrom("queue_messages_live")
+      // Deleting the message cascades to `queue_attempts` via FK ON DELETE CASCADE.
+      const deleted = await ctx.transport.transaction((_raw, tx) =>
+        run(
+          tx,
+          db
+            .deleteFrom("queue_messages")
             .where("id", "=", messageId)
             .where("queue_name", "=", queueName)
+            .where("dead_lettered_at", "is", null)
             .where("attempt_count", "=", attemptNumber)
-            .returningAll(),
-        )
-        .with("archived_msg", (qb) =>
-          qb
-            .insertInto("queue_messages_archive")
-            .columns([
-              "finished_at",
-              "id",
-              "queue_name",
-              "payload",
-              "priority",
-              "attempt_count",
-              "created_at",
-            ])
-            .expression((eb) =>
-              eb
-                .selectFrom("deleted")
-                .select([
-                  finishedAt.as("finished_at"),
-                  "id",
-                  "queue_name",
-                  "payload",
-                  "priority",
-                  "attempt_count",
-                  "created_at",
-                ]),
-            )
             .returning("id"),
-        )
-        .with("moved_attempts", (qb) =>
-          qb
-            .deleteFrom("queue_attempts_live")
-            .where("message_id", "in", (eb) =>
-              eb.selectFrom("archived_msg").select("id"),
-            )
-            .returningAll(),
-        )
-        .with("archived_attempts", (qb) =>
-          qb
-            .insertInto("queue_attempts_archive")
-            .columns([
-              "finished_at",
-              "message_id",
-              "queue_name",
-              "dead_letter",
-              ...QUEUE_ATTEMPT_ROW_COLUMNS,
-            ])
-            .expression((eb) =>
-              eb.selectFrom("moved_attempts").select([
-                finishedAt.as("finished_at"),
-                "message_id",
-                "queue_name",
-                "dead_letter",
-                "attempt_number",
-                sql<string>`case when attempt_number = ${attemptNumber} and status = 'running' then 'succeeded' else status end`.as(
-                  "status",
-                ),
-                "started_at",
-                sql<Date | null>`case when attempt_number = ${attemptNumber} and status = 'running' then ${finishedAt} else ended_at end`.as(
-                  "ended_at",
-                ),
-                "error_code",
-                "error_message",
-                "error_type",
-                "error_details",
-                sql<string | null>`case when attempt_number = ${attemptNumber} and status = 'running' then null else interruption end`.as(
-                  "interruption",
-                ),
-              ]),
-            ),
-        )
-        .selectFrom("archived_msg")
-        .select("id");
-
-      const moved = await ctx.transport.transaction((_raw, tx) =>
-        run(tx, complete),
+        ),
       );
-      return moved.rowCount > 0;
+      return deleted.rowCount > 0;
     },
 
     /**
@@ -486,7 +349,7 @@ export function queueMethods<TRaw>(
           : null;
 
       const endAttempt = db
-        .updateTable("queue_attempts_live")
+        .updateTable("queue_attempts")
         .set({ ...queueAttemptEndingColumns(input.ending), dead_letter: deadLetter })
         .where("message_id", "=", input.messageId)
         .where("queue_name", "=", input.queueName)
@@ -494,10 +357,11 @@ export function queueMethods<TRaw>(
         .where("status", "=", "running");
 
       const onAttempt = db
-        .selectFrom("queue_messages_live")
+        .selectFrom("queue_messages")
         .select("id")
         .where("id", "=", input.messageId)
         .where("queue_name", "=", input.queueName)
+        .where("dead_lettered_at", "is", null)
         .where("attempt_count", "=", input.attemptNumber);
 
       return ctx.transport.transaction(async (_raw, tx) => {
@@ -519,7 +383,7 @@ export function queueMethods<TRaw>(
         await run(
           tx,
           db
-            .updateTable("queue_messages_live")
+            .updateTable("queue_messages")
             .set({
               lease_owner: null,
               eligible_at: delaySecs !== null ? secondsFromNow(delaySecs) : now,
@@ -543,79 +407,39 @@ export function queueMethods<TRaw>(
       const ttlSeconds = spec?.ttlSeconds ?? null;
       const expiresAt = spec?.expiresAt ?? null;
 
-      const query = nataliaDb(ctx)
-        .with("deleted", (qb) =>
-          qb
-            .deleteFrom("queue_dead_letters")
-            .where("id", "=", deadLetterId)
-            .where("queue_name", "=", queueName)
-            .returningAll(),
-        )
-        .insertInto("queue_messages_live")
-        .columns([
-          "id",
-          "queue_name",
-          "payload",
-          "priority",
-          "attempt_count",
-          "cycle_attempts",
-          "eligible_at",
-          "expires_at",
-          "original_window_secs",
-          "created_at",
-        ])
-        .expression((eb) => {
-          const base = eb.selectFrom("deleted as d");
-          const common = [
-            "d.id",
-            "d.queue_name",
-            "d.payload",
-            "d.priority",
-            "d.attempt_count",
-            eb.val(0).as("cycle_attempts"),
-            now.as("eligible_at"),
-          ] as const;
-
-          if (!spec?.ttlSpecified) {
+      const ttlUpdates = !spec?.ttlSpecified
+        ? {
             // Restart the window the message was originally enqueued with.
-            return base.select([
-              ...common,
-              sql<Date | null>`now() + make_interval(secs => d.original_window_secs)`.as(
-                "expires_at",
-              ),
-              "d.original_window_secs",
-              "d.created_at",
-            ]);
+            expires_at: sql<Date | null>`now() + make_interval(secs => original_window_secs)`,
           }
-          if (expiresAt !== null) {
-            return base.select([
-              ...common,
-              timestamptz(expiresAt).as("expires_at"),
-              sql<number>`greatest(0, extract(epoch from (${timestamptz(expiresAt)} - now())))`.as(
-                "original_window_secs",
-              ),
-              "d.created_at",
-            ]);
-          }
-          if (ttlSeconds !== null) {
-            return base.select([
-              ...common,
-              secondsFromNow(ttlSeconds).as("expires_at"),
-              sql<number>`${ttlSeconds}::double precision`.as(
-                "original_window_secs",
-              ),
-              "d.created_at",
-            ]);
-          }
-          return base.select([
-            ...common,
-            sql<Date | null>`null::timestamptz`.as("expires_at"),
-            sql<number | null>`null::double precision`.as(
-              "original_window_secs",
-            ),
-            "d.created_at",
-          ]);
+        : expiresAt !== null
+          ? {
+              expires_at: timestamptz(expiresAt),
+              original_window_secs: sql<number>`greatest(0, extract(epoch from (${timestamptz(expiresAt)} - now())))`,
+            }
+          : ttlSeconds !== null
+            ? {
+                expires_at: secondsFromNow(ttlSeconds),
+                original_window_secs: sql<number>`${ttlSeconds}::double precision`,
+              }
+            : {
+                expires_at: null,
+                original_window_secs: null,
+              };
+
+      const query = nataliaDb(ctx)
+        .updateTable("queue_messages")
+        .set({
+          dead_letter_reason: null,
+          dead_lettered_at: null,
+          lease_owner: null,
+          cycle_attempts: 0,
+          eligible_at: now,
+          ...ttlUpdates,
         })
+        .where("id", "=", deadLetterId)
+        .where("queue_name", "=", queueName)
+        .where("dead_lettered_at", "is not", null)
         .returning("id");
 
       const moved = await run(exec, query);
@@ -624,26 +448,21 @@ export function queueMethods<TRaw>(
       return { status: "retried" };
     },
 
-    /** Delete a dead letter and its attempts. */
+    /** Delete a dead letter; its `queue_attempts` cascade via FK ON DELETE CASCADE. */
     async purgeDeadLetter(raw, queueName, deadLetterId) {
       const exec = ctx.execFor(raw);
-      const db = nataliaDb(ctx);
       const deleted = await run(
         exec,
-        db
-          .deleteFrom("queue_dead_letters")
+        nataliaDb(ctx)
+          .deleteFrom("queue_messages")
           .where("id", "=", deadLetterId)
           .where("queue_name", "=", queueName)
+          .where("dead_lettered_at", "is not", null)
           .returning("id"),
       );
-      if (deleted.rowCount === 0) return { status: "not_found" };
-      await run(
-        exec,
-        db
-          .deleteFrom("queue_attempts_live")
-          .where("message_id", "=", deadLetterId),
-      );
-      return { status: "purged" };
+      return deleted.rowCount === 0
+        ? { status: "not_found" }
+        : { status: "purged" };
     },
 
     subscribeQueueNotify(queueName, callback) {

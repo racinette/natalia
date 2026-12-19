@@ -6,13 +6,13 @@ Physical table layout, foreign-key invariants, write paths, HOT-update disciplin
 
 ## Design Principles
 
-1. **Fixed static schema (26 tables total):** Every primitive shares a fixed, definition-independent set of tables (`NATALIA_TABLES`) scoped by `definition_name` / `queue_name` / `topic_name`. Adding workflows, requests, queues, topics, or schedules requires zero schema migrations or dynamic DDL.
+1. **Fixed static schema (23 tables total):** Every primitive shares a fixed, definition-independent set of tables (`NATALIA_TABLES`) scoped by `definition_name` / `queue_name` / `topic_name`. Adding workflows, requests, queues, topics, or schedules requires zero schema migrations or dynamic DDL.
 2. **Active working set (`_live`) separated from terminal history (`_archive`):** Running entities live in compact `_live` tables sized to active concurrency rather than historical volume. On terminal settlement, rows and their replay logs move atomically into append-only `_archive` tables.
 3. **Real foreign keys on `_live`, zero foreign keys on `_archive`:** `_live` tables enforce referential integrity with PostgreSQL foreign keys (and `ON DELETE CASCADE` on inbox / live channel tables so orphan inbox rows cannot exist). `_archive` tables and `topic_records` carry no foreign keys so they can run as partitioned tables or TimescaleDB hypertables with `drop_chunks` retention.
 4. **Unified execution tables:** Root workflows (`kind = 'workflow'`), attached child workflows (`kind = 'child'`), and step compensation blocks (`kind = 'step_compensation'`) all live in `workflows_live` / `workflows_archive`, tied to their root via `root_id`. Requests (`kind = 'request'`) and request compensations (`kind = 'compensation'`) similarly share `requests_live` / `requests_archive`, `request_attempts_*`, and `request_inbox`. External workflow lineage is recorded directly on the caller's existing `"outbound_command"` (`start_external`) event rather than in separate link tables.
 5. **HOT updates on mutable control rows:** `_live` tables use lowered `fillfactor` and avoid secondary indexes on frequently mutated columns so state commits and cursor advances execute as Postgres Heap-Only Tuple (HOT) updates.
-6. **Composite primary keys on `_live` child tables, constraint-free `_archive` tables:** Live child tables (`workflow_events_live`, `workflow_halts_live`, `request_attempts_live`, `queue_attempts_live`) enforce composite primary keys (`(workflow_id, seq)`, `(workflow_id, id)`, `(request_id, attempt_number)`, `(message_id, attempt_number)`), while `_archive` tables carry no unique constraints so they can run as TimescaleDB hypertables partitioned on `finished_at`. Single-writer safety on workflow runs is fenced by `lease_epoch` on the `workflows_live` control row.
-7. **Deterministic `"C"` collation:** Every `TEXT` column across all 26 tables is declared `TEXT COLLATE "C"`, and compiled search string range/sort queries apply `COLLATE "C"` explicitly (including JSONB `#>> '{}'` text extractions). This guarantees code-unit string ordering independent of database locale (`en_US.utf8`, ICU, `C.UTF-8`) and keeps B-tree indexes immune to OS glibc collation upgrades.
+6. **Composite primary keys on `_live` child tables, constraint-free `_archive` tables:** Live child tables (`workflow_events_live`, `workflow_halts_live`, `request_attempts_live`, `queue_attempts`) enforce composite primary keys (`(workflow_id, seq)`, `(workflow_id, id)`, `(request_id, attempt_number)`, `(message_id, attempt_number)`), while `_archive` tables carry no unique constraints so they can run as TimescaleDB hypertables partitioned on `finished_at`. Single-writer safety on workflow runs is fenced by `lease_epoch` on the `workflows_live` control row.
+7. **Deterministic `"C"` collation:** Every `TEXT` column across all 23 tables is declared `TEXT COLLATE "C"`, and compiled search string range/sort queries apply `COLLATE "C"` explicitly (including JSONB `#>> '{}'` text extractions). This guarantees code-unit string ordering independent of database locale (`en_US.utf8`, ICU, `C.UTF-8`) and keeps B-tree indexes immune to OS glibc collation upgrades.
 
 ---
 
@@ -23,7 +23,7 @@ Physical table layout, foreign-key invariants, write paths, HOT-update disciplin
 | **Workers** | `natalia_workers` | — |
 | **Workflows** | `workflows_live`, `workflow_events_live`, `workflow_halts_live`, `workflow_channels_live`, `workflow_inbox` | `workflows_archive`, `workflow_events_archive`, `workflow_halts_archive` |
 | **Requests** | `requests_live`, `request_attempts_live`, `request_inbox` | `requests_archive`, `request_attempts_archive` |
-| **Queues** | `queue_messages_live`, `queue_dead_letters`, `queue_attempts_live` | `queue_messages_archive`, `queue_attempts_archive` |
+| **Queues** | `queue_messages`, `queue_attempts` | — (processed messages delete on ack; dead letters live in `queue_messages` under `dead_lettered_at IS NOT NULL`) |
 | **Topics** | `topic_consumers` (`fillfactor = 50`), `topic_meta`, `topic_attempts`, `topic_inbox` | `topic_records` (append-only record log) |
 | **Schedules** | `schedules_live` | `schedules_archive` |
 
@@ -36,7 +36,7 @@ Provisioning runs in one transaction under an advisory lock on the schema name (
 - `workflow_channels_live.root_id` and `workflow_inbox.workflow_id` reference `workflows_live(id) ON DELETE CASCADE`. (Parent-to-child channel sends inside `ctx.scope` may be written before the child row is inserted, so `workflow_channels_live` anchors its FK to `root_id` while routing by `target_id`.)
 - `request_attempts_live.request_id` references `requests_live(id)`, and `request_inbox.request_id` references `requests_live(id) ON DELETE CASCADE`.
 - `topic_attempts.(topic_name, consumer_name)` and `topic_inbox.(topic_name, consumer_name)` reference `topic_consumers(topic_name, name) ON DELETE CASCADE`.
-- `queue_attempts_live` intentionally has no FK because dead-lettered messages move from `queue_messages_live` to `queue_dead_letters` while keeping their attempts in `queue_attempts_live` until retry or purge.
+- `queue_attempts.message_id` references `queue_messages(id) ON DELETE CASCADE`, so message ack, `deadLetter.purge()`, and dead-letter GC each remove attempt history automatically in a single `DELETE`.
 
 Concurrent wakes and channel sends (`workflow-wake.ts`, `primitives.ts`, `request-settlement.ts`) insert into `workflow_inbox` / `workflow_channels_live` using `INSERT ... SELECT ... FROM workflows_live ... FOR KEY SHARE`. `FOR KEY SHARE` does not conflict with `FOR NO KEY UPDATE` (normal workflow commits), preserves HOT updates, and safely yields zero rows instead of raising `23503` if a concurrent archive deletes the workflow row.
 
@@ -141,7 +141,7 @@ FROM updated;
 
 Because `UPDATE workflows_live` acquires the row lock and validates `lease_epoch`, two transactions can never concurrently append events for the same `workflow_id`; when `updated` is empty, `appended` and `resolved` write nothing and any outbound commands in the batch are skipped. When a batch includes `start_external` outbound commands, the commit locks and fences `workflows_live` first, executes the outbound starts to obtain each `targetWorkflowId`, stamps `targetWorkflowId` onto the `"outbound_command"` events, and inserts them into `workflow_events_live`. `PRIMARY KEY (workflow_id, seq)` on `workflow_events_live` serves replay scans and acts as a database-level guardrail, while `workflow_events_archive` omits unique constraints for TimescaleDB hypertable compatibility.
 
-Queue messages, requests, and request compensations are fenced the same way on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose worker was reaped first ends the attempt still running on it with `status = 'interrupted'` and `interruption = 'worker_lost'`. If the claiming worker's retry limits are already used up, the same transaction exhausts the row instead of starting an attempt: it moves a message to `queue_dead_letters`, or a request or compensation to `manual` with an `escalation` of source `retry_limit`.
+Queue messages, requests, and request compensations are fenced the same way on `attempt_count` instead of `lease_epoch`. A claim that takes over a row whose worker was reaped first ends the attempt still running on it with `status = 'interrupted'` and `interruption = 'worker_lost'`. If the claiming worker's retry limits are already used up, the same transaction exhausts the row instead of starting an attempt: it marks a queue message dead-lettered (`dead_lettered_at = NOW()`, `dead_letter_reason = 'max_attempts'`), or moves a request or compensation to `manual` with an `escalation` of source `retry_limit`.
 
 ### The driver's connection
 
@@ -174,7 +174,7 @@ Postgres executes an `UPDATE` as a **Heap-Only Tuple (HOT)** update — bypassin
 2. Free space exists on the same 8 KB heap page.
 
 To preserve HOT updates on `_live` tables:
-- Keep `_live` secondary indexes restricted to immutable columns: primary/idempotency keys (`id`, `definition_name`, `idempotency_key`), default-order columns (`created_at`, `priority`), immutable parent/owner keys (`root_id`, `parent_id`, `workflow_id`, `queue_name`, `topic_name`), and partial expiry indexes (`deadline_at WHERE deadline_at IS NOT NULL`, `expires_at WHERE expires_at IS NOT NULL`). Because `_live` holds only active instances and avoids secondary indexes on mutable columns (`status`, `last_seq`, `lease_owner`, `lease_epoch`, `wake_at`, `eligible_at`, `next_tick_at`, `attributes`, `events`, `patches`), batch commits and lease transitions stay eligible for HOT updates.
+- Keep `_live` (and `queue_messages`) secondary indexes restricted to immutable columns on the hot path: primary/idempotency keys (`id`, `definition_name`, `idempotency_key`), default-order columns (`created_at`, `priority`), immutable parent/owner keys (`root_id`, `parent_id`, `workflow_id`, `queue_name`, `topic_name`), and partial expiry/dead-letter indexes (`deadline_at WHERE deadline_at IS NOT NULL`, `expires_at WHERE dead_lettered_at IS NULL AND expires_at IS NOT NULL`, `dead_lettered_at DESC WHERE dead_lettered_at IS NOT NULL`). Because active rows avoid secondary indexes on frequently mutated columns (`status`, `last_seq`, `lease_owner`, `lease_epoch`, `wake_at`, `eligible_at`, `next_tick_at`, `attributes`, `events`, `patches`), batch commits and lease transitions stay eligible for HOT updates.
 - Configure `fillfactor = 70` on `_live` tables (`fillfactor = 50` on `topic_consumers` and `topic_meta`, where `(last_xid, last_id)` / `(purged_xid, purged_id)` update frequently and have no secondary indexes).
 
 ---
@@ -238,7 +238,7 @@ On the common path (brand-new start or already-committed duplicate), starting a 
 
 ### Operator queries (`find`, `count`, `fetchRow`, wait snapshots)
 
-Each workflow, queue, request, and schedule exposes a `UNION ALL` read surface over `_live` and `_archive`, filtered by `definition_name` / `queue_name` / `kind`:
+Each workflow, request, and schedule exposes a `UNION ALL` read surface over `_live` and `_archive`, filtered by `definition_name` / `kind` (queue dead letters read `queue_messages WHERE dead_lettered_at IS NOT NULL` directly):
 - Predicates filtering purely active statuses (`status IN ('pending', 'running', 'halted')`) touch only `_live`.
 - Predicates filtering purely terminal statuses (`status IN ('completed', 'failed', 'terminated')`) touch only `_archive`.
 - Unfiltered queries read `_live UNION ALL _archive`.
@@ -249,7 +249,7 @@ Each workflow, queue, request, and schedule exposes a `UNION ALL` read surface o
 
 ## Retention Execution: TimescaleDB vs. Plain PostgreSQL
 
-Retention and garbage collection are owned entirely by `natalia-postgres` (core `WorkflowEngine` and `StorageBackend` have no retention policy or GC loop). `createPostgresDriver` / `createPgliteDriver` accept `retention?: PostgresRetentionConfig` — either a scalar number of seconds / `null` (which applies to workflow, request, queue, topic, topic-attempt, and schedule history while keeping `deadLetters: null`), or a per-category object `{ workflows?, requests?, queues?, deadLetters?, topics?, topicAttempts?, schedules? }` (`topicAttempts` inherits `topics` when omitted). Omitting `retention` retains everything indefinitely.
+Retention and garbage collection are owned entirely by `natalia-postgres` (core `WorkflowEngine` and `StorageBackend` have no retention policy or GC loop). `createPostgresDriver` / `createPgliteDriver` accept `retention?: PostgresRetentionConfig` — either a scalar number of seconds / `null` (which applies to workflow, request, topic, topic-attempt, and schedule history while keeping `deadLetters: null`), or a per-category object `{ workflows?, requests?, deadLetters?, topics?, topicAttempts?, schedules? }` (`topicAttempts` inherits `topics` when omitted). Omitting `retention` retains everything indefinitely.
 
 Background sweeping is configured via `gc?: PostgresGcConfig` (`{ intervalSeconds?, batchSize?, onError? }`): `createPostgresDriver` defaults `intervalSeconds` to `3600` (1 hour) when any finite retention is set on a real clock, and `null` otherwise (or on `createPgliteDriver`). Pass `gc: { intervalSeconds: null }` to disable background sweeps and invoke `await driver.runGarbageCollection(batchSize?)` manually (e.g. from a standalone cron job without spinning up a `WorkflowEngine`).
 
@@ -261,7 +261,7 @@ Background sweeping is configured via `gc?: PostgresGcConfig` (`{ intervalSecond
 ### Mode B: Standard PostgreSQL fallback
 
 - Index `(finished_at)` on `_archive` tables (and `(created_at)` on `topic_records`).
-- The background sweeper periodically deletes expired batches (`DELETE FROM <table> WHERE ctid IN (SELECT ctid FROM <table> WHERE finished_at < NOW() - make_interval(secs => $retention) LIMIT $batchSize)`), purges expired `queue_dead_letters` (and their `queue_attempts_live`) when `retention.deadLetters` is configured, and purges expired `topic_records` (advancing per-topic watermarks in `topic_meta`) along with settled `topic_attempts` no longer referenced as a consumer's current attempt.
+- The background sweeper periodically deletes expired batches (`DELETE FROM <table> WHERE ctid IN (SELECT ctid FROM <table> WHERE finished_at < NOW() - make_interval(secs => $retention) LIMIT $batchSize)`), purges expired dead letters in `queue_messages` (cascading to `queue_attempts`) when `retention.deadLetters` is configured, and purges expired `topic_records` (advancing per-topic watermarks in `topic_meta`) along with settled `topic_attempts` no longer referenced as a consumer's current attempt.
 - Because `workflow_inbox`, `request_inbox`, `topic_inbox`, and `workflow_channels_live` all enforce `ON DELETE CASCADE` foreign keys, no orphaned inbox sweep is needed.
 
 ---
@@ -304,7 +304,7 @@ Work that becomes due by time alone is found with `nextDueAt`: the earliest futu
 | Definition | Due times read |
 | --- | --- |
 | Workflow | `wake_at`, `deadline_at`, of `pending` and `running` root rows in `workflows_live` |
-| Queue | `eligible_at`, `expires_at` in `queue_messages_live` |
+| Queue | `eligible_at`, `expires_at` of live rows (`dead_lettered_at IS NULL`) in `queue_messages` |
 | Request | `eligible_at` of `pending` rows (`kind = 'request'` / `'compensation'`) in `requests_live` |
 | Schedule | `next_tick_at` of `active` rows in `schedules_live` |
 

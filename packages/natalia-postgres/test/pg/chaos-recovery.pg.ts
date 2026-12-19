@@ -267,12 +267,13 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
 
       await waitForCondition(
         async () =>
+          queueSeen.size === total &&
           (await queryCount(
             adminPool,
             schemaName,
-            NATALIA_TABLES.queue_messages_archive,
+            NATALIA_TABLES.queue_messages,
             "WHERE queue_name = 'chaos_q'",
-          )) === total,
+          )) === 0,
         15_000,
       );
       assert.equal(queueSeen.size, total);
@@ -332,7 +333,7 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
         await queryCount(
           adminPool,
           schemaName,
-          NATALIA_TABLES.queue_messages_live,
+          NATALIA_TABLES.queue_messages,
         ),
         0,
       );
@@ -340,16 +341,7 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
         await queryCount(
           adminPool,
           schemaName,
-          NATALIA_TABLES.queue_attempts_live,
-        ),
-        0,
-      );
-      assert.equal(
-        await queryCount(
-          adminPool,
-          schemaName,
-          NATALIA_TABLES.queue_attempts_archive,
-          "WHERE status = 'running'",
+          NATALIA_TABLES.queue_attempts,
         ),
         0,
       );

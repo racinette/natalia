@@ -217,7 +217,7 @@ async function enqueueQueueMessage<TRaw>(
       .with("base", (qb) => qb.selectNoFrom(eligibleAt.as("eligible_at")))
       .with("inserted", (qb) =>
         qb
-          .insertInto("queue_messages_live")
+          .insertInto("queue_messages")
           .columns([
             "id",
             "queue_name",

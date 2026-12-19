@@ -85,7 +85,7 @@ const unregister = client.queues.notifications.registerHandler(
 
 Handlers receive `{ message, signal, errors }`:
 
-- Returning normally marks the message `processed` and moves it to archive storage, retained per the storage driver's `retention` policy (`retention.queues`).
+- Returning normally acknowledges the message (`processed`) and removes it along with its attempt history from storage.
 - `throw ctx.errors.X(..., { deadLetter: true })` immediately transitions the message to `dead_lettered` (`reason: "handler_reject"`).
 - `throw ctx.errors.X(..., { deadLetter: false })` or any unhandled throw records a failed attempt and retries with backoff until the message's TTL runs out (`ttl_expired`). An optional `retryPolicy.maxAttempts` also caps the attempts (`max_attempts`); `retryPolicy` and its fields may all be omitted. See [Retries and limits](../retries.md).
 - Dead-lettered rows are retained according to `retention.deadLetters` on the storage driver (defaults to `null`, retaining dead letters indefinitely).
