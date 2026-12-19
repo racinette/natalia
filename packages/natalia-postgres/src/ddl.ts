@@ -80,7 +80,7 @@ function buildWorkersDdl(schemaName: string): string {
 CREATE SEQUENCE IF NOT EXISTS ${qualifiedTable(schemaName, WORKERS_LOCK_KEY_SEQUENCE)}
   AS integer MINVALUE 1 CYCLE;
 CREATE TABLE IF NOT EXISTS ${workers} (
-  id             TEXT PRIMARY KEY,
+  id             TEXT COLLATE "C" PRIMARY KEY,
   lock_key       INTEGER NOT NULL UNIQUE,
   registered_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -137,28 +137,28 @@ END;
 
   return `
 CREATE TABLE IF NOT EXISTS ${wfLive} (
-  id                  TEXT PRIMARY KEY,
-  kind                TEXT NOT NULL,
-  definition_name     TEXT NOT NULL,
-  root_id             TEXT NOT NULL REFERENCES ${wfLive}(id),
-  root_definition_name TEXT NOT NULL,
-  parent_id           TEXT REFERENCES ${wfLive}(id),
-  child_slot          TEXT,
-  idempotency_key     TEXT,
-  status              TEXT NOT NULL,
+  id                  TEXT COLLATE "C" PRIMARY KEY,
+  kind                TEXT COLLATE "C" NOT NULL,
+  definition_name     TEXT COLLATE "C" NOT NULL,
+  root_id             TEXT COLLATE "C" NOT NULL REFERENCES ${wfLive}(id),
+  root_definition_name TEXT COLLATE "C" NOT NULL,
+  parent_id           TEXT COLLATE "C" REFERENCES ${wfLive}(id),
+  child_slot          TEXT COLLATE "C",
+  idempotency_key     TEXT COLLATE "C",
+  status              TEXT COLLATE "C" NOT NULL,
   sigterm_requested   BOOLEAN NOT NULL DEFAULT FALSE,
-  lease_owner         TEXT,
+  lease_owner         TEXT COLLATE "C",
   lease_epoch         BIGINT NOT NULL DEFAULT 0,
   wake_at             TIMESTAMPTZ,
   last_seq            INT NOT NULL DEFAULT 0,
-  seed                TEXT,
+  seed                TEXT COLLATE "C",
   args                JSONB,
   metadata            JSONB,
   info                JSONB,
   result              JSONB,
   result_defined      BOOLEAN NOT NULL DEFAULT FALSE,
   error               JSONB,
-  termination_reason  TEXT,
+  termination_reason  TEXT COLLATE "C",
   attributes          JSONB NOT NULL DEFAULT '{}'::jsonb,
   events              JSONB NOT NULL DEFAULT '{}'::jsonb,
   patches             JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -181,23 +181,23 @@ CREATE INDEX IF NOT EXISTS workflows_live_deadline_idx ON ${wfLive} (deadline_at
 
 CREATE TABLE IF NOT EXISTS ${wfArchive} (
   finished_at         TIMESTAMPTZ NOT NULL,
-  id                  TEXT NOT NULL,
-  kind                TEXT NOT NULL,
-  definition_name     TEXT NOT NULL,
-  root_id             TEXT NOT NULL,
-  root_definition_name TEXT NOT NULL,
-  parent_id           TEXT,
-  child_slot          TEXT,
-  idempotency_key     TEXT,
-  status              TEXT NOT NULL,
-  seed                TEXT,
+  id                  TEXT COLLATE "C" NOT NULL,
+  kind                TEXT COLLATE "C" NOT NULL,
+  definition_name     TEXT COLLATE "C" NOT NULL,
+  root_id             TEXT COLLATE "C" NOT NULL,
+  root_definition_name TEXT COLLATE "C" NOT NULL,
+  parent_id           TEXT COLLATE "C",
+  child_slot          TEXT COLLATE "C",
+  idempotency_key     TEXT COLLATE "C",
+  status              TEXT COLLATE "C" NOT NULL,
+  seed                TEXT COLLATE "C",
   args                JSONB,
   metadata            JSONB,
   info                JSONB,
   result              JSONB,
   result_defined      BOOLEAN NOT NULL DEFAULT FALSE,
   error               JSONB,
-  termination_reason  TEXT,
+  termination_reason  TEXT COLLATE "C",
   attributes          JSONB NOT NULL DEFAULT '{}'::jsonb,
   events              JSONB NOT NULL DEFAULT '{}'::jsonb,
   patches             JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -229,10 +229,10 @@ CREATE OR REPLACE TRIGGER workflows_live_idempotency_trg
   EXECUTE FUNCTION ${wfIdemFn}();
 
 CREATE TABLE IF NOT EXISTS ${evLive} (
-  workflow_id  TEXT NOT NULL REFERENCES ${wfLive}(id),
+  workflow_id  TEXT COLLATE "C" NOT NULL REFERENCES ${wfLive}(id),
   seq          INT NOT NULL,
-  kind         TEXT NOT NULL,
-  slot         TEXT,
+  kind         TEXT COLLATE "C" NOT NULL,
+  slot         TEXT COLLATE "C",
   payload      JSONB,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (workflow_id, seq)
@@ -242,10 +242,10 @@ CREATE INDEX IF NOT EXISTS workflow_events_live_ext_link_idx ON ${evLive} (workf
 
 CREATE TABLE IF NOT EXISTS ${evArchive} (
   finished_at  TIMESTAMPTZ NOT NULL,
-  workflow_id  TEXT NOT NULL,
+  workflow_id  TEXT COLLATE "C" NOT NULL,
   seq          INT NOT NULL,
-  kind         TEXT NOT NULL,
-  slot         TEXT,
+  kind         TEXT COLLATE "C" NOT NULL,
+  slot         TEXT COLLATE "C",
   payload      JSONB,
   created_at   TIMESTAMPTZ NOT NULL
 );
@@ -256,12 +256,12 @@ CREATE INDEX IF NOT EXISTS workflow_events_archive_finished_idx ON ${evArchive} 
 
 CREATE TABLE IF NOT EXISTS ${haltsLive} (
   id                INT NOT NULL,
-  workflow_id       TEXT NOT NULL REFERENCES ${wfLive}(id),
+  workflow_id       TEXT COLLATE "C" NOT NULL REFERENCES ${wfLive}(id),
   after_seq         INT NOT NULL,
-  status            TEXT NOT NULL,
-  error_type        TEXT,
-  error_message     TEXT,
-  error_stacktrace  TEXT,
+  status            TEXT COLLATE "C" NOT NULL,
+  error_type        TEXT COLLATE "C",
+  error_message     TEXT COLLATE "C",
+  error_stacktrace  TEXT COLLATE "C",
   error_details     JSONB,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -271,12 +271,12 @@ CREATE TABLE IF NOT EXISTS ${haltsLive} (
 CREATE TABLE IF NOT EXISTS ${haltsArchive} (
   finished_at       TIMESTAMPTZ NOT NULL,
   id                INT NOT NULL,
-  workflow_id       TEXT NOT NULL,
+  workflow_id       TEXT COLLATE "C" NOT NULL,
   after_seq         INT NOT NULL,
-  status            TEXT NOT NULL,
-  error_type        TEXT,
-  error_message     TEXT,
-  error_stacktrace  TEXT,
+  status            TEXT COLLATE "C" NOT NULL,
+  error_type        TEXT COLLATE "C",
+  error_message     TEXT COLLATE "C",
+  error_stacktrace  TEXT COLLATE "C",
   error_details     JSONB,
   created_at        TIMESTAMPTZ NOT NULL,
   updated_at        TIMESTAMPTZ NOT NULL
@@ -286,9 +286,9 @@ CREATE INDEX IF NOT EXISTS workflow_halts_archive_finished_idx ON ${haltsArchive
 
 CREATE TABLE IF NOT EXISTS ${chLive} (
   seq          BIGSERIAL PRIMARY KEY,
-  root_id      TEXT NOT NULL REFERENCES ${wfLive}(id) ON DELETE CASCADE,
-  target_id    TEXT NOT NULL,
-  channel      TEXT NOT NULL,
+  root_id      TEXT COLLATE "C" NOT NULL REFERENCES ${wfLive}(id) ON DELETE CASCADE,
+  target_id    TEXT COLLATE "C" NOT NULL,
+  channel      TEXT COLLATE "C" NOT NULL,
   payload      JSONB,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -297,8 +297,8 @@ CREATE INDEX IF NOT EXISTS workflow_channels_live_root_idx ON ${chLive} (root_id
 
 CREATE TABLE IF NOT EXISTS ${inbox} (
   seq          BIGSERIAL PRIMARY KEY,
-  workflow_id  TEXT NOT NULL REFERENCES ${wfLive}(id) ON DELETE CASCADE,
-  kind         TEXT NOT NULL,
+  workflow_id  TEXT COLLATE "C" NOT NULL REFERENCES ${wfLive}(id) ON DELETE CASCADE,
+  kind         TEXT COLLATE "C" NOT NULL,
   payload      JSONB
 );
 CREATE INDEX IF NOT EXISTS workflow_inbox_wf_idx ON ${inbox} (workflow_id, seq);
@@ -315,22 +315,22 @@ function buildRequestsDdl(schemaName: string): string {
 
   return `
 CREATE TABLE IF NOT EXISTS ${reqLive} (
-  id                        TEXT PRIMARY KEY,
-  kind                      TEXT NOT NULL,
-  definition_name           TEXT NOT NULL,
-  forward_request_id        TEXT,
-  workflow_id               TEXT,
-  workflow_definition_name  TEXT,
-  status                    TEXT NOT NULL,
+  id                        TEXT COLLATE "C" PRIMARY KEY,
+  kind                      TEXT COLLATE "C" NOT NULL,
+  definition_name           TEXT COLLATE "C" NOT NULL,
+  forward_request_id        TEXT COLLATE "C",
+  workflow_id               TEXT COLLATE "C",
+  workflow_definition_name  TEXT COLLATE "C",
+  status                    TEXT COLLATE "C" NOT NULL,
   priority                  INT NOT NULL DEFAULT 0,
   attempt_count             INT NOT NULL DEFAULT 0,
-  lease_owner               TEXT,
+  lease_owner               TEXT COLLATE "C",
   eligible_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   payload                   JSONB,
   forward_info              JSONB,
   response                  JSONB,
   response_defined          BOOLEAN NOT NULL DEFAULT FALSE,
-  cancelled_reason          TEXT,
+  cancelled_reason          TEXT COLLATE "C",
   created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   claimed_at                TIMESTAMPTZ,
   resolved_at               TIMESTAMPTZ,
@@ -346,20 +346,20 @@ CREATE INDEX IF NOT EXISTS requests_live_deadline_idx ON ${reqLive} (deadline_at
 
 CREATE TABLE IF NOT EXISTS ${reqArchive} (
   finished_at               TIMESTAMPTZ NOT NULL,
-  id                        TEXT NOT NULL,
-  kind                      TEXT NOT NULL,
-  definition_name           TEXT NOT NULL,
-  forward_request_id        TEXT,
-  workflow_id               TEXT,
-  workflow_definition_name  TEXT,
-  status                    TEXT NOT NULL,
+  id                        TEXT COLLATE "C" NOT NULL,
+  kind                      TEXT COLLATE "C" NOT NULL,
+  definition_name           TEXT COLLATE "C" NOT NULL,
+  forward_request_id        TEXT COLLATE "C",
+  workflow_id               TEXT COLLATE "C",
+  workflow_definition_name  TEXT COLLATE "C",
+  status                    TEXT COLLATE "C" NOT NULL,
   priority                  INT NOT NULL DEFAULT 0,
   attempt_count             INT NOT NULL DEFAULT 0,
   payload                   JSONB,
   forward_info              JSONB,
   response                  JSONB,
   response_defined          BOOLEAN NOT NULL DEFAULT FALSE,
-  cancelled_reason          TEXT,
+  cancelled_reason          TEXT COLLATE "C",
   created_at                TIMESTAMPTZ NOT NULL,
   claimed_at                TIMESTAMPTZ,
   resolved_at               TIMESTAMPTZ,
@@ -376,43 +376,43 @@ CREATE INDEX IF NOT EXISTS requests_archive_order_idx ON ${reqArchive} (kind, de
 CREATE INDEX IF NOT EXISTS requests_archive_status_idx ON ${reqArchive} (kind, definition_name, status, priority DESC, created_at ASC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${attLive} (
-  request_id      TEXT NOT NULL REFERENCES ${reqLive}(id),
+  request_id      TEXT COLLATE "C" NOT NULL REFERENCES ${reqLive}(id),
   attempt_number  INT NOT NULL,
   manual          BOOLEAN NOT NULL DEFAULT FALSE,
-  error_code      TEXT,
-  error_message   TEXT,
-  error_type      TEXT,
+  error_code      TEXT COLLATE "C",
+  error_message   TEXT COLLATE "C",
+  error_type      TEXT COLLATE "C",
   error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  status          TEXT NOT NULL DEFAULT 'running',
+  status          TEXT COLLATE "C" NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
-  interruption    TEXT,
-  cancel_reason   TEXT,
+  interruption    TEXT COLLATE "C",
+  cancel_reason   TEXT COLLATE "C",
   PRIMARY KEY (request_id, attempt_number)
 );
 
 CREATE TABLE IF NOT EXISTS ${attArchive} (
   finished_at     TIMESTAMPTZ NOT NULL,
-  request_id      TEXT NOT NULL,
+  request_id      TEXT COLLATE "C" NOT NULL,
   attempt_number  INT NOT NULL,
   manual          BOOLEAN NOT NULL DEFAULT FALSE,
-  error_code      TEXT,
-  error_message   TEXT,
-  error_type      TEXT,
+  error_code      TEXT COLLATE "C",
+  error_message   TEXT COLLATE "C",
+  error_type      TEXT COLLATE "C",
   error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL,
-  status          TEXT NOT NULL DEFAULT 'running',
+  status          TEXT COLLATE "C" NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
-  interruption    TEXT,
-  cancel_reason   TEXT
+  interruption    TEXT COLLATE "C",
+  cancel_reason   TEXT COLLATE "C"
 );
 CREATE INDEX IF NOT EXISTS request_attempts_archive_req_idx ON ${attArchive} (request_id, attempt_number);
 CREATE INDEX IF NOT EXISTS request_attempts_archive_finished_idx ON ${attArchive} (finished_at);
 
 CREATE TABLE IF NOT EXISTS ${inbox} (
   seq         BIGSERIAL PRIMARY KEY,
-  request_id  TEXT NOT NULL REFERENCES ${reqLive}(id) ON DELETE CASCADE,
-  kind        TEXT NOT NULL,
+  request_id  TEXT COLLATE "C" NOT NULL REFERENCES ${reqLive}(id) ON DELETE CASCADE,
+  kind        TEXT COLLATE "C" NOT NULL,
   payload     JSONB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS request_inbox_req_idx ON ${inbox} (request_id, seq);
@@ -429,13 +429,13 @@ function buildQueuesDdl(schemaName: string): string {
 
   return `
 CREATE TABLE IF NOT EXISTS ${live} (
-  id                    TEXT PRIMARY KEY,
-  queue_name            TEXT NOT NULL,
+  id                    TEXT COLLATE "C" PRIMARY KEY,
+  queue_name            TEXT COLLATE "C" NOT NULL,
   payload               JSONB,
   priority              INT NOT NULL DEFAULT 0,
   attempt_count         INT NOT NULL DEFAULT 0,
   cycle_attempts        INT NOT NULL DEFAULT 0,
-  lease_owner           TEXT,
+  lease_owner           TEXT COLLATE "C",
   eligible_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   expires_at            TIMESTAMPTZ,
   original_window_secs  DOUBLE PRECISION,
@@ -446,8 +446,8 @@ CREATE INDEX IF NOT EXISTS queue_messages_live_exp_idx ON ${live} (expires_at) W
 
 CREATE TABLE IF NOT EXISTS ${archive} (
   finished_at    TIMESTAMPTZ NOT NULL,
-  id             TEXT NOT NULL,
-  queue_name     TEXT NOT NULL,
+  id             TEXT COLLATE "C" NOT NULL,
+  queue_name     TEXT COLLATE "C" NOT NULL,
   payload        JSONB,
   priority       INT NOT NULL DEFAULT 0,
   attempt_count  INT NOT NULL DEFAULT 0,
@@ -457,10 +457,10 @@ CREATE INDEX IF NOT EXISTS queue_messages_archive_finished_idx ON ${archive} (fi
 CREATE INDEX IF NOT EXISTS queue_messages_archive_queue_idx ON ${archive} (queue_name, created_at DESC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${dead} (
-  id                    TEXT PRIMARY KEY,
-  queue_name            TEXT NOT NULL,
+  id                    TEXT COLLATE "C" PRIMARY KEY,
+  queue_name            TEXT COLLATE "C" NOT NULL,
   payload               JSONB,
-  reason                TEXT NOT NULL,
+  reason                TEXT COLLATE "C" NOT NULL,
   priority              INT NOT NULL DEFAULT 0,
   attempt_count         INT NOT NULL DEFAULT 0,
   original_window_secs  DOUBLE PRECISION,
@@ -470,35 +470,35 @@ CREATE TABLE IF NOT EXISTS ${dead} (
 CREATE INDEX IF NOT EXISTS queue_dead_letters_queue_idx ON ${dead} (queue_name, dead_lettered_at DESC, id ASC);
 
 CREATE TABLE IF NOT EXISTS ${attLive} (
-  message_id      TEXT NOT NULL,
-  queue_name      TEXT NOT NULL,
+  message_id      TEXT COLLATE "C" NOT NULL,
+  queue_name      TEXT COLLATE "C" NOT NULL,
   attempt_number  INT NOT NULL,
   dead_letter     BOOLEAN NOT NULL DEFAULT FALSE,
-  error_code      TEXT,
-  error_message   TEXT,
-  error_type      TEXT,
+  error_code      TEXT COLLATE "C",
+  error_message   TEXT COLLATE "C",
+  error_type      TEXT COLLATE "C",
   error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  status          TEXT NOT NULL DEFAULT 'running',
+  status          TEXT COLLATE "C" NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
-  interruption    TEXT,
+  interruption    TEXT COLLATE "C",
   PRIMARY KEY (message_id, attempt_number)
 );
 
 CREATE TABLE IF NOT EXISTS ${attArchive} (
   finished_at     TIMESTAMPTZ NOT NULL,
-  message_id      TEXT NOT NULL,
-  queue_name      TEXT NOT NULL,
+  message_id      TEXT COLLATE "C" NOT NULL,
+  queue_name      TEXT COLLATE "C" NOT NULL,
   attempt_number  INT NOT NULL,
   dead_letter     BOOLEAN NOT NULL DEFAULT FALSE,
-  error_code      TEXT,
-  error_message   TEXT,
-  error_type      TEXT,
+  error_code      TEXT COLLATE "C",
+  error_message   TEXT COLLATE "C",
+  error_type      TEXT COLLATE "C",
   error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL,
-  status          TEXT NOT NULL DEFAULT 'running',
+  status          TEXT COLLATE "C" NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
-  interruption    TEXT
+  interruption    TEXT COLLATE "C"
 );
 CREATE INDEX IF NOT EXISTS queue_attempts_archive_msg_idx ON ${attArchive} (message_id, attempt_number);
 CREATE INDEX IF NOT EXISTS queue_attempts_archive_finished_idx ON ${attArchive} (finished_at);
@@ -515,7 +515,7 @@ function buildTopicsDdl(schemaName: string): string {
 
   return `
 CREATE TABLE IF NOT EXISTS ${records} (
-  topic_name  TEXT NOT NULL,
+  topic_name  TEXT COLLATE "C" NOT NULL,
   xid         xid8 NOT NULL DEFAULT pg_current_xact_id(),
   id          BIGSERIAL NOT NULL,
   record      JSONB,
@@ -526,10 +526,10 @@ CREATE INDEX IF NOT EXISTS topic_records_topic_xid_id_idx ON ${records} (topic_n
 CREATE INDEX IF NOT EXISTS topic_records_created_idx ON ${records} (created_at);
 
 CREATE TABLE IF NOT EXISTS ${consumers} (
-  topic_name          TEXT NOT NULL,
-  name                TEXT NOT NULL,
+  topic_name          TEXT COLLATE "C" NOT NULL,
+  name                TEXT COLLATE "C" NOT NULL,
   lock_id             INT NOT NULL UNIQUE,
-  status              TEXT NOT NULL DEFAULT 'active',
+  status              TEXT COLLATE "C" NOT NULL DEFAULT 'active',
   last_xid            xid8 NOT NULL DEFAULT '0'::xid8,
   last_id             BIGINT NOT NULL DEFAULT 0,
   halted_to_xid       xid8,
@@ -547,27 +547,27 @@ CREATE TABLE IF NOT EXISTS ${consumers} (
 ) WITH (fillfactor = 50);
 
 CREATE TABLE IF NOT EXISTS ${meta} (
-  topic_name  TEXT PRIMARY KEY,
+  topic_name  TEXT COLLATE "C" PRIMARY KEY,
   purged_xid  xid8 NOT NULL DEFAULT '0'::xid8,
   purged_id   BIGINT NOT NULL DEFAULT 0
 ) WITH (fillfactor = 50);
 
 CREATE TABLE IF NOT EXISTS ${attempts} (
   id              BIGSERIAL PRIMARY KEY,
-  topic_name      TEXT NOT NULL,
-  consumer_name   TEXT NOT NULL,
+  topic_name      TEXT COLLATE "C" NOT NULL,
+  consumer_name   TEXT COLLATE "C" NOT NULL,
   from_xid        xid8 NOT NULL,
   from_id         BIGINT NOT NULL,
   to_xid          xid8 NOT NULL,
   to_id           BIGINT NOT NULL,
   attempt_number  INT NOT NULL,
-  error_type      TEXT,
-  error_message   TEXT,
+  error_type      TEXT COLLATE "C",
+  error_message   TEXT COLLATE "C",
   error_details   JSONB,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  status          TEXT NOT NULL DEFAULT 'running',
+  status          TEXT COLLATE "C" NOT NULL DEFAULT 'running',
   ended_at        TIMESTAMPTZ,
-  interruption    TEXT,
+  interruption    TEXT COLLATE "C",
   FOREIGN KEY (topic_name, consumer_name) REFERENCES ${consumers}(topic_name, name) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS topic_attempts_consumer_idx ON ${attempts} (topic_name, consumer_name, attempt_number);
@@ -575,9 +575,9 @@ CREATE INDEX IF NOT EXISTS topic_attempts_ended_idx ON ${attempts} (ended_at) WH
 
 CREATE TABLE IF NOT EXISTS ${inbox} (
   seq            BIGSERIAL PRIMARY KEY,
-  topic_name     TEXT NOT NULL,
-  consumer_name  TEXT NOT NULL,
-  kind           TEXT NOT NULL,
+  topic_name     TEXT COLLATE "C" NOT NULL,
+  consumer_name  TEXT COLLATE "C" NOT NULL,
+  kind           TEXT COLLATE "C" NOT NULL,
   FOREIGN KEY (topic_name, consumer_name) REFERENCES ${consumers}(topic_name, name) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS topic_inbox_consumer_idx ON ${inbox} (topic_name, consumer_name, seq);
@@ -621,16 +621,16 @@ END;
 
   return `
 CREATE TABLE IF NOT EXISTS ${live} (
-  id                TEXT PRIMARY KEY,
-  definition_name   TEXT NOT NULL,
-  idempotency_key   TEXT NOT NULL,
-  status            TEXT NOT NULL,
+  id                TEXT COLLATE "C" PRIMARY KEY,
+  definition_name   TEXT COLLATE "C" NOT NULL,
+  idempotency_key   TEXT COLLATE "C" NOT NULL,
+  status            TEXT COLLATE "C" NOT NULL,
   params            JSONB,
   metadata          JSONB,
-  expression        TEXT NOT NULL,
-  timezone          TEXT NOT NULL,
+  expression        TEXT COLLATE "C" NOT NULL,
+  timezone          TEXT COLLATE "C" NOT NULL,
   tick_index        INT NOT NULL DEFAULT 0,
-  lease_owner       TEXT,
+  lease_owner       TEXT COLLATE "C",
   last_tick_at      TIMESTAMPTZ,
   next_tick_at      TIMESTAMPTZ,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -640,14 +640,14 @@ CREATE INDEX IF NOT EXISTS schedules_live_created_idx ON ${live} (definition_nam
 
 CREATE TABLE IF NOT EXISTS ${archive} (
   finished_at      TIMESTAMPTZ NOT NULL,
-  id               TEXT NOT NULL,
-  definition_name  TEXT NOT NULL,
-  idempotency_key  TEXT NOT NULL,
-  status           TEXT NOT NULL,
+  id               TEXT COLLATE "C" NOT NULL,
+  definition_name  TEXT COLLATE "C" NOT NULL,
+  idempotency_key  TEXT COLLATE "C" NOT NULL,
+  status           TEXT COLLATE "C" NOT NULL,
   params           JSONB,
   metadata         JSONB,
-  expression       TEXT NOT NULL,
-  timezone         TEXT NOT NULL,
+  expression       TEXT COLLATE "C" NOT NULL,
+  timezone         TEXT COLLATE "C" NOT NULL,
   tick_index       INT NOT NULL DEFAULT 0,
   last_tick_at     TIMESTAMPTZ,
   next_tick_at     TIMESTAMPTZ,

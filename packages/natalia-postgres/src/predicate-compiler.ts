@@ -391,6 +391,9 @@ function compileScalarComparison(
       return FALSE;
     }
     const p = normalizeScalarParam(value, scalarType);
+    if (scalarType === "text") {
+      return sql`(${col} is not null and ${col} collate "C" ${RANGE_OPERATORS[kind]} ${p}::text collate "C")`;
+    }
     return sql`(${col} is not null and ${col} ${RANGE_OPERATORS[kind]} ${p}::${type})`;
   }
 
@@ -468,7 +471,7 @@ function compileJsonbComparison(
       return sql`(${j} is not null and jsonb_typeof(${j}) = 'number' and (${j} #>> '{}')::numeric ${op} ${p}::numeric)`;
     }
     if (typeof value === "string") {
-      return sql`(${j} is not null and jsonb_typeof(${j}) = 'string' and (${j} #>> '{}') ${op} ${value}::text)`;
+      return sql`(${j} is not null and jsonb_typeof(${j}) = 'string' and (${j} #>> '{}') collate "C" ${op} ${value}::text collate "C")`;
     }
     throw new Error(`Unsupported range value type "${typeof value}"`);
   }
@@ -573,6 +576,9 @@ export function compileSort(
     const dir = entry.direction === "desc" ? sql.raw("desc") : sql.raw("asc");
     const target = resolvePathTarget(entry.path, columns, null);
     if (target.kind === "scalar") {
+      if (target.scalarType === "text") {
+        return [sql`${target.expr} collate "C" ${dir} nulls last`];
+      }
       return [sql`${target.expr} ${dir} nulls last`];
     }
     // JSONB leaf: numbers sort numerically, other values by their text; JSON
@@ -581,7 +587,7 @@ export function compileSort(
     const present = sql<SqlBool>`(${j} is not null and jsonb_typeof(${j}) <> 'null')`;
     return [
       sql`case when ${present} and jsonb_typeof(${j}) = 'number' then (${j} #>> '{}')::numeric else null end ${dir} nulls last`,
-      sql`case when ${present} and jsonb_typeof(${j}) <> 'number' then (${j} #>> '{}') else null end ${dir} nulls last`,
+      sql`(case when ${present} and jsonb_typeof(${j}) <> 'number' then (${j} #>> '{}') else null end) collate "C" ${dir} nulls last`,
     ];
   });
 }

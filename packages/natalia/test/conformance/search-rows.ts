@@ -17,6 +17,8 @@ import {
 } from "../../src/search";
 import { scenarios, type ConformanceTarget } from "./harness";
 import {
+  NEVER_DUE,
+  createSearchEngine,
   keySetWhere,
   keysWhere,
   withCatalog,
@@ -63,6 +65,46 @@ export function searchRowScenarios(target: ConformanceTarget): void {
         );
         assert.deepEqual(await keySetWhere(engine, (w) => isNull(w.idempotencyKey)), []);
       });
+    });
+
+    scenario("scalar text range comparisons and sorts order by code unit, not by locale", async (driver) => {
+      const engine = createSearchEngine(driver);
+      await engine.start();
+      try {
+        // Code-unit order: "10" < "Banana" < "apple" < "b" < "cherry"
+        for (const key of ["apple", "Banana", "cherry", "10"]) {
+          await engine.workflows.catalog.start(
+            { key, name: key, amount: 0 },
+            { metadata: { region: "eu" }, delay: NEVER_DUE },
+          );
+        }
+        assert.deepEqual(
+          await keysWhere(engine, whereTrue, { sort: [{ path: "idempotencyKey", direction: "asc" }] }),
+          ["10", "Banana", "apple", "cherry"],
+        );
+        assert.deepEqual(
+          await keysWhere(engine, whereTrue, { sort: [{ path: "idempotencyKey", direction: "desc" }] }),
+          ["cherry", "apple", "Banana", "10"],
+        );
+        assert.deepEqual(
+          await keySetWhere(engine, (w) => gte(w.idempotencyKey, "conf-search-catalog:b")),
+          ["cherry"],
+        );
+        assert.deepEqual(
+          await keySetWhere(engine, (w) => lt(w.idempotencyKey, "conf-search-catalog:a")),
+          ["10", "Banana"],
+        );
+        assert.deepEqual(
+          await keySetWhere(engine, (w) => gt(w.idempotencyKey, "conf-search-catalog:Banana")),
+          ["apple", "cherry"],
+        );
+        assert.deepEqual(
+          await keySetWhere(engine, (w) => lte(w.idempotencyKey, "conf-search-catalog:10")),
+          ["10"],
+        );
+      } finally {
+        await engine.shutdown();
+      }
     });
 
     scenario("predicates on definitionName and the boolean columns match root workflows", async (driver) => {
