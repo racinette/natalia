@@ -12,6 +12,7 @@ import {
   defineWorkflow,
 } from "natalia";
 import { NATALIA_TABLES, createPostgresDriver } from "../../src";
+import { topicLockNamespace } from "../../src/topic-inbox";
 import { workerLockNamespace } from "../../src/workers";
 
 const CONNECTION_STRING =
@@ -455,9 +456,10 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
              JOIN "${schemaName}"."${NATALIA_TABLES.topic_consumers}" c
                ON l.objid = c.lock_id::oid
              WHERE l.locktype = 'advisory' AND l.granted
-               AND l.classid = 2::oid AND l.objsubid = 2
+               AND l.classid = $1::int4::oid AND l.objsubid = 2
                AND c.topic_name = 'chaos_stream'
              ORDER BY l.pid`,
+            [topicLockNamespace(schemaName)],
           );
           const victim = leaders.rows[0];
           if (victim) {
@@ -597,9 +599,10 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
          JOIN "${schemaName}"."${NATALIA_TABLES.topic_consumers}" c
            ON l.objid = c.lock_id::oid
          WHERE l.locktype = 'advisory' AND l.granted
-           AND l.classid = 2::oid AND l.objsubid = 2
+           AND l.classid = $1::int4::oid AND l.objsubid = 2
            AND c.topic_name = 'chaos_skip_topic'
            AND c.name = 'skip-cg'`,
+        [topicLockNamespace(schemaName)],
       );
       assert.equal(leader.rows.length, 1);
 
@@ -730,9 +733,10 @@ describe("Multi-engine PostgreSQL chaos & fault-injection recovery", () => {
          JOIN "${schemaName}"."${NATALIA_TABLES.topic_consumers}" c
            ON l.objid = c.lock_id::oid
          WHERE l.locktype = 'advisory' AND l.granted
-           AND l.classid = 2::oid AND l.objsubid = 2
+           AND l.classid = $1::int4::oid AND l.objsubid = 2
            AND c.topic_name = 'chaos_fence_topic'
            AND c.name = 'fence-cg'`,
+        [topicLockNamespace(schemaName)],
       );
       assert.equal(leader.rows.length, 1);
       await adminPool.query("SELECT pg_terminate_backend($1)", [leader.rows[0]!.pid]);

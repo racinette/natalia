@@ -1,4 +1,4 @@
-import type { ColumnType, Kysely } from "kysely";
+import type { ColumnType, GeneratedAlways, Kysely } from "kysely";
 import type { BackendContext } from "./context";
 import { NATALIA_TABLES } from "./ddl";
 import { queryBuilder } from "./kysely";
@@ -270,7 +270,7 @@ export interface TopicRecordTable {
 export interface TopicConsumerTable {
   topic_name: string;
   name: string;
-  lock_id: number;
+  lock_id: GeneratedAlways<number>;
   status: Defaulted<string>;
   last_xid: Xid8;
   last_id: BigIntColumn;

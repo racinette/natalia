@@ -226,11 +226,15 @@ export interface OpaqueTopicCursor {
 
 export interface TopicConsumerState<TCursor = OpaqueTopicCursor> {
   readonly name: string;
-  readonly lockId: number;
   readonly status: TopicConsumerStatus;
   readonly cursor: TCursor;
   readonly updatedAt: Date;
 }
+
+export type TopicConsumerLockResult =
+  | { readonly status: "acquired"; readonly release: () => Promise<void> }
+  | { readonly status: "held" }
+  | { readonly status: "deleted" };
 
 export interface TopicFetchedRecord<TCursor = OpaqueTopicCursor> {
   readonly id: number;

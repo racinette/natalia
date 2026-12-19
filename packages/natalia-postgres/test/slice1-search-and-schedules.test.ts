@@ -570,8 +570,8 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.topic_consumers}"
-       (topic_name, name, lock_id, status, last_id)
-       VALUES ('orderAudit', 'warehouse-proj', 4242, 'halted', 19)`,
+       (topic_name, name, status, last_id)
+       VALUES ('orderAudit', 'warehouse-proj', 'halted', 19)`,
     );
     await db.query(
       `INSERT INTO "${schemaName}"."${NATALIA_TABLES.topic_attempts}"

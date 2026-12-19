@@ -2,6 +2,7 @@ import {
   STORAGE_BACKEND_SYMBOL,
   getStorageBackend,
   type StorageBackend,
+  type TopicConsumerLockResult,
   type WorkerRegistration,
 } from "../../src/internal/storage-backend";
 import type { ConformanceDriver } from "./harness";
@@ -119,16 +120,17 @@ export function crashable(driver: ConformanceDriver): {
       if (name === "tryAcquireTopicConsumerLock") {
         return async (...args: unknown[]) => {
           if (crashed) throw new StorageSevered();
-          const release = (await method.apply(target, args)) as
-            | (() => Promise<void>)
-            | null;
-          if (!release) return null;
-          heldLocks.add(release);
-          return async () => {
-            heldLocks.delete(release);
-            if (crashed) throw new StorageSevered();
-            await release();
-          };
+          const result = (await method.apply(target, args)) as TopicConsumerLockResult;
+          if (result.status !== "acquired") return result;
+          heldLocks.add(result.release);
+          return {
+            status: "acquired",
+            release: async () => {
+              heldLocks.delete(result.release);
+              if (crashed) throw new StorageSevered();
+              await result.release();
+            },
+          } satisfies TopicConsumerLockResult;
         };
       }
 

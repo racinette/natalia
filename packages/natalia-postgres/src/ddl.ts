@@ -482,7 +482,7 @@ CREATE INDEX IF NOT EXISTS topic_records_created_idx ON ${records} (created_at);
 CREATE TABLE IF NOT EXISTS ${consumers} (
   topic_name          TEXT COLLATE "C" NOT NULL,
   name                TEXT COLLATE "C" NOT NULL,
-  lock_id             INT NOT NULL UNIQUE,
+  lock_id             INT GENERATED ALWAYS AS IDENTITY NOT NULL UNIQUE,
   status              TEXT COLLATE "C" NOT NULL DEFAULT 'active',
   last_xid            xid8 NOT NULL DEFAULT '0'::xid8,
   last_id             BIGINT NOT NULL DEFAULT 0,

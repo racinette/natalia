@@ -7,7 +7,6 @@
  * the runtime clock.
  */
 export * from "./internal/storage-backend";
-export { deriveStableInt32 } from "./internal/stable-hash";
 export { splitFieldPath } from "./internal/field-path";
 export { buildStorageSchemaCatalog } from "./internal/schema-catalog";
 export {

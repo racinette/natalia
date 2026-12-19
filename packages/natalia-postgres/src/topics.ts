@@ -7,7 +7,6 @@ import type {
 import {
   MS_PER_SECOND,
   RETRY_LIMIT_ERROR,
-  deriveStableInt32,
   type AttemptEnding,
   type ClockTimerHandle,
   type StorageBackend,
@@ -31,12 +30,12 @@ import {
   queueConsumerSignal,
   resumeAt,
   takeConsumerSignals,
+  topicLockNamespace,
   xid8,
   type ConsumerSignal,
 } from "./topic-inbox";
 import { topicQueryMethods } from "./topic-queries";
 
-const TOPIC_CONSUMER_LOCK_NAMESPACE = 2;
 /** Backoff for waking topic subscribers when records are held behind an older open tx. */
 const HELD_BACK_FIRST_RETRY_MS = 25;
 const HELD_BACK_MAX_RETRY_MS = 1_000;
@@ -123,7 +122,6 @@ function consumerStateColumns(
 ) {
   return [
     "name",
-    "lock_id",
     "status",
     eb.cast<string>("last_xid", "text").as("last_xid"),
     "last_id",
@@ -133,7 +131,6 @@ function consumerStateColumns(
 
 function toConsumerState(row: {
   name: string;
-  lock_id: number;
   status: string;
   last_xid: string;
   last_id: string | number | bigint;
@@ -141,7 +138,6 @@ function toConsumerState(row: {
 }): TopicConsumerState<PgTopicCursor> {
   return {
     name: row.name,
-    lockId: Number(row.lock_id),
     status: row.status as TopicConsumerStatus,
     cursor: { xid: row.last_xid, id: Number(row.last_id) },
     updatedAt: toDate(row.updated_at),
@@ -177,8 +173,8 @@ type TopicMethods<TRaw> = Pick<
  * Prevents a reconnected driver session that lost leadership from applying an
  * in-flight retried write after a standby may have taken over.
  */
-function holdsConsumerLock(lockColumn: string) {
-  return sql<boolean>`exists (select 1 from pg_locks l where l.locktype = 'advisory' and l.granted and l.classid = 2::oid and l.objid = ${sql.ref(lockColumn)}::oid and l.objsubid = 2 and l.pid = pg_backend_pid())`;
+function holdsConsumerLock(namespace: number, lockColumn: string) {
+  return sql<boolean>`exists (select 1 from pg_locks l where l.locktype = 'advisory' and l.granted and l.classid = ${namespace}::int4::oid and l.objid = ${sql.ref(lockColumn)}::oid and l.objsubid = 2 and l.pid = pg_backend_pid())`;
 }
 
 /** Record delivery to topic consumers, and the operator's view of them. */
@@ -186,6 +182,7 @@ export function topicMethods<TRaw>(
   ctx: BackendContext<TRaw>,
   events: PostgresEventHub,
 ): TopicMethods<TRaw> {
+  const lockNamespace = topicLockNamespace(ctx.schemaName);
   const heldBackStates = new Map<
     string,
     { delayMs: number; timer: ClockTimerHandle | null }
@@ -245,9 +242,6 @@ export function topicMethods<TRaw>(
 
     /** Register a consumer if it is new, and return its current state. */
     async ensureTopicConsumer(topicName, consumerName) {
-      const lockId = deriveStableInt32(
-        `${ctx.schemaName}:${topicName}:${consumerName}`,
-      );
       const res = await run(
         ctx.transport,
         nataliaDb(ctx)
@@ -255,7 +249,6 @@ export function topicMethods<TRaw>(
           .values({
             topic_name: topicName,
             name: consumerName,
-            lock_id: lockId,
             updated_at: now,
           })
           // A no-op update, so that RETURNING yields the existing row too.
@@ -269,24 +262,38 @@ export function topicMethods<TRaw>(
       return toConsumerState(res.rows[0]!);
     },
 
-    /** Session advisory lock (namespace 2) that keeps a consumer single-instance. */
-    async tryAcquireTopicConsumerLock(topicName, lockId, onLost) {
+    /** Per-schema session advisory lock that keeps a consumer single-instance. */
+    async tryAcquireTopicConsumerLock(topicName, consumerName, onLost) {
+      const row = await run(
+        ctx.transport,
+        nataliaDb(ctx)
+          .selectFrom("topic_consumers")
+          .select("lock_id")
+          .where("topic_name", "=", topicName)
+          .where("name", "=", consumerName)
+          .limit(1),
+      );
+      const lockId = row.rows[0]?.lock_id;
+      if (lockId === undefined) return { status: "deleted" };
       const release = await ctx.transport.acquireAdvisoryLock(
-        TOPIC_CONSUMER_LOCK_NAMESPACE,
-        lockId,
+        lockNamespace,
+        Number(lockId),
         onLost,
       );
-      if (!release) return null;
-      return async () => {
-        await release();
-        // A standby instance of the consumer can take over now. A holder
-        // that dies releases the lock with its connection, unannounced:
-        // standbys find that on their fallback wake.
-        await notify(
-          ctx.transport,
-          ctx.channels.topic(topicName),
-          "released",
-        ).catch(() => undefined);
+      if (!release) return { status: "held" };
+      return {
+        status: "acquired",
+        release: async () => {
+          await release();
+          // A standby instance of the consumer can take over now. A holder
+          // that dies releases the lock with its connection, unannounced:
+          // standbys find that on their fallback wake.
+          await notify(
+            ctx.transport,
+            ctx.channels.topic(topicName),
+            "released",
+          ).catch(() => undefined);
+        },
       };
     },
 
@@ -335,7 +342,7 @@ export function topicMethods<TRaw>(
             ])
             .where("c.topic_name", "=", topicName)
             .where("c.name", "=", consumerName)
-            .where(holdsConsumerLock("c.lock_id"))
+            .where(holdsConsumerLock(lockNamespace, "c.lock_id"))
             .forUpdate("c"),
         );
         const row = checked.rows[0];
@@ -547,7 +554,7 @@ export function topicMethods<TRaw>(
             .where("topic_name", "=", topicName)
             .where("name", "=", consumerName)
             .where("status", "=", "active")
-            .where(holdsConsumerLock("lock_id"))
+            .where(holdsConsumerLock(lockNamespace, "lock_id"))
             .where((eb) =>
               eb(position(xid, id), ">=", eb.refTuple("last_xid", "last_id")),
             )
@@ -566,7 +573,7 @@ export function topicMethods<TRaw>(
               .where("topic_name", "=", topicName)
               .where("name", "=", consumerName)
               .where("status", "=", "active")
-              .where(holdsConsumerLock("lock_id"))
+              .where(holdsConsumerLock(lockNamespace, "lock_id"))
               .where((eb) =>
                 eb(position(xid, id), ">=", eb.refTuple("last_xid", "last_id")),
               )
@@ -629,7 +636,7 @@ export function topicMethods<TRaw>(
                 ])
                 .where("topic_name", "=", input.topicName)
                 .where("name", "=", input.consumerName)
-                .where(holdsConsumerLock("lock_id"))
+                .where(holdsConsumerLock(lockNamespace, "lock_id"))
                 .forUpdate(),
             )
             .with("decision", (qb) =>
@@ -778,7 +785,7 @@ export function topicMethods<TRaw>(
             ])
             .where("topic_name", "=", input.topicName)
             .where("name", "=", input.consumerName)
-            .where(holdsConsumerLock("lock_id"))
+            .where(holdsConsumerLock(lockNamespace, "lock_id"))
             .forUpdate(),
         );
         const consumer = found.rows[0];
@@ -840,7 +847,7 @@ export function topicMethods<TRaw>(
         const db = nataliaDb(ctx);
         const consumer = await lockConsumer(exec, db, topicName, consumerName);
         if (!consumer) return { status: "not_found" };
-        if (await consumerHeld(exec, consumer.lock_id)) {
+        if (await consumerHeld(exec, lockNamespace, consumer.lock_id)) {
           await queueConsumerSignal(ctx, exec, topicName, consumerName, "skip");
           return { status: "signalled" };
         }
@@ -863,7 +870,7 @@ export function topicMethods<TRaw>(
         const db = nataliaDb(ctx);
         const consumer = await lockConsumer(exec, db, topicName, consumerName);
         if (!consumer) return { status: "not_found" };
-        if (await consumerHeld(exec, consumer.lock_id)) {
+        if (await consumerHeld(exec, lockNamespace, consumer.lock_id)) {
           await queueConsumerSignal(
             ctx,
             exec,
@@ -893,7 +900,7 @@ export function topicMethods<TRaw>(
                 .select(consumerStateColumns)
                 .where("topic_name", "=", topicName)
                 .where("name", "=", consumerName)
-                .where(holdsConsumerLock("lock_id"))
+                .where(holdsConsumerLock(lockNamespace, "lock_id"))
                 .forUpdate(),
             )
             .with("taken", (qb) =>
@@ -962,7 +969,7 @@ export function topicMethods<TRaw>(
             .limit(1),
         );
         if (waiting.rows.length === 0) return true;
-        if (consumer && (await consumerHeld(tx, consumer.lock_id))) {
+        if (consumer && (await consumerHeld(tx, lockNamespace, consumer.lock_id))) {
           return false;
         }
         await applyConsumerSignals(

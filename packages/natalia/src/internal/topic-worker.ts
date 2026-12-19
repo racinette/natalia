@@ -132,7 +132,7 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
   const runLoop = async (): Promise<void> => {
     let unlisten: (() => Promise<void>) | null = null;
     let deleted = false;
-    let lockId: number | null = null;
+    let ensured = false;
     let releaseLock: (() => Promise<void>) | null = null;
     let leaseAbort: AbortController | null = null;
 
@@ -503,30 +503,32 @@ export function startTopicConsumerWorker<TRaw, TCursor>(params: {
           );
           await clock.ready();
           // 1. Ensure durable consumer row & singleton advisory lock.
-          if (lockId === null) {
-            const ensured = await backend.ensureTopicConsumer(
+          if (!ensured) {
+            const state = await backend.ensureTopicConsumer(
               topicMeta.name,
               consumerName,
             );
-            lockId = ensured.lockId;
-            resetCursors(ensured.cursor);
+            ensured = true;
+            resetCursors(state.cursor);
           }
 
           if (!releaseLock) {
             const lease = new AbortController();
-            const acquired = await backend.tryAcquireTopicConsumerLock(
+            const lock = await backend.tryAcquireTopicConsumerLock(
               topicMeta.name,
-              lockId,
+              consumerName,
               () => {
                 lease.abort();
                 wake.notify();
               },
             );
-            if (acquired) {
+            if (lock.status === "deleted") {
+              deleted = true;
+            } else if (lock.status === "acquired") {
               if (wake.closed || deleted || lease.signal.aborted) {
-                await acquired().catch(() => undefined);
+                await lock.release().catch(() => undefined);
               } else {
-                releaseLock = acquired;
+                releaseLock = lock.release;
                 leaseAbort = lease;
                 // Reload fresh state after taking leadership (failover case),
                 // first applying what outsiders left for the last holder.

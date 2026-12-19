@@ -19,7 +19,7 @@ const REGISTER_ATTEMPTS = 10;
  * The advisory lock namespace of the worker registrations in `schemaName`.
  * Lock keys come from a sequence of the schema, while advisory locks are
  * shared by the whole database: the namespace keeps two schemas' keys apart.
- * It lies in [2^30, 2^31), clear of the topic consumers' namespace 2.
+ * It lies in [2^30, 2^31), clear of the topic consumers' namespace [2^29, 2^30).
  */
 export function workerLockNamespace(schemaName: string): number {
   const digest = createHash("sha256").update(`natalia:workers:${schemaName}`).digest();

@@ -50,6 +50,7 @@ import type {
   TopicAttemptEndInput,
   TopicAttemptStart,
   TopicAttemptStartInput,
+  TopicConsumerLockResult,
   TopicConsumerState,
   TopicEvent,
 } from "./storage-worker-types";
@@ -472,9 +473,9 @@ export interface StorageWorkerBackend<TRaw, TCursor = OpaqueTopicCursor> {
 
   tryAcquireTopicConsumerLock(
     topicName: string,
-    lockId: number,
+    consumerName: string,
     onLost?: () => void,
-  ): Promise<(() => Promise<void>) | null>;
+  ): Promise<TopicConsumerLockResult>;
 
   fetchTopicConsumerState(
     topicName: string,

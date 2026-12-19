@@ -49,12 +49,12 @@ describe("Topic record order across transaction id lengths", () => {
     const { db, driver, backend, meta } =
       await topicAcrossDigitBoundary("order_expiry");
     try {
-      const state = await backend.ensureTopicConsumer("events", "reader");
-      const release = await backend.tryAcquireTopicConsumerLock(
+      await backend.ensureTopicConsumer("events", "reader");
+      const lock = await backend.tryAcquireTopicConsumerLock(
         "events",
-        state.lockId,
+        "reader",
       );
-      assert.ok(release, "acquired topic consumer lock");
+      assert.equal(lock.status, "acquired", "acquired topic consumer lock");
       try {
         await backend.commitTopicConsumerCursor(
           "events",
@@ -78,7 +78,7 @@ describe("Topic record order across transaction id lengths", () => {
         assert.equal(result?.expired, true);
         assert.deepEqual(result?.cursor, { xid: "998", id: 2 });
       } finally {
-        await release();
+        await lock.release();
       }
     } finally {
       await driver.close();

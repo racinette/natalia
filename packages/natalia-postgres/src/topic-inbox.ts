@@ -1,9 +1,27 @@
+import { createHash } from "node:crypto";
 import { sql, type RawBuilder } from "kysely";
 import type { WorkflowErrorEnvelope } from "natalia";
 import type { BackendContext } from "./context";
 import { faultJsonb, notify, now, run } from "./kysely";
 import { nataliaDb, type NataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
+
+const TOPIC_LOCK_NAMESPACE_MASK = 0x1fffffff;
+const TOPIC_LOCK_NAMESPACE_BASE = 0x20000000;
+
+/**
+ * Per-schema 2-arg advisory lock namespace (`classid`) for topic consumers.
+ * Lies in `[2^29, 2^30)`, disjoint from worker registrations `[2^30, 2^31)`.
+ */
+export function topicLockNamespace(schemaName: string): number {
+  const digest = createHash("sha256")
+    .update(`natalia:topics:${schemaName}`)
+    .digest();
+  return (
+    (digest.readUInt32BE(0) & TOPIC_LOCK_NAMESPACE_MASK) |
+    TOPIC_LOCK_NAMESPACE_BASE
+  );
+}
 
 export function xid8(value: string): RawBuilder<string> {
   return sql<string>`${value}::xid8`;
@@ -124,6 +142,7 @@ export async function lockConsumer(
  */
 export async function consumerHeld(
   exec: SqlExecutor,
+  namespace: number,
   lockId: number,
 ): Promise<boolean> {
   const res = await exec.query<{ held: boolean }>(
@@ -131,11 +150,11 @@ export async function consumerHeld(
        WHEN EXISTS (
          SELECT 1 FROM pg_locks
          WHERE locktype = 'advisory' AND granted
-           AND classid = 2 AND objid = $1::int4::oid AND objsubid = 2
+           AND classid = $1::int4::oid AND objid = $2::int4::oid AND objsubid = 2
        ) THEN TRUE
-       ELSE NOT pg_try_advisory_xact_lock(2, $1::int4)
+       ELSE NOT pg_try_advisory_xact_lock($1::int4, $2::int4)
      END AS held`,
-    [lockId],
+    [namespace, lockId],
   );
   return res.rows[0]?.held === true;
 }

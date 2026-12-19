@@ -8,7 +8,6 @@ import {
   type TopicFetchedRecord,
   type WorkflowOutboundCommand,
 } from "../../internal/storage-backend";
-import { deriveStableInt32 } from "../../internal/stable-hash";
 import type {
   AttemptInterruption,
   AttemptStatus,
@@ -51,7 +50,6 @@ interface TopicRecordRow {
 
 interface TopicConsumerRecord {
   name: string;
-  lockId: number;
   status: TopicConsumerStatus;
   lastId: number;
   haltedToId: number | null;
@@ -134,7 +132,6 @@ function mapConsumerState(
 ): TopicConsumerState<MemoryTopicCursor> {
   return {
     name: row.name,
-    lockId: row.lockId,
     status: row.status,
     cursor: row.lastId,
     updatedAt: new Date(row.updatedAt),
@@ -289,7 +286,9 @@ export function createTopicOps(store: MemoryStore): TopicOps {
 
   // Consumer singleton locks are session state (advisory locks in PostgreSQL),
   // deliberately kept outside the transactional table state.
-  const heldLocks = new Set<number>();
+  const heldLocks = new Set<string>();
+  const lockKey = (topicName: string, consumerName: string): string =>
+    `${topicName.length}:${topicName}:${consumerName}`;
 
   return {
     compareTopicCursors(a, b) {
@@ -362,7 +361,6 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       if (!consumer) {
         consumer = {
           name: consumerName,
-          lockId: deriveStableInt32(`memory:${topicName}:${consumerName}`),
           status: "active",
           lastId: 0,
           haltedToId: null,
@@ -375,17 +373,24 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       return mapConsumerState(consumer);
     },
 
-    async tryAcquireTopicConsumerLock(topicName, lockId) {
+    async tryAcquireTopicConsumerLock(topicName, consumerName) {
       await store.enter();
-      if (heldLocks.has(lockId)) return null;
-      heldLocks.add(lockId);
+      if (!topicTables(store, topicName).consumers.has(consumerName)) {
+        return { status: "deleted" };
+      }
+      const key = lockKey(topicName, consumerName);
+      if (heldLocks.has(key)) return { status: "held" };
+      heldLocks.add(key);
       let released = false;
-      return async () => {
-        if (released) return;
-        released = true;
-        heldLocks.delete(lockId);
-        // A standby instance of the consumer can take over now.
-        store.notify(MEMORY_CHANNELS.topic(topicName), TOPIC_WAKE_EVENT);
+      return {
+        status: "acquired",
+        release: async () => {
+          if (released) return;
+          released = true;
+          heldLocks.delete(key);
+          // A standby instance of the consumer can take over now.
+          store.notify(MEMORY_CHANNELS.topic(topicName), TOPIC_WAKE_EVENT);
+        },
       };
     },
 
@@ -628,7 +633,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       const t = topicTables(store, topicName);
       const consumer = t.consumers.get(consumerName);
       if (!consumer) return { status: "not_found" };
-      if (heldLocks.has(consumer.lockId)) {
+      if (heldLocks.has(lockKey(topicName, consumerName))) {
         queueConsumerSignal(store, t, topicName, consumerName, "skip");
         return { status: "signalled" };
       }
@@ -643,7 +648,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       const t = topicTables(store, topicName);
       const consumer = t.consumers.get(consumerName);
       if (!consumer) return { status: "not_found" };
-      if (heldLocks.has(consumer.lockId)) {
+      if (heldLocks.has(lockKey(topicName, consumerName))) {
         queueConsumerSignal(store, t, topicName, consumerName, "delete");
         return { status: "signalled" };
       }
@@ -664,7 +669,7 @@ export function createTopicOps(store: MemoryStore): TopicOps {
       const t = topicTables(store, topicName);
       if (!t.inbox.has(consumerName)) return true;
       const consumer = t.consumers.get(consumerName);
-      if (consumer && heldLocks.has(consumer.lockId)) return false;
+      if (consumer && heldLocks.has(lockKey(topicName, consumerName))) return false;
       applyConsumerSignals(store, t, topicName, consumerName, []);
       return true;
     },
