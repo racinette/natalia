@@ -469,10 +469,18 @@ describe("Slice 1 — Search SQL compiler, schedules, and nested operator namesp
     const deletedSchedules = await client.schedules[
       "nightly-audit-schedule"
     ].find((s) => eq(s.status, "deleted"), {
-      fields: { status: true, deletedAt: true },
+      fields: { status: true, nextTickAt: true, deletedAt: true },
     });
     assert.equal(deletedSchedules.length, 1);
+    assert.equal(deletedSchedules[0]!.row.status, "deleted");
+    assert.equal(deletedSchedules[0]!.row.nextTickAt, null);
     assert.ok(deletedSchedules[0]!.row.deletedAt instanceof Date);
+
+    const fetchedDeleted = await s1.handle.fetchRow();
+    assert.ok(fetchedDeleted);
+    assert.equal(fetchedDeleted.status, "deleted");
+    assert.equal(fetchedDeleted.nextTickAt, null);
+    assert.ok(fetchedDeleted.deletedAt instanceof Date);
 
     // 2. Seed and query nested operator namespaces (halts, children, external lineage, compensations, requests, deadLetters, topic consumers, attempts)
     const { handle: parentOrder } = await client.workflows.order.start(

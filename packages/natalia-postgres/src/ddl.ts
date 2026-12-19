@@ -639,14 +639,11 @@ CREATE TABLE IF NOT EXISTS ${archive} (
   id               TEXT COLLATE "C" NOT NULL,
   definition_name  TEXT COLLATE "C" NOT NULL,
   idempotency_key  TEXT COLLATE "C" NOT NULL,
-  status           TEXT COLLATE "C" NOT NULL,
   params           JSONB,
   metadata         JSONB,
   expression       TEXT COLLATE "C" NOT NULL,
   timezone         TEXT COLLATE "C" NOT NULL,
-  tick_index       INT NOT NULL DEFAULT 0,
   last_tick_at     TIMESTAMPTZ,
-  next_tick_at     TIMESTAMPTZ,
   created_at       TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS schedules_archive_def_idem_idx ON ${archive} (definition_name, idempotency_key, finished_at DESC);

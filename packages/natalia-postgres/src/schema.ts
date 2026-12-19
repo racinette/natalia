@@ -326,17 +326,17 @@ interface ScheduleCommonColumns {
   id: string;
   definition_name: string;
   idempotency_key: string;
-  status: string;
   params: Jsonb;
   metadata: Jsonb;
   expression: string;
   timezone: string;
-  tick_index: Defaulted<number>;
   last_tick_at: NullableTimestamp;
-  next_tick_at: NullableTimestamp;
 }
 
 export interface ScheduleLiveTable extends ScheduleCommonColumns {
+  status: string;
+  tick_index: Defaulted<number>;
+  next_tick_at: NullableTimestamp;
   lease_owner: Nullable<string>;
   created_at: TimestampDefaultNow;
 }

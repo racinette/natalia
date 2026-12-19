@@ -146,7 +146,7 @@ function scheduleRows<TRaw>(
       "id",
       "definition_name as schedule_name",
       "idempotency_key",
-      "status",
+      sql<string>`'deleted'::text collate "C"`.as("status"),
       "params",
       eb("params", "is", null).as("params_is_null"),
       "metadata",
@@ -154,7 +154,7 @@ function scheduleRows<TRaw>(
       "expression",
       "timezone",
       "last_tick_at",
-      "next_tick_at",
+      sql<Date | null>`null::timestamptz`.as("next_tick_at"),
       "created_at",
       eb.ref("finished_at").$castTo<Date | null>().as("deleted_at"),
     ])
@@ -480,14 +480,11 @@ export async function deleteSchedule<TRaw>(
         "id",
         "definition_name",
         "idempotency_key",
-        "status",
         "params",
         "metadata",
         "expression",
         "timezone",
-        "tick_index",
         "last_tick_at",
-        "next_tick_at",
         "created_at",
       ])
       .expression((eb) =>
@@ -498,14 +495,11 @@ export async function deleteSchedule<TRaw>(
             "id",
             "definition_name",
             "idempotency_key",
-            sql<string>`'deleted'`.as("status"),
             "params",
             "metadata",
             "expression",
             "timezone",
-            "tick_index",
             "last_tick_at",
-            eb.lit(null).as("next_tick_at"),
             "created_at",
           ]),
       )
@@ -651,9 +645,7 @@ export function scheduleMethods<TRaw>(
           "s.next_tick_at",
         ]);
 
-      const claimed = await ctx.transport.transaction((_raw, tx) =>
-        run(tx, claim),
-      );
+      const claimed = await run(ctx.transport, claim);
       return claimed.rows.map((r) => ({
         id: r.id,
         scheduleName,
