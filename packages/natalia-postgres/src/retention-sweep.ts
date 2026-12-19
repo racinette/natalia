@@ -4,11 +4,6 @@ import {
   qualifiedTable,
   quotePgIdentifier,
 } from "./ddl";
-import {
-  scheduleKeyTables,
-  sweepFreedKeys,
-  workflowKeyTables,
-} from "./idempotency-keys";
 import type { SqlExecutor } from "./sql-transport";
 
 const DEFAULT_RETENTION_BATCH_SIZE = 1_000;
@@ -154,9 +149,9 @@ export function hasConfiguredPostgresRetention(
 
 /**
  * Batched retention sweep across static Natalia tables: archive tables on
- * standard PostgreSQL (TimescaleDB drops their chunks instead), freed
- * idempotency keys, topic records everywhere (advancing per-topic purge
- * watermarks), settled topic attempts, and dead letters when configured.
+ * standard PostgreSQL (TimescaleDB drops their chunks instead), topic records
+ * everywhere (advancing per-topic purge watermarks), settled topic attempts,
+ * and dead letters when configured.
  */
 export async function sweepPostgresExpiredRows(
   exec: SqlExecutor,
@@ -215,19 +210,6 @@ export async function sweepPostgresExpiredRows(
       retention.schedules,
     );
   }
-
-  // An idempotency key is held while its record is live or archived, and
-  // becomes free once retention removes the archived record.
-  totalDeleted += await sweepFreedKeys(
-    exec,
-    workflowKeyTables(schemaName),
-    batchSize,
-  );
-  totalDeleted += await sweepFreedKeys(
-    exec,
-    scheduleKeyTables(schemaName),
-    batchSize,
-  );
 
   // Topic records are always swept here, even on TimescaleDB: the sweep
   // advances each topic's purge watermark that offset-expiry detection relies on.

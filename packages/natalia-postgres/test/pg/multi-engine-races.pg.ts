@@ -158,15 +158,6 @@ describe("Multi-engine PostgreSQL concurrency races", () => {
         await queryCount(
           adminPool,
           schemaName,
-          NATALIA_TABLES.workflow_keys,
-          "WHERE definition_name = 'race_idem_fin'",
-        ),
-        waves,
-      );
-      assert.equal(
-        await queryCount(
-          adminPool,
-          schemaName,
           NATALIA_TABLES.workflow_events_live,
         ),
         0,

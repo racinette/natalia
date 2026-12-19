@@ -154,16 +154,6 @@ export interface WorkflowInboxTable {
   payload: Jsonb;
 }
 
-/**
- * The record each `(definition_name, idempotency_key)` started, held while the
- * record is live or archived so concurrent starts agree on one record.
- */
-export interface IdempotencyKeyTable {
-  definition_name: string;
-  idempotency_key: string;
-  id: string;
-}
-
 // -----------------------------------------------------------------------------
 // Requests (unified requests and request compensations)
 // -----------------------------------------------------------------------------
@@ -391,7 +381,6 @@ export interface ScheduleArchiveTable extends ScheduleCommonColumns {
 export interface NataliaDatabase {
   workflows_live: WorkflowsLiveTable;
   workflows_archive: WorkflowsArchiveTable;
-  workflow_keys: IdempotencyKeyTable;
   workflow_events_live: WorkflowEventLiveTable;
   workflow_events_archive: WorkflowEventArchiveTable;
   workflow_halts_live: HaltLiveTable;
@@ -415,13 +404,11 @@ export interface NataliaDatabase {
   topic_inbox: TopicInboxTable;
   schedules_live: ScheduleLiveTable;
   schedules_archive: ScheduleArchiveTable;
-  schedule_keys: IdempotencyKeyTable;
 }
 
 const NATALIA_DB_TABLE_MAP: Readonly<Record<keyof NataliaDatabase, string>> = {
   workflows_live: NATALIA_TABLES.workflows_live,
   workflows_archive: NATALIA_TABLES.workflows_archive,
-  workflow_keys: NATALIA_TABLES.workflow_keys,
   workflow_events_live: NATALIA_TABLES.workflow_events_live,
   workflow_events_archive: NATALIA_TABLES.workflow_events_archive,
   workflow_halts_live: NATALIA_TABLES.workflow_halts_live,
@@ -445,7 +432,6 @@ const NATALIA_DB_TABLE_MAP: Readonly<Record<keyof NataliaDatabase, string>> = {
   topic_inbox: NATALIA_TABLES.topic_inbox,
   schedules_live: NATALIA_TABLES.schedules_live,
   schedules_archive: NATALIA_TABLES.schedules_archive,
-  schedule_keys: NATALIA_TABLES.schedule_keys,
 };
 
 export type NataliaDb = Kysely<NataliaDatabase>;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sql, type SelectQueryBuilder, type SqlBool } from "kysely";
+import { sql, type SelectQueryBuilder } from "kysely";
 import type {
   WorkflowErrorEnvelope,
   WorkflowId,
@@ -24,16 +24,10 @@ import {
 } from "./codec";
 import type { BackendContext } from "./context";
 import {
-  findIdByKey,
-  takeIdempotencyKey,
-  workflowKeyTables,
-} from "./idempotency-keys";
-import {
   jsonb,
   now,
   run,
   secondsFromNow,
-  timestampOrNull,
   timestamptz,
 } from "./kysely";
 import {
@@ -302,6 +296,51 @@ function rootWorkflows(
   return from("workflows_live").unionAll(from("workflows_archive"));
 }
 
+/**
+ * Find the workflow id of `(definitionName, idempotencyKey)` across live and
+ * archived tables in a single statement, or `null` when none exists.
+ */
+async function findWorkflowIdByKey<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  definitionName: string,
+  idempotencyKey: string,
+): Promise<string | null> {
+  const db = nataliaDb(ctx);
+  const res = await run(
+    exec,
+    db
+      .with("live_row", (qb) =>
+        qb
+          .selectFrom("workflows_live")
+          .select("id")
+          .where("kind", "=", "workflow")
+          .where("definition_name", "=", definitionName)
+          .where("idempotency_key", "=", idempotencyKey)
+          .limit(1),
+      )
+      .with("arch_row", (qb) =>
+        qb
+          .selectFrom("workflows_archive")
+          .select("id")
+          .where("kind", "=", "workflow")
+          .where("definition_name", "=", definitionName)
+          .where("idempotency_key", "=", idempotencyKey)
+          .where((eb) =>
+            eb.not(
+              eb.exists(eb.selectFrom("live_row").select(eb.lit(1).as("one"))),
+            ),
+          )
+          .orderBy("finished_at", "desc")
+          .limit(1),
+      )
+      .selectFrom("live_row")
+      .select("id")
+      .unionAll((eb) => eb.selectFrom("arch_row").select("id")),
+  );
+  return res.rows[0]?.id ?? null;
+}
+
 /** Resolve a workflow reference to its id; `null` when the key matches nothing. */
 export async function resolveWorkflowId<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -311,13 +350,7 @@ export async function resolveWorkflowId<TRaw>(
 ): Promise<string | null> {
   if (ref.workflowId) return ref.workflowId;
   if (!ref.idempotencyKey) return null;
-  const id = await findIdByKey(
-    exec,
-    workflowKeyTables(ctx.schemaName),
-    definitionName,
-    ref.idempotencyKey,
-  );
-  return id ?? null;
+  return findWorkflowIdByKey(ctx, exec, definitionName, ref.idempotencyKey);
 }
 
 /** A start time on the database clock. */
@@ -329,8 +362,10 @@ function startTime(time: WorkflowStartTime) {
 
 /**
  * Start a workflow on `exec`, or return the existing one with the same
- * `(definition_name, idempotency_key)`. Run it in a transaction: the key and
- * the workflow it started are written together.
+ * `(definition_name, idempotency_key)`. The `BEFORE INSERT` trigger on
+ * `workflows_live` enforces `READ COMMITTED` isolation, serializes concurrent
+ * starts under a transaction advisory lock, and suppresses duplicate inserts
+ * across both `workflows_live` and `workflows_archive`.
  */
 export async function startWorkflowRecord<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -340,197 +375,129 @@ export async function startWorkflowRecord<TRaw>(
   const db = nataliaDb(ctx);
   const id = randomUUID() as WorkflowId;
   const wakeAt = input.scheduledAt ? startTime(input.scheduledAt) : now;
-  const scheduledAt = timestampOrNull(
-    input.scheduledAt ? startTime(input.scheduledAt) : null,
-  );
-  const deadlineAt = timestampOrNull(
-    input.deadlineAt ? startTime(input.deadlineAt) : null,
-  );
+  const scheduledAt = input.scheduledAt ? startTime(input.scheduledAt) : null;
+  const deadlineAt = input.deadlineAt ? startTime(input.deadlineAt) : null;
   const notifyPayload = `start:${input.definitionName}:${id}`;
 
-  // Common path in one statement: claim the key, insert the live row and
-  // notify the engine when created; otherwise read the already-committed key
-  // and whether its workflow is still kept.
-  const attempt = await run(
-    exec,
-    db
-      .with("inserted_key", (qb) =>
-        qb
-          .insertInto("workflow_keys")
-          .values({
-            definition_name: input.definitionName,
-            idempotency_key: input.idempotencyKey,
-            id,
-          })
-          .onConflict((oc) =>
-            oc.columns(["definition_name", "idempotency_key"]).doNothing(),
-          )
-          .returning("id"),
-      )
-      .with("inserted_live", (qb) =>
-        qb
-          .insertInto("workflows_live")
-          .columns([
-            "created_at",
-            "id",
-            "kind",
-            "definition_name",
-            "root_id",
-            "root_definition_name",
-            "idempotency_key",
-            "status",
-            "wake_at",
-            "seed",
-            "args",
-            "metadata",
-            "scheduled_at",
-            "deadline_at",
-          ])
-          .expression((eb) =>
-            eb
-              .selectFrom("inserted_key")
-              .select([
-                now.as("created_at"),
-                "inserted_key.id",
-                eb.cast<string>(eb.val("workflow"), "text").as("kind"),
-                eb
-                  .cast<string>(eb.val(input.definitionName), "text")
-                  .as("definition_name"),
-                "inserted_key.id as root_id",
-                eb
-                  .cast<string>(eb.val(input.definitionName), "text")
-                  .as("root_definition_name"),
-                eb
-                  .cast<string>(eb.val(input.idempotencyKey), "text")
-                  .as("idempotency_key"),
-                eb.cast<string>(eb.val("pending"), "text").as("status"),
-                wakeAt.as("wake_at"),
-                eb.cast<string | null>(eb.val(input.seed), "text").as("seed"),
-                jsonb(input.args).as("args"),
-                jsonb(input.metadata).as("metadata"),
-                scheduledAt.as("scheduled_at"),
-                deadlineAt.as("deadline_at"),
-              ]),
-          )
-          .returning("id"),
-      )
-      .with("outcome", (qb) =>
-        qb
-          .selectFrom("inserted_live")
-          .select([
-            "id",
-            sql<boolean>`true`.as("created"),
-            sql<SqlBool>`true`.as("kept"),
-          ])
-          .unionAll(
-            qb
-              .selectFrom("workflow_keys as k")
-              .select((eb) => [
-                "k.id",
-                sql<boolean>`false`.as("created"),
-                eb
-                  .or([
-                    eb.exists(
-                      eb
-                        .selectFrom("workflows_live as l")
-                        .select(eb.lit(1).as("one"))
-                        .whereRef("l.id", "=", "k.id"),
-                    ),
-                    eb.exists(
-                      eb
-                        .selectFrom("workflows_archive as a")
-                        .select(eb.lit(1).as("one"))
-                        .whereRef("a.id", "=", "k.id"),
-                    ),
-                  ])
-                  .as("kept"),
-              ])
-              .where("k.definition_name", "=", input.definitionName)
-              .where("k.idempotency_key", "=", input.idempotencyKey)
-              .where((eb) =>
-                eb.not(
-                  eb.exists(
-                    eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
-                  ),
+  for (;;) {
+    // Common path in one statement: attempt the live insert (guarded by the
+    // idempotency trigger) and notify the engine if created; otherwise return
+    // the already-committed live or archived id visible in this snapshot.
+    const attempt = await run(
+      exec,
+      db
+        .with("inserted_live", (qb) =>
+          qb
+            .insertInto("workflows_live")
+            .values({
+              created_at: now,
+              id,
+              kind: "workflow",
+              definition_name: input.definitionName,
+              root_id: id,
+              root_definition_name: input.definitionName,
+              idempotency_key: input.idempotencyKey,
+              status: "pending",
+              wake_at: wakeAt,
+              seed: input.seed,
+              args: jsonb(input.args),
+              metadata: jsonb(input.metadata),
+              scheduled_at: scheduledAt,
+              deadline_at: deadlineAt,
+            })
+            .returning("id"),
+        )
+        .with("existing_live", (qb) =>
+          qb
+            .selectFrom("workflows_live")
+            .select("id")
+            .where("kind", "=", "workflow")
+            .where("definition_name", "=", input.definitionName)
+            .where("idempotency_key", "=", input.idempotencyKey)
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
                 ),
               ),
+            )
+            .limit(1),
+        )
+        .with("existing_archive", (qb) =>
+          qb
+            .selectFrom("workflows_archive")
+            .select("id")
+            .where("kind", "=", "workflow")
+            .where("definition_name", "=", input.definitionName)
+            .where("idempotency_key", "=", input.idempotencyKey)
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
+                ),
+              ),
+            )
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb.selectFrom("existing_live").select(eb.lit(1).as("one")),
+                ),
+              ),
+            )
+            .orderBy("finished_at", "desc")
+            .limit(1),
+        )
+        .with("outcome", (qb) =>
+          qb
+            .selectFrom("inserted_live")
+            .select(["id", sql<boolean>`true`.as("created")])
+            .unionAll(
+              qb
+                .selectFrom("existing_live")
+                .select(["id", sql<boolean>`false`.as("created")]),
+            )
+            .unionAll(
+              qb
+                .selectFrom("existing_archive")
+                .select(["id", sql<boolean>`false`.as("created")]),
+            ),
+        )
+        .selectFrom("outcome")
+        .select([
+          "id",
+          "created",
+          sql<void>`case when created then pg_notify(${ctx.channels.engine}::text, ${notifyPayload}::text) end`.as(
+            "notified",
           ),
-      )
-      .selectFrom("outcome")
-      .select([
-        "id",
-        "created",
-        "kept",
-        sql<void>`case when created then pg_notify(${ctx.channels.engine}::text, ${notifyPayload}::text) end`.as(
-          "notified",
-        ),
-      ]),
-  );
+        ]),
+    );
 
-  const row = attempt.rows[0];
-  if (row?.created) {
-    return { id, idempotencyKey: input.idempotencyKey, created: true };
+    const row = attempt.rows[0];
+    if (row) {
+      return {
+        id: row.id as WorkflowId,
+        idempotencyKey: input.idempotencyKey,
+        created: Boolean(row.created),
+      };
+    }
+
+    // Trigger suppressed the insert because a concurrent start committed while
+    // waiting on the advisory lock (invisible in the CTE's pre-wait snapshot).
+    // Re-read in a fresh READ COMMITTED snapshot while holding the lock.
+    const racedId = await findWorkflowIdByKey(
+      ctx,
+      exec,
+      input.definitionName,
+      input.idempotencyKey,
+    );
+    if (racedId) {
+      return {
+        id: racedId as WorkflowId,
+        idempotencyKey: input.idempotencyKey,
+        created: false,
+      };
+    }
   }
-  if (row && Boolean(row.kept)) {
-    return {
-      id: row.id as WorkflowId,
-      idempotencyKey: input.idempotencyKey,
-      created: false,
-    };
-  }
-
-  // Fallback when a concurrent start committed while ON CONFLICT waited
-  // (invisible in the statement's snapshot) or when a stale key's workflow
-  // was removed outside the sweep.
-  const key = await takeIdempotencyKey(
-    exec,
-    workflowKeyTables(ctx.schemaName),
-    input.definitionName,
-    input.idempotencyKey,
-    id,
-  );
-  if (!key.taken) {
-    return {
-      id: key.id as WorkflowId,
-      idempotencyKey: input.idempotencyKey,
-      created: false,
-    };
-  }
-
-  await run(
-    exec,
-    db
-      .with("inserted_live", (qb) =>
-        qb
-          .insertInto("workflows_live")
-          .values({
-            created_at: now,
-            id,
-            kind: "workflow",
-            definition_name: input.definitionName,
-            root_id: id,
-            root_definition_name: input.definitionName,
-            idempotency_key: input.idempotencyKey,
-            status: "pending",
-            wake_at: wakeAt,
-            seed: input.seed,
-            args: jsonb(input.args),
-            metadata: jsonb(input.metadata),
-            scheduled_at: input.scheduledAt ? startTime(input.scheduledAt) : null,
-            deadline_at: input.deadlineAt ? startTime(input.deadlineAt) : null,
-          })
-          .returning("id"),
-      )
-      .selectFrom("inserted_live")
-      .select([
-        "id",
-        sql<void>`pg_notify(${ctx.channels.engine}::text, ${notifyPayload}::text)`.as(
-          "notified",
-        ),
-      ]),
-  );
-
-  return { id, idempotencyKey: input.idempotencyKey, created: true };
 }
 
 // -----------------------------------------------------------------------------

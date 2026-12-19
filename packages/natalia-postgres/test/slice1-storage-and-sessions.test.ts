@@ -187,7 +187,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     await db.close();
   });
 
-  it("provisions the static 28-table schema with live FKs, composite live PKs, zero archive FKs/UNIQUE indexes, and HOT fillfactors", async () => {
+  it("provisions the static 26-table schema with live FKs, composite live PKs, idempotency triggers, zero archive FKs/UNIQUE indexes, and HOT fillfactors", async () => {
     const schemaName = "slice1_ddl";
     const driver = createPgliteDriver({ db, schemaName });
     const engine = new WorkflowEngine({
@@ -204,7 +204,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     // Idempotent second call:
     await ensureClientSchema(driver);
 
-    // 1. Verify exact set of 28 static tables exists in the schema.
+    // 1. Verify exact set of 26 static tables exists in the schema.
     const tablesRes = await db.query<{ tablename: string }>(
       `SELECT tablename FROM pg_tables WHERE schemaname = $1 ORDER BY tablename`,
       [schemaName],
@@ -340,6 +340,21 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
       [...expectedIndexes].sort(),
     );
 
+    // 7. Verify BEFORE INSERT idempotency triggers are provisioned on workflows_live and schedules_live.
+    const triggers = await db.query<{ tgname: string }>(
+      `SELECT t.tgname
+       FROM pg_trigger t
+       JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = $1 AND NOT t.tgisinternal
+       ORDER BY t.tgname`,
+      [schemaName],
+    );
+    assert.deepEqual(
+      triggers.rows.map((r) => r.tgname),
+      ["schedules_live_idempotency_trg", "workflows_live_idempotency_trg"],
+    );
+
     await engine.shutdown();
     await driver.close();
   });
@@ -473,9 +488,9 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     });
 
     // Run GC (`retention: 30` seconds < 120 seconds age) -> purges the
-    // archived row and frees its idempotency key.
+    // archived row and immediately frees its idempotency key.
     const sweptCount = await driver.runGarbageCollection();
-    assert.equal(sweptCount, 2);
+    assert.equal(sweptCount, 1);
 
     const afterSweep = await engine.workflows.audit.start(undefined, {
       metadata: undefined,
@@ -485,7 +500,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     assert.notEqual(afterSweep.handle.id, auditStart.handle.id);
 
     // An archived workflow removed outside the sweep (as TimescaleDB drops a
-    // chunk) leaves its key behind; the next start takes the key over.
+    // chunk) frees its idempotency key immediately; the next start creates a new run.
     await db.query(
       `WITH moved AS (
          DELETE FROM "${schemaName}"."${NATALIA_TABLES.workflows_live}"
@@ -652,5 +667,80 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     assert.equal(ledgerCount.rows[0]?.cnt, 1);
 
     await driver.close();
+  });
+
+  it("rejects workflow and schedule creation inside REPEATABLE READ or SERIALIZABLE adopted sessions", async () => {
+    const schemaName = "slice1_isolation";
+    const driver = createPgliteDriver({ db, schemaName });
+    const client = createWorkflowClient(
+      { audit: explicitKeyAuditWorkflow },
+      driver,
+      { schedules: { nightlyAudit: nightlyAuditSchedule } },
+    );
+    await ensureClientSchema(driver);
+
+    try {
+      for (const iso of ["REPEATABLE READ", "SERIALIZABLE"] as const) {
+        await assert.rejects(
+          () =>
+            db.transaction(async (tx) => {
+              await tx.query(`SET TRANSACTION ISOLATION LEVEL ${iso}`);
+              const s = client.adoptSession(tx);
+              await s.workflows.audit.start(undefined, {
+                metadata: undefined,
+                identity: { day: `wf-${iso}` },
+              });
+            }),
+          (err: unknown) =>
+            (err as { code?: string; message?: string })?.code === "0A000" &&
+            /READ COMMITTED/.test(String((err as { message?: string })?.message)),
+        );
+
+        await assert.rejects(
+          () =>
+            db.transaction(async (tx) => {
+              await tx.query(`SET TRANSACTION ISOLATION LEVEL ${iso}`);
+              const s = client.adoptSession(tx);
+              await s.schedules["nightly-audit-schedule"].create(
+                { region: `sched-${iso}`, hourUtc: 2 },
+                { metadata: { owner: "ops" } },
+              );
+            }),
+          (err: unknown) =>
+            (err as { code?: string; message?: string })?.code === "0A000" &&
+            /READ COMMITTED/.test(String((err as { message?: string })?.message)),
+        );
+      }
+
+      // READ COMMITTED adopted session succeeds and deduplicates cleanly within the same tx.
+      await db.transaction(async (tx) => {
+        const s = client.adoptSession(tx);
+        const first = await s.workflows.audit.start(undefined, {
+          metadata: undefined,
+          identity: { day: "rc-ok" },
+        });
+        const dup = await s.workflows.audit.start(undefined, {
+          metadata: undefined,
+          identity: { day: "rc-ok" },
+        });
+        assert.equal(first.created, true);
+        assert.equal(dup.created, false);
+        assert.equal(dup.handle.id, first.handle.id);
+
+        const firstSched = await s.schedules["nightly-audit-schedule"].create(
+          { region: "rc-region", hourUtc: 3 },
+          { metadata: { owner: "ops" } },
+        );
+        const dupSched = await s.schedules["nightly-audit-schedule"].create(
+          { region: "rc-region", hourUtc: 3 },
+          { metadata: { owner: "ops" } },
+        );
+        assert.equal(firstSched.created, true);
+        assert.equal(dupSched.created, false);
+        assert.equal(dupSched.handle.id, firstSched.handle.id);
+      });
+    } finally {
+      await driver.close();
+    }
   });
 });

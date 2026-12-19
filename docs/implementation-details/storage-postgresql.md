@@ -6,7 +6,7 @@ Physical table layout, foreign-key invariants, write paths, HOT-update disciplin
 
 ## Design Principles
 
-1. **Fixed static schema (28 tables total):** Every primitive shares a fixed, definition-independent set of tables (`NATALIA_TABLES`) scoped by `definition_name` / `queue_name` / `topic_name`. Adding workflows, requests, queues, topics, or schedules requires zero schema migrations or dynamic DDL.
+1. **Fixed static schema (26 tables total):** Every primitive shares a fixed, definition-independent set of tables (`NATALIA_TABLES`) scoped by `definition_name` / `queue_name` / `topic_name`. Adding workflows, requests, queues, topics, or schedules requires zero schema migrations or dynamic DDL.
 2. **Active working set (`_live`) separated from terminal history (`_archive`):** Running entities live in compact `_live` tables sized to active concurrency rather than historical volume. On terminal settlement, rows and their replay logs move atomically into append-only `_archive` tables.
 3. **Real foreign keys on `_live`, zero foreign keys on `_archive`:** `_live` tables enforce referential integrity with PostgreSQL foreign keys (and `ON DELETE CASCADE` on inbox / live channel tables so orphan inbox rows cannot exist). `_archive` tables and `topic_records` carry no foreign keys so they can run as partitioned tables or TimescaleDB hypertables with `drop_chunks` retention.
 4. **Unified execution tables:** Root workflows (`kind = 'workflow'`), attached child workflows (`kind = 'child'`), and step compensation blocks (`kind = 'step_compensation'`) all live in `workflows_live` / `workflows_archive`, tied to their root via `root_id`. Requests (`kind = 'request'`) and request compensations (`kind = 'compensation'`) similarly share `requests_live` / `requests_archive`, `request_attempts_*`, and `request_inbox`. External workflow lineage is recorded directly on the caller's existing `"outbound_command"` (`start_external`) event rather than in separate link tables.
@@ -20,11 +20,11 @@ Physical table layout, foreign-key invariants, write paths, HOT-update disciplin
 | Subsystem | Live tables (working set) | Archive / log tables (append-only) |
 | --- | --- | --- |
 | **Workers** | `natalia_workers` | — |
-| **Workflows** | `workflows_live`, `workflow_events_live`, `workflow_halts_live`, `workflow_channels_live`, `workflow_inbox`, `workflow_keys` | `workflows_archive`, `workflow_events_archive`, `workflow_halts_archive` |
+| **Workflows** | `workflows_live`, `workflow_events_live`, `workflow_halts_live`, `workflow_channels_live`, `workflow_inbox` | `workflows_archive`, `workflow_events_archive`, `workflow_halts_archive` |
 | **Requests** | `requests_live`, `request_attempts_live`, `request_inbox` | `requests_archive`, `request_attempts_archive` |
 | **Queues** | `queue_messages_live`, `queue_dead_letters`, `queue_attempts_live` | `queue_messages_archive`, `queue_attempts_archive` |
 | **Topics** | `topic_consumers` (`fillfactor = 50`), `topic_meta`, `topic_attempts`, `topic_inbox` | `topic_records` (append-only record log) |
-| **Schedules** | `schedules_live`, `schedule_keys` | `schedules_archive` |
+| **Schedules** | `schedules_live` | `schedules_archive` |
 
 Provisioning runs in one transaction under an advisory lock on the schema name (`natalia:ddl:<schema>`), so engines starting together on an empty database create the schema and static tables one at a time. Client-only processes provision the same fixed schema via `ensureClientSchema(driver)`.
 
@@ -227,11 +227,13 @@ When a workflow is terminated (which cancels all live owned requests in one quer
 
 ### Duplicate `start` and `create`
 
-A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Each idempotency key of a workflow or schedule is therefore recorded in `workflow_keys` or `schedule_keys` (`PRIMARY KEY (definition_name, idempotency_key)`, `id` of the record it started), written in the same transaction as the record.
+A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Instead of maintaining separate key tables that must be swept and vacuumed, `workflows_live` (`WHEN (NEW.kind = 'workflow')`) and `schedules_live` enforce cross-table uniqueness with `BEFORE INSERT` triggers (`workflows_live_idempotency_trg` and `schedules_live_idempotency_trg`):
 
-On the common path, starting a workflow (or creating a schedule with a known `nextTickAt`) runs in one CTE statement that claims `(definition_name, idempotency_key)`, inserts the live row, checks any already-committed duplicate, and notifies the engine or schedule channel when a new record was created. A start racing another start with the same key waits on the conflicting insert until that transaction ends; when the winner commits after this statement's snapshot (or when a stale key's record was removed outside the sweep, such as by a TimescaleDB chunk drop), a fallback query reads the key and either attaches to the winner or takes over the stale key with a compare-and-set on `id`.
+1. **Isolation check:** Rejects any transaction not running under `READ COMMITTED` (or `READ UNCOMMITTED`) with `ERRCODE = '0A000'`, preventing frozen-snapshot write skew in `REPEATABLE READ` / `SERIALIZABLE` adopted sessions.
+2. **Serialization:** Acquires `pg_advisory_xact_lock(hashtextextended(<length-prefixed schema, kind, definition, key>, 0))` in PostgreSQL's 1-arg `bigint` lock space (disjoint from the 2-arg worker and topic advisory locks).
+3. **Single-snapshot check:** Queries `_live` and `_archive` in a fresh `READ COMMITTED` snapshot inside the trigger; because archival moves rows atomically, a live→archive transition is always visible in one table or the other. When a matching row already exists, the trigger returns `NULL` to suppress the insert cleanly (without aborting adopted sessions or group-commit batches).
 
-A key is held while its record is live or archived. The sweeper deletes keys whose record is in neither table, so once retention purges the archived row the identity can be started again.
+On the common path (brand-new start or already-committed duplicate), starting a workflow or creating a schedule completes in one CTE statement. When a concurrent start commits while the trigger waited on the advisory lock (invisible in the outer CTE's pre-wait snapshot), a single fallback lookup reads the winner under the same advisory lock. Because no separate key table exists, purging an archived row — including an $O(1)$ TimescaleDB chunk drop — immediately frees its idempotency key.
 
 ### Operator queries (`find`, `count`, `fetchRow`, wait snapshots)
 
@@ -258,7 +260,7 @@ Background sweeping is configured via `gc?: PostgresGcConfig` (`{ intervalSecond
 ### Mode B: Standard PostgreSQL fallback
 
 - Index `(finished_at)` on `_archive` tables (and `(created_at)` on `topic_records`).
-- The background sweeper periodically deletes expired batches (`DELETE FROM <table> WHERE ctid IN (SELECT ctid FROM <table> WHERE finished_at < NOW() - make_interval(secs => $retention) LIMIT $batchSize)`), sweeps freed idempotency keys, purges expired `queue_dead_letters` (and their `queue_attempts_live`) when `retention.deadLetters` is configured, and purges expired `topic_records` (advancing per-topic watermarks in `topic_meta`) along with settled `topic_attempts` no longer referenced as a consumer's current attempt.
+- The background sweeper periodically deletes expired batches (`DELETE FROM <table> WHERE ctid IN (SELECT ctid FROM <table> WHERE finished_at < NOW() - make_interval(secs => $retention) LIMIT $batchSize)`), purges expired `queue_dead_letters` (and their `queue_attempts_live`) when `retention.deadLetters` is configured, and purges expired `topic_records` (advancing per-topic watermarks in `topic_meta`) along with settled `topic_attempts` no longer referenced as a consumer's current attempt.
 - Because `workflow_inbox`, `request_inbox`, `topic_inbox`, and `workflow_channels_live` all enforce `ON DELETE CASCADE` foreign keys, no orphaned inbox sweep is needed.
 
 ---

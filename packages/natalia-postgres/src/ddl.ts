@@ -14,7 +14,6 @@ export const NATALIA_TABLES = {
   workers: WORKERS_TABLE,
   workflows_live: "workflows_live",
   workflows_archive: "workflows_archive",
-  workflow_keys: "workflow_keys",
   workflow_events_live: "workflow_events_live",
   workflow_events_archive: "workflow_events_archive",
   workflow_halts_live: "workflow_halts_live",
@@ -38,7 +37,6 @@ export const NATALIA_TABLES = {
   topic_inbox: "topic_inbox",
   schedules_live: "schedules_live",
   schedules_archive: "schedules_archive",
-  schedule_keys: "schedule_keys",
 } as const;
 
 export type NataliaTableKey = keyof typeof NATALIA_TABLES;
@@ -52,6 +50,10 @@ export function quotePgIdentifier(identifier: string): string {
 
 export function qualifiedTable(schemaName: string, tableName: string): string {
   return `${quotePgIdentifier(schemaName)}.${quotePgIdentifier(tableName)}`;
+}
+
+function quotePgLiteral(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
 }
 
 export async function detectTimescaleDb(exec: SqlExecutor): Promise<boolean> {
@@ -91,13 +93,47 @@ function buildWorkflowsDdl(schemaName: string): string {
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
   const wfLive = q(NATALIA_TABLES.workflows_live);
   const wfArchive = q(NATALIA_TABLES.workflows_archive);
-  const wfKeys = q(NATALIA_TABLES.workflow_keys);
+  const wfIdemFn = q("natalia_enforce_workflow_idempotency");
   const evLive = q(NATALIA_TABLES.workflow_events_live);
   const evArchive = q(NATALIA_TABLES.workflow_events_archive);
   const haltsLive = q(NATALIA_TABLES.workflow_halts_live);
   const haltsArchive = q(NATALIA_TABLES.workflow_halts_archive);
   const chLive = q(NATALIA_TABLES.workflow_channels_live);
   const inbox = q(NATALIA_TABLES.workflow_inbox);
+  const wfLockPrefix = quotePgLiteral(`wf:${schemaName.length}:${schemaName}:`);
+  const wfIdemBody = `
+DECLARE
+  iso TEXT := current_setting('transaction_isolation');
+BEGIN
+  IF iso NOT IN ('read committed', 'read uncommitted') THEN
+    RAISE EXCEPTION 'Natalia workflow creation requires READ COMMITTED isolation (got %)', iso
+      USING ERRCODE = '0A000';
+  END IF;
+  IF NEW.idempotency_key IS NULL THEN
+    RETURN NEW;
+  END IF;
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(
+      ${wfLockPrefix} || length(NEW.definition_name) || ':' || NEW.definition_name || ':' || NEW.idempotency_key,
+      0
+    )
+  );
+  IF EXISTS (
+    SELECT 1 FROM ${wfLive}
+     WHERE kind = 'workflow'
+       AND definition_name = NEW.definition_name
+       AND idempotency_key = NEW.idempotency_key
+    UNION ALL
+    SELECT 1 FROM ${wfArchive}
+     WHERE kind = 'workflow'
+       AND definition_name = NEW.definition_name
+       AND idempotency_key = NEW.idempotency_key
+  ) THEN
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END;
+`;
 
   return `
 CREATE TABLE IF NOT EXISTS ${wfLive} (
@@ -184,12 +220,13 @@ CREATE INDEX IF NOT EXISTS workflows_archive_def_idem_idx ON ${wfArchive} (defin
 CREATE INDEX IF NOT EXISTS workflows_archive_created_idx ON ${wfArchive} (kind, definition_name, created_at DESC, id ASC);
 CREATE INDEX IF NOT EXISTS workflows_archive_status_idx ON ${wfArchive} (kind, definition_name, status, created_at DESC, id ASC);
 
-CREATE TABLE IF NOT EXISTS ${wfKeys} (
-  definition_name  TEXT NOT NULL,
-  idempotency_key  TEXT NOT NULL,
-  id               TEXT NOT NULL,
-  PRIMARY KEY (definition_name, idempotency_key)
-);
+CREATE OR REPLACE FUNCTION ${wfIdemFn}()
+RETURNS TRIGGER LANGUAGE plpgsql AS ${quotePgLiteral(wfIdemBody)};
+CREATE OR REPLACE TRIGGER workflows_live_idempotency_trg
+  BEFORE INSERT ON ${wfLive}
+  FOR EACH ROW
+  WHEN (NEW.kind = 'workflow')
+  EXECUTE FUNCTION ${wfIdemFn}();
 
 CREATE TABLE IF NOT EXISTS ${evLive} (
   workflow_id  TEXT NOT NULL REFERENCES ${wfLive}(id),
@@ -551,7 +588,36 @@ function buildSchedulesDdl(schemaName: string): string {
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
   const live = q(NATALIA_TABLES.schedules_live);
   const archive = q(NATALIA_TABLES.schedules_archive);
-  const keys = q(NATALIA_TABLES.schedule_keys);
+  const schedIdemFn = q("natalia_enforce_schedule_idempotency");
+  const schedLockPrefix = quotePgLiteral(`sched:${schemaName.length}:${schemaName}:`);
+  const schedIdemBody = `
+DECLARE
+  iso TEXT := current_setting('transaction_isolation');
+BEGIN
+  IF iso NOT IN ('read committed', 'read uncommitted') THEN
+    RAISE EXCEPTION 'Natalia schedule creation requires READ COMMITTED isolation (got %)', iso
+      USING ERRCODE = '0A000';
+  END IF;
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(
+      ${schedLockPrefix} || length(NEW.definition_name) || ':' || NEW.definition_name || ':' || NEW.idempotency_key,
+      0
+    )
+  );
+  IF EXISTS (
+    SELECT 1 FROM ${live}
+     WHERE definition_name = NEW.definition_name
+       AND idempotency_key = NEW.idempotency_key
+    UNION ALL
+    SELECT 1 FROM ${archive}
+     WHERE definition_name = NEW.definition_name
+       AND idempotency_key = NEW.idempotency_key
+  ) THEN
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END;
+`;
 
   return `
 CREATE TABLE IF NOT EXISTS ${live} (
@@ -592,12 +658,12 @@ CREATE INDEX IF NOT EXISTS schedules_archive_finished_idx ON ${archive} (finishe
 CREATE INDEX IF NOT EXISTS schedules_archive_id_idx ON ${archive} (id);
 CREATE INDEX IF NOT EXISTS schedules_archive_created_idx ON ${archive} (definition_name, created_at DESC, id ASC);
 
-CREATE TABLE IF NOT EXISTS ${keys} (
-  definition_name  TEXT NOT NULL,
-  idempotency_key  TEXT NOT NULL,
-  id               TEXT NOT NULL,
-  PRIMARY KEY (definition_name, idempotency_key)
-);
+CREATE OR REPLACE FUNCTION ${schedIdemFn}()
+RETURNS TRIGGER LANGUAGE plpgsql AS ${quotePgLiteral(schedIdemBody)};
+CREATE OR REPLACE TRIGGER schedules_live_idempotency_trg
+  BEFORE INSERT ON ${live}
+  FOR EACH ROW
+  EXECUTE FUNCTION ${schedIdemFn}();
 `;
 }
 

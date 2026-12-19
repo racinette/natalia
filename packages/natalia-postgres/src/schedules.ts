@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sql, type SqlBool } from "kysely";
+import { sql } from "kysely";
 import type { ScheduleId, ScheduleRow, ScheduleStatus } from "natalia";
 import {
   getNextCronTick,
@@ -16,7 +16,6 @@ import {
   toDateOrNull,
 } from "./codec";
 import type { BackendContext } from "./context";
-import { scheduleKeyTables, takeIdempotencyKey } from "./idempotency-keys";
 import {
   databaseNow,
   jsonb,
@@ -213,10 +212,51 @@ async function isScheduleArchived<TRaw>(
   return archived.rowCount > 0;
 }
 
+async function findScheduleIdByKey<TRaw>(
+  ctx: BackendContext<TRaw>,
+  exec: SqlExecutor,
+  scheduleName: string,
+  idempotencyKey: string,
+): Promise<string | null> {
+  const db = nataliaDb(ctx);
+  const res = await run(
+    exec,
+    db
+      .with("live_row", (qb) =>
+        qb
+          .selectFrom("schedules_live")
+          .select("id")
+          .where("definition_name", "=", scheduleName)
+          .where("idempotency_key", "=", idempotencyKey)
+          .limit(1),
+      )
+      .with("arch_row", (qb) =>
+        qb
+          .selectFrom("schedules_archive")
+          .select("id")
+          .where("definition_name", "=", scheduleName)
+          .where("idempotency_key", "=", idempotencyKey)
+          .where((eb) =>
+            eb.not(
+              eb.exists(eb.selectFrom("live_row").select(eb.lit(1).as("one"))),
+            ),
+          )
+          .orderBy("finished_at", "desc")
+          .limit(1),
+      )
+      .selectFrom("live_row")
+      .select("id")
+      .unionAll((eb) => eb.selectFrom("arch_row").select("id")),
+  );
+  return res.rows[0]?.id ?? null;
+}
+
 /**
  * Create an active schedule unless one with the same idempotency key exists,
- * live or deleted. Run it in a transaction: the key and the schedule it
- * created are written together.
+ * live or deleted. The `BEFORE INSERT` trigger on `schedules_live` enforces
+ * `READ COMMITTED` isolation, serializes concurrent creates under a
+ * transaction advisory lock, and suppresses duplicate inserts across both
+ * `schedules_live` and `schedules_archive`.
  */
 export async function createSchedule<TRaw>(
   ctx: BackendContext<TRaw>,
@@ -228,170 +268,118 @@ export async function createSchedule<TRaw>(
   const channel = ctx.channels.schedule(input.scheduleName);
 
   // Anchor null nextTickAt on the database clock so schedule creation matches
-  // the transaction's `now()`, then claim the key, insert, and notify in one
-  // statement on the common path.
+  // the transaction's `now()`.
   const resolvedNextTickAt =
     input.nextTickAt ??
     getNextCronTick(input.expression, input.timezone, await databaseNow(exec));
 
-  const attempt = await run(
-    exec,
-    db
-      .with("inserted_key", (qb) =>
-        qb
-          .insertInto("schedule_keys")
-          .values({
-            definition_name: input.scheduleName,
-            idempotency_key: input.idempotencyKey,
-            id,
-          })
-          .onConflict((oc) =>
-            oc.columns(["definition_name", "idempotency_key"]).doNothing(),
-          )
-          .returning("id"),
-      )
-      .with("inserted_live", (qb) =>
-        qb
-          .insertInto("schedules_live")
-          .columns([
-            "created_at",
-            "id",
-            "definition_name",
-            "idempotency_key",
-            "status",
-            "params",
-            "metadata",
-            "expression",
-            "timezone",
-            "next_tick_at",
-          ])
-          .expression((eb) =>
-            eb
-              .selectFrom("inserted_key")
-              .select([
-                now.as("created_at"),
-                "inserted_key.id",
-                eb
-                  .cast<string>(eb.val(input.scheduleName), "text")
-                  .as("definition_name"),
-                eb
-                  .cast<string>(eb.val(input.idempotencyKey), "text")
-                  .as("idempotency_key"),
-                eb.cast<string>(eb.val("active"), "text").as("status"),
-                jsonb(input.params).as("params"),
-                jsonb(input.metadata).as("metadata"),
-                eb
-                  .cast<string>(eb.val(input.expression), "text")
-                  .as("expression"),
-                eb.cast<string>(eb.val(input.timezone), "text").as("timezone"),
-                timestamptz(resolvedNextTickAt).as("next_tick_at"),
-              ]),
-          )
-          .returning("id"),
-      )
-      .with("outcome", (qb) =>
-        qb
-          .selectFrom("inserted_live")
-          .select([
-            "id",
-            sql<boolean>`true`.as("created"),
-            sql<SqlBool>`true`.as("kept"),
-          ])
-          .unionAll(
-            qb
-              .selectFrom("schedule_keys as k")
-              .select((eb) => [
-                "k.id",
-                sql<boolean>`false`.as("created"),
-                eb
-                  .or([
-                    eb.exists(
-                      eb
-                        .selectFrom("schedules_live as l")
-                        .select(eb.lit(1).as("one"))
-                        .whereRef("l.id", "=", "k.id"),
-                    ),
-                    eb.exists(
-                      eb
-                        .selectFrom("schedules_archive as a")
-                        .select(eb.lit(1).as("one"))
-                        .whereRef("a.id", "=", "k.id"),
-                    ),
-                  ])
-                  .as("kept"),
-              ])
-              .where("k.definition_name", "=", input.scheduleName)
-              .where("k.idempotency_key", "=", input.idempotencyKey)
-              .where((eb) =>
-                eb.not(
-                  eb.exists(
-                    eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
-                  ),
+  for (;;) {
+    const attempt = await run(
+      exec,
+      db
+        .with("inserted_live", (qb) =>
+          qb
+            .insertInto("schedules_live")
+            .values({
+              created_at: now,
+              id,
+              definition_name: input.scheduleName,
+              idempotency_key: input.idempotencyKey,
+              status: "active",
+              params: jsonb(input.params),
+              metadata: jsonb(input.metadata),
+              expression: input.expression,
+              timezone: input.timezone,
+              next_tick_at: timestamptz(resolvedNextTickAt),
+            })
+            .returning("id"),
+        )
+        .with("existing_live", (qb) =>
+          qb
+            .selectFrom("schedules_live")
+            .select("id")
+            .where("definition_name", "=", input.scheduleName)
+            .where("idempotency_key", "=", input.idempotencyKey)
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
                 ),
               ),
+            )
+            .limit(1),
+        )
+        .with("existing_archive", (qb) =>
+          qb
+            .selectFrom("schedules_archive")
+            .select("id")
+            .where("definition_name", "=", input.scheduleName)
+            .where("idempotency_key", "=", input.idempotencyKey)
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
+                ),
+              ),
+            )
+            .where((eb) =>
+              eb.not(
+                eb.exists(
+                  eb.selectFrom("existing_live").select(eb.lit(1).as("one")),
+                ),
+              ),
+            )
+            .orderBy("finished_at", "desc")
+            .limit(1),
+        )
+        .with("outcome", (qb) =>
+          qb
+            .selectFrom("inserted_live")
+            .select(["id", sql<boolean>`true`.as("created")])
+            .unionAll(
+              qb
+                .selectFrom("existing_live")
+                .select(["id", sql<boolean>`false`.as("created")]),
+            )
+            .unionAll(
+              qb
+                .selectFrom("existing_archive")
+                .select(["id", sql<boolean>`false`.as("created")]),
+            ),
+        )
+        .selectFrom("outcome")
+        .select([
+          "id",
+          "created",
+          sql<void>`case when created then pg_notify(${channel}::text, ${id}::text) end`.as(
+            "notified",
           ),
-      )
-      .selectFrom("outcome")
-      .select([
-        "id",
-        "created",
-        "kept",
-        sql<void>`case when created then pg_notify(${channel}::text, ${id}::text) end`.as(
-          "notified",
-        ),
-      ]),
-  );
+        ]),
+    );
 
-  const row = attempt.rows[0];
-  if (row?.created) {
-    return { id, idempotencyKey: input.idempotencyKey, created: true };
+    const row = attempt.rows[0];
+    if (row) {
+      return {
+        id: row.id,
+        idempotencyKey: input.idempotencyKey,
+        created: Boolean(row.created),
+      };
+    }
+
+    const racedId = await findScheduleIdByKey(
+      ctx,
+      exec,
+      input.scheduleName,
+      input.idempotencyKey,
+    );
+    if (racedId) {
+      return {
+        id: racedId,
+        idempotencyKey: input.idempotencyKey,
+        created: false,
+      };
+    }
   }
-  if (row && Boolean(row.kept)) {
-    return {
-      id: row.id,
-      idempotencyKey: input.idempotencyKey,
-      created: false,
-    };
-  }
-
-  const key = await takeIdempotencyKey(
-    exec,
-    scheduleKeyTables(ctx.schemaName),
-    input.scheduleName,
-    input.idempotencyKey,
-    id,
-  );
-  if (!key.taken) {
-    return { id: key.id, idempotencyKey: input.idempotencyKey, created: false };
-  }
-
-  await run(
-    exec,
-    db
-      .with("inserted", (qb) =>
-        qb
-          .insertInto("schedules_live")
-          .values({
-            created_at: now,
-            id,
-            definition_name: input.scheduleName,
-            idempotency_key: input.idempotencyKey,
-            status: "active",
-            params: jsonb(input.params),
-            metadata: jsonb(input.metadata),
-            expression: input.expression,
-            timezone: input.timezone,
-            next_tick_at: timestamptz(resolvedNextTickAt),
-          })
-          .returning("id"),
-      )
-      .selectFrom("inserted")
-      .select(
-        sql<void>`pg_notify(${channel}::text, ${id}::text)`.as("notified"),
-      ),
-  );
-
-  return { id, idempotencyKey: input.idempotencyKey, created: true };
 }
 
 export async function pauseSchedule<TRaw>(
