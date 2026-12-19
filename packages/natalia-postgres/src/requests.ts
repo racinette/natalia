@@ -38,8 +38,9 @@ import {
   mapRequestStateSnapshot,
   operatorEscalation,
   REQUEST_ARCHIVE_COLUMNS,
+  REQUEST_ARCHIVE_STATE_COLUMNS,
   REQUEST_ATTEMPT_ROW,
-  REQUEST_STATE_COLUMNS,
+  REQUEST_LIVE_STATE_COLUMNS,
   settledRequestStatus,
 } from "./request-settlement";
 import { nataliaDb } from "./schema";
@@ -95,173 +96,120 @@ export function requestMethods<TRaw>(
 
     /**
      * Create the request unless it already exists, live or archived, and
-     * return its current state. A new request is announced to workers.
+     * return its current state. The `BEFORE INSERT` trigger on `requests_live`
+     * enforces `READ COMMITTED` isolation, serializes concurrent upserts under
+     * an advisory lock, and suppresses duplicates across live and archive.
      */
     async upsertRequest(input) {
       const db = nataliaDb(ctx);
       const ntrChannel = ctx.channels.request("ntr", input.requestName);
 
-      const attempt = db
-        .with("arch_before", (qb) =>
-          qb
-            .selectFrom("requests_archive")
-            .select(REQUEST_STATE_COLUMNS)
-            .where("id", "=", input.requestId)
-            .where("kind", "=", "request")
-            .orderBy("finished_at", "desc")
-            .limit(1),
-        )
-        .with("inserted", (qb) =>
-          qb
-            .insertInto("requests_live")
-            .columns([
-              "created_at",
-              "eligible_at",
-              "id",
-              "kind",
-              "definition_name",
-              "workflow_id",
-              "workflow_definition_name",
-              "status",
-              "priority",
-              "payload",
-              "deadline_at",
-            ])
-            .expression(
+      for (;;) {
+        const attempt = await run(
+          ctx.transport,
+          db
+            .with("inserted_live", (qb) =>
               qb
-                .selectNoFrom((eb) => [
-                  now.as("created_at"),
-                  now.as("eligible_at"),
-                  eb.cast<string>(eb.val(input.requestId), "text").as("id"),
-                  eb.cast<string>(eb.val("request"), "text").as("kind"),
-                  eb
-                    .cast<string>(eb.val(input.requestName), "text")
-                    .as("definition_name"),
-                  eb
-                    .cast<string | null>(eb.val(input.workflowId), "text")
-                    .as("workflow_id"),
-                  eb
-                    .cast<string | null>(
-                      eb.val(input.workflowDefinitionName),
-                      "text",
-                    )
-                    .as("workflow_definition_name"),
-                  eb.cast<string>(eb.val("pending"), "text").as("status"),
-                  eb.cast<number>(eb.val(input.priority), "integer").as("priority"),
-                  jsonb(input.payload).as("payload"),
-                  timestamptz(input.deadlineAt).as("deadline_at"),
-                ])
+                .insertInto("requests_live")
+                .values({
+                  created_at: now,
+                  eligible_at: now,
+                  id: input.requestId,
+                  kind: "request",
+                  definition_name: input.requestName,
+                  workflow_id: input.workflowId,
+                  workflow_definition_name: input.workflowDefinitionName,
+                  status: "pending",
+                  priority: input.priority,
+                  payload: jsonb(input.payload),
+                  deadline_at: timestamptz(input.deadlineAt),
+                })
+                .returning(REQUEST_LIVE_STATE_COLUMNS),
+            )
+            .with("existing_live", (qb) =>
+              qb
+                .selectFrom("requests_live")
+                .select(REQUEST_LIVE_STATE_COLUMNS)
+                .where("id", "=", input.requestId)
+                .where("kind", "=", "request")
                 .where((eb) =>
                   eb.not(
                     eb.exists(
-                      eb.selectFrom("arch_before").select(eb.lit(1).as("one")),
+                      eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
                     ),
                   ),
+                )
+                .limit(1),
+            )
+            .with("existing_archive", (qb) =>
+              qb
+                .selectFrom("requests_archive")
+                .select(REQUEST_ARCHIVE_STATE_COLUMNS)
+                .where("id", "=", input.requestId)
+                .where("kind", "=", "request")
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                )
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("existing_live").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                )
+                .orderBy("finished_at", "desc")
+                .limit(1),
+            )
+            .with("outcome", (qb) =>
+              qb
+                .selectFrom("inserted_live")
+                .select([
+                  ...REQUEST_STATE_SELECT,
+                  sql<boolean>`true`.as("created"),
+                ])
+                .unionAll(
+                  qb
+                    .selectFrom("existing_live")
+                    .select([
+                      ...REQUEST_STATE_SELECT,
+                      sql<boolean>`false`.as("created"),
+                    ]),
+                )
+                .unionAll(
+                  qb
+                    .selectFrom("existing_archive")
+                    .select([
+                      ...REQUEST_STATE_SELECT,
+                      sql<boolean>`false`.as("created"),
+                    ]),
                 ),
             )
-            .onConflict((oc) => oc.column("id").doNothing())
-            .returning(REQUEST_STATE_COLUMNS),
-        )
-        .with("live_existing", (qb) =>
-          qb
-            .selectFrom("requests_live")
-            .select(REQUEST_STATE_COLUMNS)
-            .where("id", "=", input.requestId)
-            .where("kind", "=", "request")
-            .where((eb) =>
-              eb.not(
-                eb.exists(
-                  eb.selectFrom("arch_before").select(eb.lit(1).as("one")),
-                ),
+            .selectFrom("outcome")
+            .select([
+              ...REQUEST_STATE_SELECT,
+              sql<void>`case when created then pg_notify(${ntrChannel}::text, ${input.requestId}::text) end`.as(
+                "notified",
               ),
-            )
-            .where((eb) =>
-              eb.not(
-                eb.exists(eb.selectFrom("inserted").select(eb.lit(1).as("one"))),
-              ),
-            )
-            .limit(1),
-        )
-        .selectFrom("arch_before")
-        .select([...REQUEST_STATE_SELECT, sql<boolean>`false`.as("created")])
-        .unionAll((eb) =>
-          eb
-            .selectFrom("inserted")
-            .select([...REQUEST_STATE_SELECT, sql<boolean>`true`.as("created")]),
-        )
-        .unionAll((eb) =>
-          eb
-            .selectFrom("live_existing")
-            .select([...REQUEST_STATE_SELECT, sql<boolean>`false`.as("created")]),
+            ]),
         );
 
-      return ctx.transport.transaction(async (_raw, tx) => {
-        const first = await run(tx, attempt);
-        const row = first.rows[0];
-        if (row) {
-          if (!row.created) return mapRequestStateSnapshot(row);
+        const row = attempt.rows[0];
+        if (row) return mapRequestStateSnapshot(row);
 
-          const check = await run(
-            tx,
-            db
-              .with("settled", (qb) =>
-                qb
-                  .selectFrom("requests_archive")
-                  .select(REQUEST_STATE_COLUMNS)
-                  .where("id", "=", input.requestId)
-                  .where("kind", "=", "request")
-                  .orderBy("finished_at", "desc")
-                  .limit(1),
-              )
-              .with("reverted", (qb) =>
-                qb
-                  .deleteFrom("requests_live")
-                  .where("id", "=", input.requestId)
-                  .where("kind", "=", "request")
-                  .where((eb) =>
-                    eb.exists(
-                      eb.selectFrom("settled").select(eb.lit(1).as("one")),
-                    ),
-                  ),
-              )
-              .with("seed", (qb) => qb.selectNoFrom((eb) => eb.lit(1).as("one")))
-              .selectFrom("seed")
-              .leftJoin("settled as s", (join) => join.onTrue())
-              .select([
-                "s.id",
-                "s.status",
-                "s.attempt_count",
-                "s.response",
-                "s.response_is_null",
-                "s.response_defined",
-                "s.cancelled_reason",
-                sql<void>`case when s.id is null then pg_notify(${ntrChannel}::text, ${input.requestId}::text) end`.as(
-                  "notified",
-                ),
-              ]),
-          );
-          const settled = check.rows[0];
-          if (settled?.id) {
-            return mapRequestStateSnapshot({
-              id: settled.id,
-              status: settled.status!,
-              attempt_count: settled.attempt_count,
-              response: settled.response,
-              response_is_null: Boolean(settled.response_is_null),
-              response_defined: Boolean(settled.response_defined),
-              cancelled_reason: settled.cancelled_reason,
-            });
-          }
-          return mapRequestStateSnapshot(row);
-        }
-
-        const fallback = await run(
-          tx,
+        // Trigger suppressed the insert because a concurrent upsert or archive
+        // committed while waiting on the advisory lock (invisible in the CTE's
+        // pre-wait snapshot). Re-read in a fresh READ COMMITTED snapshot.
+        const raced = await run(
+          ctx.transport,
           db
             .with("live_row", (qb) =>
               qb
                 .selectFrom("requests_live")
-                .select(REQUEST_STATE_COLUMNS)
+                .select(REQUEST_LIVE_STATE_COLUMNS)
                 .where("id", "=", input.requestId)
                 .where("kind", "=", "request")
                 .limit(1),
@@ -269,7 +217,7 @@ export function requestMethods<TRaw>(
             .with("arch_row", (qb) =>
               qb
                 .selectFrom("requests_archive")
-                .select(REQUEST_STATE_COLUMNS)
+                .select(REQUEST_ARCHIVE_STATE_COLUMNS)
                 .where("id", "=", input.requestId)
                 .where("kind", "=", "request")
                 .where((eb) =>
@@ -286,12 +234,8 @@ export function requestMethods<TRaw>(
             .selectAll()
             .unionAll((eb) => eb.selectFrom("arch_row").selectAll()),
         );
-        if (fallback.rows[0]) return mapRequestStateSnapshot(fallback.rows[0]);
-
-        throw new Error(
-          `Failed to upsert request "${input.requestName}" (${input.requestId})`,
-        );
-      });
+        if (raced.rows[0]) return mapRequestStateSnapshot(raced.rows[0]);
+      }
     },
 
     async fetchRequestState(requestName, requestId) {
@@ -302,7 +246,7 @@ export function requestMethods<TRaw>(
           .with("live_row", (qb) =>
             qb
               .selectFrom("requests_live")
-              .select(REQUEST_STATE_COLUMNS)
+              .select(REQUEST_LIVE_STATE_COLUMNS)
               .where("id", "=", requestId)
               .where("kind", "=", "request")
               .where("definition_name", "=", requestName)
@@ -311,7 +255,7 @@ export function requestMethods<TRaw>(
           .with("arch_row", (qb) =>
             qb
               .selectFrom("requests_archive")
-              .select(REQUEST_STATE_COLUMNS)
+              .select(REQUEST_ARCHIVE_STATE_COLUMNS)
               .where("id", "=", requestId)
               .where("kind", "=", "request")
               .where("definition_name", "=", requestName)

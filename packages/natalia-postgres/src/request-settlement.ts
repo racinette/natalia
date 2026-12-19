@@ -65,7 +65,17 @@ export const REQUEST_ARCHIVE_COLUMNS = [
   "escalation",
 ] as const;
 
-export const REQUEST_STATE_COLUMNS = [
+export const REQUEST_LIVE_STATE_COLUMNS = [
+  "id",
+  "status",
+  "attempt_count",
+  sql<unknown>`null::jsonb`.as("response"),
+  sql<boolean>`true`.as("response_is_null"),
+  sql<boolean>`false`.as("response_defined"),
+  sql<string | null>`null::text`.as("cancelled_reason"),
+] as const;
+
+export const REQUEST_ARCHIVE_STATE_COLUMNS = [
   "id",
   "status",
   "attempt_count",
@@ -82,7 +92,7 @@ export function archivedRequestState(
 ) {
   return db
     .selectFrom("requests_archive")
-    .select(REQUEST_STATE_COLUMNS)
+    .select(REQUEST_ARCHIVE_STATE_COLUMNS)
     .where("id", "=", requestId)
     .where("kind", "=", "request")
     .where("definition_name", "=", requestName)

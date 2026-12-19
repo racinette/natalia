@@ -226,15 +226,15 @@ When a workflow is terminated (which cancels all live owned requests in one quer
 
 ## Cross-Table Idempotency & Introspection
 
-### Duplicate `start` and `create`
+### Duplicate `start`, `create`, and request `upsert`
 
-A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Instead of maintaining separate key tables that must be swept and vacuumed, `workflows_live` (`WHEN (NEW.kind = 'workflow')`) and `schedules_live` enforce cross-table uniqueness with `BEFORE INSERT` triggers (`workflows_live_idempotency_trg` and `schedules_live_idempotency_trg`):
+A single `UNIQUE` index cannot span `_live` and `_archive`, and TimescaleDB hypertables disallow unique indexes that omit the partitioning timestamp (`finished_at`). Instead of maintaining separate key tables that must be swept and vacuumed, `workflows_live` (`WHEN (NEW.kind = 'workflow')`), `requests_live`, and `schedules_live` enforce cross-table uniqueness with `BEFORE INSERT` triggers (`workflows_live_idempotency_trg`, `requests_live_idempotency_trg`, and `schedules_live_idempotency_trg`):
 
 1. **Isolation check:** Rejects any transaction not running under `READ COMMITTED` (or `READ UNCOMMITTED`) with `ERRCODE = '0A000'`, preventing frozen-snapshot write skew in `REPEATABLE READ` / `SERIALIZABLE` adopted sessions.
-2. **Serialization:** Acquires `pg_advisory_xact_lock(hashtextextended(<length-prefixed schema, kind, definition, key>, 0))` in PostgreSQL's 1-arg `bigint` lock space (disjoint from the 2-arg worker and topic advisory locks).
+2. **Serialization:** Acquires `pg_advisory_xact_lock(hashtextextended(<length-prefixed schema, kind, key>, 0))` in PostgreSQL's 1-arg `bigint` lock space (disjoint from the 2-arg worker and topic advisory locks).
 3. **Single-snapshot check:** Queries `_live` and `_archive` in a fresh `READ COMMITTED` snapshot inside the trigger; because archival moves rows atomically, a live→archive transition is always visible in one table or the other. When a matching row already exists, the trigger returns `NULL` to suppress the insert cleanly (without aborting adopted sessions or group-commit batches).
 
-On the common path (brand-new start or already-committed duplicate), starting a workflow or creating a schedule completes in one CTE statement. When a concurrent start commits while the trigger waited on the advisory lock (invisible in the outer CTE's pre-wait snapshot), a single fallback lookup reads the winner under the same advisory lock. Because no separate key table exists, purging an archived row — including an $O(1)$ TimescaleDB chunk drop — immediately frees its idempotency key.
+On the common path (brand-new insert or already-committed duplicate), starting a workflow, upserting a request / request compensation, or creating a schedule completes in one group-committable CTE statement. When a concurrent insert or archival commits while the trigger waited on the advisory lock (invisible in the outer CTE's pre-wait snapshot), a single fallback lookup reads the winner under a fresh `READ COMMITTED` snapshot. Because no separate key table exists, purging an archived row — including an $O(1)$ TimescaleDB chunk drop — immediately frees its idempotency key.
 
 ### Operator queries (`find`, `count`, `fetchRow`, wait snapshots)
 

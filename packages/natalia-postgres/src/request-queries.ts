@@ -120,9 +120,36 @@ function requestRows(
   requestName: string,
   branch: TableBranchSelection,
 ) {
-  const from = (table: "requests_live" | "requests_archive") =>
+  const live = () =>
     db
-      .selectFrom(table)
+      .selectFrom("requests_live")
+      .select([
+        "id",
+        "definition_name as request_name",
+        "workflow_id",
+        "workflow_definition_name",
+        "status",
+        "priority",
+        "payload",
+        isNull("payload").as("payload_is_null"),
+        sql<unknown>`null::jsonb`.as("response"),
+        sql<boolean>`true`.as("response_is_null"),
+        sql<boolean>`false`.as("response_defined"),
+        sql<string | null>`null::text`.as("cancelled_reason"),
+        "created_at",
+        "claimed_at",
+        sql<Date | null>`null::timestamptz`.as("resolved_at"),
+        "manual_at",
+        sql<Date | null>`null::timestamptz`.as("cancelled_at"),
+        "deadline_at",
+        "escalation",
+      ])
+      .where("kind", "=", "request")
+      .where("definition_name", "=", requestName);
+
+  const archive = () =>
+    db
+      .selectFrom("requests_archive")
       .select([
         "id",
         "definition_name as request_name",
@@ -147,9 +174,9 @@ function requestRows(
       .where("kind", "=", "request")
       .where("definition_name", "=", requestName);
 
-  if (branch === "live_only") return from("requests_live").as("r");
-  if (branch === "archive_only") return from("requests_archive").as("r");
-  return from("requests_live").unionAll(from("requests_archive")).as("r");
+  if (branch === "live_only") return live().as("r");
+  if (branch === "archive_only") return archive().as("r");
+  return live().unionAll(archive()).as("r");
 }
 
 function mapRequestRow(
@@ -450,9 +477,34 @@ function requestCompRows(
   requestName: string,
   branch: TableBranchSelection,
 ) {
-  const from = (table: "requests_live" | "requests_archive") =>
+  const live = () =>
     db
-      .selectFrom(table)
+      .selectFrom("requests_live")
+      .select([
+        "id",
+        "forward_request_id",
+        "definition_name as request_name",
+        "workflow_id",
+        "workflow_definition_name",
+        "status",
+        "payload",
+        isNull("payload").as("payload_is_null"),
+        sql<unknown>`null::jsonb`.as("result"),
+        sql<boolean>`true`.as("result_is_null"),
+        sql<boolean>`false`.as("result_defined"),
+        "created_at",
+        "claimed_at as started_at",
+        sql<Date | null>`null::timestamptz`.as("completed_at"),
+        "manual_at",
+        sql<Date | null>`null::timestamptz`.as("skipped_at"),
+        "escalation",
+      ])
+      .where("kind", "=", "compensation")
+      .where("definition_name", "=", requestName);
+
+  const archive = () =>
+    db
+      .selectFrom("requests_archive")
       .select([
         "id",
         "forward_request_id",
@@ -475,9 +527,9 @@ function requestCompRows(
       .where("kind", "=", "compensation")
       .where("definition_name", "=", requestName);
 
-  if (branch === "live_only") return from("requests_live").as("r");
-  if (branch === "archive_only") return from("requests_archive").as("r");
-  return from("requests_live").unionAll(from("requests_archive")).as("r");
+  if (branch === "live_only") return live().as("r");
+  if (branch === "archive_only") return archive().as("r");
+  return live().unionAll(archive()).as("r");
 }
 
 function mapRequestCompRow(

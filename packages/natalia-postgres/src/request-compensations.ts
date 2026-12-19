@@ -21,7 +21,8 @@ import {
   actOnComp,
   applyCompSignals,
   applyStrandedCompSignals,
-  COMP_STATE_COLUMNS,
+  COMP_ARCHIVE_STATE_COLUMNS,
+  COMP_LIVE_STATE_COLUMNS,
   COMP_STATE_SELECT,
   mapRequestCompStateSnapshot,
   settledCompStatus,
@@ -76,189 +77,149 @@ export function requestCompensationMethods<TRaw>(
 
     /**
      * Create the compensation of a request unless one already exists, live or
-     * archived, and return its current state. A new compensation is announced
-     * to workers.
+     * archived, and return its current state. Guarded by the `BEFORE INSERT`
+     * idempotency trigger on `requests_live`.
      */
     async upsertRequestCompensation(input) {
       const db = nataliaDb(ctx);
       const ntrcChannel = ctx.channels.request("ntrc", input.requestName);
 
-      const attempt = db
-        .with("arch_before", (qb) =>
-          qb
-            .selectFrom("requests_archive")
-            .select(COMP_STATE_COLUMNS)
-            .where("kind", "=", "compensation")
-            .where((eb) =>
-              eb.or([
-                eb("id", "=", input.compId),
-                eb("forward_request_id", "=", input.requestId),
-              ]),
-            )
-            .orderBy("finished_at", "desc")
-            .limit(1),
-        )
-        .with("inserted", (qb) =>
-          qb
-            .insertInto("requests_live")
-            .columns([
-              "created_at",
-              "eligible_at",
-              "id",
-              "kind",
-              "definition_name",
-              "forward_request_id",
-              "workflow_id",
-              "workflow_definition_name",
-              "status",
-              "payload",
-              "forward_info",
-            ])
-            .expression(
+      for (;;) {
+        const attempt = await run(
+          ctx.transport,
+          db
+            .with("inserted_live", (qb) =>
               qb
-                .selectNoFrom((eb) => [
-                  now.as("created_at"),
-                  now.as("eligible_at"),
-                  eb.cast<string>(eb.val(input.compId), "text").as("id"),
-                  eb.cast<string>(eb.val("compensation"), "text").as("kind"),
-                  eb
-                    .cast<string>(eb.val(input.requestName), "text")
-                    .as("definition_name"),
-                  eb
-                    .cast<string>(eb.val(input.requestId), "text")
-                    .as("forward_request_id"),
-                  eb
-                    .cast<string | null>(eb.val(input.workflowId), "text")
-                    .as("workflow_id"),
-                  eb
-                    .cast<string | null>(
-                      eb.val(input.workflowDefinitionName),
-                      "text",
-                    )
-                    .as("workflow_definition_name"),
-                  eb.cast<string>(eb.val("pending"), "text").as("status"),
-                  jsonb(input.payload).as("payload"),
-                  jsonb(input.forwardInfo).as("forward_info"),
-                ])
+                .insertInto("requests_live")
+                .values({
+                  created_at: now,
+                  eligible_at: now,
+                  id: input.compId,
+                  kind: "compensation",
+                  definition_name: input.requestName,
+                  forward_request_id: input.requestId,
+                  workflow_id: input.workflowId,
+                  workflow_definition_name: input.workflowDefinitionName,
+                  status: "pending",
+                  payload: jsonb(input.payload),
+                  forward_info: jsonb(input.forwardInfo),
+                })
+                .returning(COMP_LIVE_STATE_COLUMNS),
+            )
+            .with("existing_live", (qb) =>
+              qb
+                .selectFrom("requests_live")
+                .select(COMP_LIVE_STATE_COLUMNS)
+                .where("kind", "=", "compensation")
+                .where((eb) =>
+                  eb.or([
+                    eb("id", "=", input.compId),
+                    eb("forward_request_id", "=", input.requestId),
+                  ]),
+                )
                 .where((eb) =>
                   eb.not(
                     eb.exists(
-                      eb.selectFrom("arch_before").select(eb.lit(1).as("one")),
+                      eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
                     ),
                   ),
+                )
+                .limit(1),
+            )
+            .with("existing_archive", (qb) =>
+              qb
+                .selectFrom("requests_archive")
+                .select(COMP_ARCHIVE_STATE_COLUMNS)
+                .where("kind", "=", "compensation")
+                .where((eb) =>
+                  eb.or([
+                    eb("id", "=", input.compId),
+                    eb("forward_request_id", "=", input.requestId),
+                  ]),
+                )
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("inserted_live").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                )
+                .where((eb) =>
+                  eb.not(
+                    eb.exists(
+                      eb.selectFrom("existing_live").select(eb.lit(1).as("one")),
+                    ),
+                  ),
+                )
+                .orderBy("finished_at", "desc")
+                .limit(1),
+            )
+            .with("outcome", (qb) =>
+              qb
+                .selectFrom("inserted_live")
+                .select([
+                  ...COMP_STATE_SELECT,
+                  sql<boolean>`true`.as("created"),
+                ])
+                .unionAll(
+                  qb
+                    .selectFrom("existing_live")
+                    .select([
+                      ...COMP_STATE_SELECT,
+                      sql<boolean>`false`.as("created"),
+                    ]),
+                )
+                .unionAll(
+                  qb
+                    .selectFrom("existing_archive")
+                    .select([
+                      ...COMP_STATE_SELECT,
+                      sql<boolean>`false`.as("created"),
+                    ]),
                 ),
             )
-            .onConflict((oc) => oc.doNothing())
-            .returning(COMP_STATE_COLUMNS),
-        )
-        .with("live_existing", (qb) =>
-          qb
-            .selectFrom("requests_live")
-            .select(COMP_STATE_COLUMNS)
-            .where("kind", "=", "compensation")
-            .where("forward_request_id", "=", input.requestId)
-            .where((eb) =>
-              eb.not(
-                eb.exists(
-                  eb.selectFrom("arch_before").select(eb.lit(1).as("one")),
-                ),
+            .selectFrom("outcome")
+            .select([
+              ...COMP_STATE_SELECT,
+              sql<void>`case when created then pg_notify(${ntrcChannel}::text, ${input.compId}::text) end`.as(
+                "notified",
               ),
-            )
-            .where((eb) =>
-              eb.not(
-                eb.exists(eb.selectFrom("inserted").select(eb.lit(1).as("one"))),
-              ),
-            )
-            .limit(1),
-        )
-        .selectFrom("arch_before")
-        .select([...COMP_STATE_SELECT, sql<boolean>`false`.as("created")])
-        .unionAll((eb) =>
-          eb
-            .selectFrom("inserted")
-            .select([...COMP_STATE_SELECT, sql<boolean>`true`.as("created")]),
-        )
-        .unionAll((eb) =>
-          eb
-            .selectFrom("live_existing")
-            .select([...COMP_STATE_SELECT, sql<boolean>`false`.as("created")]),
+            ]),
         );
 
-      return ctx.transport.transaction(async (_raw, tx) => {
-        const first = await run(tx, attempt);
-        const row = first.rows[0];
-        if (row) {
-          if (!row.created) return mapRequestCompStateSnapshot(row);
+        const row = attempt.rows[0];
+        if (row) return mapRequestCompStateSnapshot(row);
 
-          const check = await run(
-            tx,
-            db
-              .with("settled", (qb) =>
-                qb
-                  .selectFrom("requests_archive")
-                  .select(COMP_STATE_COLUMNS)
-                  .where("kind", "=", "compensation")
-                  .where("forward_request_id", "=", input.requestId)
-                  .orderBy("finished_at", "desc")
-                  .limit(1),
-              )
-              .with("reverted", (qb) =>
-                qb
-                  .deleteFrom("requests_live")
-                  .where("kind", "=", "compensation")
-                  .where("forward_request_id", "=", input.requestId)
-                  .where((eb) =>
-                    eb.exists(
-                      eb.selectFrom("settled").select(eb.lit(1).as("one")),
-                    ),
-                  ),
-              )
-              .with("seed", (qb) => qb.selectNoFrom((eb) => eb.lit(1).as("one")))
-              .selectFrom("seed")
-              .leftJoin("settled as s", (join) => join.onTrue())
-              .select([
-                "s.id",
-                "s.forward_request_id",
-                "s.status",
-                "s.result",
-                "s.result_is_null",
-                "s.result_defined",
-                sql<void>`case when s.id is null then pg_notify(${ntrcChannel}::text, ${input.compId}::text) end`.as(
-                  "notified",
-                ),
-              ]),
-          );
-          const settled = check.rows[0];
-          if (settled?.id) {
-            return mapRequestCompStateSnapshot({
-              id: settled.id,
-              forward_request_id: settled.forward_request_id,
-              status: settled.status!,
-              result: settled.result,
-              result_is_null: Boolean(settled.result_is_null),
-              result_defined: Boolean(settled.result_defined),
-            });
-          }
-          return mapRequestCompStateSnapshot(row);
-        }
-
-        const fallback = await run(
-          tx,
+        // Trigger suppressed the insert because a concurrent upsert or archive
+        // committed while waiting on the advisory lock (invisible in the CTE's
+        // pre-wait snapshot). Re-read in a fresh READ COMMITTED snapshot.
+        const raced = await run(
+          ctx.transport,
           db
             .with("live_row", (qb) =>
               qb
                 .selectFrom("requests_live")
-                .select(COMP_STATE_COLUMNS)
+                .select(COMP_LIVE_STATE_COLUMNS)
                 .where("kind", "=", "compensation")
-                .where("forward_request_id", "=", input.requestId)
+                .where((eb) =>
+                  eb.or([
+                    eb("id", "=", input.compId),
+                    eb("forward_request_id", "=", input.requestId),
+                  ]),
+                )
                 .limit(1),
             )
             .with("arch_row", (qb) =>
               qb
                 .selectFrom("requests_archive")
-                .select(COMP_STATE_COLUMNS)
+                .select(COMP_ARCHIVE_STATE_COLUMNS)
                 .where("kind", "=", "compensation")
-                .where("forward_request_id", "=", input.requestId)
+                .where((eb) =>
+                  eb.or([
+                    eb("id", "=", input.compId),
+                    eb("forward_request_id", "=", input.requestId),
+                  ]),
+                )
                 .where((eb) =>
                   eb.not(
                     eb.exists(
@@ -273,12 +234,8 @@ export function requestCompensationMethods<TRaw>(
             .selectAll()
             .unionAll((eb) => eb.selectFrom("arch_row").selectAll()),
         );
-        if (fallback.rows[0]) return mapRequestCompStateSnapshot(fallback.rows[0]);
-
-        throw new Error(
-          `Failed to upsert request compensation "${input.requestName}" (${input.requestId})`,
-        );
-      });
+        if (raced.rows[0]) return mapRequestCompStateSnapshot(raced.rows[0]);
+      }
     },
 
     async fetchRequestCompState(requestName, compId) {
@@ -289,7 +246,7 @@ export function requestCompensationMethods<TRaw>(
           .with("live_row", (qb) =>
             qb
               .selectFrom("requests_live")
-              .select(COMP_STATE_COLUMNS)
+              .select(COMP_LIVE_STATE_COLUMNS)
               .where("id", "=", compId)
               .where("kind", "=", "compensation")
               .where("definition_name", "=", requestName)
@@ -298,7 +255,7 @@ export function requestCompensationMethods<TRaw>(
           .with("arch_row", (qb) =>
             qb
               .selectFrom("requests_archive")
-              .select(COMP_STATE_COLUMNS)
+              .select(COMP_ARCHIVE_STATE_COLUMNS)
               .where("id", "=", compId)
               .where("kind", "=", "compensation")
               .where("definition_name", "=", requestName)
@@ -533,12 +490,12 @@ export function requestCompensationMethods<TRaw>(
                     "forward_info",
                     jsonb(result).as("response"),
                     boolean(resultDefined).as("response_defined"),
-                    "cancelled_reason",
+                    text(null).as("cancelled_reason"),
                     "created_at",
                     "claimed_at",
                     timestampOrNull(finishedAt).as("resolved_at"),
                     "manual_at",
-                    "cancelled_at",
+                    timestampOrNull(null).as("cancelled_at"),
                     "deadline_at",
                     "escalation",
                   ]),

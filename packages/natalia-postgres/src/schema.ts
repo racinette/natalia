@@ -183,13 +183,8 @@ interface RequestCommonColumns {
   attempt_count: Defaulted<number>;
   payload: Jsonb;
   forward_info: Jsonb;
-  response: Jsonb;
-  response_defined: Defaulted<boolean>;
-  cancelled_reason: Nullable<string>;
   claimed_at: NullableTimestamp;
-  resolved_at: NullableTimestamp;
   manual_at: NullableTimestamp;
-  cancelled_at: NullableTimestamp;
   deadline_at: NullableTimestamp;
   escalation: Jsonb;
 }
@@ -202,7 +197,12 @@ export interface RequestsLiveTable extends RequestCommonColumns {
 
 export interface RequestsArchiveTable extends RequestCommonColumns {
   finished_at: Timestamp;
+  response: Jsonb;
+  response_defined: Defaulted<boolean>;
+  cancelled_reason: Nullable<string>;
   created_at: Timestamp;
+  resolved_at: NullableTimestamp;
+  cancelled_at: NullableTimestamp;
 }
 
 interface RequestAttemptCommonColumns extends AttemptCommonColumns {

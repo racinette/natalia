@@ -344,7 +344,7 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
       [...expectedIndexes].sort(),
     );
 
-    // 7. Verify BEFORE INSERT idempotency triggers are provisioned on workflows_live and schedules_live.
+    // 7. Verify BEFORE INSERT idempotency triggers are provisioned on workflows_live, requests_live, and schedules_live.
     const triggers = await db.query<{ tgname: string }>(
       `SELECT t.tgname
        FROM pg_trigger t
@@ -356,7 +356,11 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
     );
     assert.deepEqual(
       triggers.rows.map((r) => r.tgname),
-      ["schedules_live_idempotency_trg", "workflows_live_idempotency_trg"],
+      [
+        "requests_live_idempotency_trg",
+        "schedules_live_idempotency_trg",
+        "workflows_live_idempotency_trg",
+      ],
     );
 
     // 8. Verify every TEXT column across all tables uses deterministic "C" collation.
@@ -731,6 +735,21 @@ describe("Slice 1 — Storage foundation, DDL invariants, and sessions", () => {
               await s.schedules["nightly-audit-schedule"].create(
                 { region: `sched-${iso}`, hourUtc: 2 },
                 { metadata: { owner: "ops" } },
+              );
+            }),
+          (err: unknown) =>
+            (err as { code?: string; message?: string })?.code === "0A000" &&
+            /READ COMMITTED/.test(String((err as { message?: string })?.message)),
+        );
+        await assert.rejects(
+          () =>
+            db.transaction(async (tx) => {
+              await tx.query(`SET TRANSACTION ISOLATION LEVEL ${iso}`);
+              await tx.query(
+                `INSERT INTO "${schemaName}"."${NATALIA_TABLES.requests_live}"
+                 (id, kind, definition_name, status)
+                 VALUES ($1, 'request', 'approve', 'pending')`,
+                [`req-${iso}`],
               );
             }),
           (err: unknown) =>

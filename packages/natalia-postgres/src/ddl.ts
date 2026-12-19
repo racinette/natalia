@@ -306,9 +306,50 @@ function buildRequestsDdl(schemaName: string): string {
   const q = (tbl: string) => qualifiedTable(schemaName, tbl);
   const reqLive = q(NATALIA_TABLES.requests_live);
   const reqArchive = q(NATALIA_TABLES.requests_archive);
+  const reqIdemFn = q("natalia_enforce_request_idempotency");
   const attLive = q(NATALIA_TABLES.request_attempts_live);
   const attArchive = q(NATALIA_TABLES.request_attempts_archive);
   const inbox = q(NATALIA_TABLES.request_inbox);
+  const reqLockPrefix = quotePgLiteral(`req:${schemaName.length}:${schemaName}:`);
+  const reqCompLockPrefix = quotePgLiteral(`reqc:${schemaName.length}:${schemaName}:`);
+  const reqIdemBody = `
+DECLARE
+  iso TEXT := current_setting('transaction_isolation');
+BEGIN
+  IF iso NOT IN ('read committed', 'read uncommitted') THEN
+    RAISE EXCEPTION 'Natalia request creation requires READ COMMITTED isolation (got %)', iso
+      USING ERRCODE = '0A000';
+  END IF;
+  IF NEW.kind = 'compensation' AND NEW.forward_request_id IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended(${reqCompLockPrefix} || NEW.forward_request_id, 0)
+    );
+    IF EXISTS (
+      SELECT 1 FROM ${reqLive}
+       WHERE id = NEW.id
+          OR (kind = 'compensation' AND forward_request_id = NEW.forward_request_id)
+      UNION ALL
+      SELECT 1 FROM ${reqArchive}
+       WHERE id = NEW.id
+          OR (kind = 'compensation' AND forward_request_id = NEW.forward_request_id)
+    ) THEN
+      RETURN NULL;
+    END IF;
+  ELSE
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended(${reqLockPrefix} || NEW.id, 0)
+    );
+    IF EXISTS (
+      SELECT 1 FROM ${reqLive} WHERE id = NEW.id
+      UNION ALL
+      SELECT 1 FROM ${reqArchive} WHERE id = NEW.id
+    ) THEN
+      RETURN NULL;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+`;
 
   return `
 CREATE TABLE IF NOT EXISTS ${reqLive} (
@@ -325,21 +366,15 @@ CREATE TABLE IF NOT EXISTS ${reqLive} (
   eligible_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   payload                   JSONB,
   forward_info              JSONB,
-  response                  JSONB,
-  response_defined          BOOLEAN NOT NULL DEFAULT FALSE,
-  cancelled_reason          TEXT COLLATE "C",
   created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   claimed_at                TIMESTAMPTZ,
-  resolved_at               TIMESTAMPTZ,
   manual_at                 TIMESTAMPTZ,
-  cancelled_at              TIMESTAMPTZ,
   deadline_at               TIMESTAMPTZ,
   escalation                JSONB
 ) WITH (fillfactor = 70);
 CREATE UNIQUE INDEX IF NOT EXISTS requests_live_comp_req_uidx ON ${reqLive} (forward_request_id) WHERE kind = 'compensation';
 CREATE INDEX IF NOT EXISTS requests_live_wf_idx ON ${reqLive} (workflow_id) WHERE workflow_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS requests_live_order_idx ON ${reqLive} (kind, definition_name, priority DESC, created_at ASC, id ASC);
-CREATE INDEX IF NOT EXISTS requests_live_deadline_idx ON ${reqLive} (deadline_at) WHERE deadline_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ${reqArchive} (
   finished_at               TIMESTAMPTZ NOT NULL,
@@ -371,6 +406,13 @@ CREATE INDEX IF NOT EXISTS requests_archive_req_idx ON ${reqArchive} (forward_re
 CREATE INDEX IF NOT EXISTS requests_archive_wf_idx ON ${reqArchive} (workflow_id) WHERE workflow_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS requests_archive_order_idx ON ${reqArchive} (kind, definition_name, priority DESC, created_at ASC, id ASC);
 CREATE INDEX IF NOT EXISTS requests_archive_status_idx ON ${reqArchive} (kind, definition_name, status, priority DESC, created_at ASC, id ASC);
+
+CREATE OR REPLACE FUNCTION ${reqIdemFn}()
+RETURNS TRIGGER LANGUAGE plpgsql AS ${quotePgLiteral(reqIdemBody)};
+CREATE OR REPLACE TRIGGER requests_live_idempotency_trg
+  BEFORE INSERT ON ${reqLive}
+  FOR EACH ROW
+  EXECUTE FUNCTION ${reqIdemFn}();
 
 CREATE TABLE IF NOT EXISTS ${attLive} (
   request_id      TEXT COLLATE "C" NOT NULL REFERENCES ${reqLive}(id),

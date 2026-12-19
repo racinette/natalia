@@ -28,7 +28,16 @@ import { nataliaDb, type NataliaDb } from "./schema";
 import type { SqlExecutor } from "./sql-transport";
 import { freeOfWorkers } from "./workers";
 
-export const COMP_STATE_COLUMNS = [
+export const COMP_LIVE_STATE_COLUMNS = [
+  "id",
+  "forward_request_id",
+  "status",
+  sql<unknown>`null::jsonb`.as("result"),
+  sql<boolean>`true`.as("result_is_null"),
+  sql<boolean>`false`.as("result_defined"),
+] as const;
+
+export const COMP_ARCHIVE_STATE_COLUMNS = [
   "id",
   "forward_request_id",
   "status",
@@ -133,7 +142,7 @@ async function skipComp<TRaw>(
                 "forward_info",
                 jsonb(result).as("response"),
                 boolean(resultDefined).as("response_defined"),
-                "cancelled_reason",
+                text(null).as("cancelled_reason"),
                 "created_at",
                 "claimed_at",
                 timestampOrNull(null).as("resolved_at"),
