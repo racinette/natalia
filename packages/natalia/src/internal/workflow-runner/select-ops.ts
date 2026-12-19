@@ -84,35 +84,43 @@ export function createJoinFn<TRaw>(
       await runtime.flushBatch({ wakeAt: null });
     }
 
-    const wonByEntry = await new Promise<boolean>((resolve, reject) => {
-      let done = false;
-      const combined = scopeAbortSignal
-        ? AbortSignal.any([abortSignal, scopeAbortSignal])
-        : abortSignal;
+    const wonByEntry = ctrl.isSettled()
+      ? true
+      : await new Promise<boolean>((resolve, reject) => {
+          let done = false;
+          let unsubSettled: (() => void) | null = null;
+          let timer: ClockTimerHandle | null = null;
+          const combined = scopeAbortSignal
+            ? AbortSignal.any([abortSignal, scopeAbortSignal])
+            : abortSignal;
 
-      const finish = (entryWon: boolean, err?: unknown) => {
-        if (done) return;
-        done = true;
-        timer.cancel();
-        combined.removeEventListener("abort", onAbort);
-        sigtermSignal?.removeEventListener("abort", onSigterm);
-        unsubSettled();
-        if (err !== undefined) reject(err);
-        else resolve(entryWon);
-      };
+          const finish = (entryWon: boolean, err?: unknown) => {
+            if (done) return;
+            done = true;
+            timer?.cancel();
+            combined.removeEventListener("abort", onAbort);
+            sigtermSignal?.removeEventListener("abort", onSigterm);
+            unsubSettled?.();
+            if (err !== undefined) reject(err);
+            else resolve(entryWon);
+          };
 
-      const onAbort = () =>
-        finish(false, new WorkflowYieldSignal("fenced_or_aborted"));
-      const onSigterm = () => finish(false, new WorkflowSigtermSignal());
-      const remMs = Math.max(0, deadlineMs - clock.now());
-      const timer = clock.setTimeout(() => finish(false), remMs);
-      combined.addEventListener("abort", onAbort, { once: true });
-      sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
-      const unsubSettled = ctrl.onSettled(() => finish(true));
-      // An abort that came before the listeners were added fires no event.
-      if (combined.aborted) onAbort();
-      else if (sigtermSignal?.aborted) onSigterm();
-    });
+          const onAbort = () =>
+            finish(false, new WorkflowYieldSignal("fenced_or_aborted"));
+          const onSigterm = () => finish(false, new WorkflowSigtermSignal());
+          const remMs = Math.max(0, deadlineMs - clock.now());
+          timer = clock.setTimeout(() => finish(false), remMs);
+          combined.addEventListener("abort", onAbort, { once: true });
+          sigtermSignal?.addEventListener("abort", onSigterm, { once: true });
+          unsubSettled = ctrl.onSettled(() => finish(true));
+          if (done) {
+            unsubSettled();
+            return;
+          }
+          // An abort that came before the listeners were added fires no event.
+          if (combined.aborted) onAbort();
+          else if (sigtermSignal?.aborted) onSigterm();
+        });
 
     if (wonByEntry) {
       const errInfo = ctrl.getSettledError();
@@ -709,14 +717,17 @@ export function createSelectFn<TRaw>(scopeEnv: ScopeContextEnv<TRaw>) {
             });
 
             for (const item of activeEntries) {
+              if (done) return;
               unsubs.push(item.control.onSettled(() => finish()));
             }
+            if (done) return;
 
             if (activeChannels.length > 0) {
               unsubs.push(channelHub.listen(adapter.instanceId, () => finish()));
               // A message announced while this iteration looked for one.
               if (channelHub.seq(adapter.instanceId) !== seenNotifications) {
                 finish();
+                return;
               }
             }
             // An abort that came before the listeners were added fires no event.
